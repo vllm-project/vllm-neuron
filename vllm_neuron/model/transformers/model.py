@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Transformers modeling backend for vLLM Neuron.
+
+Serves a Hugging Face ``*ForCausalLM`` with the modeling code of transformers,
+as vLLM's Transformers modeling backend does on GPU (``--model-impl
+transformers``). transformers builds the model and loads its checkpoint; vLLM
+Neuron provides the paged KV cache and the attention over it, through a
+function registered in the transformers ``AttentionInterface``. The runner
+compiles the whole forward with ``torch.compile``, as for the native models.
+
+Prototype scope:
+
+- decoder-only text models whose attention goes through the
+  ``AttentionInterface`` (``model_class.is_backend_compatible()``);
+- tensor parallelism 1;
+- causal attention, optionally sliding-window, soft-capped, or with attention
+  sinks, computed with PyTorch ops (no NKI kernels): the KV cache of a
+  sequence is gathered from its block table on each decode step.
+"""
+
+import torch
+from torch import nn
+from transformers import AttentionInterface, AutoModelForCausalLM, PretrainedConfig
+from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.parallel_state import get_tp_group
+
+import vllm_neuron.functional as NF
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
+from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.nn import Sampler
+
+ATTN_IMPLEMENTATION = "neuron_paged"
+
+
+def _layer_name(layer_idx: int) -> str:
+    # The name the runner keys attn_metadata and the KV caches by.
+    return f"layers.{layer_idx}.self_attn"
+
+
+def _write_kv(
+    cache: torch.Tensor,
+    states: torch.Tensor,
+    block_indices: torch.Tensor,
+    position_indices: torch.Tensor,
+) -> None:
+    """Scatter ``states`` [1, H, T, D] into ``cache`` [num_blocks, H, block_size, D]."""
+    _, num_heads, num_tokens, head_dim = states.shape
+    head_indices = torch.arange(
+        num_heads, dtype=torch.long, device=states.device
+    ).repeat_interleave(num_tokens)
+    cache.index_put_(
+        (
+            block_indices.repeat(num_heads),
+            head_indices,
+            position_indices.repeat(num_heads),
+        ),
+        states[0].reshape(num_heads * num_tokens, head_dim).to(cache.dtype),
+    )
+
+
+def _gather_kv(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
+    """Gather each sequence's cache: [num_blocks, H, BS, D] -> [R, H, MB * BS, D]."""
+    num_seqs, max_blocks = block_table.shape
+    _, num_heads, block_size, head_dim = cache.shape
+    # Unused entries hold -1 (read-side sentinel): point them at block 0. The
+    # attention mask drops their positions.
+    block_ids = torch.where(block_table < 0, 0, block_table).reshape(-1).to(torch.long)
+    gathered = cache.index_select(0, block_ids)
+    return (
+        gathered.view(num_seqs, max_blocks, num_heads, block_size, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(num_seqs, num_heads, max_blocks * block_size, head_dim)
+    )
+
+
+def _attend(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    allowed: torch.Tensor,
+    scaling: float,
+    softcap: float | None,
+    sinks: torch.Tensor | None,
+) -> torch.Tensor:
+    """Masked attention. query [R, Hq, Sq, D], key/value [R, Hkv, Sk, D], allowed [R, Sq, Sk]."""
+    num_groups = query.shape[1] // key.shape[1]
+    if num_groups > 1:
+        key = key.repeat_interleave(num_groups, dim=1)
+        value = value.repeat_interleave(num_groups, dim=1)
+    scores = torch.matmul(query, key.transpose(-1, -2)).float() * scaling
+    if softcap is not None:
+        scores = torch.tanh(scores / softcap) * softcap
+    scores = scores.masked_fill(~allowed.unsqueeze(1), torch.finfo(scores.dtype).min)
+    if sinks is not None:
+        # Per-head sink logit (gpt-oss): takes part in the softmax, adds no value.
+        sink = sinks.float().view(1, -1, 1, 1).expand(*scores.shape[:-1], 1)
+        probs = torch.softmax(torch.cat([scores, sink], dim=-1), dim=-1)[..., :-1]
+    else:
+        probs = torch.softmax(scores, dim=-1)
+    return torch.matmul(probs.to(value.dtype), value)
+
+
+def neuron_paged_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float | None = None,
+    dropout: float = 0.0,
+    sliding_window: int | None = None,
+    softcap: float | None = None,
+    s_aux: torch.Tensor | None = None,
+    neuron_attn_metadata: dict | None = None,
+    neuron_positions: torch.Tensor | None = None,
+    **kwargs,
+) -> tuple[torch.Tensor, None]:
+    """``AttentionInterface`` function over the vLLM Neuron paged KV cache.
+
+    transformers calls it with the projected, rotated states of all the tokens
+    of the step flattened into a batch of one: query [1, Hq, T, D], key and
+    value [1, Hkv, T, D]. It writes key and value to the paged cache at the
+    step's slots, then attends:
+
+    - prefill (one sequence, no prior cache): causal attention over the step's
+      own tokens; the padding the runner appends comes last, so no real token
+      sees it;
+    - decode, or segmented prefill: each sequence attends over its cache,
+      gathered through its block table, up to its own position.
+
+    Returns the attention output [1, T, Hq, D].
+    """
+    meta = neuron_attn_metadata[_layer_name(module.layer_idx)]
+    _, num_q_heads, num_tokens, head_dim = query.shape
+    if scaling is None:
+        scaling = head_dim**-0.5
+
+    k_cache, v_cache = module.k_cache, module.v_cache
+    block_size = meta["block_size"]
+    block_indices, position_indices = paged_slot_indices(
+        meta["slot_mapping"], block_size, k_cache.shape[0]
+    )
+    _write_kv(k_cache, key, block_indices, position_indices)
+    _write_kv(v_cache, value, block_indices, position_indices)
+
+    is_decode = meta["max_query_len"] <= meta["decode_token_threshold"]
+    if is_decode or meta.get("kv_segment_size"):
+        block_table = meta["block_table_tensor"]
+        if not is_decode:
+            # A prefill step schedules a single sequence.
+            block_table = block_table[:1]
+        num_seqs = block_table.shape[0]
+        seq_len = num_tokens // num_seqs
+        q = query[0].view(num_q_heads, num_seqs, seq_len, head_dim).transpose(0, 1)
+        k = _gather_kv(k_cache, block_table).to(query.dtype)
+        v = _gather_kv(v_cache, block_table).to(query.dtype)
+        q_pos = neuron_positions.view(num_seqs, seq_len, 1)
+        k_pos = torch.arange(k.shape[2], device=query.device).view(1, 1, -1)
+    else:
+        num_seqs, seq_len = 1, num_tokens
+        q, k, v = query, key, value
+        # Causal by token index: the runner pads after the real tokens, and
+        # with no prior cache index and position agree on the real tokens.
+        q_pos = torch.arange(num_tokens, device=query.device).view(1, -1, 1)
+        k_pos = q_pos.view(1, 1, -1)
+
+    allowed = k_pos <= q_pos
+    if sliding_window is not None:
+        allowed = allowed & (k_pos > q_pos - sliding_window)
+
+    out = _attend(q, k, v, allowed, scaling, softcap, s_aux)  # [R, Hq, S, D]
+    out = out.transpose(0, 1).reshape(num_q_heads, num_tokens, head_dim)
+    return out.transpose(0, 1).unsqueeze(0), None
+
+
+AttentionInterface.register(ATTN_IMPLEMENTATION, neuron_paged_attention_forward)
+
+
+def _model_dtype(hf_config: PretrainedConfig) -> torch.dtype:
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is not None and isinstance(
+        vllm_config.model_config.dtype, torch.dtype
+    ):
+        return vllm_config.model_config.dtype
+    dtype = getattr(hf_config, "dtype", None)
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype)
+    return dtype if dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+
+
+def _remote_code_kwargs(hf_config: PretrainedConfig) -> dict:
+    """vLLM's ``--trust-remote-code`` and ``--code-revision``, for a checkpoint
+    whose ``auto_map`` points ``AutoModelForCausalLM`` at its own modeling code.
+
+    ``code_revision`` goes only with trusted code: transformers hands it to the
+    model constructor when it builds its own implementation instead.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    model_config = vllm_config.model_config if vllm_config is not None else None
+    class_ref = (getattr(hf_config, "auto_map", None) or {}).get("AutoModelForCausalLM")
+    if model_config is None or class_ref is None:
+        return {}
+    if not model_config.trust_remote_code:
+        return {"trust_remote_code": False}
+    code_revision = model_config.code_revision
+    # "<repo>--<module>.<class>" names the repository of the code, by default
+    # the model's own.
+    same_repo = "--" not in class_ref or class_ref.split("--")[0] == model_config.model
+    if code_revision is None and same_repo:
+        # Pin the model's own code to the model's revision, as from_pretrained does.
+        code_revision = model_config.revision
+    return {"trust_remote_code": True, "code_revision": code_revision}
+
+
+class TransformersForCausalLM(nn.Module):
+    """A transformers ``*ForCausalLM`` behind the vLLM Neuron runner interface."""
+
+    def __init__(self, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None):
+        super().__init__()
+        tp_size = get_tp_group().world_size
+        if tp_size != 1:
+            raise NotImplementedError(
+                "The vLLM Neuron Transformers backend supports "
+                f"tensor_parallel_size=1 only for now, got {tp_size}."
+            )
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+            if dcp_size > 1:
+                # Each rank would hold only its share of a sequence's KV blocks,
+                # which the attention would read as the whole sequence.
+                raise NotImplementedError(
+                    "The Transformers backend does not support decode context "
+                    f"parallelism (decode_context_parallel_size={dcp_size})."
+                )
+        self.config = hf_config
+        self.neuron_config = neuron_config
+        # The dtype is read back from self.model rather than kept as an
+        # attribute: Dynamo's precompile cache replaces, by object id, every
+        # non-tensor module attribute it does not guard on, and a torch.dtype
+        # singleton then corrupts the dtype of every tensor it serializes.
+        self.model = AutoModelForCausalLM.from_config(
+            hf_config,
+            **_remote_code_kwargs(hf_config),
+            attn_implementation=ATTN_IMPLEMENTATION,
+            dtype=_model_dtype(hf_config),
+        )
+        self.model.eval()
+        if not self.model.is_backend_compatible():
+            # Its attention would not run over the paged KV cache.
+            raise ValueError(
+                f"{type(self.model).__name__} does not support custom attention "
+                "functions, which the Transformers backend needs."
+            )
+
+        ods_config = neuron_config.on_device_sampling_config if neuron_config else None
+        self.sampler = Sampler(ods_config) if ods_config is not None else None
+        self._gather_logits = neuron_config is not None and (
+            neuron_config.max_logprobs != 0
+            or neuron_config.debug_logits_dir is not None
+        )
+
+    @classmethod
+    def from_configs(
+        cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
+    ):
+        return cls(hf_config, neuron_config)
+
+    def _attention_layers(self) -> dict[int, nn.Module]:
+        """The modules that call the attention function, by layer index."""
+        layers = {}
+        for module in self.model.modules():
+            layer_idx = getattr(module, "layer_idx", None)
+            if layer_idx is not None and type(module).__name__.endswith("Attention"):
+                layers[layer_idx] = module
+        num_layers = self.config.get_text_config().num_hidden_layers
+        if sorted(layers) != list(range(num_layers)):
+            raise ValueError(
+                f"Found attention layers {sorted(layers)} in {type(self.model).__name__}, "
+                f"expected one per decoder layer (0..{num_layers - 1})."
+            )
+        return layers
+
+    def get_kv_spec(self) -> KVSpec:
+        text_config = self.config.get_text_config()
+        layers = []
+        for layer_idx, attn in sorted(self._attention_layers().items()):
+            head_dim = getattr(attn, "head_dim", None) or (
+                text_config.hidden_size // text_config.num_attention_heads
+            )
+            k_proj = getattr(attn, "k_proj", None)
+            if isinstance(k_proj, nn.Linear):
+                num_kv_heads = k_proj.out_features // head_dim
+            else:
+                num_kv_heads = getattr(text_config, "num_key_value_heads", None) or (
+                    text_config.num_attention_heads
+                )
+            # Sliding-window layers get a full-length cache: the attention
+            # applies the window itself.
+            layers.append(
+                LayerSpec(
+                    name=_layer_name(layer_idx),
+                    num_kv_heads=num_kv_heads,
+                    head_size=head_dim,
+                    dtype=self.model.dtype,
+                )
+            )
+        return KVSpec(layers=layers)
+
+    def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
+        for layer_idx, attn in self._attention_layers().items():
+            attn.k_cache, attn.v_cache = kv_caches[_layer_name(layer_idx)]
+            if attn.k_cache.dim() != 4:
+                raise NotImplementedError(
+                    "The Transformers backend does not support the packed FP8 "
+                    "KV cache (neuron_config fp8_packed_kv)."
+                )
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        # transformers loads the checkpoint, with its own key renames and
+        # weight conversions; the runner moves the model to the device after.
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        self.model = AutoModelForCausalLM.from_pretrained(
+            checkpoint_path,
+            config=self.config,
+            **_remote_code_kwargs(self.config),
+            attn_implementation=ATTN_IMPLEMENTATION,
+            dtype=self.model.dtype,
+            cache_dir=cache_dir,
+            # The runner passes no revision: load the one the config came from.
+            revision=model_config.revision if model_config is not None else None,
+        )
+        self.model.eval()
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        is_token_ids: torch.Tensor | None = None,
+        attn_metadata: dict | None = None,
+        sampling_positions: torch.Tensor | None = None,
+        sampling_params: torch.Tensor | None = None,
+        spec_decode_metadata=None,
+        logit_mask: torch.Tensor | None = None,
+        rank: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        if spec_decode_metadata is not None:
+            raise NotImplementedError("Speculative decoding is not supported yet.")
+        positions = positions.to(torch.long)
+        if inputs_embeds is not None and is_token_ids is not None:
+            # Prompt embeddings replace the embeddings of the tokens that
+            # is_token_ids marks False.
+            embeds = NF.merge_prompt_embeds(
+                self.model.get_input_embeddings()(input_ids),
+                inputs_embeds,
+                is_token_ids,
+            )
+            model_inputs = {"inputs_embeds": embeds.unsqueeze(0)}
+        else:
+            model_inputs = {"input_ids": input_ids.unsqueeze(0)}
+        output = self.model(
+            **model_inputs,
+            position_ids=positions.unsqueeze(0),
+            use_cache=False,
+            logits_to_keep=sampling_positions,
+            neuron_attn_metadata=attn_metadata,
+            neuron_positions=positions,
+        )
+        logits = output.logits[0]  # [num_reqs, vocab_size]
+        if self.sampler is None:
+            return logits
+        sampled_tokens = self.sampler(
+            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+        )
+        return sampled_tokens, logits if self._gather_logits else None
