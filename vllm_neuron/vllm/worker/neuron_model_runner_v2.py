@@ -1357,8 +1357,6 @@ class NeuronModelRunnerV2:
         short-circuits weight loading for off-device execution.
         """
         self._weight_load_intervals = []
-        from vllm import ModelRegistry
-
         model_config = self.vllm_config.model_config
         # Clear any previously published model and adapter. A failed reload
         # must not leave stale state.
@@ -1379,9 +1377,9 @@ class NeuronModelRunnerV2:
             dcp_size=self._dcp_size,
             is_pooling=self._is_pooling,
         )
-        model_cls, _ = ModelRegistry.resolve_model_cls(
-            model_config.architecture, model_config=model_config
-        )
+        from vllm_neuron.model.registry import resolve_model_cls
+
+        model_cls = resolve_model_cls(model_config)
 
         from vllm_neuron.model.synthetic import SyntheticNeuronModel
 
