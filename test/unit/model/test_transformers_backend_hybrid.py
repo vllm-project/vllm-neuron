@@ -16,6 +16,7 @@ import transformers
 from packaging.version import Version
 from test_transformers_backend_tp import _ThreadGroup
 from transformers import AutoModelForCausalLM, Lfm2MoeConfig
+from vllm.config import CacheConfig
 
 from vllm_neuron.model.transformers.model import (
     MIN_TRANSFORMERS_FOR_SHORT_CONVS,
@@ -66,7 +67,9 @@ def backend_model(reference: torch.nn.Module) -> TransformersForCausalLM:
         pytest.skip(
             f"short convolutions need transformers {MIN_TRANSFORMERS_FOR_SHORT_CONVS}"
         )
-    backend = TransformersForCausalLM(copy.deepcopy(reference.config), None)
+    backend = TransformersForCausalLM(
+        copy.deepcopy(reference.config), None, CacheConfig(block_size=BLOCK_SIZE)
+    )
     backend.model.float()  # the backend defaults to bf16
     backend.model.load_state_dict(reference.state_dict())
     _use_paged_short_convs(backend.model)
@@ -118,8 +121,9 @@ def step(
     )
 
 
+@pytest.mark.parametrize("pad_slot", [0, -1])  # the null block (runner) or PAD_SLOT_ID
 @torch.no_grad()
-def test_prefill_then_batched_decode():
+def test_prefill_then_batched_decode(pad_slot):
     reference = reference_model(tiny_config())
     backend = backend_model(reference)
     torch.manual_seed(1)
@@ -128,12 +132,12 @@ def test_prefill_then_batched_decode():
     tokens = {name: torch.randint(0, 96, (seq_len,)) for name in seqs}
     expected = {name: reference(ids[None]).logits[0] for name, ids in tokens.items()}
 
-    # Prefill each sequence: real tokens first, then padding (slot -1).
+    # Prefill each sequence: real tokens first, then padding.
     pad = padded - prompt_len
     for name, blocks in seqs.items():
         ids = torch.cat([tokens[name][:prompt_len], torch.zeros(pad, dtype=torch.long)])
         pos = torch.cat([torch.arange(prompt_len), torch.zeros(pad, dtype=torch.long)])
-        sl = torch.cat([slots(blocks, 0, prompt_len), torch.full((pad,), -1)])
+        sl = torch.cat([slots(blocks, 0, prompt_len), torch.full((pad,), pad_slot)])
         logits = step(
             backend,
             ids,
@@ -147,12 +151,12 @@ def test_prefill_then_batched_decode():
             logits, expected[name][:prompt_len], rtol=1e-4, atol=1e-4
         )
 
-    # Decode both sequences, plus a padded batch row (block table -1, slot -1).
+    # Decode both sequences, plus a padded batch row (block table -1).
     block_table = torch.tensor([seqs["a"], seqs["b"], [-1, -1, -1]])
     for t in range(prompt_len, seq_len):
         ids = torch.stack([tokens["a"][t], tokens["b"][t], torch.tensor(0)])
         sl = torch.cat(
-            [slots(seqs["a"], t, 1), slots(seqs["b"], t, 1), torch.tensor([-1])]
+            [slots(seqs["a"], t, 1), slots(seqs["b"], t, 1), torch.tensor([pad_slot])]
         )
         logits = step(
             backend, ids, torch.tensor([t, t, 0]), sl, block_table, 1, [0, 1, 2]
@@ -168,7 +172,7 @@ def test_segmented_prefill():
     reference = reference_model(tiny_config())
     backend = backend_model(reference)
     torch.manual_seed(2)
-    blocks, ids = [4, 8, 1], torch.randint(0, 96, (10,))
+    blocks, ids = [4, 8, 1], torch.randint(0, 96, (11,))
     expected = reference(ids[None]).logits[0]
     step(
         backend,
@@ -181,7 +185,7 @@ def test_segmented_prefill():
     )
     logits = step(
         backend,
-        ids[4:],
+        ids[4:10],
         torch.arange(4, 10),
         slots(blocks, 4, 6),
         torch.tensor([blocks]),
@@ -189,7 +193,35 @@ def test_segmented_prefill():
         list(range(6)),
         kv_segment_size=8,
     )
-    torch.testing.assert_close(logits, expected[4:], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(logits, expected[4:10], rtol=1e-4, atol=1e-4)
+    # Then decode from the state the chunks left.
+    logits = step(
+        backend,
+        ids[10:],
+        torch.tensor([10]),
+        slots(blocks, 10, 1),
+        torch.tensor([blocks]),
+        1,
+        [0],
+    )
+    torch.testing.assert_close(logits[0], expected[10], rtol=1e-4, atol=1e-4)
+
+
+def test_conv_cache_keeps_kernel_size_minus_one_inputs_per_block():
+    backend = backend_model(reference_model(tiny_config()))
+    conv_layers = [layer for layer in backend.get_kv_spec().layers if layer.key_only]
+    assert len(conv_layers) == 2
+    for layer in conv_layers:  # conv_L_cache 3: 2 inputs of width 64 per block
+        assert layer.num_kv_heads * BLOCK_SIZE * layer.head_size == 2 * 64
+
+
+def test_conv_cache_follows_a_block_size_set_after_the_model_is_built():
+    # The platform sets the Neuron block size once the model is loaded.
+    backend = backend_model(reference_model(tiny_config()))
+    backend.cache_config.block_size = 2 * BLOCK_SIZE
+    conv = next(layer for layer in backend.get_kv_spec().layers if layer.key_only)
+    # Still 2 inputs of width 64 per block, over twice the rows.
+    assert 2 * BLOCK_SIZE * conv.head_size == 2 * 64
 
 
 # Gathered (2*2*2 <= 8) and dense experts.
