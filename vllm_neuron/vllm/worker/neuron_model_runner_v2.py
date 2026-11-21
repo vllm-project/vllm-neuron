@@ -2079,8 +2079,8 @@ class NeuronModelRunnerV2:
         stays on. A ``--prefix-match-unit`` smaller than the block of a hybrid
         model lands hits inside a block. If the kernel computes an attention
         layer of the model, the engine then uses the fallback and logs a
-        warning. A model that the kernel does not take, for example Qwen3.8
-        with a head dimension of 256, keeps the fallback and logs nothing.
+        warning. A model that the kernel does not take, for example one with
+        a head dimension above 256, keeps the fallback and logs nothing.
 
         Args:
             specs: The cache specifications by layer name.
