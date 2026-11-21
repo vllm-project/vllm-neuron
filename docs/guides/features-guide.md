@@ -91,7 +91,7 @@ variable:
 | `VLLM_USE_V2_MODEL_RUNNER` | Behavior |
 |---|---|
 | Unset (default) | MRv2, except for the configurations in [Configurations that use MRv1](#configurations-that-use-mrv1). |
-| `0` | Use MRv1. A configuration that only MRv2 serves, such as MTP or a hybrid model, fails at startup instead. |
+| `0` | Use MRv1. A configuration that only MRv2 serves, such as MTP or a hybrid model other than Qwen3.5, fails at startup instead. |
 | `1` | Always use MRv2, with no fallback to MRv1. For most unsupported features, the server logs `VLLM_USE_V2_MODEL_RUNNER=1 forces Neuron Model Runner V2 with unsupported features (<features>); execution may fail.` and may fail at startup or at runtime. Custom MoE and expert-parallel models without DP, and custom sliding-window models, also start on MRv2 without this warning. These architectures are registered outside vLLM Neuron, and this release does not validate them. |
 
 ```bash
@@ -174,15 +174,19 @@ MRv1 only for the configurations below.
 Every architecture that vLLM Neuron registers runs on MRv2 by default:
 `LlamaForCausalLM`, `GptOssForCausalLM`, `Qwen3ForCausalLM`,
 `Qwen3VLForConditionalGeneration`, `Qwen3ASRForConditionalGeneration`, and the
-EAGLE3, P-EAGLE and DFlash draft models. A custom architecture that you
-register outside vLLM Neuron selects MRv1 without a log message when it is a
+EAGLE3, P-EAGLE and DFlash draft models. The exception is Qwen3.5 (see below).
+A custom architecture that you register outside vLLM Neuron selects MRv1
+without a log message when it is a
 Mixture-of-Experts, expert-parallel, sliding-window, multimodal,
 encoder-decoder, attention-free, or diffusion model, unless it is a hybrid
 model (see below). To run a custom Mixture-of-Experts or sliding-window model
 on MRv2, set `VLLM_USE_V2_MODEL_RUNNER=1`.
 
-A hybrid model (attention and recurrent layers) always uses MRv2, because
-MRv1 has no recurrent cache. This includes a hybrid Mixture-of-Experts,
+A hybrid model (attention and recurrent layers) uses MRv2, because MRv1 has
+no recurrent cache for it. The exception is Qwen3.5
+(`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`): its implementation
+keeps the DeltaNet state in MRv1, so the plugin selects MRv1 for it. Every
+other hybrid model uses MRv2. This includes a hybrid Mixture-of-Experts,
 expert-parallel or sliding-window model. A hybrid configuration with a feature
 that MRv2 does not support, such as `--enforce-eager`, fails at startup with
 the list of the features, instead of using MRv1. MRv2 serves MTP speculative
@@ -1774,7 +1778,8 @@ Neuron alternative exists, the table links to it.
   message lists the features that selected MRv1. Remove them, or keep MRv1.
 - A custom Mixture-of-Experts, sliding-window, multimodal, encoder-decoder,
   attention-free, or diffusion architecture registered outside vLLM Neuron
-  uses MRv1 without a log message. A hybrid model uses MRv2. See
+  uses MRv1 without a log message. A hybrid model other than Qwen3.5 uses
+  MRv2. See
   [Configurations that use MRv1](#configurations-that-use-mrv1).
 - Check that `VLLM_USE_V2_MODEL_RUNNER` is not set to `0` in the server
   environment.

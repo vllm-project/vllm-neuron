@@ -57,6 +57,15 @@ V2_MULTIMODAL_ARCHITECTURES = frozenset(
     {"Qwen3VLForConditionalGeneration", "Qwen3ASRForConditionalGeneration"}
 )
 
+# Hybrid architectures whose Neuron model keeps its recurrent state in Model
+# Runner V1: the Qwen3.5 model (vllm_neuron/model/qwen3_5) declares its DeltaNet
+# layers in a HybridKVSpec, and the V1 runner holds their state rows and
+# snapshots. The model declares no RecurrentLayerSpec, so V2 cannot serve it,
+# and these architectures default to V1.
+V1_HYBRID_ARCHITECTURES = frozenset(
+    {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+)
+
 # Neuron component data-parallel fields. These shard attention/embedding/MLP/LM-head work across cores
 # and are NOT covered by vLLM's data_parallel_size, so they are read from neuron_config directly.
 # draft_mlp_dp_size is not listed: it shards only the speculative draft's MLP, and the V2 runner
@@ -220,6 +229,28 @@ def _is_hybrid(model_config: object) -> bool:
         True
     """
     return getattr(model_config, "is_hybrid", False) is True
+
+
+def _serves_hybrid_on_v1(model_config: object) -> bool:
+    """Return whether Model Runner V1 keeps the recurrent state of this model.
+
+    Args:
+        model_config: Model configuration to inspect.
+
+    Returns:
+        True for a hybrid model of ``V1_HYBRID_ARCHITECTURES``.
+
+    Example:
+        >>> cfg = SimpleNamespace(
+        ...     is_hybrid=True,
+        ...     hf_config=SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"]),
+        ... )
+        >>> _serves_hybrid_on_v1(cfg)  # doctest: +SKIP
+        True
+    """
+    return _is_hybrid(model_config) and bool(
+        V1_HYBRID_ARCHITECTURES.intersection(_model_architectures(model_config))
+    )
 
 
 def _has_sliding_window(model_config: object) -> bool:
@@ -832,7 +863,10 @@ def get_neuron_model_runner_v2_policy(
         # VLLM_USE_V2_MODEL_RUNNER=1 request is honored.
         if _has_sliding_window(model_config) and not v2_default_moe:
             dense_generate = False
-        if _is_hybrid(model_config):
+        if _serves_hybrid_on_v1(model_config):
+            dense_generate = False
+            unsupported.append("hybrid model with V1 recurrent state")
+        elif _is_hybrid(model_config):
             # Model Runner V1 has no recurrent cache, so V2 is the default
             # runner of each hybrid model, also a Mixture-of-Experts,
             # expert-parallel or sliding-window one. A feature that V2 cannot
@@ -971,7 +1005,7 @@ def _raise_if_v2_only(
             f"Only Neuron Model Runner V2 serves MTP speculative decoding, and "
             f"{reason}. {action}"
         )
-    if not _is_hybrid(model_config):
+    if not _is_hybrid(model_config) or _serves_hybrid_on_v1(model_config):
         return
     if policy is None:
         raise ValueError(

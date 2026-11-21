@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from vllm.v1.kv_cache_interface import (
@@ -1343,3 +1343,33 @@ def scatter_new_kv(
         (block_indices_for_put, head_indices_for_put, position_indices_for_put),
         v_new_flat.to(v_cache.dtype),
     )
+
+
+@dataclass
+class HybridKVSpec(KVSpec):
+    """KV cache needs of a model that mixes attention layers and state layers.
+
+    ``layers`` holds the attention layers, which use the paged KV cache.
+    ``stateful_layer_names`` holds the names of the layers that keep a recurrent
+    state instead. The model runner turns each of these names into a
+    ``MambaSpec``, so the framework allocates the state and the KV cache manager
+    knows the state exists.
+
+    The model gives the shape and the dtype of one state row through
+    ``get_mamba_state_shape_from_config`` and
+    ``get_mamba_state_dtype_from_config``. This matches the upstream hybrid model
+    interface, so the state of one row means the same bytes on both sides of a
+    disaggregated transfer.
+
+    The field is additive and the runner tests it with ``hasattr``. A model that
+    returns a plain ``KVSpec`` therefore keeps the attention-only path.
+
+    Example:
+        >>> spec = HybridKVSpec(layers=[], stateful_layer_names=["layers.0.attn"])
+        >>> spec.stateful_layer_names
+        ['layers.0.attn']
+        >>> KVSpec(layers=[]).layers
+        []
+    """
+
+    stateful_layer_names: list[str] = field(default_factory=list)

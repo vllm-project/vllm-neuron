@@ -18,6 +18,10 @@ os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 # keeps an explicit value.
 from vllm_neuron.utils.hardware_config import _DEFAULT_LNC_CONFIG
 
+# The degree that the caller set, or None. The default below hides the
+# difference, and a model default (NeuronPlatform._apply_logical_nc_config)
+# applies only when the caller set no degree.
+CALLER_LOGICAL_NC_CONFIG = os.environ.get("NEURON_LOGICAL_NC_CONFIG")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", str(_DEFAULT_LNC_CONFIG))
 
 # Disable Lite's vocab-sharding FX pass. The pass is for training, and it can
