@@ -1,0 +1,147 @@
+# Contrib Model: Ministral 3 (text + images)
+
+Ministral 3 (`Mistral3ForConditionalGeneration`, for example
+[mistralai/Ministral-3-8B-Instruct-2512](https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512)) on AWS
+Trainium with vLLM and the `vllm-neuron` plugin. Ministral 3 is a Llama-style decoder (GQA, SwiGLU, RMSNorm, untied
+embeddings) with YaRN RoPE (factor 16 over 16k), Llama 4 attention temperature scaling past 16k, and a Pixtral vision
+tower with a 2x2 patch-merger projector.
+
+> **Note:** Contrib models are community contributions and may have limited testing or performance optimization
+> compared to the officially-supported models under `vllm_neuron/model/`. The compatibility matrix below records
+> what was tested.
+
+## What this folder adds
+
+The text decoder reuses the plugin's Llama 3 model (`vllm_neuron/model/llama3/`), including its static-FP8 path and
+all its kernels. This folder adds only what Ministral 3 needs on top, without changing plugin code:
+
+| Feature | Where |
+| --- | --- |
+| Nested `mistral3` config (`text_config`) -> Llama config, load-time checks | `src/config.py` |
+| YaRN rotary table (the Llama 3 rotary accepts only `default` / `llama3`) | `src/model.py` `YarnRotaryEmbedding` |
+| Llama 4 query scaling `1 + beta * log(1 + floor(pos / 16384))`: prefill scales Q after RoPE, decode uses the fused decode kernel with a per-token `q_scale` | `src/model.py`, `src/kernels/` |
+| Checkpoint keys under `language_model.` | `src/model.py` (prefix-aware checkpoint index) |
+| Pixtral tower + projector on the encoder TP / DP groups, packed into encoder attention blocks, written into the on-device encoder cache | `src/vision.py`, `src/multimodal.py` |
+| Image processor for `--tokenizer-mode mistral` (the upstream vLLM processor finds no `[IMG]` placeholders in that mode) | `src/processing.py` |
+| EAGLE-3 draft head with a YaRN target | `src/plugin.py` |
+| Registration in every vLLM process (`vllm.general_plugins` entry point) | `src/plugin.py`, `pyproject.toml` |
+| Ministral 3 FP8 checkpoint -> static-FP8 (ModelOpt) layout | `tools/convert_fp8_modelopt.py` |
+
+`src/kernels/attention_block_tkg_qscale.py` is the nkilib `attention_block_tkg` kernel bundled with the SDK, plus an
+optional `q_scale` input. It is used only when `--max-model-len` exceeds 16384 (below that the scale is exactly 1
+and the stock kernel runs). Remove it once nkilib ships `q_scale`.
+
+## Usage
+
+Install `vllm-neuron`, then this folder. The entry point registers Ministral 3 in the API server, the engine core and
+every Neuron worker:
+
+```bash
+pip install -e contrib/models/ministral3
+```
+
+### Serve (text)
+
+```bash
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 \
+    --tokenizer-mode mistral --language-model-only \
+    --tensor-parallel-size 4 --max-model-len 4096 --max-num-seqs 32
+```
+
+`--config-format` can stay at `auto`: for this repository it resolves to the HF `config.json`.
+
+### Serve (text + images)
+
+```bash
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 \
+    --tokenizer-mode mistral --limit-mm-per-prompt '{"image": 2}' \
+    --tensor-parallel-size 4 --max-model-len 8192 --max-num-seqs 16 \
+    --additional-config '{"encoder_neuron_config": {"tp_size": 4,
+        "encoder_attention_block_size": 4096,
+        "num_encoder_input_buckets": [4096, 8192]}}'
+```
+
+Buckets count Pixtral patches (14x14 pixels) before the 2x2 merge. mistral-common resizes images to at most 1540 px
+on the longest edge (110 x 110 = 12,100 patches); an image must fit one encoder attention block, so set
+`encoder_attention_block_size` to the largest image you serve (or use `encoder_graph_shapes` for several block
+sizes). Several images of one step are packed into the same block when they fit.
+
+### Long context (past 16k)
+
+Set `--max-model-len` above 16384 (up to 262144). Llama 4 query scaling turns on automatically and decode runs the
+vendored kernel with `q_scale`.
+
+### FP8 weights
+
+The FP8 release stores its scales in a format that the Llama 3 static-FP8 path does not read. Convert it once:
+
+```bash
+python contrib/models/ministral3/tools/convert_fp8_modelopt.py \
+    --src /path/to/Ministral-3-8B-Instruct-2512 --dst /path/to/ministral3-8b-fp8-static
+vllm serve /path/to/ministral3-8b-fp8-static --tokenizer-mode mistral --language-model-only ...
+```
+
+The converted directory holds the text decoder only.
+
+### EAGLE-3
+
+```bash
+vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --tokenizer-mode mistral --language-model-only \
+    --speculative-config '{"method": "eagle3", "model": "/path/to/eagle3-draft", "num_speculative_tokens": 3}' ...
+```
+
+The draft folder is a one-layer Llama EAGLE-3 head with the target's `rope_parameters` (YaRN).
+
+## Compatibility Matrix
+
+| Instance / SDK version | 2.34 | 2.33 and earlier |
+| ---------------------- | ---- | ---------------- |
+| Trn3                   | Not tested | Not tested |
+| Trn2                   | Working | Not tested (this folder needs the 2.34 multimodal contract) |
+
+Validated on trn2.3xlarge with the SDK 2.34 release:
+
+| Configuration | Result |
+| --- | --- |
+| Integration test (`test/integration/test_model.py`), BF16, TP=4 | TBD |
+| GSM8K (1319), BF16 / converted FP8 | TBD |
+| Needle in a haystack at 24k (`--max-model-len 32768`) | TBD |
+| Images, teacher-forced logits vs HF | TBD |
+| EAGLE-3, acceptance length | TBD |
+
+CPU mode (`VLLM_NEURON_CPU_MODE=1`), tiny random checkpoints against HF fp64, teacher-forced:
+
+| Path | Max logit error |
+| --- | --- |
+| Text, TP=1 / TP=2, YaRN + Llama 4 scaling on | 7.8e-6 / 7.8e-6 |
+| Images (1 and 2 per prompt), TP=1 / TP=2 encoder DP / TP=2 encoder TP, fp32 encoder cache | 9.9e-6 / 9.5e-6 / 9.3e-6 |
+| Static FP8 vs the same weights through the plugin's Llama 3 (NKI simulator) | 0 (identical) |
+| `q_scale` decode kernel vs the torch path (NKI simulator), bf16 / fp8 / packed fp8 KV | rel 4e-3 - 7e-3 |
+
+## Example Checkpoints
+
+- <https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512-BF16>
+- <https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512> (FP8; convert first, see above)
+
+## Testing
+
+Integration test (Neuron device; downloads the checkpoint and computes HF goldens on the first run):
+
+```bash
+pip install -e contrib/models/ministral3
+MINISTRAL3_MODEL=mistralai/Ministral-3-8B-Instruct-2512-BF16 \
+    pytest contrib/models/ministral3/test/integration/test_model.py -v -s --timeout=7200
+```
+
+Unit tests (CPU, no checkpoint):
+
+```bash
+VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ministral3/test/unit/ -v
+```
+
+## Limitations
+
+- Sliding window, other rope types and the original FP8 format (convert it) are rejected at load.
+- Chunked prefill needs segmented prefill (BF16 KV, or FP8 KV with `"fp8_packed_kv": true`); without it the model
+  refuses `--max-num-batched-tokens` below `--max-model-len`, because each chunk would ignore the earlier ones.
+- Llama 4 query scaling is not supported together with attention DP or decode context parallelism.
