@@ -158,7 +158,15 @@ class _Llama4ScalingMixin:
         self.l4_beta = config.llama_4_scaling_beta if config.llama_4_scaling_active else None
         self.l4_orig = config.llama_4_scaling_original_max
 
-    def forward_prefill(self, hidden_states, positions, position_embeddings, attn_metadata=None, *args, **kwargs):
+    def forward_prefill(self, *args, **kwargs):
+        if getattr(self, "fp8_packed", False) and self.num_key_value_heads_per_rank > 1 and _packed_roundtrip():
+            with _patched(_llama, "scatter_packed_k", _scatter_packed_k_roundtrip), _patched(
+                _llama_fp8, "scatter_packed_k", _scatter_packed_k_roundtrip
+            ):
+                return self._forward_prefill_l4(*args, **kwargs)
+        return self._forward_prefill_l4(*args, **kwargs)
+
+    def _forward_prefill_l4(self, hidden_states, positions, position_embeddings, attn_metadata=None, *args, **kwargs):
         if self.l4_beta is None or attn_metadata is None:
             return super().forward_prefill(hidden_states, positions, position_embeddings, attn_metadata, *args, **kwargs)
         scale = llama4_query_scale(positions, self.l4_beta, self.l4_orig)  # [T]
@@ -204,6 +212,25 @@ def _patched(obj, name, value):
         yield
     finally:
         setattr(obj, name, old)
+
+
+def _packed_roundtrip() -> bool:
+    """``MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0`` keeps the plugin's pair scatter (default: round trip)."""
+    return os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP", "1") != "0"
+
+
+def _scatter_packed_k_roundtrip(k_cache, k_flat, block_indices, head_indices, position_indices):
+    """Packed-FP8 K prefill write as un-swizzle -> scatter -> re-swizzle.
+
+    The plugin's pair scatter (``scatter_packed_k``) reads out of bounds on trn2 with more than one KV head per rank
+    (``nrta status=1006``, vector DGE out-of-bound, at the first prefill warmup; Ministral-3-8B at TP=4 and TP=2). The
+    round trip writes the same bytes through the unpacked layout, as the plugin's BF16 path did before the pair scatter.
+    """
+    from vllm_neuron.functional.attention.attention_decode import _swizzle_packed_k, _unswizzle_packed_k
+
+    k_unpacked = _unswizzle_packed_k(k_cache)
+    k_unpacked.index_put_((block_indices, head_indices, position_indices), k_flat)
+    k_cache.copy_(_swizzle_packed_k(k_unpacked))
 
 
 class Ministral3Attention(_Llama4ScalingMixin, _llama.LlamaAttention):

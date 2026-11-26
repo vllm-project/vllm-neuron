@@ -90,7 +90,8 @@ vllm serve mistralai/Ministral-3-8B-Instruct-2512-BF16 --tokenizer-mode mistral 
     --speculative-config '{"method": "eagle3", "model": "/path/to/eagle3-draft", "num_speculative_tokens": 3}' ...
 ```
 
-The draft folder is a one-layer Llama EAGLE-3 head with the target's `rope_parameters` (YaRN).
+The draft folder is a one-layer Llama EAGLE-3 head with the target's `rope_parameters` (YaRN). It must also hold
+`embed_tokens.weight` (a copy of the target's embedding): the plugin's EAGLE-3 loader reads it from the draft.
 
 ## Compatibility Matrix
 
@@ -103,11 +104,14 @@ Validated on trn2.3xlarge with the SDK 2.34 release:
 
 | Configuration | Result |
 | --- | --- |
-| Integration test (`test/integration/test_model.py`), BF16, TP=4 | TBD |
-| GSM8K (1319), BF16 / converted FP8 | TBD |
-| Needle in a haystack at 24k (`--max-model-len 32768`) | TBD |
-| Images, teacher-forced logits vs HF | TBD |
-| EAGLE-3, acceptance length | TBD |
+| Integration test (`test/integration/test_model.py`), BF16, TP=4: (1, 2048), (4, 2048), (1, 20480) | 3/3 passed; no argmax divergence, max top-5 logit error 0.005-0.009 (tolerance 0.03) |
+| GSM8K (1319, greedy, chat), TP=4: BF16 | 89.5 % |
+| GSM8K: BF16 + packed FP8 KV (`--kv-cache-dtype fp8_e4m3`, `"fp8_packed_kv": true`) | 89.3 % |
+| GSM8K: converted FP8 weights + packed FP8 KV | 88.6 % |
+| GSM8K: BF16 + EAGLE-3 (k=3) | 89.8 %, mean acceptance length 2.6 |
+| Needle retrieval, `--max-model-len 32768` (Llama 4 scaling on), 3.8k-28.6k tokens | 15/15 |
+| Images: 5 prompts (one with two images), 215 tokens, teacher-forced vs HF fp32 on the same pixels | argmax match 98.6 %, 0 non-tie mismatches (HF bf16 vs HF fp32: 98.1 %, 1) |
+| Throughput, 1024 in / 1024 out | TBD |
 
 CPU mode (`VLLM_NEURON_CPU_MODE=1`), tiny random checkpoints against HF fp64, teacher-forced:
 
@@ -145,3 +149,6 @@ VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ministral3/test/unit/ -v
 - Chunked prefill needs segmented prefill (BF16 KV, or FP8 KV with `"fp8_packed_kv": true`); without it the model
   refuses `--max-num-batched-tokens` below `--max-model-len`, because each chunk would ignore the earlier ones.
 - Llama 4 query scaling is not supported together with attention DP or decode context parallelism.
+- Packed FP8 KV: with more than one KV head per rank the plugin's packed K prefill write (`scatter_packed_k`) goes out
+  of bounds on Trn2 (`nrta status=1006` at the first prefill warmup). This folder writes the packed K cache through the
+  unpacked layout instead (`MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0` restores the plugin's write).
