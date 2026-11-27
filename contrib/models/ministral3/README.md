@@ -111,7 +111,7 @@ Validated on trn2.3xlarge with the SDK 2.34 release:
 | GSM8K: BF16 + EAGLE-3 (k=3) | 89.8 %, mean acceptance length 2.6 |
 | Needle retrieval, `--max-model-len 32768` (Llama 4 scaling on), 3.8k-28.6k tokens | 15/15 |
 | Images: 5 prompts (one with two images), 215 tokens, teacher-forced vs HF fp32 on the same pixels | argmax match 98.6 %, 0 non-tie mismatches (HF bf16 vs HF fp32: 98.1 %, 1) |
-| Throughput, 1024 in / 1024 out, BF16 weights, peak over concurrency 8-256 | TP=4 packed FP8 KV 1,961 tok/s (c=64); TP=2 x DP=2 packed FP8 KV 1,904 (c=64); TP=4 BF16 KV 1,481 (c=32) |
+| Throughput, 1024 in / 1024 out, BF16 weights + packed FP8 KV, peak over concurrency 8-128 | TP=4 2,324 tok/s (c=128); TP=2 x DP=2 3,084 (c=128). Server: `--max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 64`, `decode_context_length_buckets` [512, 1024], `on_device_sampling_config` `{"max_top_k": 32}` |
 
 CPU mode (`VLLM_NEURON_CPU_MODE=1`), tiny random checkpoints against HF fp64, teacher-forced:
 
