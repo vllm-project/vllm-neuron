@@ -106,12 +106,12 @@ Validated on trn2.3xlarge with the SDK 2.34 release:
 | --- | --- |
 | Integration test (`test/integration/test_model.py`), BF16, TP=4: (1, 2048), (4, 2048), (1, 20480) | 3/3 passed; no argmax divergence, max top-5 logit error 0.005-0.009 (tolerance 0.03) |
 | GSM8K (1319, greedy, chat), TP=4: BF16 | 89.5 % |
-| GSM8K: BF16 + packed FP8 KV (`--kv-cache-dtype fp8_e4m3`, `"fp8_packed_kv": true`) | 89.3 % |
+| GSM8K: BF16 + packed FP8 KV (`--kv-cache-dtype fp8_e4m3`, `"fp8_packed_kv": true`) | 89.1-89.3 % (same with either prefill write) |
 | GSM8K: converted FP8 weights + packed FP8 KV | 88.6 % |
 | GSM8K: BF16 + EAGLE-3 (k=3) | 89.8 %, mean acceptance length 2.6 |
 | Needle retrieval, `--max-model-len 32768` (Llama 4 scaling on), 3.8k-28.6k tokens | 15/15 |
 | Images: 5 prompts (one with two images), 215 tokens, teacher-forced vs HF fp32 on the same pixels | argmax match 98.6 %, 0 non-tie mismatches (HF bf16 vs HF fp32: 98.1 %, 1) |
-| Throughput, 1024 in / 1024 out, BF16 weights + packed FP8 KV, peak over concurrency 8-128 | TP=4 2,324 tok/s (c=128); TP=2 x DP=2 3,084 (c=128). Server: `--max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 64`, `decode_context_length_buckets` [512, 1024], `on_device_sampling_config` `{"max_top_k": 32}` |
+| Throughput, 1024 in / 1024 out, BF16 weights + packed FP8 KV, peak over concurrency | TP=4 2,901 tok/s (c=64-128); TP=2 x DP=2 3,563 (c=128, plateau to c=512). Server: `--max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 64` (128 for DP=2), `decode_context_length_buckets` [512, 1024], `on_device_sampling_config` `{"max_top_k": 32}` |
 
 CPU mode (`VLLM_NEURON_CPU_MODE=1`), tiny random checkpoints against HF fp64, teacher-forced:
 
@@ -150,5 +150,9 @@ VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ministral3/test/unit/ -v
   refuses `--max-num-batched-tokens` below `--max-model-len`, because each chunk would ignore the earlier ones.
 - Llama 4 query scaling is not supported together with attention DP or decode context parallelism.
 - Packed FP8 KV: with more than one KV head per rank the plugin's packed K prefill write (`scatter_packed_k`) goes out
-  of bounds on Trn2 (`nrta status=1006` at the first prefill warmup). This folder writes the packed K cache through the
-  unpacked layout instead (`MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0` restores the plugin's write).
+  of bounds on Trn2 (`nrta status=1006` at the first prefill warmup). This folder writes whole token pairs with one
+  indexed store instead (no read-back), which also halves packed-FP8 prefill time (186 -> 96 ms per 512-token
+  prompt at TP=4, the same as a BF16 KV cache). The 128-token prefill bucket does not compile with that store on
+  neuronx-cc 2.29 (`NCC_IIGCA117`) and writes through the unpacked layout. `MINISTRAL3_FP8_PACKED_PREFILL_WRITE=layer`
+  uses the unpacked-layout write for every bucket; `MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0` restores the plugin's
+  write.

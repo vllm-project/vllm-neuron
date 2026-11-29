@@ -215,22 +215,60 @@ def _patched(obj, name, value):
 
 
 def _packed_roundtrip() -> bool:
-    """``MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0`` keeps the plugin's pair scatter (default: round trip)."""
+    """``MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0`` keeps the plugin's pair scatter (default: replace it)."""
     return os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP", "1") != "0"
 
 
-def _scatter_packed_k_roundtrip(k_cache, k_flat, block_indices, head_indices, position_indices):
-    """Packed-FP8 K prefill write as un-swizzle -> scatter -> re-swizzle.
+def _packed_write_mode() -> str:
+    """``MINISTRAL3_FP8_PACKED_PREFILL_WRITE``: ``flat`` (default), ``pairs`` or ``layer``; see below."""
+    return os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_WRITE", "flat")
 
-    The plugin's pair scatter (``scatter_packed_k``) reads out of bounds on trn2 with more than one KV head per rank
-    (``nrta status=1006``, vector DGE out-of-bound, at the first prefill warmup; Ministral-3-8B at TP=4 and TP=2). The
-    round trip writes the same bytes through the unpacked layout, as the plugin's BF16 path did before the pair scatter.
+
+# Smallest prefill bucket (tokens) that uses the pair write in ``flat`` mode; smaller buckets use ``layer``.
+_FLAT_MIN_TOKENS = int(os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_FLAT_MIN", "256"))
+
+
+def _scatter_packed_k_roundtrip(k_cache, k_flat, block_indices, head_indices, position_indices):
+    """Packed-FP8 K prefill write without the plugin's read-merge pair scatter.
+
+    The plugin's ``scatter_packed_k`` reads the target pairs back (``k_cache[index]``) to merge half-valid pairs, and
+    goes out of bounds on trn2 with more than one KV head per rank (``nrta status=1006``, vector DGE out-of-bound, at
+    the first prefill warmup; Ministral-3-8B at TP=4 and TP=2).
+
+    A prefill step writes its tokens contiguously from an even position (single-shot prefill starts at 0; chunk and
+    prefix-cache boundaries are multiples of the even block / bucket sizes), so every [d_head, 2] pair it touches is
+    either fully new, or new in lane 0 with lane 1 a future position that decode writes later. Writing whole pairs
+    with no read-back is then exact. Padding rows point at block 0 (the null block) and are written there.
+
+    Modes (``MINISTRAL3_FP8_PACKED_PREFILL_WRITE``):
+      * ``flat`` (default): one ``index_put_`` on the cache viewed as [blocks * Nkh * block_len // 2, d_head, 2].
+      * ``pairs``: the same write with three index tensors (block, head, pair).
+      * ``layer``: un-swizzle -> scatter -> re-swizzle of the whole layer (traffic = the K cache of the layer).
     """
     from vllm_neuron.functional.attention.attention_decode import _swizzle_packed_k, _unswizzle_packed_k
 
-    k_unpacked = _unswizzle_packed_k(k_cache)
-    k_unpacked.index_put_((block_indices, head_indices, position_indices), k_flat)
-    k_cache.copy_(_swizzle_packed_k(k_unpacked))
+    mode = _packed_write_mode()
+    if mode == "flat" and k_flat.shape[0] // k_cache.shape[1] < _FLAT_MIN_TOKENS:
+        # neuronx-cc 2.29 rejects the pair write for the 128-token prefill bucket ([NCC_IIGCA117] Conflicting
+        # AP-level partition constraints). Small buckets use the whole-layer round trip.
+        mode = "layer"
+    if mode == "layer":
+        k_unpacked = _unswizzle_packed_k(k_cache)
+        k_unpacked.index_put_((block_indices, head_indices, position_indices), k_flat)
+        k_cache.copy_(_swizzle_packed_k(k_unpacked))
+        return
+    nblk, nkh, half, d, two = k_cache.shape
+    k_pairs = k_flat.view(-1, 2, d).transpose(1, 2).contiguous()  # [rows / 2, d, 2]
+    b2, h2, p2 = block_indices.view(-1, 2), head_indices.view(-1, 2), position_indices.view(-1, 2)
+    lane0 = b2[:, 0] > 0  # take the coordinate of a valid lane (lane 0 unless it is padding)
+    blk = torch.where(lane0, b2[:, 0], b2[:, 1])
+    head = torch.where(lane0, h2[:, 0], h2[:, 1])
+    outer = torch.div(torch.where(lane0, p2[:, 0], p2[:, 1]), 2, rounding_mode="floor")
+    if mode == "pairs":
+        k_cache.index_put_((blk, head, outer), k_pairs)
+        return
+    flat = (blk * nkh + head) * half + outer
+    k_cache.view(nblk * nkh * half, d, two).index_put_((flat,), k_pairs)
 
 
 class Ministral3Attention(_Llama4ScalingMixin, _llama.LlamaAttention):
