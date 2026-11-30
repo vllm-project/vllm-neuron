@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Configs for the dense Qwen3.5 checkpoints (``model_type: qwen3_5``).
+
+Qwen3.5 is a **hybrid** decoder: of its 24 layers, 18 are recurrent gated
+DeltaNet ("linear_attention") and 6 are full GQA attention, interleaved
+``[linear, linear, linear, full] x 6``. That single fact drives most of the port:
+the DeltaNet layers keep a fixed-size recurrent state plus a small conv window
+instead of a growing KV cache, so they need a different cache spec, a different
+warmup story and a different notion of "context length" from every other model in
+this plugin.
+
+Fields are read from the checkpoint rather than hard-coded, and anything this
+implementation has not been validated against raises instead of being silently
+approximated — the failure mode otherwise is fluent-but-wrong output, which costs
+far more to debug than an early exception.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import torch
+from transformers import PretrainedConfig
+
+# <-- MODEL-SPECIFIC: the two entries HF uses in text_config.layer_types.
+LINEAR_ATTENTION = "linear_attention"
+FULL_ATTENTION = "full_attention"
+
+
+def _dtype_of(cfg: PretrainedConfig, default: torch.dtype) -> torch.dtype:
+    raw = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
+    if raw is None:
+        return default
+    if isinstance(raw, torch.dtype):
+        return raw
+    return getattr(torch, str(raw).replace("torch.", ""))
+
+
+@dataclass
+class Qwen3_5TextConfig:
+    """The text decoder: hybrid DeltaNet + GQA.
+
+    Attention (the 6 full layers):
+        hidden_size 2048, 8 query heads, 2 KV heads, head_dim **256**.
+        ``attn_output_gate`` adds a per-head sigmoid gate on the attention output,
+        so ``q_proj`` emits twice the query width (gate half + query half).
+        Rotary is **partial** (``partial_rotary_factor`` 0.25 -> 64 of 256 dims)
+        and mRoPE-interleaved.
+
+    Linear attention (the 18 DeltaNet layers):
+        16 key heads and 16 value heads at head_dim 128, a depthwise conv of
+        width ``linear_conv_kernel_dim`` over q/k/v, and a delta-rule recurrent
+        state accumulated in ``ssm_dtype`` (float32 in this checkpoint).
+    """
+
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    layer_types: tuple[str, ...]
+
+    # Full-attention layers
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    attn_output_gate: bool
+    partial_rotary_factor: float
+    rope_theta: float
+    mrope_section: tuple[int, ...]
+    mrope_interleaved: bool
+
+    # Linear-attention (DeltaNet) layers
+    linear_num_key_heads: int
+    linear_num_value_heads: int
+    linear_key_head_dim: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+    ssm_dtype: torch.dtype
+
+    vocab_size: int
+    rms_norm_eps: float
+    tie_word_embeddings: bool
+    max_position_embeddings: int
+    torch_dtype: torch.dtype
+
+    # Attached by ``Qwen3_5Config.from_configs``; the model reads on-device
+    # sampling and logprob settings off it.
+    neuron_config: object | None = None
+
+    @property
+    def rotary_dim(self) -> int:
+        """Rotary is applied to only the first ``rotary_dim`` dims of each head."""
+        return int(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def full_attention_layers(self) -> tuple[int, ...]:
+        return tuple(i for i, t in enumerate(self.layer_types) if t == FULL_ATTENTION)
+
+    @property
+    def linear_attention_layers(self) -> tuple[int, ...]:
+        return tuple(i for i, t in enumerate(self.layer_types) if t == LINEAR_ATTENTION)
+
+    @property
+    def conv_dim(self) -> int:
+        """Channels the depthwise conv1d runs over: q, k and v concatenated.
+
+        The conv is applied to the projected q/k/v of the DeltaNet block, so its
+        channel count is the sum of their widths, not the model hidden size.
+        """
+        return (
+            self.linear_num_key_heads * self.linear_key_head_dim * 2
+            + self.linear_num_value_heads * self.linear_value_head_dim
+        )
+
+    def state_shapes(self, tp_size: int) -> tuple[tuple[int, ...], ...]:
+        """Per-rank ``(conv_state, recurrent_state)`` shapes of one DeltaNet layer.
+
+        The conv state is ``[conv_dim, kernel - 1]``, the layout of the GDN
+        kernels in ``vllm_neuron.functional.gated_delta_net``. The recurrent
+        state is ``[value_heads, head_k_dim, head_v_dim]``. The key heads are
+        replicated when they do not divide ``tp_size`` (see
+        ``Qwen3_5GatedDeltaNet``), so the conv width uses the per-rank count.
+
+        Example:
+            >>> cfg.state_shapes(4)  # Qwen3.5-2B  # doctest: +SKIP
+            ((1536, 3), (4, 128, 128))
+        """
+        k_heads = max(1, self.linear_num_key_heads // tp_size)
+        v_heads = self.linear_num_value_heads // tp_size
+        conv_dim = 2 * k_heads * self.linear_key_head_dim + v_heads * self.linear_value_head_dim
+        return (
+            (conv_dim, self.linear_conv_kernel_dim - 1),
+            (v_heads, self.linear_key_head_dim, self.linear_value_head_dim),
+        )
+
+    def state_dtypes(self) -> tuple[torch.dtype, torch.dtype]:
+        """``(conv_dtype, recurrent_dtype)``: the model dtype and ``mamba_ssm_dtype``."""
+        return (self.torch_dtype, self.ssm_dtype)
+
+    @classmethod
+    def from_hf(cls, text_cfg: PretrainedConfig) -> Qwen3_5TextConfig:
+        rope = getattr(text_cfg, "rope_parameters", None) or {}
+        if not isinstance(rope, dict):
+            rope = dict(rope)
+
+        rope_type = rope.get("rope_type", "default")
+        if rope_type != "default":
+            raise NotImplementedError(
+                f"Qwen3.5 rope_type {rope_type!r} is not implemented; only "
+                f"'default' (plain mRoPE, no scaling) has been validated."
+            )
+        if not rope.get("mrope_interleaved", False):
+            raise NotImplementedError(
+                "Qwen3.5 with mrope_interleaved=False is not implemented; this "
+                "checkpoint interleaves the mRoPE sections and the two layouts "
+                "are not interchangeable."
+            )
+
+        layer_types = tuple(getattr(text_cfg, "layer_types"))
+        unknown = set(layer_types) - {LINEAR_ATTENTION, FULL_ATTENTION}
+        if unknown:
+            raise NotImplementedError(
+                f"unknown Qwen3.5 layer types {sorted(unknown)}; only "
+                f"{LINEAR_ATTENTION!r} and {FULL_ATTENTION!r} are implemented."
+            )
+        if len(layer_types) != text_cfg.num_hidden_layers:
+            raise ValueError(
+                f"layer_types has {len(layer_types)} entries but "
+                f"num_hidden_layers is {text_cfg.num_hidden_layers}"
+            )
+
+        # mlp_only_layers is a Qwen3-Next knob; every Qwen3.5 layer has a mixer and an MLP.
+        mlp_only = tuple(getattr(text_cfg, "mlp_only_layers", ()) or ())
+        if mlp_only:
+            raise NotImplementedError(
+                f"mlp_only_layers={list(mlp_only)} is not implemented; this "
+                f"port assumes every layer has both a mixer and an MLP."
+            )
+
+        if getattr(text_cfg, "num_experts", None):
+            raise NotImplementedError(
+                "This port serves the dense Qwen3.5 checkpoints only; the sparse "
+                "(qwen3_5_moe) checkpoints are not supported."
+            )
+        intermediate_size = getattr(text_cfg, "intermediate_size", None)
+        if not intermediate_size:
+            raise ValueError("A dense Qwen3.5 checkpoint must carry intermediate_size.")
+
+        if not getattr(text_cfg, "attn_output_gate", False):
+            raise NotImplementedError(
+                "Qwen3.5 without attn_output_gate is not implemented; the "
+                "q_proj shape depends on it (it emits gate and query halves)."
+            )
+
+        ssm_dtype = getattr(text_cfg, "mamba_ssm_dtype", "float32")
+        ssm_dtype = (
+            ssm_dtype
+            if isinstance(ssm_dtype, torch.dtype)
+            else getattr(torch, str(ssm_dtype).replace("torch.", ""))
+        )
+
+        return cls(
+            hidden_size=text_cfg.hidden_size,
+            intermediate_size=intermediate_size,
+            num_hidden_layers=text_cfg.num_hidden_layers,
+            layer_types=layer_types,
+            num_attention_heads=text_cfg.num_attention_heads,
+            num_key_value_heads=text_cfg.num_key_value_heads,
+            head_dim=text_cfg.head_dim,
+            attn_output_gate=True,
+            partial_rotary_factor=float(rope.get("partial_rotary_factor", 1.0)),
+            rope_theta=float(rope.get("rope_theta", 10000.0)),
+            mrope_section=tuple(rope.get("mrope_section", ())),
+            mrope_interleaved=True,
+            linear_num_key_heads=text_cfg.linear_num_key_heads,
+            linear_num_value_heads=text_cfg.linear_num_value_heads,
+            linear_key_head_dim=text_cfg.linear_key_head_dim,
+            linear_value_head_dim=text_cfg.linear_value_head_dim,
+            linear_conv_kernel_dim=text_cfg.linear_conv_kernel_dim,
+            ssm_dtype=ssm_dtype,
+            vocab_size=text_cfg.vocab_size,
+            rms_norm_eps=text_cfg.rms_norm_eps,
+            tie_word_embeddings=bool(getattr(text_cfg, "tie_word_embeddings", False)),
+            max_position_embeddings=text_cfg.max_position_embeddings,
+            torch_dtype=_dtype_of(text_cfg, torch.bfloat16),
+        )
+
+
+@dataclass
+class Qwen3_5Config:
+    """Top-level config: the text decoder and the runner's NeuronConfig.
+
+    The checkpoint also has a ``vision_config``, which this text-only port
+    ignores.
+    """
+
+    text_config: Qwen3_5TextConfig
+    neuron_config: object | None = None
+    extras: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_hf(cls, hf_config: PretrainedConfig) -> Qwen3_5Config:
+        text_cfg = getattr(hf_config, "text_config", None)
+        if text_cfg is None:
+            raise ValueError("Qwen3.5 config is missing text_config")
+        return cls(text_config=Qwen3_5TextConfig.from_hf(text_cfg))
+
+    @classmethod
+    def from_configs(
+        cls,
+        hf_config: PretrainedConfig,
+        text_neuron_config: object | None = None,
+    ) -> Qwen3_5Config:
+        """Entry point used by the factory: HF config plus the runner's NeuronConfig."""
+        config = cls.from_hf(hf_config)
+        config.text_config.neuron_config = text_neuron_config
+        config.neuron_config = text_neuron_config
+        return config

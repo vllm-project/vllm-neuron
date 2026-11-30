@@ -1,0 +1,21 @@
+# Installs this folder's src/ as the ``qwen3_5`` package and registers the
+# Qwen3.5 architecture with vLLM through a general-plugin entry point:
+#     pip install -e contrib/models/qwen3_5
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-qwen3-5"
+version = "0.1.0"
+description = "Dense Qwen3.5 (hybrid gated DeltaNet + attention) for vLLM Neuron (contrib model)"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+qwen3_5 = "qwen3_5.plugin:register"
+
+[tool.setuptools]
+package-dir = {"qwen3_5" = "src"}
+packages = ["qwen3_5"]
