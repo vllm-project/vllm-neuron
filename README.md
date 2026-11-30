@@ -1,4 +1,4 @@
-# vLLM Neuron Plugin (Beta)
+# vLLM Neuron Plugin
 
 The vLLM Neuron plugin is the recommended serving solution for large language models on AWS Trainium. It extends [vLLM](https://docs.vllm.ai/) with a Neuron backend, providing the same vLLM APIs and configuration you are already familiar with.
 
@@ -7,7 +7,7 @@ The vLLM Neuron plugin is the recommended serving solution for large language mo
 ## Installation
 
 ```bash
-git clone -b release-0.29.0.1.2.0 https://github.com/vllm-project/vllm-neuron.git
+git clone -b release-0.32.0.1.3.0 https://github.com/vllm-project/vllm-neuron.git
 cd vllm-neuron
 pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .
 ```
@@ -47,8 +47,7 @@ Models listed below are tested end-to-end on Neuron hardware with correctness va
 
 > **Note:** This list includes only the models currently supported in the latest plugin version and does not include models under development or on roadmap.
 
-For dense Qwen3-32B checkpoints, features, and deployment commands, see the
-[model recipe](docs/model-recipes/qwen3-32b.md).
+For the exact Hugging Face checkpoints that are tested, see [Validated checkpoints](docs/model-recipes/index.md#validated-checkpoints).
 
 Performance improvements are delivered incrementally with each Neuron release.
 
@@ -68,7 +67,7 @@ Feature support is at the framework level. See the model cards in [`docs/model-r
 | | Streaming | ✅ |
 | | Structured outputs (JSON, regex, grammar) | ✅ |
 | | Tool calling | ✅ |
-| | LoRA adapters | ❌ |
+| | LoRA adapters | ✅ |
 | | Weight reload API | ❌ |
 | | Sleep mode (sleep/wake_up API) | ❌ |
 | **Parallelism** | Tensor parallelism (TP) | ✅ |
@@ -85,15 +84,15 @@ Feature support is at the framework level. See the model cards in [`docs/model-r
 | | Disaggregated inference (1P1D, xPyD) | ✅ |
 | | Async scheduling | ✅ |
 | | On-device sampling (top-k, top-p, temperature) | ✅ |
-| | KV cache offloading | ❌ |
+| | KV cache offloading | ✅ |
 | | Disaggregated encoder (EPD) | ✅ |
 | **Compilation** | torch.compile (native PyTorch) | ✅ |
 | | torch.compile (XLA backend) | ✅ |
 | | Compile cache (local/remote) | ✅ |
 | | CPU compilation | ✅ |
-| **Runtime** | Model Runner V2 (dense models) | ✅ |
+| **Runtime** | Model Runner V2 | ✅ |
 | **Speculative Decoding** | EAGLE3 | ✅ |
-| | MTP | ❌ |
+| | MTP | ✅ |
 | **Quantization** | BF16 | ✅ |
 | | FP8 | ✅ |
 | | Quantized KV cache (FP8) | ✅ |
@@ -109,6 +108,8 @@ Feature support is at the framework level. See the model cards in [`docs/model-r
 
 - ✅ Supported — integrated and tested for at least one model
 - ❌ Not supported — may be considered for future releases
+
+For what to use in place of a feature that is not supported, see [Features not yet supported](docs/guides/features-guide.md#features-not-yet-supported).
 
 ## Documentation
 
@@ -136,7 +137,8 @@ Starting with 0.21.0, the vLLM Neuron plugin version follows the format `<vLLM v
 
 | vLLM-Neuron Plugin | vLLM Version | Neuron SDK | NxD Inference | Instance Support | Status | Documentation |
 |---|---|---|---|---|---|---|
-| 0.29.0.1.2.0 (latest) | 0.29.0 | 2.33 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
+| 0.32.0.1.3.0 (latest) | 0.32.0 | 2.34 | Not required | Trn2, Trn3 | GA | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
+| 0.29.0.1.2.0 | 0.29.0 | 2.33 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
 | 0.24.0.1.1.0 | 0.24.0 | 2.32 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
 | 0.21.0.1.0.0 | 0.21.0 | 2.31 | Not required | Trn2, Trn3 | Beta | [vLLM Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/index.html) |
 | 0.5.3 | 0.16.0 | 2.31 | 0.10.x | Trn1, Trn2, Trn3, Inf2 | Maintenance | [NxDI + vLLM on Neuron docs](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html) |

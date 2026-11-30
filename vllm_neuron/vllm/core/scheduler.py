@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
@@ -37,15 +38,25 @@ from vllm_neuron.utils.bucket_utils import (
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
+from vllm_neuron.vllm.patches.so_bitmask_fill_patch import (
+    apply_parallel_bitmask_fill_patch,
+)
+from vllm_neuron.vllm.patches.xgrammar_special_tokens_patch import (
+    apply_xgrammar_special_tokens_patch,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.multimodal import MultiModalRegistry
-    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
 logger = logging.getLogger(__name__)
+
+# The attribute that marks a KV cache wrapper of a NeuronScheduler. Its value is
+# the scheduler that owns the wrapper.
+_KV_TRACKER_OWNER = "_neuron_kv_tracker_owner"
 
 
 def _kv_capacity_guidance() -> str:
@@ -131,6 +142,14 @@ class NeuronScheduler(Scheduler):
         if mm_registry is None:
             mm_registry = MULTIMODAL_REGISTRY
 
+        # The engine core does not run the platform config hook, so make the
+        # long-video sharding settings current here. The base scheduler sizes
+        # its encoder cache from the processor's per-item token limit, which
+        # depends on them.
+        from vllm_neuron.utils.video_sharding import configure_video_sharding
+
+        configure_video_sharding(vllm_config)
+
         super().__init__(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -146,6 +165,7 @@ class NeuronScheduler(Scheduler):
         self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         self.max_model_len = vllm_config.model_config.max_model_len
         self.model_name = vllm_config.model_config.model
+        self._align_cut_prefill_chunks = self._needs_chunk_alignment(vllm_config)
 
         self._instrument_encoder_cache_manager()
         self._cap_encoder_budget_to_bucket(vllm_config)
@@ -220,17 +240,36 @@ class NeuronScheduler(Scheduler):
         self._jf_total_injections: int = 0
         self._jf_total_tokens_injected: int = 0
 
+        # See _update_request_with_output(). AsyncScheduler already caches the
+        # committed blocks when the output arrives.
+        self._cache_committed_blocks_on_output = (
+            not isinstance(self, AsyncScheduler)
+            and self.cache_config.enable_prefix_caching
+            and any(
+                getattr(group.kv_cache_spec, "mamba_cache_mode", None) == "align"
+                for group in kv_cache_config.kv_cache_groups
+            )
+        )
+
+        # The grammar bitmask that schedule() built, keyed by its SchedulerOutput.
+        # See get_grammar_bitmask().
+        self._grammar_output_cache: (
+            tuple["SchedulerOutput", "GrammarOutput | None"] | None
+        ) = None
+
         # Get max_jump_forward_tokens from config
         neuron_config = vllm_config.additional_config.get("neuron_config", {})
-        self.max_jump_forward_tokens: int = NeuronConfig.from_dict(
-            neuron_config
-        ).max_jump_forward_tokens
+        cfg = NeuronConfig.from_dict(neuron_config)
+        self.max_jump_forward_tokens: int = cfg.max_jump_forward_tokens
 
         #  Roll back so upstream base update_from_output can re-accept [jf.., bonus].
         if self.max_jump_forward_tokens > 0:
             apply_jf_grammar_rollback_patch(
                 self.structured_output_manager, self.max_jump_forward_tokens
             )
+        apply_parallel_bitmask_fill_patch(self.structured_output_manager)
+        if cfg.enable_structured_outputs:
+            apply_xgrammar_special_tokens_patch()
 
         max_num_batched_tokens = get_max_num_batched_tokens(
             vllm_config.scheduler_config.max_num_batched_tokens, self.max_model_len
@@ -328,6 +367,29 @@ class NeuronScheduler(Scheduler):
             max_concurrent if max_concurrent > 0 else self.max_num_seqs
         )
 
+        # A prefill step hides the running decodes from the base scheduler. When
+        # the base scheduler then cannot allocate KV blocks for the prefill, the
+        # step schedules nothing. These fields stop the next steps from hiding
+        # the decodes again until the free blocks cover the need of the
+        # prefill. See _note_prefill_refusal() and _prefill_waits_for_kv_blocks().
+        self._refused_prefill: Request | None = None
+        self._refused_prefill_need: tuple[int, ...] | None = None
+        self._prefill_refusal_warned: bool = False
+        # The last failed allocation of a base scheduler call: the request, and
+        # the blocks that the main pool did not have. See
+        # _track_failed_kv_allocations().
+        self._failed_kv_allocation: tuple[Request, int | None] | None = None
+        # The last block count of the KV cache coordinator, and whether it is
+        # the count of the full-sequence check.
+        self._last_kv_block_count: int | None = None
+        self._last_kv_count_is_full_sequence: bool = False
+        # The KV cache manager that the tracker wraps.
+        self._tracked_kv_cache_manager = None
+        self._track_failed_kv_allocations()
+
+        # The prefill end of each resumed request. See _prefill_end().
+        self._resumed_prefill_end: dict[str, int] = {}
+
         if 0 < max_concurrent < self.max_num_seqs:
             logger.warning(
                 "max_num_seqs (%d) exceeds worst-case KV cache capacity (%d "
@@ -355,10 +417,27 @@ class NeuronScheduler(Scheduler):
         # in the pinned vLLM, delete all three and use the stock path.
         self._ec_locator_by_mm_hash: dict[str, dict] = {}
 
+    def get_grammar_bitmask(self, scheduler_output):
+        """Return the grammar bitmask of ``scheduler_output``, and build it one time only.
+
+        With synchronous scheduling, schedule() builds the bitmask, and the engine core
+        then asks for it again. No grammar accepts a token before the next
+        update_from_output(), so the cached result is still current.
+        """
+        cache = self._grammar_output_cache
+        if cache is not None and cache[0] is scheduler_output:
+            return cache[1]
+        grammar_output = super().get_grammar_bitmask(scheduler_output)
+        self._grammar_output_cache = (scheduler_output, grammar_output)
+        return grammar_output
+
     def update_from_output(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
         reqs with JF tokens in next iteration.
         """
+        # The grammars accept the sampled tokens here, so a cached bitmask is stale.
+        self._grammar_output_cache = None
+
         ec_out = getattr(model_runner_output, "ec_connector_output", None)
         worker_meta = getattr(ec_out, "ec_connector_worker_meta", None)
         embed_locator = getattr(worker_meta, "embed_locator", None)
@@ -374,7 +453,7 @@ class NeuronScheduler(Scheduler):
                 request = self.requests.get(req_id)
                 if request is None:
                     continue
-                if not self.structured_output_manager.should_advance(request):
+                if not self._grammar_constrains_now(request):
                     continue
                 so_req = request.structured_output_request
                 grammar = so_req.grammar if so_req is not None else None
@@ -411,9 +490,9 @@ class NeuronScheduler(Scheduler):
                     request = self.requests.get(req_id)
                     if request is None or request.is_finished():
                         continue
-                    if request.num_computed_tokens < request.num_prompt_tokens:
+                    if self._is_prefill_request(request):
                         continue
-                    if not self.structured_output_manager.should_advance(request):
+                    if not self._grammar_constrains_now(request):
                         continue
                     struct_output_request = request.structured_output_request
                     if struct_output_request is None:
@@ -429,6 +508,74 @@ class NeuronScheduler(Scheduler):
                         self._pending_jf_tokens[req_id] = jf_tokens
 
         return result
+
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        """Append the output tokens, then cache the blocks of the committed tokens.
+
+        In the aligned recurrent mode (``mamba_cache_mode="align"``), a block
+        holds a reusable recurrent state only at its end. A verify step can
+        commit tokens past a block end, and the model then writes that state
+        into the block (see ``aligned_speculative_write_page_ids``). The
+        synchronous base scheduler caches blocks only in ``allocate_slots``,
+        after ``remove_skipped_blocks``. When the committed tokens end 2 or more
+        positions after a block end, that call frees the block before it caches
+        it. With MTP K=2 or more, a step can do this, so the prefix cache loses
+        block ends that the decode filled. Cache the committed tokens here,
+        before the next allocation, as ``AsyncScheduler`` does. The committed
+        count already excludes the rejected drafts.
+
+        This override is a workaround for an upstream vLLM bug:
+        https://github.com/vllm-project/vllm/issues/68258. Remove it when vLLM
+        fixes that bug.
+
+        Args:
+            request: The request that received the output.
+            new_token_ids: The sampled tokens of the request in this step.
+            is_stale: Whether the output is stale. Only an asynchronous
+                scheduler gives a stale output.
+
+        Returns:
+            The appended tokens and whether the request stopped.
+
+        Example:
+            >>> tokens, stopped = scheduler._update_request_with_output(  # doctest: +SKIP
+            ...     request, [42]
+            ... )
+        """
+        status_before_update = request.status
+        new_token_ids, stopped = super()._update_request_with_output(
+            request, new_token_ids, is_stale=is_stale
+        )
+        if (
+            self._cache_committed_blocks_on_output
+            and not is_stale
+            and status_before_update == RequestStatus.RUNNING
+        ):
+            # A stop can drop drafts that the step computed, so cache only
+            # the tokens that the request keeps.
+            self.kv_cache_manager.cache_blocks(
+                request, min(request.num_computed_tokens, request.num_tokens)
+            )
+        return new_token_ids, stopped
+
+    def _grammar_constrains_now(self, request: Request) -> bool:
+        """Whether ``request``'s grammar consumes the next token.
+
+        ``StructuredOutputManager.accept_tokens`` latches ``reasoning_ended``, and the
+        base ``update_from_output`` runs it before the post-``super()`` jump-forward
+        scan, so this check sees the latched state. An empty draft list asks "is
+        offset 0 constrained" (``constraint_start == 0``), the predicate the base
+        ``grammar_bitmask`` uses for the bonus row.
+        """
+        if (
+            not request.use_structured_output
+            or request.structured_output_request is None
+        ):
+            return False
+        bounds = self.structured_output_manager._get_constraint_bounds(request, ())
+        return bounds.constraint_start == 0
 
     def add_request(self, request: Request) -> None:
         """Reject requests when we have logprobs and JF enabled."""
@@ -458,6 +605,7 @@ class NeuronScheduler(Scheduler):
         """
         # clear jf tokens at req_id for removed request.
         self._pending_jf_tokens.pop(request.request_id, None)
+        self._resumed_prefill_end.pop(request.request_id, None)
 
         kv_xfer_params, ec_xfer_params = super()._free_request(
             request, delay_free_blocks
@@ -531,11 +679,22 @@ class NeuronScheduler(Scheduler):
         The bucket's capacity in that space is modality-specific, so the model
         computes it (SupportsEncoderBudget.get_max_encoder_embed_budget) — vision
         and audio state their buckets in different units.
+
+        With long-video sharding on an engine that prefills, the budget is
+        ``VideoShardConfig.prefill_encode_shards`` shards instead. An EPD
+        encoder-only engine with sharding and an EPD language-only engine keep
+        their budget.
+        embed_multimodal encodes a step that exceeds one bucket in runs of one
+        bucket, so no larger encoder graph is needed.
         """
         from vllm_neuron.utils.mm_utils import get_max_encoder_embed_budget
 
         encoder_config_dict = vllm_config.additional_config.get("encoder_neuron_config")
         if not encoder_config_dict or self.max_num_encoder_input_tokens <= 0:
+            return
+        if vllm_config.additional_config.get("mm_language_model_only"):
+            # An EPD PD engine runs no encoder. It loads the embeds from the VE
+            # engines, so only its encoder cache limits a step.
             return
 
         encoder_neuron_config = EncoderNeuronConfig.from_dict(encoder_config_dict)
@@ -546,6 +705,36 @@ class NeuronScheduler(Scheduler):
             return
         cap = max(1, cap)
 
+        # Long-video sharding: let the encoder make every shard that starts
+        # inside a prefill step. With segmented prefill, the step then keeps its
+        # full size, and the next step starts on a multiple of the KV segment
+        # size. Without it, the step holds the whole prompt and all its shards.
+        # embed_multimodal encodes such a step in runs of one bucket.
+        from vllm_neuron.utils.video_sharding import (
+            get_video_shard_config,
+            prefill_shard_counts,
+        )
+
+        counts = prefill_shard_counts(vllm_config)
+        if counts is None and get_video_shard_config() is not None:
+            # An encoder-only engine (EPD VE) encodes all shards of a request in
+            # one step. A shard that an earlier step freed loses its EC locator
+            # before the request finishes.
+            return
+        if counts is not None:
+            shard_budget = counts[0] * get_video_shard_config().shard_embeds
+            if shard_budget > cap:
+                logger.info(
+                    "Encoder budget for long-video sharding: %d shards of %d embeds "
+                    "per prefill step.",
+                    counts[0],
+                    get_video_shard_config().shard_embeds,
+                )
+                cap = shard_budget
+                self.max_num_encoder_input_tokens = max(
+                    self.max_num_encoder_input_tokens, cap
+                )
+
         if self.max_num_encoder_input_tokens > cap:
             logger.info(
                 "Capping encoder_compute_budget from %d to %d embeds (max_bucket=%d)",
@@ -555,13 +744,207 @@ class NeuronScheduler(Scheduler):
             )
             self.max_num_encoder_input_tokens = cap
 
+    def _try_schedule_encoder_inputs(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        shift_computed_tokens: int = 0,
+    ) -> tuple[list[int], int, int, list[int], list[int]]:
+        """Schedule the encoder inputs, and end a cut prefill chunk on a KV block.
+
+        The base scheduler ends the prefill chunk at the start of the next
+        multimodal item when the encoder cannot take that item in this step.
+        That position is usually not a multiple of the KV block size. Segmented
+        prefill attention needs a prior token count that is a multiple of the
+        block size (``attention_segmented_cte``). A misaligned chunk start
+        shifts the keys of every query in the chunk, and the output is wrong
+        without an error.
+
+        Move the end of such a chunk back to the last KV block boundary. The
+        tokens after it run in the next step. If that boundary is the chunk
+        start, the chunk would have no tokens, and the next step would make the
+        same cut again. Then let the encoder also take the cut item in this
+        step, so that the chunk passes it. The model encodes a step that needs
+        more than one bucket in several encoder runs.
+
+        Engines without segmented prefill, and encoder-only engines, keep the
+        base result.
+
+        Args:
+            request: The request to schedule.
+            num_computed_tokens: Tokens that are already computed.
+            num_new_tokens: Tokens that the caller wants to schedule.
+            encoder_compute_budget: Encoder embeddings left in this step.
+            shift_computed_tokens: Lookahead shift of the encoder window.
+
+        Returns:
+            The base result, with the token count moved back to a KV block
+            boundary when the base scheduler cut the chunk at an item. The
+            other values of the base result pass through unchanged.
+
+        Example:
+            >>> scheduler._try_schedule_encoder_inputs(req, 0, 8192, 7680)  # doctest: +SKIP
+            ([0], 7936, 0, [], [])
+        """
+        result = super()._try_schedule_encoder_inputs(
+            request,
+            num_computed_tokens,
+            num_new_tokens,
+            encoder_compute_budget,
+            shift_computed_tokens,
+        )
+        if not self._align_cut_prefill_chunks:
+            return result
+        extra_budget = 0
+        while True:
+            cut_item = self._cut_item(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                result[1],
+                shift_computed_tokens,
+            )
+            if cut_item is None:
+                break
+            end = num_computed_tokens + result[1]
+            aligned = end - end % self.block_size
+            if aligned > num_computed_tokens:
+                if self._can_end_chunk_at(request, cut_item, aligned):
+                    result = (
+                        result[0],
+                        aligned - num_computed_tokens,
+                        *result[2:],
+                    )
+                else:
+                    self._warn_unaligned_chunk(request, end)
+                break
+            # The chunk would have no tokens. Let the encoder also take the cut
+            # item in this step.
+            extra_budget += request.get_num_encoder_embeds(cut_item)
+            retry = super()._try_schedule_encoder_inputs(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget + extra_budget,
+                shift_computed_tokens,
+            )
+            if retry[1] <= result[1]:
+                # The encoder cache cannot take the cut item either.
+                self._warn_unaligned_chunk(request, end)
+                break
+            result = retry
+        if extra_budget:
+            # The step uses more than its budget, so leave no budget for the
+            # other requests of this step.
+            result = (
+                result[0],
+                result[1],
+                max(result[2] - extra_budget, 0),
+                *result[3:],
+            )
+        return result
+
+    def _cut_item(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        new_tokens: int,
+        shift_computed_tokens: int,
+    ) -> int | None:
+        """Return the item at whose start the base scheduler cut the chunk.
+
+        Returns None when the chunk is not cut off a KV block at an item: the
+        chunk is empty or whole, ends the prompt, ends on a block, or ends for
+        another reason.
+        """
+        end = num_computed_tokens + new_tokens
+        if (
+            new_tokens == 0
+            or new_tokens >= num_new_tokens
+            or end >= request.num_prompt_tokens
+            or end % self.block_size == 0
+        ):
+            return None
+        item_start = end + shift_computed_tokens
+        for i, feature in enumerate(request.mm_features or []):
+            if feature.mm_position.offset == item_start:
+                return i
+        return None
+
+    def _warn_unaligned_chunk(self, request: Request, end: int) -> None:
+        """Warn once that a prefill chunk keeps an end off a KV block."""
+        if getattr(self, "_warned_unaligned_chunk", False):
+            return
+        self._warned_unaligned_chunk = True
+        logger.warning(
+            "A prefill chunk of request %s ends at token %d, which is not a "
+            "multiple of the KV block size (%d). The encoder cache cannot hold the "
+            "multimodal items at this end at the same time, so the chunk keeps "
+            "this end. Segmented prefill can then give wrong output. Increase "
+            "max_num_batched_tokens, which sets the encoder cache size.",
+            request.request_id,
+            end,
+            self.block_size,
+        )
+
+    @staticmethod
+    def _needs_chunk_alignment(vllm_config: "VllmConfig") -> bool:
+        """Return True if a cut prefill chunk must end on a KV block.
+
+        Only segmented prefill reads the earlier tokens of a prompt from the KV
+        cache, so only it needs each chunk to start on a block. An encoder-only
+        engine has no prefill.
+        """
+        model_config = vllm_config.model_config
+        multimodal_config = getattr(model_config, "multimodal_config", None)
+        if getattr(multimodal_config, "mm_encoder_only", False):
+            return False
+        from vllm_neuron.utils.bucket_utils import segmented_prefill_enabled
+
+        return segmented_prefill_enabled(
+            (vllm_config.additional_config or {}).get("neuron_config") or {},
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            model_config.max_model_len,
+            vllm_config.cache_config.cache_dtype,
+        )
+
+    def _can_end_chunk_at(self, request: Request, cut_item: int, aligned: int) -> bool:
+        """Return True if a prefill chunk can end at ``aligned`` and still progress.
+
+        The base scheduler cut the chunk at the start of ``cut_item``, an item
+        that the encoder cannot take now. The new end can fall inside the item
+        before it. That item is then not finished, so it stays in the encoder
+        cache in the next step, next to the cut item. If the cache cannot hold
+        both items, the cut item never fits, and the request stops forever.
+        """
+        features = request.mm_features or []
+        spanned = [
+            i
+            for i, f in enumerate(features)
+            if f.mm_position.offset
+            < aligned
+            < f.mm_position.offset + f.mm_position.length
+        ]
+        if not spanned:
+            return True  # every item before the new end finishes in this step
+        cache_size = getattr(self.encoder_cache_manager, "cache_size", None)
+        if cache_size is None:
+            return False
+        needed = request.get_num_encoder_embeds(cut_item) + sum(
+            request.get_num_encoder_embeds(i) for i in spanned
+        )
+        return needed <= cache_size
+
     @property
     def state(self) -> SchedulerState:
         """Get the current scheduler state.
 
         State is updated at the end of each schedule() call based on
-        the scheduler output, using num_computed_tokens vs num_prompt_tokens to
-        determine prefill vs decode phase.
+        the scheduler output, using num_computed_tokens vs the prefill end
+        (see _prefill_end()) to determine prefill vs decode phase.
 
         Returns:
             IDLE: No requests in system (waiting=[], running=[])
@@ -582,9 +965,11 @@ class NeuronScheduler(Scheduler):
         requests complete and free up slots.
 
         Returns:
-            True if running requests >= max_num_seqs, False otherwise.
+            True if running requests >= the admission cap, False otherwise.
         """
-        return len(self.running) >= self.max_num_seqs
+        # The base admits into RUNNING up to max_num_active_reqs
+        # (--max-num-active-seqs, default max_num_seqs), not max_num_seqs.
+        return len(self.running) >= self.max_num_active_reqs
 
     @property
     def has_prefill_in_running(self) -> bool:
@@ -598,13 +983,47 @@ class NeuronScheduler(Scheduler):
             True if any requests in the running queue is in prefill
             phase, False otherwise.
         """
-        return any(self._is_prefill_request(req) for req in self.running)
+        return any(
+            self._is_prefill_request(req)
+            and not self._is_bench_last_token_recompute(req)
+            for req in self.running
+        )
+
+    def _is_bench_last_token_recompute(self, request: Request) -> bool:
+        """Report whether a request's only prompt work is the decode-bench last-token recompute.
+
+        The decode-bench connector reports the whole prompt as external KV, so a request that
+        returns from its pull recomputes only its final token. Compare against ``num_tokens``,
+        not ``num_prompt_tokens``: a preempted request keeps its generated tokens, so one
+        prompt token short of the prompt is not its tail.
+        ``_apply_padding_and_log_stats`` runs that token as decode, so it can share a step with
+        the running decodes. Given a step of its own, it stalls every running decode for a step.
+
+        Args:
+            request: The request to check.
+
+        Returns:
+            True when the decode-bench connector is active and one token is left.
+        """
+        return (
+            self._is_decode_bench_connector
+            and request.num_computed_tokens == request.num_tokens - 1
+        )
 
     def _admissible_waiters_are_async_kv_pulls(self) -> bool:
         """Report whether every waiter the base scheduler could admit is a pure KV pull.
 
         A pure pull schedules no local prefill work. The holdback exists so a prefill can own the
         batch alone, so skipping it is only safe when the admitted request runs no forward pass.
+        An empty queue qualifies.
+
+        Returns:
+            True when every admissible waiter is a pure asynchronous KV pull.
+        """
+        return all(self._is_async_kv_pull(request) for request in self.waiting)
+
+    def _is_async_kv_pull(self, request: Request) -> bool:
+        """Return True when the base scheduler admits ``request`` as a pure KV pull.
 
         ``load_kv_async`` decides that, but the base scheduler computes it from
         ``connector.get_num_new_matched_tokens`` after this point, so read the request's declared
@@ -615,28 +1034,30 @@ class NeuronScheduler(Scheduler):
 
         Conservative by design: any doubt gives False and the caller keeps the holdback, which is
         always correct and only slower.
-
-        Returns:
-            True when every admissible waiter is a pure asynchronous KV pull.
         """
-        if not self.waiting:
+        if request.skip_reading_prefix_cache:
+            # No external tokens load (for example with prompt_logprobs): a real prefill.
             return False
-        for request in self.waiting:
-            transfer_params = request.kv_transfer_params
-            if not transfer_params or not transfer_params.get(
-                "do_remote_prefill", False
-            ):
-                return False
-            # Count the tokens the same way the connector does, from the token ids rather than
-            # from num_prompt_tokens. A prompt_embeds request has no token ids, so
-            # num_prompt_tokens is the embed count while the connector sees zero and returns
-            # load_async=False, which is a real prefill and does need the holdback.
-            prompt_token_ids = request.prompt_token_ids
-            if not prompt_token_ids:
-                return False
-            if len(prompt_token_ids) - request.num_computed_tokens <= 1:
-                return False
-        return True
+        if self._is_decode_bench_connector:
+            # The decode-bench connector pulls a fresh prompt asynchronously, and a request
+            # back from its pull recomputes only its last token as decode. Neither runs a
+            # prefill, so neither needs the decodes held back. A preempted request is not
+            # pulled again (the connector already filled it) and runs a real prefill.
+            fresh_pull = request.num_computed_tokens == 0 and not getattr(
+                request, "num_preemptions", 0
+            )
+            return bool(fresh_pull or self._is_bench_last_token_recompute(request))
+        transfer_params = request.kv_transfer_params
+        if not transfer_params or not transfer_params.get("do_remote_prefill", False):
+            return False
+        # Count the tokens the same way the connector does, from the token ids rather than
+        # from num_prompt_tokens. A prompt_embeds request has no token ids, so
+        # num_prompt_tokens is the embed count while the connector sees zero and returns
+        # load_async=False, which is a real prefill and does need the holdback.
+        prompt_token_ids = request.prompt_token_ids
+        if not prompt_token_ids:
+            return False
+        return len(prompt_token_ids) - request.num_computed_tokens > 1
 
     def _is_prefill_request(self, request: Request) -> bool:
         """Check if a request is in prefill phase.
@@ -650,13 +1071,328 @@ class NeuronScheduler(Scheduler):
         Returns:
             True if request is in prefill phase, False if in decode phase.
         """
-        return request.num_computed_tokens < request.num_prompt_tokens
+        return request.num_computed_tokens < self._prefill_end(request)
+
+    def _prefill_end(self, request: Request) -> int:
+        """Return the token count that the prefill of ``request`` computes.
+
+        A new request prefills its prompt. A preempted request resumes with a
+        prefill of its prompt and of every token that it generated before the
+        preemption. The model runner also uses this end. So a resumed chunk
+        after the prompt is a prefill and not a decode.
+
+        The next input of a streaming session adds prompt tokens after the
+        recorded end. Then the prompt is the end until the next admission
+        records the end again.
+
+        Args:
+            request: The request to check.
+
+        Returns:
+            The prefill end of the last admission of ``request``, or its prompt
+            length when the prompt is longer.
+
+        Example:
+            >>> scheduler._prefill_end(request)  # doctest: +SKIP
+            833
+        """
+        return max(
+            request.num_prompt_tokens,
+            self._resumed_prefill_end.get(request.request_id, 0),
+        )
+
+    def _record_resumed_prefill_ends(self, scheduler_output: "SchedulerOutput") -> None:
+        """Record the prefill end of each request that this step resumes.
+
+        The base scheduler resumes a preempted request with all of its tokens.
+        Model Runner V2 receives it as a new request. The V1 runner receives it
+        in ``resumed_req_ids``.
+        """
+        resumed = [new_req.req_id for new_req in scheduler_output.scheduled_new_reqs]
+        cached = scheduler_output.scheduled_cached_reqs
+        if cached is not None:
+            resumed.extend(cached.resumed_req_ids or ())
+        for req_id in resumed:
+            request = self.requests.get(req_id)
+            if request is not None and request.num_preemptions:
+                self._resumed_prefill_end[req_id] = request.num_tokens
 
     def _kv_in_use(self) -> int:
         """Requests currently pinning KV blocks against the worst-case cap
         (_max_kv_concurrent): those in the running batch plus any producers
         parked in the send-lane awaiting their NIXL handoff."""
         return len(self.running) + len(self._pending_kv_send)
+
+    def _kv_in_use_for_admission(self) -> int:
+        """Return the KV holders that a new admission must count.
+
+        This is ``_kv_in_use()`` plus each request in ``kv_holding_waiting``.
+        An asynchronous KV load holds its blocks there until the transfer is
+        complete, and then it decodes. Without this count, a KV consumer
+        admits more requests than the cap, and their decodes can preempt a
+        running request. A paused streaming session also keeps its blocks in
+        ``kv_holding_waiting``. Its next input can grow it to max_model_len,
+        and the base scheduler admits that input without can_schedule().
+
+        Use this count only to admit a new request. A finished load already
+        holds its blocks, so its move into ``running`` adds no KV. If the move
+        counts the loads, the loads alone can fill the cap with no request
+        running, and the engine stops.
+
+        Returns:
+            The number of requests that hold KV blocks or load them.
+
+        Example:
+            >>> scheduler._kv_in_use_for_admission()  # doctest: +SKIP
+            1
+        """
+        return self._kv_in_use() + len(self.kv_holding_waiting)
+
+    def _track_failed_kv_allocations(self) -> None:
+        """Record each failed KV block allocation of the base scheduler.
+
+        ``KVCacheManager.allocate_slots`` returns None when the free blocks
+        cannot hold the request. The base scheduler then stops the admission or
+        preempts a request. The wrapper records the request and the blocks that
+        the main pool did not have. ``schedule()`` reads the record after the
+        base call.
+
+        The wrappers are on this scheduler's manager and coordinator instances
+        only. They are not a global patch of vLLM. The base scheduler sets
+        ``kv_cache_manager`` once in ``__init__``. If code replaces the manager
+        later, ``schedule()`` calls this method again, so the new manager is
+        also tracked. A manager or a coordinator that this scheduler wraps
+        already keeps its wrapper, for example when code puts back the first
+        manager.
+
+        Example:
+            >>> scheduler._track_failed_kv_allocations()  # doctest: +SKIP
+        """
+        manager = getattr(self, "kv_cache_manager", None)
+        allocate_slots = getattr(manager, "allocate_slots", None)
+        if allocate_slots is None:
+            return
+        self._tracked_kv_cache_manager = manager
+        self._track_kv_block_counts(getattr(manager, "coordinator", None))
+        if getattr(allocate_slots, _KV_TRACKER_OWNER, None) is self:
+            return
+
+        def tracked_allocate_slots(request, *args, **kwargs):
+            self._last_kv_block_count = None
+            blocks = allocate_slots(request, *args, **kwargs)
+            if blocks is None:
+                self._failed_kv_allocation = (
+                    request,
+                    self._main_pool_shortfall(manager, request, kwargs),
+                )
+            return blocks
+
+        setattr(tracked_allocate_slots, _KV_TRACKER_OWNER, self)
+        manager.allocate_slots = tracked_allocate_slots
+
+    def _track_kv_block_counts(self, coordinator) -> None:
+        """Record the last block count of the KV cache coordinator.
+
+        ``allocate_slots`` gets the block count of the request from
+        ``coordinator.get_num_blocks_to_allocate()``. Then it compares the
+        count with the free blocks, and it returns None when the free blocks
+        are too few. So the last count before a refusal is the refused count.
+
+        Args:
+            coordinator: The coordinator of the tracked KV cache manager.
+
+        Example:
+            >>> scheduler._track_kv_block_counts(manager.coordinator)  # doctest: +SKIP
+        """
+        count_blocks = getattr(coordinator, "get_num_blocks_to_allocate", None)
+        if (
+            count_blocks is None
+            or getattr(count_blocks, _KV_TRACKER_OWNER, None) is self
+        ):
+            return
+
+        def counted_get_num_blocks_to_allocate(*args, **kwargs) -> int:
+            count = count_blocks(*args, **kwargs)
+            self._last_kv_block_count = count
+            # In allocate_slots, only the full-sequence check sets this argument.
+            self._last_kv_count_is_full_sequence = bool(
+                kwargs.get("apply_admission_cap", False)
+            )
+            return count
+
+        setattr(counted_get_num_blocks_to_allocate, _KV_TRACKER_OWNER, self)
+        coordinator.get_num_blocks_to_allocate = counted_get_num_blocks_to_allocate
+
+    def _main_pool_shortfall(
+        self, manager, request: Request, allocate_kwargs: dict
+    ) -> int | None:
+        """Return the blocks that the main pool did not have for a failed allocation.
+
+        ``allocate_slots`` refuses a request when the coordinator count, plus
+        the watermark and the reserved blocks, is more than the free blocks of
+        the main pool. This method adds the same terms. The full-sequence check
+        of ``allocate_slots`` does not keep the reserved blocks free. So this
+        method adds the reserved blocks only when the check of the new tokens
+        refused the request.
+
+        Args:
+            manager: The KV cache manager that refused the allocation.
+            request: The refused request.
+            allocate_kwargs: The keyword arguments of the refused call.
+
+        Returns:
+            The missing blocks, or None when the count does not explain the
+            refusal. For example, a count that is larger than the main pool
+            can come from another pool.
+
+        Example:
+            >>> scheduler._main_pool_shortfall(manager, request, {})  # doctest: +SKIP
+            7
+        """
+        count = self._last_kv_block_count
+        pool = manager.block_pool
+        if count is None or count > pool.num_gpu_blocks:
+            return None
+        watermark = 0
+        # allocate_slots applies the watermark only in this case.
+        if allocate_kwargs.get("has_scheduled_reqs", True) and request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            watermark = getattr(manager, "watermark_blocks", 0)
+        reserved = 0
+        if not self._last_kv_count_is_full_sequence:
+            reserved = allocate_kwargs.get("reserved_blocks", 0)
+        shortfall = count + watermark + reserved - pool.get_num_free_blocks()
+        return shortfall if shortfall > 0 else None
+
+    def _free_kv_blocks(self) -> tuple[int, ...]:
+        """Return the free block count of the main pool and of the state pool.
+
+        Returns:
+            One count for each block pool. The state pool count is present only
+            when the recurrent-state groups have their own pool.
+
+        Example:
+            >>> scheduler._free_kv_blocks()  # doctest: +SKIP
+            (16,)
+        """
+        pools = [self.kv_cache_manager.block_pool]
+        # The compact state pool, when the scheduler has one, is a second pool.
+        state_pool = getattr(self, "_state_pool", None)
+        if state_pool is not None:
+            pools.append(state_pool)
+        return tuple(pool.get_num_free_blocks() for pool in pools)
+
+    def _note_prefill_refusal(
+        self, running_holdback: list[Request], scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Record a prefill step that the KV cache stopped, and the need of the prefill.
+
+        A prefill step hides the running decodes. When the base scheduler cannot
+        allocate KV blocks for the prefill, it schedules nothing. It can also
+        preempt the prefill, because the prefill is the only request it sees. The
+        hidden decodes hold the blocks that the prefill needs, and they free
+        blocks only when they run. If each step hides them again, no request
+        makes progress and the engine loops on empty steps.
+
+        The need has one free block count for each pool of ``_free_kv_blocks()``.
+        The need of the main pool is its free count after the base call, plus
+        the shortfall of the refused allocation. If the base scheduler preempts
+        the prefill, that free count includes the blocks of the prefill. The
+        need then covers the prefill up to the end of the refused chunk, not
+        only the refused chunk.
+
+        When the coordinator count does not explain the refusal, the shortfall
+        is not known. The need is then one more free block in each pool. This
+        is a conservative need: a retry can be refused again, but each retry
+        comes after a running request frees blocks.
+
+        Args:
+            running_holdback: The running requests that this step hid.
+            scheduler_output: The output of the base scheduler call.
+
+        Example:
+            >>> scheduler._note_prefill_refusal(running_holdback, output)  # doctest: +SKIP
+        """
+        failed = self._failed_kv_allocation
+        if not (
+            failed is not None
+            and running_holdback
+            and scheduler_output.total_num_scheduled_tokens == 0
+        ):
+            return
+        request, shortfall = failed
+        free = self._free_kv_blocks()
+        if shortfall is None:
+            need = tuple(blocks + 1 for blocks in free)
+        else:
+            # The main pool explains the refusal. The other pools need no more
+            # free blocks.
+            need = (free[0] + shortfall,) + (0,) * (len(free) - 1)
+        self._refused_prefill = request
+        self._refused_prefill_need = need
+        if not self._prefill_refusal_warned:
+            logger.warning(
+                "Prefill deferred: the KV cache has too few free blocks for the "
+                "next prefill. The %d running requests continue until they free "
+                "enough blocks. To increase concurrency, %s",
+                len(running_holdback),
+                _kv_capacity_guidance(),
+            )
+            self._prefill_refusal_warned = True
+        else:
+            logger.debug(
+                "Prefill deferred: request %s needs %s free KV blocks, and %s "
+                "are free.",
+                request.request_id,
+                need,
+                free,
+            )
+
+    def _prefill_waits_for_kv_blocks(self) -> bool:
+        """Report whether a prefill that the KV cache stopped must still wait.
+
+        A refused prefill waits while all of these conditions are true:
+
+        - A request runs. With no running request, no hidden request holds the
+          blocks. So the prefill does not wait, and it never waits forever.
+        - The refused request is still in a waiting state. An abort or a finish
+          of the refused request ends the wait.
+        - A block pool has fewer free blocks than the need that
+          ``_note_prefill_refusal()`` recorded. With fewer free blocks, the base
+          scheduler refuses the prefill again, and the step is empty.
+
+        For example, a refused prefill needs 18 free blocks and 2 are free. A
+        decode finishes and frees 5 blocks. The prefill still waits, because 7
+        blocks are free. It runs after the free blocks reach 18.
+
+        This method also clears the refusal when it returns False. A later call
+        in the same step then returns False too, so the admission check and the
+        prefill start check of one step always agree.
+
+        Returns:
+            True when the next step must run the running requests and admit no
+            prefill.
+
+        Example:
+            >>> scheduler._prefill_waits_for_kv_blocks()  # doctest: +SKIP
+            False
+        """
+        need = self._refused_prefill_need
+        if need is None:
+            return False
+        request = self._refused_prefill
+        if (
+            self.running
+            and request is not None
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and any(free < blocks for free, blocks in zip(self._free_kv_blocks(), need))
+        ):
+            return True
+        self._refused_prefill = None
+        self._refused_prefill_need = None
+        return False
 
     def _is_dispatched_producer(self, request: Request) -> bool:
         """A do_remote_decode producer past its (final) prefill chunk and safe to
@@ -692,7 +1428,7 @@ class NeuronScheduler(Scheduler):
             return False
         return True
 
-    def _release_dispatched_producers(self) -> None:
+    def _release_dispatched_producers(self) -> list[str]:
         """Move fully-dispatched producers from the compute slot to the send-lane.
 
         Called at the end of schedule() (num_computed already advanced), so a
@@ -700,11 +1436,18 @@ class NeuronScheduler(Scheduler):
         prefill's admission next step, while its KV blocks stay pinned (connector
         delay-free) for the in-flight NIXL send. It stays in self.requests, so
         base update_from_output still finishes it normally.
+
+        Returns:
+            The request IDs newly parked THIS call, so schedule() can publish them
+            on the SchedulerOutput for a slot-stable runner to free the row.
         """
+        parked: list[str] = []
         for request in list(self.running):
             if self._is_dispatched_producer(request):
                 self.running.remove(request)
                 self._pending_kv_send.add(request.request_id)
+                parked.append(request.request_id)
+        return parked
 
     def get_num_unfinished_requests(self) -> int:
         """Count send-lane producers as unfinished: their KV transfer is still in
@@ -737,7 +1480,7 @@ class NeuronScheduler(Scheduler):
             for new_req in scheduler_output.scheduled_new_reqs:
                 request = self.requests.get(new_req.req_id)
                 if request is not None:
-                    if new_req.num_computed_tokens < request.num_prompt_tokens:
+                    if new_req.num_computed_tokens < self._prefill_end(request):
                         has_prefill = True
                         break
 
@@ -748,7 +1491,7 @@ class NeuronScheduler(Scheduler):
                     request = self.requests.get(req_id)
                     if request is not None:
                         num_computed = cached_reqs.num_computed_tokens[i]
-                        if num_computed < request.num_prompt_tokens:
+                        if num_computed < self._prefill_end(request):
                             has_prefill = True
                             break
 
@@ -826,18 +1569,23 @@ class NeuronScheduler(Scheduler):
         if len(self.waiting) >= self.max_prefills_per_batch:
             return False
 
+        # The KV cache stopped the last prefill. Let the running requests free
+        # blocks first, or the prefill step schedules nothing again.
+        if self._prefill_waits_for_kv_blocks():
+            return False
+
         # Prevent livelock: don't admit a new prefill if running requests
         # already saturate KV cache capacity at worst-case (max_model_len).
         # This is conservative — it doesn't account for prefix cache sharing
         # — but guarantees no decode-decode preemption.
-        if self._kv_in_use() >= self._max_kv_concurrent:
+        if self._kv_in_use_for_admission() >= self._max_kv_concurrent:
             if not self._kv_exhaustion_warned:
                 logger.warning(
                     "Prefill deferred: %d requests already holding KV at the "
                     "cache concurrency limit (%d, assuming max_model_len=%d "
                     "per request). Waiting for decode requests to complete. "
                     "To increase concurrency, %s",
-                    self._kv_in_use(),
+                    self._kv_in_use_for_admission(),
                     self._max_kv_concurrent,
                     self.max_model_len,
                     _kv_capacity_guidance(),
@@ -846,7 +1594,7 @@ class NeuronScheduler(Scheduler):
             else:
                 logger.debug(
                     "Prefill deferred: %d holding KV >= limit %d.",
-                    self._kv_in_use(),
+                    self._kv_in_use_for_admission(),
                     self._max_kv_concurrent,
                 )
             return False
@@ -854,25 +1602,169 @@ class NeuronScheduler(Scheduler):
         return True
 
     @staticmethod
-    def _is_structured_output_grammar_waiter(request: Request) -> bool:
-        return request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    def _lora_id(request: Request) -> int:
+        """Return the ``lora_int_id`` of a request, or 0 for the base model."""
+        lora_request = request.lora_request
+        return lora_request.lora_int_id if lora_request is not None else 0
 
-    def _has_ready_structured_output_waiter(self) -> bool:
-        """Return whether skipped_waiting has an SO request ready to prefill."""
-        for req in self.skipped_waiting:
-            if not self._is_structured_output_grammar_waiter(req):
-                continue
-            structured_output_req = req.structured_output_request
-            if structured_output_req and structured_output_req.grammar:
-                return True
+    def _running_lora_ids(self) -> set[int]:
+        """Return the adapter ids of the running requests (decodes included)."""
+        if getattr(self, "lora_config", None) is None:
+            return set()
+        return {lora_id for req in self.running if (lora_id := self._lora_id(req)) > 0}
+
+    def _fits_lora_slots(self, request: Request, active: set[int]) -> bool:
+        """Return whether admitting ``request`` keeps the distinct adapters within ``max_loras``.
+
+        The base scheduler checks this limit only against the running requests
+        it can see. A prefill step hides the running decodes from it, so without
+        this check it admits a request for a new adapter while the decodes hold
+        all slots, and its next decode step fails ``len(scheduled_loras) <=
+        max_loras``. A refused request waits until a running adapter finishes.
+
+        Args:
+            request: The waiting request.
+            active: Adapter ids that are in use or already admitted in this
+                step. Updated with the adapter of ``request`` when it fits.
+
+        Returns:
+            True if the request has no adapter, uses an adapter in ``active``, or
+            a slot is free.
+        """
+        lora_config = getattr(self, "lora_config", None)
+        lora_id = self._lora_id(request) if lora_config is not None else 0
+        if lora_id <= 0 or lora_id in active:
+            return True
+        if len(active) < lora_config.max_loras:
+            active.add(lora_id)
+            return True
+        logger.debug(
+            "Prefill deferred: LoRA adapter %d needs a slot, and %d adapters "
+            "(max_loras=%d) are in use.",
+            lora_id,
+            len(active),
+            lora_config.max_loras,
+        )
         return False
 
-    def _has_structured_output_waiter(self) -> bool:
-        """Return whether skipped_waiting contains any SO grammar request."""
-        return any(
-            self._is_structured_output_grammar_waiter(req)
-            for req in self.skipped_waiting
+    @staticmethod
+    def _is_structured_output_grammar_waiter(request: Request) -> bool:
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            return True
+        # The base sets WAITING when the grammar is ready, and can still skip the
+        # request (no KV blocks, or a pending transfer).
+        return (
+            request.status == RequestStatus.WAITING
+            and request.use_structured_output
+            and request.num_computed_tokens == 0
         )
+
+    def _yield_to_older_grammar_waiter(self, candidate: Request) -> None:
+        """Hold back the regular waiters when the ready ``candidate`` is older.
+
+        Without this, a steady stream of regular requests can starve the
+        structured-output requests. Step 5 puts the regular waiters back in order.
+        """
+        if self.waiting and candidate.arrival_time < self.waiting[0].arrival_time:
+            self.holdback_queue.extendleft(reversed(self.waiting))
+            self.waiting.clear()
+
+    @staticmethod
+    def _grammar(request: Request):
+        """Return the grammar of a request, the compile error, or None while it compiles."""
+        structured_output_req = request.structured_output_request
+        return structured_output_req.grammar if structured_output_req else None
+
+    @classmethod
+    def _grammar_compiled(cls, request: Request) -> bool:
+        """Return True when the grammar of a grammar waiter is compiled and usable."""
+        grammar = cls._grammar(request)
+        return grammar is not None and not isinstance(grammar, Exception)
+
+    @classmethod
+    def _grammar_failed(cls, request: Request) -> bool:
+        """Return True when the grammar compile of a request raised an error."""
+        return isinstance(cls._grammar(request), Exception)
+
+    def _grammar_waiter_ready(self, request: Request) -> bool:
+        """Return True when the grammar is compiled and the KV connector lookup does not defer."""
+        return self._grammar_compiled(
+            request
+        ) and self._deferred_waiter_ready_to_prefill([request])
+
+    def _grammar_waiter_candidate(self, so_waiters: list[Request]) -> Request | None:
+        """Return the first grammar waiter in the queue that is ready, else the first one.
+
+        A waiter is ready when its grammar is compiled and its KV connector lookup does
+        not defer. The grammar of the first waiter can become ready during the base call.
+        """
+        for req in so_waiters:
+            if self._grammar_waiter_ready(req):
+                return req
+        return so_waiters[0] if so_waiters else None
+
+    def _admissible_deferred_waiters(
+        self, deferred_passthrough: list[Request]
+    ) -> list[Request]:
+        """Return the deferred requests the base scheduler could admit inside this
+        call, bypassing can_schedule().
+
+        That is a finished asynchronous KV load in kv_holding_waiting, which it
+        promotes in the same call, or a request deferred un-blocked, e.g. by the
+        offloading connector deferring its lookup while its hit chunks are being
+        loaded. Either schedules prompt tokens (a local offload load covers whole
+        blocks only), so it needs a prefill step and must not join a decode
+        batch. Structured-output grammar waiters are counted separately; a pure
+        KV consumer is left to its existing async-pull handling.
+
+        Args:
+            deferred_passthrough: the deferred requests split off ``waiting``
+                that stay visible to the base scheduler.
+
+        Returns:
+            Those requests, kv_holding_waiting first.
+        """
+        if self._skip_decode_holdback:
+            return []
+        admissible = []
+        for req in self.kv_holding_waiting:
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                if req.request_id in self.finished_recving_kv_req_ids:
+                    admissible.append(req)
+            elif not self._is_blocked_waiting_status(req.status):
+                admissible.append(req)
+        admissible.extend(
+            req
+            for req in deferred_passthrough
+            if not self._is_blocked_waiting_status(req.status)
+        )
+        return admissible
+
+    def _deferred_waiter_ready_to_prefill(self, admissible: list[Request]) -> bool:
+        """Return whether one of ``admissible`` can use a prefill step now.
+
+        A request whose KV connector lookup was deferred, with no transfer job
+        finished since, is left out: its lookup would defer again, so a prefill
+        step forced for it schedules nothing and holds the decodes back. It still
+        caps a decode step (see ``schedule``), and gets a prefill step once a
+        transfer job finishes.
+        """
+        lookups = self._connector_lookup_deferred()
+        return any(
+            not any(deferred(req.request_id) for deferred in lookups)
+            for req in admissible
+        )
+
+    def _connector_lookup_deferred(self) -> list:
+        """``lookup_deferred`` of each KV connector (or MultiConnector child) that has one."""
+        if self.connector is None:
+            return []
+        children = getattr(self.connector, "_connectors", None) or [self.connector]
+        return [
+            child.lookup_deferred
+            for child in children
+            if callable(getattr(child, "lookup_deferred", None))
+        ]
 
     def _should_skip_prefilling_padding_in_di(
         self, scheduler_output: "SchedulerOutput", req_id: str
@@ -952,7 +1844,8 @@ class NeuronScheduler(Scheduler):
 
             # Use num_computed_tokens from SchedulerOutput (pre-increment value)
             num_computed = req_num_computed.get(req_id, request.num_computed_tokens)
-            is_prefill = num_computed < request.num_prompt_tokens
+            prefill_end = self._prefill_end(request)
+            is_prefill = num_computed < prefill_end
 
             # A last-token re-compute (the prompt is already available; only
             # the final token is re-computed for sampling) is decode-shaped
@@ -961,10 +1854,11 @@ class NeuronScheduler(Scheduler):
             # Width 1 is reclassified only for the decode-bench connector
             # (segmented prefill / regular DI 1-token re-computes stay
             # prefill). Width 1 + num_spec_tokens is reclassified for any
-            # config: vLLM pads the re-compute to spec-decode width only when
-            # co-scheduled with running decodes, so the prefill classification
-            # always violates the guard.
-            if is_prefill and num_computed == request.num_prompt_tokens - 1:
+            # config: vLLM pads the re-compute to spec-decode width when it is
+            # co-scheduled with running decodes (the lone-request padding
+            # from vLLM 0.30 #55126 is undone in _drop_lone_spec_padding), so
+            # the prefill classification always violates the guard.
+            if is_prefill and num_computed == prefill_end - 1:
                 if (num_tokens == 1 and self._is_decode_bench_connector) or (
                     self.num_spec_tokens > 0 and num_tokens == 1 + self.num_spec_tokens
                 ):
@@ -1033,7 +1927,7 @@ class NeuronScheduler(Scheduler):
                 for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items()
                 if self.requests.get(req_id)
                 and req_num_computed.get(req_id, 0)
-                < self.requests[req_id].num_prompt_tokens
+                < self._prefill_end(self.requests[req_id])
             )
             if original_total > 0:
                 batch_overhead_pct = (total_padding_this_batch / original_total) * 100
@@ -1096,37 +1990,117 @@ class NeuronScheduler(Scheduler):
         Returns:
             SchedulerOutput with padded token counts for prefill requests.
         """
+        if self.kv_cache_manager is not self._tracked_kv_cache_manager:
+            # Code replaced the KV cache manager. Track the new one.
+            self._track_failed_kv_allocations()
         logger.debug(
-            "schedule() called in state %s (waiting=%d, skipped_waiting=%d, "
-            "running=%d)",
+            "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
+            "deferred=%d, running=%d)",
             self._state,
             len(self.waiting),
-            len(self.skipped_waiting),
+            len(self.kv_holding_waiting),
+            len(self.deferred_waiting),
             len(self.running),
         )
 
-        # Step 1: Move all waiting to holdback queue (preserving priority)
+        # Step 1: Move all waiting to holdback queue (preserving priority).
+        # KV-block holders (e.g. remote-KV loads) sit in kv_holding_waiting and stay
+        # visible to the base. Other deferred requests stay in self.waiting; split
+        # them off: grammar waiters go through step 3.5, and every other deferred
+        # request (connector undecided, LoRA cap, stale output) stays visible to the
+        # base without taking the prefill slot.
+        #
+        # A waiter that would need a LoRA slot while all max_loras adapters are in
+        # use goes to lora_blocked: hidden from the base for this step (a prefill
+        # step hides the running decodes, and the base would admit it past
+        # max_loras), not counted as a pending prefill, and restored at the front
+        # of waiting in step 5. The waiters behind it are still considered.
+        so_waiters: list[Request] = []
+        deferred_passthrough: list[Request] = []
+        lora_blocked: list[Request] = []
+        active_loras = self._running_lora_ids()
+        # A paused base does not scan self.waiting. So it admits no request from that
+        # queue, and it marks no failed grammar.
+        admits_waiting = self.pause_state == PauseState.UNPAUSED
         while self.waiting:
-            self.holdback_queue.append(self.waiting.popleft())
-
-        # Step 2: Selectively restore based on can_schedule()
-        while self.holdback_queue:
-            if self.can_schedule(self.holdback_queue[0]):
-                self.waiting.append(self.holdback_queue.popleft())
+            req = self.waiting.popleft()
+            if self._is_structured_output_grammar_waiter(req):
+                if self._grammar_failed(req):
+                    # The base marks a failed compile only when its waiting scan gets
+                    # to the request, and the step-3 caps can stop the scan first.
+                    # So mark it here, as an unpaused base does. update_from_output()
+                    # then ends it with the error. It takes no prefill slot.
+                    if admits_waiting:
+                        self.grammar_compile_error_reqs.add(req.request_id)
+                    deferred_passthrough.append(req)
+                # Check a copy, so a grammar waiter takes no slot from the regular
+                # waiters. Step 3.5 shows it only in a step with no other prefill.
+                elif self._fits_lora_slots(req, set(active_loras)):
+                    so_waiters.append(req)
+                else:
+                    lora_blocked.append(req)
+            elif req in self.deferred_waiting:
+                if self._fits_lora_slots(req, active_loras):
+                    deferred_passthrough.append(req)
+                else:
+                    lora_blocked.append(req)
             else:
+                self.holdback_queue.append(req)
+
+        # Step 2: Selectively restore based on can_schedule(). Skip a waiter that
+        # only lacks a LoRA slot, so it does not block the waiters behind it.
+        while self.holdback_queue:
+            req = self.holdback_queue[0]
+            if not self.can_schedule(req):
                 # Stop to preserve priority order
                 break
+            self.holdback_queue.popleft()
+            if self._fits_lora_slots(req, active_loras):
+                self.waiting.append(req)
+            else:
+                lora_blocked.append(req)
 
         # Step 3: Separate prefill/decode. Upstream can promote ready
-        # structured-output grammar requests from skipped_waiting in this step.
-        has_ready_structured_output_waiting = self._has_ready_structured_output_waiter()
-        has_structured_output_waiting = self._has_structured_output_waiter()
-        has_prefill_waiting = bool(self.waiting) or has_ready_structured_output_waiting
+        # structured-output grammar requests in this step.
+        # Step 3.5 shows the base at most one grammar waiter.
+        so_candidate = self._grammar_waiter_candidate(so_waiters)
+        has_structured_output_waiting = so_candidate is not None
+        has_ready_structured_output_waiting = (
+            so_candidate is not None and self._grammar_waiter_ready(so_candidate)
+        )
+        # Do this before the branch choice, so the branch sees the waiters the base gets.
+        if admits_waiting and has_ready_structured_output_waiting:
+            self._yield_to_older_grammar_waiter(so_candidate)
+        # On a pure KV consumer, a grammar waiter can be a KV pull. A pull runs no
+        # prefill, so the decodes need no holdback.
+        so_candidate_is_kv_pull = (
+            self._skip_decode_holdback
+            and so_candidate is not None
+            and self._is_async_kv_pull(so_candidate)
+        )
+        # A paused base admits no request from self.waiting, so only the KV-holding
+        # waiters stay admissible then.
+        admissible_deferred = self._admissible_deferred_waiters(
+            deferred_passthrough if admits_waiting else []
+        )
+        num_deferred = len(so_waiters) + len(deferred_passthrough)
+        # Do not hide the running requests for a prefill that a paused base will
+        # not schedule.
+        has_prefill_waiting = (
+            admits_waiting
+            and (bool(self.waiting) or has_ready_structured_output_waiting)
+        ) or self._deferred_waiter_ready_to_prefill(admissible_deferred)
+        # Deferred requests the base scheduler may admit inside this call
+        # without passing can_schedule().
+        cap_deferred_admission = has_structured_output_waiting or bool(
+            admissible_deferred
+        )
         can_start_prefill = (
             has_prefill_waiting
             and not self.at_capacity
             and not self.has_prefill_in_running
             and self._kv_in_use() < self._max_kv_concurrent
+            and not self._prefill_waits_for_kv_blocks()
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
@@ -1138,22 +2112,22 @@ class NeuronScheduler(Scheduler):
             self.running = [
                 req for req in self.running if self._is_prefill_request(req)
             ]
-            if has_structured_output_waiting:
+            if cap_deferred_admission:
                 max_num_running_reqs_override = len(self.running)
             logger.debug(
                 "Scheduling prefill step: keeping %d prefill in running, "
-                "hiding %d decode, %d in waiting, %d in skipped_waiting, "
+                "hiding %d decode, %d in waiting, %d deferred, "
                 "%d in holdback",
                 len(self.running),
                 len(running_holdback),
                 len(self.waiting),
-                len(self.skipped_waiting),
+                num_deferred,
                 len(self.holdback_queue),
             )
         elif (
             can_start_prefill
             and self._skip_decode_holdback
-            and not has_structured_output_waiting
+            and (not has_structured_output_waiting or so_candidate_is_kv_pull)
             and self._admissible_waiters_are_async_kv_pulls()
         ):
             # Take no holdback: every admissible waiter is a pure asynchronous KV pull, which
@@ -1170,9 +2144,9 @@ class NeuronScheduler(Scheduler):
             # 3.2 New requests waiting for prefill - hide decode requests
             running_holdback = self.running
             self.running = []
-            if has_structured_output_waiting:
+            if cap_deferred_admission:
                 available_slots = max(
-                    0, self.max_num_running_reqs - len(running_holdback)
+                    0, self.max_num_active_reqs - len(running_holdback)
                 )
                 max_num_running_reqs_override = min(
                     self.max_prefills_per_batch,
@@ -1180,10 +2154,10 @@ class NeuronScheduler(Scheduler):
                 )
             logger.debug(
                 "Scheduling prefill step: %s request(s), "
-                "%s skipped request(s), holding back %s waiting, %s running, "
+                "%s deferred request(s), holding back %s waiting, %s running, "
                 "temporary max running=%s",
                 len(self.waiting),
-                len(self.skipped_waiting),
+                num_deferred,
                 len(self.holdback_queue),
                 len(running_holdback),
                 max_num_running_reqs_override,
@@ -1191,19 +2165,21 @@ class NeuronScheduler(Scheduler):
         else:
             # 3.3 No prefill requests - no need to hide decodes
             if (
-                has_ready_structured_output_waiting
-                and len(self.running) < self.max_num_running_reqs
-            ):
-                # Prevent ready SO waiters from admitting a prefill into a
-                # decode batch after the Neuron pre-check.
+                (admits_waiting and has_ready_structured_output_waiting)
+                or admissible_deferred
+            ) and len(self.running) < self.max_num_active_reqs:
+                # Prevent ready SO waiters and admissible deferred waiters from
+                # admitting a prefill into a decode batch after the Neuron
+                # pre-check. A paused base admits no SO waiter, so do not cap it
+                # for one then.
                 max_num_running_reqs_override = len(self.running)
             logger.debug(
                 "Scheduling decode step: scheduling %d decode request(s), "
-                "waiting=%d, skipped_waiting=%d, prefill_waiting=%s, "
+                "waiting=%d, deferred=%d, prefill_waiting=%s, "
                 "structured_output_waiting=%s, temporary max running=%s",
                 len(self.running),
                 len(self.waiting),
-                len(self.skipped_waiting),
+                num_deferred,
                 has_prefill_waiting,
                 has_structured_output_waiting,
                 max_num_running_reqs_override,
@@ -1214,71 +2190,82 @@ class NeuronScheduler(Scheduler):
         #
         # Gated on has_structured_output_waiting (computed above): when there are
         # no SO grammar waiters this is a no-op, so we skip the drain/re-add
-        # entirely and leave the common non-SO path (and skipped_waiting order)
+        # entirely and leave the common non-SO path (and waiting order)
         # untouched.
         skipped_holdback: list[Request] = []
+        visible_so: list[Request] = []
         if has_structured_output_waiting:
-            # ``not self.running``: only keep an SO waiter visible when the batch
-            # would be all-prefill. If decodes are in flight (the step-3 decode
-            # branch leaves them in ``running``), admitting a grammar waiter that
-            # becomes ready mid-call would mix prefill+decode in one batch, which
-            # Neuron forbids. In that case defer every grammar waiter to a later,
-            # dedicated prefill step -- mirroring the ready-at-entry guard in step 3.
+            # Show the candidate next to running decodes only when it is a KV pull.
+            # A grammar can become ready during the base call, and Neuron cannot
+            # mix a prefill with decodes in one batch.
+            # The base scheduler admits the shown candidate without can_schedule().
+            # So count the KV holders as can_schedule() does, the hidden decodes too.
             can_admit = (
-                not self.running
+                admits_waiting
+                and (not self.running or so_candidate_is_kv_pull)
                 and len(self.waiting) < self.max_prefills_per_batch
                 and not self.at_capacity
                 and not self.has_prefill_in_running
-                and len(self.running) < self._max_kv_concurrent
+                and self._kv_in_use_for_admission() + len(running_holdback)
+                < self._max_kv_concurrent
             )
-            kept_one = False
-            deferred: list[Request] = []
-            # pop_request()/add_request() honor the queue's scheduling policy
-            # (FCFS: FIFO == popleft/append; PRIORITY: by (priority, arrival_time)).
-            # Popping then re-adding the survivors preserves that policy order, so
-            # the first grammar waiter we keep visible is the policy-first one.
-            while self.skipped_waiting:
-                req = self.skipped_waiting.pop_request()
-                if not self._is_structured_output_grammar_waiter(req):
-                    deferred.append(req)
-                    continue
-                if can_admit and not kept_one:
-                    kept_one = True
-                    deferred.append(req)
-                    continue
-                skipped_holdback.append(req)
-            # Preserve queue order for everything left visible.
-            for req in deferred:
-                self.skipped_waiting.add_request(req)
+            for req in so_waiters:
+                if can_admit and req is so_candidate:
+                    visible_so.append(req)
+                else:
+                    skipped_holdback.append(req)
+        # Deferred waiters stay visible to the base ahead of the regular waiters.
+        # The policy is FCFS (enforced in __init__), so waiting is a deque;
+        # extendleft reverses, so feed it reversed.
+        self.waiting.extendleft(reversed(visible_so + deferred_passthrough))
 
         # Step 4: Delegate to parent scheduler (sync or async)
+        # The base admits waiting requests against max_num_active_reqs but
+        # asserts len(running) <= max_num_running_reqs, so lower both.
         original_max_num_running_reqs = self.max_num_running_reqs
+        original_max_num_active_reqs = self.max_num_active_reqs
         if max_num_running_reqs_override is not None:
             self.max_num_running_reqs = max_num_running_reqs_override
+            self.max_num_active_reqs = min(
+                original_max_num_active_reqs, max_num_running_reqs_override
+            )
         else:
             # Reduce capacity by hidden requests so base scheduler doesn't
             # over-admit. Without this, the base scheduler sees self.running
-            # == [] and admits up to max_num_running_reqs from waiting; step 5
-            # then restores the hidden decodes and the total exceeds the cap,
-            # tripping `assert len(self.running) <= self.max_num_running_reqs`.
-            # finally: max_num_running_reqs persists on the instance, so a
-            # raise from _call_base_schedule must not leave it permanently
-            # decremented.
+            # == [] and admits up to the cap from waiting; step 5 then restores
+            # the hidden decodes and the total exceeds the cap, tripping
+            # `assert len(self.running) <= self.max_num_running_reqs`.
+            # finally: both caps persist on the instance, so a raise from
+            # _call_base_schedule must not leave them permanently decremented.
             hidden_count = len(running_holdback)
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
+                self.max_num_active_reqs -= hidden_count
+        self._failed_kv_allocation = None
         try:
             scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
             self.max_num_running_reqs = original_max_num_running_reqs
+            self.max_num_active_reqs = original_max_num_active_reqs
+        self._note_prefill_refusal(running_holdback, scheduler_output)
+        self._record_resumed_prefill_ends(scheduler_output)
 
         # Step 5: Restore holdbacks
         self.running = self.running + running_holdback
         while self.holdback_queue:
             self.waiting.append(self.holdback_queue.popleft())
-        # Restore the structured-output grammar waiters held back in Step 3.5.
-        for req in skipped_holdback:
-            self.skipped_waiting.add_request(req)
+        # Put the grammar waiters back at the front, in their queue order. A
+        # preemption can put a request in front of the shown waiter, so look for it
+        # in the whole queue.
+        if skipped_holdback:
+            restored = skipped_holdback
+            if visible_so and visible_so[0] in self.waiting:
+                self.waiting.remove(visible_so[0])
+                restored = so_waiters
+            self.waiting.extendleft(reversed(restored))
+        # Restore the waiters without a LoRA slot first in line, in their order.
+        if lora_blocked:
+            self.waiting.extendleft(reversed(lora_blocked))
 
         # Check if we can add JF tokens to requests (assuming we're in decode phase).
         is_jf_compatible = (
@@ -1293,17 +2280,23 @@ class NeuronScheduler(Scheduler):
         # Step 7: Attach grammar bitmask for structured outputs
         # Rows = logit rows (SO reqs + spec), NOT prompt tokens / prefill bucket
         # TODO: Consider upstreaming via SamplingMetadata instead of SchedulerOutput
-        grammar_output = self.get_grammar_bitmask(scheduler_output)
-        if grammar_output is not None and grammar_output.grammar_bitmask is not None:
-            scheduler_output._grammar_bitmask = grammar_output.grammar_bitmask
-            scheduler_output._structured_output_request_ids = (
-                grammar_output.structured_output_request_ids
-            )
-            logger.debug(
-                "[SO] scheduler: attached bitmask ids=%s bitmask_shape=%s",
-                grammar_output.structured_output_request_ids,
-                grammar_output.grammar_bitmask.shape,
-            )
+        # With async scheduling, the engine gets the bitmask after it dispatches the
+        # step and passes it to sample_tokens.
+        if not self.scheduler_config.async_scheduling:
+            grammar_output = self.get_grammar_bitmask(scheduler_output)
+            if (
+                grammar_output is not None
+                and grammar_output.grammar_bitmask is not None
+            ):
+                scheduler_output._grammar_bitmask = grammar_output.grammar_bitmask
+                scheduler_output._structured_output_request_ids = (
+                    grammar_output.structured_output_request_ids
+                )
+                logger.debug(
+                    "[SO] scheduler: attached bitmask ids=%s bitmask_shape=%s",
+                    grammar_output.structured_output_request_ids,
+                    grammar_output.grammar_bitmask.shape,
+                )
 
         # Step 8: Update states
         self._update_state(scheduler_output)
@@ -1311,15 +2304,46 @@ class NeuronScheduler(Scheduler):
         # Prefill-async pipeline: a producer whose prefill is now fully dispatched
         # no longer needs the batch-1 compute slot -- park it in the send-lane so
         # the next schedule() can admit the next prefill during this one's device
-        # exec and NIXL send.
+        # exec and NIXL send. Publish the parked IDs on the SchedulerOutput (custom
+        # field, as with num_scheduled_tokens_padded): a parked request emits no
+        # finished_req_ids, so a slot-stable runner needs this signal to free the row.
+        # The V1 runner ignores it, already evicting unscheduled rows every step.
         if self._pure_producer:
-            self._release_dispatched_producers()
+            scheduler_output.parked_producer_req_ids = (
+                self._release_dispatched_producers()
+            )
 
         return scheduler_output
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""
         return Scheduler.schedule(self, throttle_prefills)
+
+    def _drop_lone_spec_padding(self, scheduler_output: "SchedulerOutput") -> None:
+        """Undo #55126 padding when no running request is scheduled.
+
+        Runs before the counts advance. With running decodes in the step the
+        padding is the 0.29 behaviour and is kept.
+        """
+        spec = scheduler_output.scheduled_spec_decode_tokens
+        if self.num_spec_tokens <= 0 or not spec:
+            return
+        cached = scheduler_output.scheduled_cached_reqs
+        if any(rid not in cached.resumed_req_ids for rid in cached.req_ids):
+            return
+        width = 1 + self.num_spec_tokens
+        for req_id, draft_ids in list(spec.items()):
+            if any(t != -1 for t in draft_ids):
+                continue
+            if scheduler_output.num_scheduled_tokens.get(req_id) != width:
+                continue
+            scheduler_output.num_scheduled_tokens[req_id] = 1
+            scheduler_output.total_num_scheduled_tokens -= len(draft_ids)
+            del spec[req_id]
+
+    def _update_after_schedule(self, scheduler_output: "SchedulerOutput") -> None:
+        self._drop_lone_spec_padding(scheduler_output)
+        super()._update_after_schedule(scheduler_output)
 
     def _inject_jump_forward_tokens(self, scheduler_output: "SchedulerOutput") -> None:
         """Update requests with JF tokens and advance grammar FSM so
@@ -1329,6 +2353,26 @@ class NeuronScheduler(Scheduler):
 
         # Reset this request's JF tokens to empty
         scheduler_output._jf_decode_tokens = {}
+
+        # The JF graph gives every row of the step 1 + max_jump_forward_tokens
+        # tokens, and the decode attention places them in the last positions
+        # of the row's KV window, after its cached prefix. The window holds at
+        # least max_model_len positions. A row whose cached prefix reaches into
+        # those positions would lose part of it, so a step with such a row
+        # runs without JF tokens. Drop the JF tokens of the scheduled requests:
+        # the grammar accepts this step's sampled token, and update_from_output
+        # computes new JF tokens after it.
+        row_width = 1 + self.max_jump_forward_tokens
+        for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
+            request = self.requests.get(req_id)
+            if (
+                request is not None
+                and request.num_computed_tokens - num_scheduled + row_width
+                > self.max_model_len
+            ):
+                for scheduled_req_id in scheduler_output.num_scheduled_tokens:
+                    self._pending_jf_tokens.pop(scheduled_req_id, None)
+                return
 
         for req_id in list(scheduler_output.num_scheduled_tokens.keys()):
             if req_id not in self._pending_jf_tokens:
@@ -1363,7 +2407,7 @@ class NeuronScheduler(Scheduler):
 
             # Advance the grammar FSM by the JF tokens
             # so we can properly sample the next token
-            if self.structured_output_manager.should_advance(request):
+            if self._grammar_constrains_now(request):
                 so_req = request.structured_output_request
                 grammar = so_req.grammar if so_req is not None else None
                 if grammar is not None and not grammar.is_terminated():
@@ -1388,6 +2432,11 @@ class NeuronScheduler(Scheduler):
             scheduler_output.num_scheduled_tokens[req_id] += len(jf_tokens)
             scheduler_output.total_num_scheduled_tokens += len(jf_tokens)
             request.num_computed_tokens += len(jf_tokens)
+            # update_from_output subtracts the scheduled count, JF tokens
+            # included, from the in-flight count. Without this the count goes
+            # negative, and the KV manager then treats tokens as processed
+            # that are not and frees sliding-window blocks still in use.
+            request.num_in_flight_tokens += len(jf_tokens)
 
             # JF statistics logging
             self._jf_total_injections += 1
@@ -1517,6 +2566,7 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
         """
         # Advance num_computed_tokens via the plain Scheduler path, skipping
         # AsyncScheduler's unconditional placeholder injection.
+        self._drop_lone_spec_padding(scheduler_output)
         Scheduler._update_after_schedule(self, scheduler_output)
 
         # Re-apply AsyncScheduler's bookkeeping. The placeholder-count

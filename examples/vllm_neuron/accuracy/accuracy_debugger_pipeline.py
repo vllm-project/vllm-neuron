@@ -72,11 +72,17 @@ def run_task_stage(
     limit: int,
     gen_kwargs: str,
     batch_size: int,
+    data_dir: Optional[str] = None,
 ):
     """Run the eval against *server*, then analyze the results.
 
     Returns the :class:`TaskAnalysisResult`. The eval runs outside the debugger
     (the debugger only analyzes results), so this stays eval-runner agnostic.
+
+    *data_dir* is an HF datasets cache dir that has the eval dataset. When it
+    is set, the eval reads the dataset from it, so the eval can run with
+    ``HF_HUB_OFFLINE=1``. When it is ``None``, the eval runner gets the dataset
+    in its usual way.
     """
     from vllm_neuron.accuracy.accuracy_debugger import run_task_analysis
     from vllm_neuron.accuracy.accuracy_debugger.task_plugins.lm_eval_analyzer import (
@@ -84,6 +90,7 @@ def run_task_stage(
     )
 
     results_dir = str(Path(output_dir) / "eval_results")
+    eval_kwargs = {"data_dir": data_dir} if data_dir else {}
     eval_fn(
         base_url=server.base_url,
         model=server.model,
@@ -91,6 +98,7 @@ def run_task_stage(
         limit=limit,
         gen_kwargs=gen_kwargs,
         max_concurrent=batch_size,
+        **eval_kwargs,
     )
 
     task_result = run_task_analysis(

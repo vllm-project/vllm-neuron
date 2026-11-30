@@ -25,8 +25,12 @@ from vllm_neuron.model.llama3.model import (
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
-from vllm_neuron.parallel.neuron_parallel_state import shard_select
+from vllm_neuron.parallel.neuron_parallel_state import (
+    _build_dp_column_group_ranks,
+    shard_select,
+)
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     fused_qkv_weight_loader,
@@ -37,6 +41,31 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Slot 0 of the null block (block 0), which the scheduler reserves for writes that
+# go nowhere.
+_NULL_BLOCK_SLOT = 0
+
+
+def _group_replica_ranks(group) -> tuple:
+    """Give the mesh of a group as one block of global ranks for each replica."""
+    # The fused draft kernel builds its ReplicaGroups in the trace from this tuple. A
+    # ReplicaGroup cannot go to the compile workers or through the HOP boundary.
+    size = group.world_size
+    world = torch.distributed.get_world_size()
+    return tuple(
+        tuple(range(d * size, (d + 1) * size)) for d in range(max(world // size, 1))
+    )
+
+
+# This must stay behind assume_constant_result. A bare logger.info inside the traced
+# draft is a hard failure: Dynamo raises "logging.Logger method not supported for
+# non-export cases". Folding the call to a constant runs it off-graph, so it fires once
+# at trace time. Same pattern as functional/gpt_oss_tail.py.
+@torch._dynamo.assume_constant_result
+def _log_draft_kernel_choice(fused: bool, reason: str, b: int, s: int) -> None:
+    """Log the fused draft kernel decision of one traced decode graph."""
+    logger.info("[draft_gk] fused=%s B=%d S=%d reason=%s", fused, b, s, reason)
 
 
 def extract_accepted_tokens(
@@ -106,7 +135,10 @@ def compute_slot_mapping(
         slot = block_id * block_size + (position % block_size)
 
     where block_id is looked up from block_table_tensor using the block
-    number derived from the position.
+    number derived from the position. A position whose block number is past
+    the end of the table (a recurrent draft position beyond the last
+    allocated block) maps to PAD_SLOT_ID (-1), so its KV write is dropped
+    instead of reading the table out of bounds.
 
     Args:
         positions: Token positions [bs].
@@ -117,13 +149,57 @@ def compute_slot_mapping(
         Slot indices [bs].
     """
     block_numbers = positions // block_size
-    block_ids = block_table_tensor.gather(dim=1, index=block_numbers.view(-1, 1)).view(
-        -1
-    )
+    num_cols = block_table_tensor.shape[1]
+    in_table = block_numbers < num_cols
+    safe_block_numbers = torch.clamp(block_numbers, max=num_cols - 1)
+    block_ids = block_table_tensor.gather(
+        dim=1, index=safe_block_numbers.view(-1, 1)
+    ).view(-1)
     slot = block_ids * block_size + (positions % block_size)
-    # If the gathered block id is the inactive-block sentinel (-1), propagate
-    # PAD_SLOT_ID (-1) to slot mapping
-    return torch.where(block_ids < 0, torch.full_like(slot, -1), slot)
+    # If the gathered block id is the inactive-block sentinel (-1), or the
+    # position is past the table, propagate PAD_SLOT_ID (-1) to slot mapping
+    return torch.where(
+        (block_ids < 0) | ~in_table.view(-1), torch.full_like(slot, -1), slot
+    )
+
+
+def compute_slot_mapping_batched(
+    positions: torch.Tensor,
+    block_table_tensor: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    """Compute the KV slots of several draft passes at once, with no pad value.
+
+    The rule is the rule of :func:`compute_slot_mapping`, with the same check of
+    the block column against the table. One gather serves every pass. A position
+    that :func:`compute_slot_mapping` maps to ``PAD_SLOT_ID`` (-1) maps to slot 0
+    of the null block here: the fused draft kernel takes uint32 slots, which
+    cannot hold -1, and the null block discards the write.
+
+    Args:
+        positions: Token positions ``[n_pass, bs]``.
+        block_table_tensor: Block table ``[bs, max_blocks_per_seq]``. ``-1`` marks
+            an unused block.
+        block_size: Number of slots per block.
+
+    Returns:
+        Slot indices ``[n_pass, bs]``.
+
+    Example:
+        >>> compute_slot_mapping_batched(
+        ...     torch.tensor([[5], [9]]), torch.tensor([[3, -1]]), 4
+        ... ).tolist()
+        [[13], [0]]
+    """
+    block_numbers = positions // block_size
+    num_cols = block_table_tensor.shape[1]
+    in_table = block_numbers < num_cols
+    safe_block_numbers = torch.clamp(block_numbers, max=num_cols - 1)
+    block_ids = block_table_tensor.gather(dim=1, index=safe_block_numbers.t()).t()
+    slot = block_ids * block_size + (positions % block_size)
+    return torch.where(
+        (block_ids < 0) | ~in_table, torch.full_like(slot, _NULL_BLOCK_SLOT), slot
+    )
 
 
 def _slice_dp_to_local(
@@ -284,6 +360,16 @@ class _PaddedRMSNorm(nn.Module):
         self.real_per_group = config.unpadded_hidden_size // pad_groups
         self.variance_epsilon = config.rms_norm_eps
 
+    def pad_mask_tensor(self, device: torch.device) -> torch.Tensor:
+        """Give the uint8 column mask of the flat layout: 1 on a real column, else 0."""
+        # The fused draft kernel drops the padding columns with a select, so they can
+        # hold inf or NaN. The mask is not a buffer: a buffer made on the meta device
+        # has no data on the device. The trace builds it from arange, so it folds to a
+        # constant.
+        col = torch.arange(self.group_size, device=device)
+        group_mask = (col < self.real_per_group).to(torch.uint8)
+        return group_mask.repeat(self.n_chunks * self.pad_groups)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
@@ -306,6 +392,24 @@ class _PaddedRMSNorm(nn.Module):
         output = (self.weight * hidden_states).reshape(*grouped_shape)
         output[..., self.real_per_group :] = 0.0
         return output.reshape(*leading_shape, -1).to(input_dtype)
+
+
+def _require_draft_kernel_if_selected() -> None:
+    """Raise when the fused draft kernel is selected and its import failed."""
+    # Without this check, a host that can run NKI kernels compiles the torch draft in
+    # place of the kernel, and only the step time shows the problem.
+    if envs.VLLM_NEURON_DRAFT_GIGA_KERNEL and can_run_kernel(is_lnc1_kernel=True):
+        NF.require_eagle3_draft_kernel()
+
+
+def _fc_is_sharded() -> bool:
+    """Tell whether the draft fc shards over the TP group."""
+    # Only the fused draft kernel needs the shard: it folds the fc and takes the column
+    # shard of this rank. The torch draft keeps the replicated fc, because the sharded
+    # fc and its all-gather made the torch step slower.
+    if envs.VLLM_NEURON_CPU_MODE or not envs.VLLM_NEURON_DRAFT_GIGA_KERNEL:
+        return False
+    return get_tp_group().world_size > 1
 
 
 def fc_weight_layout_for_target(target: str) -> str:
@@ -710,6 +814,184 @@ class Eagle3LlamaDecoderLayer(LlamaDecoderLayer):
             config.rms_norm_eps * config.unpadded_hidden_size / config.hidden_size
         )
 
+    def _draft_kernel_reject_reason(
+        self,
+        probe: torch.Tensor,
+        fc,
+        B: int,
+        S: int,
+        n_rec: int,
+        lm_head_dp_size: int,
+    ) -> str | None:
+        """Give the reason that this layer cannot run the fused draft kernel, or None.
+
+        ``NF.eagle3_draft_decode_reject_reason`` checks the device and the kernel
+        geometry first. This method then checks the layout of the layer.
+        """
+        attn = self.self_attn
+        tp_size = attn.attn_tp_group.world_size
+        reason = NF.eagle3_draft_decode_reject_reason(
+            probe=probe,
+            tp_size=tp_size,
+            B_attn=B,
+            S_tkg=S,
+            n_rec=n_rec,
+            lm_head_dp_size=lm_head_dp_size,
+            hidden=self.config.hidden_size,
+            hidden_actual=self.config.unpadded_hidden_size,
+            head_dim=attn.head_dim,
+            q_heads_per_rank=attn.num_q_heads_after_a2a,
+            kv_heads_per_rank=attn.num_key_value_heads_per_rank,
+        )
+        if reason is not None:
+            return reason
+        # The kernel always norms the aux hidden states before fc, and it takes the
+        # residual of the first add from the normed target-hidden half.
+        if not self.config.norm_before_fc:
+            return "norm-before-fc-off-unsupported"
+        if not self.config.norm_before_residual:
+            return "norm-before-residual-off-unsupported"
+        # The kernel all-reduces the MLP over ONE group. The torch path shards the MLP
+        # intermediate over TP * mlp_dp_size and gathers over the MLP DP column first.
+        if self.mlp_dp > 1:
+            return f"mlp-dp-{self.mlp_dp}-unsupported-expected-1"
+        if attn.attention_dp_size != 1:
+            return f"attention-dp-{attn.attention_dp_size}-unsupported-expected-1"
+        if attn.dcp_size != 1:
+            return f"dcp-{attn.dcp_size}-unsupported-expected-1"
+        if attn.kv_needs_a2a:
+            return "kv-a2a-unsupported"
+        # The kernel folds the fc, so it needs the [in, out] column shard of this TP group.
+        if fc.weight_layout != "in_out" or fc.tp_size != tp_size:
+            return "fc-layout"
+        return None
+
+    def _draft_giga_step(
+        self,
+        aux0: torch.Tensor,
+        fc,
+        input_norm,
+        positions: torch.Tensor,
+        attn_metadata: dict,
+        rotary,
+        rec_positions: torch.Tensor,
+        rec_slot_mapping: torch.Tensor,
+        input_ids: torch.Tensor,
+        outer: dict,
+    ) -> torch.Tensor:
+        """Run the whole draft decode step, 1 + n_rec passes, in one kernel call.
+
+        This method builds the inputs of this layer: the fc fold, the input norms,
+        attention, the MLP, and the RoPE tables, masks and write slots of each pass.
+        ``outer`` holds the inputs of the stages outside this layer: the embedding,
+        the final norm, the lm_head, the d2t map and their collective meshes. Its keys
+        are the kernel argument names. Call :meth:`_draft_kernel_reject_reason` first.
+
+        Returns the drafts ``[B, 1 + n_rec]`` int32 in the target vocabulary.
+        """
+        attn = self.self_attn
+        meta = attn_metadata[f"layers.{attn.layer_idx}.self_attn"]
+        block_table = meta["block_table_tensor"]
+        B_local = block_table.shape[0]
+        S0 = aux0.shape[0] // B_local
+        n_rec = rec_positions.shape[0]
+        tp_mesh = _group_replica_ranks(attn.attn_tp_group)
+        half_d = attn.head_dim // 2
+        dtype = attn.dtype
+        dev = aux0.device
+        # Fold the inverse fp8 scales into the attention: the V scale into the output
+        # projection, the K scale into the softmax scale.
+        W_out = attn.o_proj_weight / attn.v_scale_float
+        softmax_scale = attn.scaling / attn.k_scale_float
+        # The fc norm runs in the kernel. Its epsilon is the raw epsilon of the model,
+        # and its variance divides by the real columns that the uint8 mask selects.
+        fc_norm_weight = input_norm.weight.view(1, -1)
+        fc_norm_mask = input_norm.pad_mask_tensor(dev).view(1, -1)
+
+        cos0, sin0 = rotary.forward_half_transposed(positions, device=dev, dtype=dtype)
+        cos0 = cos0.reshape(half_d, B_local, S0)
+        sin0 = sin0.reshape(half_d, B_local, S0)
+        # One table for each recurrent pass, stacked on a NEW leading axis. A stack is a
+        # concatenation, so the graph holds no transpose. A permute of the
+        # [half_d, n * B] table becomes a slow-memory transpose that the compiler rejects.
+        cos_l, sin_l = [], []
+        for k in range(n_rec):
+            c, sn = rotary.forward_half_transposed(
+                rec_positions[k], device=dev, dtype=dtype
+            )
+            cos_l.append(c)
+            sin_l.append(sn)
+        cos_r = torch.stack(cos_l, dim=0).unsqueeze(-1)  # [n_rec, half_d, B, 1]
+        sin_r = torch.stack(sin_l, dim=0).unsqueeze(-1)
+
+        # The kernel wants mask[s_tkg, b, n, s_decode] = tril[s_decode, s_tkg], and tril
+        # transposed is triu. Build it in that layout: a permute here becomes a
+        # slow-memory transpose that the backend rejects.
+        causal_t = torch.triu(torch.ones(S0, S0, dtype=torch.uint8, device=dev))
+        mask0 = (
+            causal_t.view(S0, 1, 1, S0)
+            .expand(S0, B_local, attn.num_q_heads_after_a2a, S0)
+            .contiguous()
+        )
+        mask_r = torch.ones(
+            1, B_local, attn.num_q_heads_after_a2a, 1, dtype=torch.uint8, device=dev
+        )
+        # The kernel takes uint32 write slots, which cannot hold PAD_SLOT_ID (-1). Write
+        # a pad token to the null block instead. Cast int64 first, then uint32: a direct
+        # int32 -> uint32 cast lowers to a bit copy that the backend rejects.
+        slot0 = meta["slot_mapping"].view(B_local, S0).to(torch.int64)
+        slot0 = torch.where(slot0 < 0, torch.full_like(slot0, _NULL_BLOCK_SLOT), slot0)
+        kvidx0 = slot0.to(torch.uint32)
+        kvidx_r = (
+            rec_slot_mapping.view(n_rec, B_local, 1).to(torch.int64).to(torch.uint32)
+        )
+        pos0 = positions.view(B_local, S0).to(torch.float32)
+        pos_r = rec_positions.view(n_rec, B_local, 1).to(torch.float32)
+
+        is_fp8_kv = attn.k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        return NF.eagle3_draft_decode(
+            aux0=aux0.to(dtype),
+            fc_weight=fc.weight,
+            fc_norm_weight=fc_norm_weight,
+            fc_norm_mask=fc_norm_mask,
+            input_ids0=input_ids.to(torch.int32),
+            input_norm_weight=self.input_layernorm.weight.view(1, -1),
+            hidden_norm_weight=self.hidden_norm.weight.view(1, -1),
+            W_qkv=attn.qkv_proj_weight,
+            W_out=W_out,
+            K_cache=attn.k_cache,
+            V_cache=attn.v_cache,
+            active_blocks_table=block_table,
+            cos0=cos0,
+            sin0=sin0,
+            attention_mask0=mask0,
+            kv_cache_update_idx0=kvidx0,
+            pos_ids0=pos0,
+            cos_r=cos_r,
+            sin_r=sin_r,
+            attention_mask_r=mask_r,
+            kv_cache_update_idx_r=kvidx_r,
+            pos_ids_r=pos_r,
+            # [1, H], pre-scaled by sqrt(unpadded / padded) at load time
+            # (fused_rmsnorm_padding_weight_loader). The kernel gives this norm
+            # eps * unpadded / padded, so the pair equals the padding-aware norm.
+            post_attn_layernorm_weight=self.post_attention_fused_norm_weight.view(
+                1, -1
+            ),
+            gate_proj_weight=self.mlp.gate_proj_weight,
+            up_proj_weight=self.mlp.up_proj_weight,
+            down_proj_weight=self.mlp.down_proj_weight,
+            tp_replica_ranks=tp_mesh,
+            # The RAW epsilon. The kernel derives the padded-width epsilon itself.
+            eps=self.config.rms_norm_eps,
+            # The REAL width: the variance denominator of the input norms and the fc norm.
+            hidden_actual=self.config.unpadded_hidden_size,
+            softmax_scale=softmax_scale,
+            k_scale=attn.k_scale if is_fp8_kv else None,
+            v_scale=attn.v_scale if is_fp8_kv else None,
+            **outer,
+        )
+
     def forward(
         self,
         embeds: torch.Tensor,  # [T, hidden_size]
@@ -834,20 +1116,25 @@ class Eagle3LlamaModel(nn.Module):
             [Eagle3LlamaDecoderLayer(config, layer_idx=start_layer_idx)]
         )
 
-        # Combine 3 auxiliary hidden states from target model. Replicated on
-        # every rank (tp_size=1). On trn3 the [in, out] storage avoids
-        # weight-tile transposes on the PE. CPU mode has no device to query.
+        # Combine 3 auxiliary hidden states from target model. The fc shards over
+        # the TP group only for the fused draft kernel, which folds the fc and takes
+        # the column shard of this rank (see _fc_is_sharded). The torch draft keeps
+        # the replicated layer. On trn3 the [in, out] storage avoids weight-tile
+        # transposes on the PE. CPU mode has no device to query.
         if envs.VLLM_NEURON_CPU_MODE:
             fc_layout = "out_in"
         else:
             fc_layout = fc_weight_layout_for_target(get_platform_target())
+        fc_tp_group = get_tp_group().device_group if _fc_is_sharded() else None
         self.fc = neuron_nn.ColumnParallelLinear(
             hidden_size * 3,
             hidden_size,
             bias=False,
             dtype=config.torch_dtype,
+            gather_output=True,
+            tp_group=fc_tp_group,
             weight_layout=fc_layout,
-            tp_size=1,
+            tp_size=None if fc_tp_group is not None else 1,
         )
 
         # Optional norm applied to the concatenated aux hidden states BEFORE fc
@@ -1185,6 +1472,15 @@ class Eagle3LlamaForCausalLM(nn.Module):
                 process_group=self.lm_head_tp_group.device_group,
             )
 
+        # The tail of the fused draft kernel is a greedy argmax. It replaces the
+        # sampler only when every request is greedy. The V2 speculator builds the
+        # draft greedy.
+        self.greedy_sampling = on_device_sampling_config is None or bool(
+            on_device_sampling_config.all_greedy
+        )
+
+        _require_draft_kernel_if_selected()
+
     def _sample_draft_token(
         self, logits: torch.Tensor, rank: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -1354,6 +1650,21 @@ class Eagle3LlamaForCausalLM(nn.Module):
                 rank=target_mlp_dp_rank,
             )
 
+        # The whole draft step in one kernel, fc included, on a decode step. Without
+        # bonus ids the stacked tokens are the drafts.
+        drafts = self._draft_with_kernel(
+            input_ids,
+            positions,
+            initial_target_hidden_states,
+            attn_metadata,
+            sampling_positions,
+            rank,
+            is_prefill,
+            bonus_token_ids,
+        )
+        if drafts is not None:
+            return drafts, drafts, None
+
         # Initial pass: combine aux hidden states and update KV cache.
         target_hidden_states = self.model.combine_hidden_states(
             initial_target_hidden_states
@@ -1476,6 +1787,135 @@ class Eagle3LlamaForCausalLM(nn.Module):
         )
         return stacked_tokens, drafts_only_stacked, stacked_logits
 
+    def _draft_with_kernel(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        aux_hidden_states: torch.Tensor,
+        attn_metadata: dict,
+        sampling_positions: torch.Tensor | None,
+        rank: torch.Tensor | None,
+        is_prefill: bool,
+        bonus_token_ids: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Draft every token of the step with one kernel call, or return None.
+
+        ``VLLM_NEURON_DRAFT_GIGA_KERNEL`` selects the kernel. It runs on a decode step
+        of the V2 draft graph. Each traced decode graph logs one ``[draft_gk]`` line
+        with the decision. Returns the drafts ``[bs, num_spec]`` in the target
+        vocabulary.
+        """
+        if not envs.VLLM_NEURON_DRAFT_GIGA_KERNEL or is_prefill or self.kv_fill_only:
+            return None
+        model = self.model
+        layer = model.layers[0]
+        n_rec = self.num_speculative_tokens - 1
+        T = input_ids.shape[0]
+        B = 0 if sampling_positions is None else sampling_positions.shape[0]
+        S = T // B if B else 0
+        if bonus_token_ids is not None or rank is None or sampling_positions is None:
+            # Only the V1 runner calls the draft with bonus ids or without a rank.
+            reason = "v1-runner-call"
+        elif self._return_logits:
+            # The kernel returns the draft ids only.
+            reason = "debug-logits"
+        elif model.embedding_dp_size != 1:
+            # The kernel gathers the embedding from this rank's vocabulary shard and
+            # all-reduces over the embedding group. Embedding DP needs the rows of the
+            # DP column first, which the kernel does not do.
+            reason = f"embedding-dp-{model.embedding_dp_size}-unsupported-expected-1"
+        elif not self.greedy_sampling:
+            # The kernel tail is a greedy argmax and returns no logits.
+            reason = "sampling-not-greedy"
+        elif T != B * S:
+            reason = f"tokens-{T}-not-divisible-by-batch-{B}"
+        else:
+            reason = layer._draft_kernel_reject_reason(
+                aux_hidden_states, model.fc, B, S, n_rec, self.lm_head_dp_size
+            )
+        _log_draft_kernel_choice(reason is None, reason or "eligible", B, S)
+        if reason is not None:
+            return None
+
+        # The group ranks come from the one world rank input, as on the torch path, so
+        # the native backend gets no independent rank tensors.
+        emb_rank = rank % model.embedding_tp_size
+        dp_rank = (rank // self.tp_size) % self.lm_head_dp_size
+
+        # The inputs of the stages outside the decoder layer: the embedding, the final
+        # norm and the lm_head. The keys are kernel argument names.
+        #
+        # The final norm of the kernel divides by the padded width. Scale its gamma by
+        # sqrt(real / padded), as the post-attention gamma. The kernel norm then equals
+        # the padding-aware norm of the model, also at a near tie of the argmax.
+        fn_scale = math.sqrt(self.config.unpadded_hidden_size / self.config.hidden_size)
+        lm_head_dp_mesh: tuple = ()
+        if self.lm_head_dp_size > 1:
+            lm_head_dp_mesh = tuple(
+                tuple(g)
+                for g in _build_dp_column_group_ranks(
+                    torch.distributed.get_world_size(),
+                    get_tp_group().world_size,
+                    self.lm_head_dp_size,
+                )
+            )
+        outer = {
+            "embed_weight": model.embed_tokens.weight,
+            "embed_replica_ranks": _group_replica_ranks(model.embedding_tp_group),
+            "final_norm_weight": (model.norm.weight * fn_scale).view(1, -1),
+            # [H, V_local]: the lm_head keeps its weight as [in, out], the layout that
+            # the kernel contracts over, so the graph holds no transpose.
+            "lm_head_weight": self.lm_head.weight,
+            # The lm_head vocabulary shards over the ENLARGED group (TP x lm_head DP).
+            # The kernel gathers the sampled rows over the DP column.
+            "lm_head_replica_ranks": _group_replica_ranks(self.lm_head_tp_group),
+            "lm_head_dp_replica_ranks": lm_head_dp_mesh,
+            "tail_row_idx": sampling_positions.to(torch.int32),
+        }
+
+        first_layer_name = f"layers.{layer.layer_idx}.self_attn"
+        base_meta = attn_metadata[first_layer_name]
+        cur_positions = positions[sampling_positions]
+        rec_positions = cur_positions.view(1, B) + torch.arange(
+            1, n_rec + 1, device=cur_positions.device, dtype=cur_positions.dtype
+        ).view(n_rec, 1)
+        rec_slot_mapping = compute_slot_mapping_batched(
+            rec_positions, base_meta["block_table_tensor"], base_meta["block_size"]
+        )
+
+        # This rank's embedding shard [start, end). The kernel maps each id to a local
+        # row, or skips it when it is outside the shard.
+        emb = model.embed_tokens
+        start = (emb_rank.to(torch.int64) * emb.vocab_size_per_rank).reshape(1)
+        end = (start + emb.vocab_size_per_rank).clamp(max=emb.vocab_size)
+        outer["vocab_bounds"] = torch.cat([start, end]).to(torch.int32)
+
+        if self.has_vocab_mapping:
+            outer["d2t_table"] = self._draft_to_target.to(torch.int32)
+        else:
+            outer["d2t_table"] = torch.arange(
+                self.lm_head.out_features_per_rank * self.lm_head.tp_size,
+                dtype=torch.int32,
+                device=input_ids.device,
+            )
+        # This rank's first row in the DP-gathered ids: its lm_head DP rank times B.
+        outer["dp_row_offset"] = (
+            (dp_rank.to(torch.int64) * B).to(torch.int32).reshape(1)
+        )
+
+        return layer._draft_giga_step(
+            aux_hidden_states,
+            model.fc,
+            model.input_norm,
+            positions,
+            attn_metadata,
+            model.rotary_emb,
+            rec_positions,
+            rec_slot_mapping,
+            input_ids,
+            outer,
+        )
+
     def _extract_accepted_tokens(
         self,
         input_ids: torch.Tensor,
@@ -1516,7 +1956,7 @@ class Eagle3LlamaForCausalLM(nn.Module):
 
         The Eagle3 speculator checkpoint does not contain k_scale/v_scale
         tensors. When the KV cache uses a quantized dtype (FP8), these must
-        be set to 1.0 so _write_kv_cache can multiply without hitting None.
+        be set to 1.0 so _write_paged_kv_cache can multiply without hitting None.
         """
         from vllm.config import get_current_vllm_config
         from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES

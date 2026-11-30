@@ -11,6 +11,7 @@ All environment variables are:
 """
 
 import functools
+import glob
 import logging
 import os
 import subprocess
@@ -30,8 +31,9 @@ if TYPE_CHECKING:
     # Experimental: allow MoE / expert parallelism with data_parallel_size > 1
     # on the V2 runner. Single-phase traffic only: mixed prefill/decode phases
     # across the EP-spanning DP group raise at runtime (no cross-rank phase
-    # coordination; production wide-EP separates phases via disaggregated
-    # inference, which V2 does not support yet).
+    # coordination). The production posture is disaggregated inference, whose
+    # decode fleet is phase-homogeneous by construction -- this gate is how a
+    # DI decode fleet (or a single-phase test) opts in.
     VLLM_NEURON_ALLOW_V2_WIDE_EP: bool = False
     VLLM_NEURON_BARRIER_TIMEOUT: int = 3600
     VLLM_NEURON_DISABLE_PARALLEL_TRACE: bool = False
@@ -63,6 +65,9 @@ if TYPE_CHECKING:
     # ports.
     VLLM_NEURON_MPEXECUTOR_PORT_OFFSET: int = 0
     VLLM_NEURON_DISABLE_NKI_KERNELS: bool = False
+    # Give each internal-DP API worker its own SO_REUSEPORT listener so the kernel
+    # spreads client connections evenly. ON by default; set "0" for the shared socket.
+    VLLM_NEURON_API_SERVER_REUSEPORT: bool = True
     # The fused GPT-OSS tail has ONE flag, and it defaults ON. Its entry in
     # environment_variables below carries the default and the parsing.
     VLLM_NEURON_GPT_OSS_TAIL_KERNEL: bool = True
@@ -82,6 +87,18 @@ if TYPE_CHECKING:
     VLLM_NEURON_TAIL_FLAT_ROW_GATHER: bool = False
     VLLM_NEURON_ATTN_MASK_TORCH: bool = False
     VLLM_NEURON_ATTN_PV_SWAP: bool = False
+    # Run the whole EAGLE3 draft step of a GPT-OSS decode server as one fused NKI kernel.
+    # OFF by default. The torch draft is the reference.
+    VLLM_NEURON_DRAFT_GIGA_KERNEL: bool = False
+    # Host RAM (tmpfs) directory for staged LoRA adapter files. All TP workers on
+    # a host share one copy. The default is /dev/shm/vllm_neuron_lora_cache_<uid>.
+    # An empty string reads adapter files in place.
+    VLLM_NEURON_LORA_LOCAL_CACHE_DIR: str = "/dev/shm/vllm_neuron_lora_cache_<uid>"
+    # Maximum number of staged LoRA adapter files to keep in that directory.
+    VLLM_NEURON_LORA_LOCAL_CACHE_MAX: int = 64
+    # Maximum total size of the staged LoRA adapter files, in GB. The files are
+    # in host RAM and count against the memory limit of the container.
+    VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -108,6 +125,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_MEGA_DMA_ORDER_DERIVE: bool = False
     VLLM_NEURON_MEGA_DMA_ORDER_CONSTRAINTS_FILE: Optional[str] = None
     VLLM_NEURON_MEGA_SBUF_ALLOC: bool = True
+    # "c512" or "c1024" on every process of a decode server with that GK variant, else unset.
+    VLLM_NEURON_MEGA_GIGA: Optional[str] = None
 
 
 def maybe_convert_bool(value: str | None) -> bool | None:
@@ -282,6 +301,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_ATTN_PV_SWAP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_ATTN_PV_SWAP")) or False
     ),
+    # Run the EAGLE3 draft decode step as one fused NKI kernel: the fc fold, then each draft
+    # pass with its embedding, input norms, attention, dense MLP and sampling tail. Off by
+    # default. A host that can run NKI kernels and cannot import the kernel fails at model
+    # construction. A step that the kernel gate refuses takes the torch draft.
+    "VLLM_NEURON_DRAFT_GIGA_KERNEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_DRAFT_GIGA_KERNEL")) or False
+    ),
+    # Default: a per-user directory on /dev/shm.
+    "VLLM_NEURON_LORA_LOCAL_CACHE_DIR": lambda: os.getenv(
+        "VLLM_NEURON_LORA_LOCAL_CACHE_DIR",
+        f"/dev/shm/vllm_neuron_lora_cache_{os.getuid()}",
+    ),
+    "VLLM_NEURON_LORA_LOCAL_CACHE_MAX": lambda: int(
+        os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX", "64")
+    ),
+    "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
+        os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
+    ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (
         os.getenv("VLLM_NEURON_PRECOMPILE_GUARD_FILTER", "").strip().lower()
@@ -432,6 +469,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_QWEN3_SP_A2A": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_SP_A2A")) is not False
     ),
+    # Read in every API worker at startup, so an unusual spelling must not raise.
+    "VLLM_NEURON_API_SERVER_REUSEPORT": lambda: optional_perf_bool(
+        "VLLM_NEURON_API_SERVER_REUSEPORT", True
+    ),
     # Gather the fused sampling tail's rows with ONE all_gather over the 128-rank lm_head TP group,
     # in place of all_gather[TP=8] in the giga-kernel followed by all_gather[lm_head_dp=16].
     "VLLM_NEURON_TAIL_FLAT_ROW_GATHER": lambda: (
@@ -543,6 +584,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_MEGA_SBUF_ALLOC": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_MEGA_SBUF_ALLOC")) is not False
     ),
+    # Marker of a c512 or c1024 giga-kernel decode server: the variant on every process of that
+    # server, else unset. vllm_neuron/__init__.py reads it before the first kernel import, and
+    # MegaDecodeRunner raises when it does not agree with neuron_config.gk_variant.
+    "VLLM_NEURON_MEGA_GIGA": lambda: os.getenv("VLLM_NEURON_MEGA_GIGA"),
 }
 
 
@@ -573,6 +618,71 @@ def _force_attn_tkg_no_swap() -> None:
 
 
 _force_attn_tkg_no_swap()
+
+
+def set_unsafe_fp8fncast_for_target() -> None:
+    """Set ``UNSAFE_FP8FNCAST=1`` on Trn2, before the process traces a kernel.
+
+    Trn2 has only the legacy FP8 type. Without ``UNSAFE_FP8FNCAST``, NKI cannot
+    compile a kernel that has a ``torch.float8_e4m3fn`` operand on Trn2. Trn3
+    uses the OCP FP8 type natively, and on Trn3 the variable puts legacy FP8 in
+    the graph. So set the variable on Trn2 only.
+
+    ``vllm_neuron/__init__.py`` calls this function at package import, so each
+    process that imports vLLM Neuron gets the value before its first kernel
+    trace. The NKI bridge reads the variable at each call. Child processes, for
+    example trace forks and compiler subprocesses, inherit the value. Without FP8 tensors, the variable has no effect, so the function
+    does not check for FP8. Lite applies the same rule to the compiler flag
+    ``--experimental-unsafe-fp8e4m3fn-as-fp8e4m3``.
+
+    The function does not change a value that the user sets. It does nothing
+    if the host has no Neuron device and no ``NEURON_PLATFORM_TARGET_OVERRIDE``,
+    if Lite is not installed, or if Lite cannot detect the platform.
+
+    Example:
+        >>> from vllm_neuron import envs
+        >>> envs.set_unsafe_fp8fncast_for_target()  # doctest: +SKIP
+    """
+    if "UNSAFE_FP8FNCAST" in os.environ:
+        return
+    if "NEURON_PLATFORM_TARGET_OVERRIDE" not in os.environ and not glob.glob(
+        "/dev/neuron*"
+    ):
+        # Without a device or an override, the platform probe only logs runtime errors.
+        return
+    try:
+        # Lite reads NEURON_PLATFORM_TARGET_OVERRIDE first, then asks the runtime.
+        from libtorch_neuronx_lite.utils.utils import get_platform_target
+    except ImportError:
+        # Without Lite, this process traces no NKI kernel.
+        return
+    try:
+        target = get_platform_target()
+    except Exception:
+        # Keep the environment if the platform is not known. The except clause is
+        # broad because a probe failure must not stop the caller.
+        return
+    if target.startswith("trn2"):
+        os.environ["UNSAFE_FP8FNCAST"] = "1"
+        logger.info(
+            "vLLM Neuron set UNSAFE_FP8FNCAST=1 for %s. This target has only the "
+            "legacy FP8 type.",
+            target,
+        )
+
+
+def set_nki_cache_urls_default() -> None:
+    """Set the Lite default NKI cache URLs at package import.
+
+    Each process resolves an NKI kernel path ``{nki_cache}/...`` from its own
+    ``NKI_COMPILE_CACHE_URL``, so the compiler process and the tracing process must
+    get the same value. A value that the user sets is kept.
+    """
+    try:
+        from libtorch_neuronx_lite.envs import default_nki_cache_urls
+    except ImportError:
+        return
+    default_nki_cache_urls()
 
 
 def __getattr__(name: str) -> Any:
@@ -817,8 +927,14 @@ def get_precompile_guard_filter_fn() -> Optional[Callable]:
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER selects the filter. "off" or "" keeps
     every guard. "portable" keeps the tensor-metadata, dynamic-shape and
     global-context guards. "skip_all" drops every guard. A filter makes the
-    warm start faster, because torch pickles fewer guards. A filter is safe on
-    Neuron, because warmup runs every shape bucket.
+    warm start faster, because torch pickles fewer guards.
+
+    A filter that drops the shape guards is NOT safe. Dynamo selects a compiled
+    entry by running that entry's guards, so an empty guard set matches every
+    call and the first installed entry answers all of them: a 256-token prefill
+    then executes the 128-token graph. Warmup running every shape bucket
+    populates the entries; it does not make dispatch choose among them. Prefer
+    "portable", which keeps the tensor-metadata and dynamic-shape guards.
 
     Examples:
         >>> if (fn := get_precompile_guard_filter_fn()) is not None:

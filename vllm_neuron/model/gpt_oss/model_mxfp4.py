@@ -10,7 +10,7 @@ Key differences from BF16:
 - Expert weights stored in MXFP4 tiled format (uint16 blocks + uint8 scales)
 - Hidden dimension shuffled for hardware memory layout optimization
 - MXFP4-specific weight loaders with EP support
-- MoE CTE kernel uses shard_on_block_mx implementation
+- MoE CTE kernel uses shard_on_block_mx_v2 implementation
 
 Supported parallelism: TP, SP, DP, EP, and DP+EP combinations.
 Starting model: GPT-OSS-20B (32 experts, top-4, GQA 64Q/8KV).
@@ -35,6 +35,7 @@ from vllm_neuron.functional.attention.attention_decode import (
     _swizzle_packed_k,
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket as _packed_fp8_viable_for_bucket,
+    scatter_packed_k,
 )
 
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -51,6 +52,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.nn.split_sampling import SplitSamplingMixin
 from vllm_neuron.nn.sampler import Sampler
 
 import vllm_neuron.nn as neuron_nn
@@ -70,6 +72,7 @@ from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
 
 # <-- MXFP4: Weight loaders for MXFP4 tiled format with shuffling
 from vllm_neuron.model.gpt_oss.weight_loaders_mxfp4 import (
+    PMAX,
     Q_HEIGHT,
     Q_WIDTH,
     _get_i_tiling_shard_i,
@@ -81,6 +84,7 @@ from vllm_neuron.model.gpt_oss.weight_loaders_mxfp4 import (
     expert_parallel_mxfp4_gate_up_scale_loader,
     fused_qkv_bias_loader as mxfp4_fused_qkv_bias_loader,
     fused_qkv_shuffling_weight_loader,
+    n_packed_buffers_for,
     natural_hidden_weight_loader,
     o_proj_weight_loader as mxfp4_o_proj_weight_loader,
     shuffling_weight_loader,
@@ -524,7 +528,7 @@ class GptOssAttention(nn.Module):
         qkv kernel (full prefill needs raw K/V for flash attention; packed-FP8
         segmented prefill cannot use the in-kernel write). FP8 caches store
         ``fp8(clamp(tensor * scale))``; bf16 caches store directly. V is never
-        packed; packed K is un-swizzled, scattered, then re-swizzled in place.
+        packed; packed K is written as whole token pairs into its slots.
         """
         if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
             k_flat = (
@@ -552,11 +556,12 @@ class GptOssAttention(nn.Module):
         # V is never packed → scatters directly.
         self.v_cache.index_put_(index, v_flat)
         if self.fp8_packed:
-            # Packed K cache: un-swizzle, scatter, re-swizzle in place (see
-            # model_bf16.forward_prefill for the rationale).
-            k_unpacked = _unswizzle_packed_k(self.k_cache)
-            k_unpacked.index_put_(index, k_flat)
-            self.k_cache.copy_(_swizzle_packed_k(k_unpacked))
+            # Packed K cache: prefill fills each block contiguously from an even
+            # position, so the rows are pair-aligned; write whole [Dh, 2] pairs
+            # into their slots only (see model_bf16._write_paged_kv_cache).
+            scatter_packed_k(
+                self.k_cache, k_flat, block_indices, head_indices, position_indices
+            )
         else:
             self.k_cache.index_put_(index, k_flat)
 
@@ -924,6 +929,7 @@ class GptOssAttention(nn.Module):
             q_head=self.num_q_heads_after_a2a,
             s_active=S_decode,
             s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
         k_cache_arg = (
             self.k_cache
@@ -1172,6 +1178,19 @@ class GptOssExperts(nn.Module):
             ),
             requires_grad=False,
         )
+        # PACKED copy for prefill moe_cte. The decode kernels have no packed path, so
+        # they keep reading gate_up_proj_scale above. Same source, two layouts.
+        self.gate_up_proj_scale_prefill = nn.Parameter(
+            torch.empty(
+                self.num_local_experts,
+                PMAX,
+                n_packed_buffers_for(self.hidden_size // 512),
+                2,
+                self.intermediate_size_per_rank,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
         self.gate_up_proj_bias = nn.Parameter(
             torch.zeros(
                 self.num_local_experts,
@@ -1199,6 +1218,17 @@ class GptOssExperts(nn.Module):
                 self.num_local_experts,
                 q_blocks_per_I_tile,
                 num_I_tiles,
+                self.hidden_size,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        # PACKED copy for the prefill moe_cte kernel; see gate_up_proj_scale_prefill.
+        self.down_proj_scale_prefill = nn.Parameter(
+            torch.empty(
+                self.num_local_experts,
+                PMAX,
+                n_packed_buffers_for(num_I_tiles),
                 self.hidden_size,
                 dtype=torch.uint8,
             ),
@@ -1300,6 +1330,25 @@ class GptOssExperts(nn.Module):
             self.gate_up_proj_scale, with_rank_override(gate_up_scale, rank=_ro)
         )
 
+        gate_up_scale_packed = expert_parallel_mxfp4_gate_up_scale_loader(
+            local_expert_indices=local_expert_indices,
+            shard_spec=ShardSpec(
+                dim=1,
+                size=self.intermediate_size_per_rank * 2,
+                num_shards=self.tp_degree,
+            ),
+            expected_shape=(
+                num_local_experts,
+                self.intermediate_size_per_rank * 2,
+                self.num_mx_groups,
+            ),
+            packed=True,
+        )
+        set_weight_loader(
+            self.gate_up_proj_scale_prefill,
+            with_rank_override(gate_up_scale_packed, rank=_ro),
+        )
+
         gate_up_bias = expert_parallel_mxfp4_gate_up_bias_loader(
             local_expert_indices=local_expert_indices,
             shard_spec=ShardSpec(
@@ -1350,6 +1399,25 @@ class GptOssExperts(nn.Module):
         )
         set_weight_loader(
             self.down_proj_scale, with_rank_override(down_scale, rank=_ro)
+        )
+
+        down_scale_packed = expert_parallel_mxfp4_down_scale_loader(
+            local_expert_indices=local_expert_indices,
+            shard_spec=ShardSpec(
+                dim=2,
+                size=self.intermediate_size_per_rank // 32,
+                num_shards=self.tp_degree,
+            ),
+            expected_shape=(
+                num_local_experts,
+                self.hidden_size,
+                self.intermediate_size_per_rank // 32,
+            ),
+            packed=True,
+        )
+        set_weight_loader(
+            self.down_proj_scale_prefill,
+            with_rank_override(down_scale_packed, rank=_ro),
         )
 
         down_bias = expert_parallel_mxfp4_down_bias_loader(
@@ -1704,10 +1772,10 @@ class GptOssExperts(nn.Module):
         num_I_TP_blocks = math.ceil(I_TP / 512)
         I_TP_block_size = I_TP // num_I_TP_blocks
 
-        # <-- MXFP4: shard_on_block_mx. expert_affinities_masked=None selects the in-kernel
-        # packed-tail affinity read (moe_cte detects the packed path from the None).
+        # <-- MXFP4: shard_on_block_mx_v2, which returns [T, H]. expert_affinities_masked=None
+        # selects the in-kernel packed-tail affinity read (moe_cte detects the packed path from the None).
         output = NF.moe_cte(
-            implementation=MoECTEImplementation.shard_on_block_mx,
+            implementation=MoECTEImplementation.shard_on_block_mx_v2,
             conditions=conditions,
             hidden_states=moe_hidden,
             expert_affinities_masked=None,
@@ -1727,8 +1795,8 @@ class GptOssExperts(nn.Module):
             block_size=self.block_size,
             token_position_to_id=token_position_to_id.to(dtype=torch.int32),
             block_to_expert=block_to_expert.to(dtype=torch.int32),
-            gate_up_proj_scale=self.gate_up_proj_scale,
-            down_proj_scale=self.down_proj_scale,
+            gate_up_proj_scale=self.gate_up_proj_scale_prefill,
+            down_proj_scale=self.down_proj_scale_prefill,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
             skip_token=True,
             skip_weight=True,
@@ -1743,8 +1811,9 @@ class GptOssExperts(nn.Module):
             # max(1, ceil(ceil(T*top_k / ep_degree) / block_size)).
             top_k=self.num_experts_per_token,
             ep_degree=self.ep_degree,
-            # use_packed_scales left default (False): our weight-scale loaders emit the
-            # standard layout; the hidden MX scales fold internally on the fp8-hidden path.
+            # The kernel does not infer the scale layout from the shape; this flag is
+            # what selects the packed reads. Hidden MX scales are not affected.
+            use_packed_scales=True,
         )
 
         # >>> PARALLELISM: Cross-DP EP all-reduce and slice <<<
@@ -2227,6 +2296,7 @@ class GptOssModel(nn.Module):
                 attn_metadata=attn_metadata,
                 positions=positions,
                 num_q_heads_after_a2a=self.layers[0].self_attn.num_q_heads_after_a2a,
+                kv_heads=NF.cache_kv_heads(self.layers[0].self_attn.v_cache),
             )
 
         aux_hidden_states = []
@@ -2286,7 +2356,7 @@ class GptOssModel(nn.Module):
 
 
 @async_speculative_decoding
-class GptOssForCausalLM(nn.Module, SupportsEagle3):
+class GptOssForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
     # The forward assembles the decode input_ids on the device, so the runner may send the
     # in-graph reorder arguments. A model without this attribute keeps the host swap path.
     supports_async_reorder = True
@@ -2470,6 +2540,9 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
 
         hidden_states_for_logits = hidden_states_for_logits.to(self.config.torch_dtype)
         logits = self.lm_head(hidden_states_for_logits)
+
+        if self._split_sampling:
+            return self._split_sampling_output(logits, sampling_positions.shape[0])
 
         # >>> PARALLELISM: Gather sharded logits for logprobs computation <<<
         gathered_logits = None
@@ -2694,6 +2767,13 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
             mappings[f"{prefix}.mlp.experts.down_proj_bias"] = (
                 f"{prefix}.mlp.experts.down_proj_bias"
             )
+            # Packed prefill copies: same source, layout applied by the loader.
+            mappings[f"{prefix}.mlp.experts.gate_up_proj_scale_prefill"] = (
+                f"{prefix}.mlp.experts.gate_up_proj_scales"
+            )
+            mappings[f"{prefix}.mlp.experts.down_proj_scale_prefill"] = (
+                f"{prefix}.mlp.experts.down_proj_scales"
+            )
 
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
         rank_sharded = checkpoint.load_sharded_pipelined(
@@ -2737,11 +2817,15 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         self, checkpoint: SafetensorsCheckpoint, device: torch.device
     ):
         """Load KV cache quantization scales from checkpoint if provided."""
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            warn_missing_kv_cache_scales,
+        )
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
 
+        missing_scale_keys = []
         for layer_id in range(len(self.model.layers)):
             attn = self.model.layers[layer_id].self_attn
 
@@ -2757,8 +2841,15 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                         dtype=torch.bfloat16, device=device
                     )
                 else:
+                    missing_scale_keys.append(key)
                     val = torch.ones(1, dtype=torch.bfloat16, device=device)
                 setattr(attn, scale_name, val.reshape(1, 1))
 
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
+
+        warn_missing_kv_cache_scales(
+            missing_scale_keys,
+            len(self.model.layers),
+            set(checkpoint._tensor_name_to_file),
+        )

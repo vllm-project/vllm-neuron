@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -28,13 +29,39 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Set by this writer, read by libtorch_neuronx_lite.compile.manifest_ledger.
-_LEDGER_DIR_ENV = "NEURON_LIBTORCH_COMPILE_LEDGER_DIR"
+# Set by this writer, read by libtorch_neuronx_lite.compile.manifest_ledger and
+# by the persistent-key recorder patch.
+LEDGER_DIR_ENV = "NEURON_LIBTORCH_COMPILE_LEDGER_DIR"
 
 # Ledger dirs that :meth:`ManifestWriter.arm_ledger` set in this process. A
 # writer built after another one armed must not read that value as a dir its
 # caller chose.
 _armed_ledger_dirs: set[str] = set()
+
+
+def _file_clock_now(directory: Path) -> float:
+    """Return the current time from the clock that sets mtimes in ``directory``.
+
+    Write a temporary marker file, read its mtime, and remove it. On a shared
+    filesystem, the file server sets the mtime, so this value and the mtime of
+    a ledger file come from the same clock. If the marker write fails, return
+    the host time.
+
+    Example::
+
+        created_at = _file_clock_now(Path("/path/to/manifest/ledger"))
+    """
+    marker = directory / f".writer-{os.getpid()}-{time.monotonic_ns()}"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        try:
+            return marker.stat().st_mtime
+        finally:
+            marker.unlink()
+    except OSError as e:
+        logger.debug("manifest: cannot read the file clock in %s: %s", directory, e)
+        return time.time()
 
 
 class ManifestWriter:
@@ -52,9 +79,16 @@ class ManifestWriter:
         self._root = manifest_root
         # A ledger dir the caller chose before this writer existed, if any. A
         # value that an earlier writer armed is not a caller's choice.
-        configured = os.environ.get(_LEDGER_DIR_ENV)
+        configured = os.environ.get(LEDGER_DIR_ENV)
         caller_set = configured and configured not in _armed_ledger_dirs
         self._caller_ledger_dir = Path(configured) if caller_set else None
+        # Each rank builds its writer before the process group exists, and
+        # compiles only after it. So every ledger file of this run is newer.
+        # Use the clock of the ledger filesystem, which also sets the mtime of
+        # each ledger file. On a shared filesystem, the host clock can differ.
+        self._created_at = (
+            time.time() if caller_set else _file_clock_now(self._root / "ledger")
+        )
 
     @classmethod
     def from_env(cls) -> Optional["ManifestWriter"]:
@@ -107,7 +141,10 @@ class ManifestWriter:
         root. Call on **every rank** before graph extraction: each rank's worker,
         and the trace fork children that inherit its environment, then write into
         this engine's directory, which :meth:`emit_and_cleanup` reads afterward.
-        A caller that set the variable first keeps its own value.
+        A caller that set the variable first keeps its own value. Remove the
+        ledger files of an earlier run from this dir first. Also record
+        each native graph's persistent key in the ledger when the graph first
+        runs (see vllm_neuron/vllm/patches/persistent_key_recorder_patch.py).
         Best-effort: a failure here is logged and swallowed, so it can never break
         warmup.
         """
@@ -122,7 +159,13 @@ class ManifestWriter:
                     "for it, and this writer does not remove it.",
                     ledger_dir,
                 )
-            os.environ[_LEDGER_DIR_ENV] = ledger_dir
+            self._remove_stale_ledger_files(Path(ledger_dir))
+            os.environ[LEDGER_DIR_ENV] = ledger_dir
+            from vllm_neuron.vllm.patches.persistent_key_recorder_patch import (
+                apply_persistent_key_recorder_patch,
+            )
+
+            apply_persistent_key_recorder_patch()
         except Exception as e:
             logger.warning("manifest ledger arm failed: %s", e)
 
@@ -169,6 +212,26 @@ class ManifestWriter:
             )
         except Exception as e:
             logger.warning("server manifest emission failed: %s", e)
+
+    def _remove_stale_ledger_files(self, ledger_dir: Path) -> None:
+        """Remove the ledger files that an earlier run left in ``ledger_dir``.
+
+        The directory name is the device window, so the next run on the same
+        devices uses it again. The emit does not read the lines that serving
+        writes, so they stay. Without this step, the next emit reads them as
+        graphs of its own run. A file older than this writer is from an earlier
+        run. A ledger dir that the caller set is kept as it is.
+        """
+        if self._caller_ledger_dir is not None:
+            return
+        for path in ledger_dir.glob("*.jsonl"):
+            try:
+                if path.stat().st_mtime < self._created_at:
+                    path.unlink()
+            except OSError as e:
+                logger.debug(
+                    "manifest: cannot remove stale ledger file %s: %s", path, e
+                )
 
     def _cleanup(self, ledger_dir: Path) -> None:
         """Remove this engine's ``ledger/<engine-id>`` subdir after emitting.

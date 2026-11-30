@@ -13,6 +13,7 @@ import torch
 from vllm.distributed.parallel_state import GroupCoordinator
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 _RANKS_PER_CHIP = 4
@@ -49,7 +50,7 @@ def build_all_gatherv_metadata(
 
     if _can_use_kernel(all2all_recv_counts, replica_group_size):
         wrapped = wrap_nki(_build_all_gatherv_metadata_nki)
-        return wrapped[2](all2all_recv_counts, replica_group_size)
+        return wrapped[get_logical_nc_config()](all2all_recv_counts, replica_group_size)
 
     return _torch_impl(all2all_recv_counts, replica_group_size)
 

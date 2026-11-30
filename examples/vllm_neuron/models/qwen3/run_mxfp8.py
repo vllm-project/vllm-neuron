@@ -98,6 +98,7 @@ def main() -> None:
         max_num_seqs=args.max_num_seqs,
         tensor_parallel_size=args.tp_size,
         additional_config={
+            "logical_nc_config": 2,
             "neuron_config": {
                 "quantization": "mxfp8",
                 "on_device_sampling_config": {
@@ -105,7 +106,7 @@ def main() -> None:
                 },
                 "num_batched_tokens_buckets": [args.max_num_batched_tokens],
                 "num_seqs_buckets": [args.max_num_seqs],
-            }
+            },
         },
     )
 

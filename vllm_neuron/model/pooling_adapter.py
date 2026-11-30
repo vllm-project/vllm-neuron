@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sys
 from typing import TYPE_CHECKING
 
 import torch
@@ -134,8 +135,17 @@ def _make_pooling_subclass(
             out = self.model(input_ids, positions, **call_kwargs)
             return out[0] if isinstance(out, tuple) else out
 
-    NeuronModelForPooling.__name__ = _pooling_name(base_cls.__name__, task_suffix)
-    NeuronModelForPooling.__qualname__ = NeuronModelForPooling.__name__
+    name = _pooling_name(base_cls.__name__, task_suffix)
+    module = sys.modules[__name__]
+    if getattr(module, name, None) is not None:
+        # A different base class already produced this name.
+        name = f"{name}_{base_cls.__module__.replace('.', '_')}"
+    NeuronModelForPooling.__name__ = name
+    NeuronModelForPooling.__qualname__ = name
+    NeuronModelForPooling.__module__ = __name__
+    # Bind the class in this module, so pickle finds it by reference. The
+    # torch.compile package cache pickles the model's class.
+    setattr(module, name, NeuronModelForPooling)
     _POOLING_CLASS_CACHE[cache_key] = NeuronModelForPooling
     return NeuronModelForPooling
 

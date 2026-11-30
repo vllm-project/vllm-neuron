@@ -31,6 +31,9 @@ def sample(
     gather_group: ProcessGroup | None = None,
     tp_rank: Tensor | None = None,
     capture_topk: bool = False,
+    chunked_local_topk: bool = False,
+    draw: Tensor | None = None,
+    all2all_rank: Tensor | None = None,
 ) -> Tensor:
     """
     Sample tokens from logits with per-request parameters.
@@ -71,6 +74,18 @@ def sample(
             all2all_group is provided. Default: None.
         tp_rank: TP rank as a scalar tensor (int32). Passed to distributed
             topk to avoid baking rank as a compilation constant. Default: None.
+        chunked_local_topk: Without a process group, run the top-k and the
+            argmax over full-vocab rows with ``chunked_topk``. A full-vocab
+            ``torch.argmax`` or ``torch.topk`` is slow on the device.
+            Default: False.
+        draw: float32 [batch_size] random values in [0, 1) for the multinomial of
+            each row. None draws them here. ``deterministic`` ignores them.
+            Default: None.
+        all2all_rank: The rank in ``all2all_group``, as an int32 tensor of one
+            element. With batch sharding, this rank samples block ``all2all_rank``
+            of the batch rows and uses the sampling params of those rows. None
+            reads the rank from ``all2all_group``, which makes the rank a constant
+            of the compiled graph. Default: None.
 
     Returns:
         Tensor of sampled token indices with shape [batch_size].
@@ -100,17 +115,25 @@ def sample(
 
     # Fast path: all greedy (skip top-k filtering)
     if all_greedy:
+        if chunked_local_topk and tp_group is None:
+            from vllm_neuron.functional.topk import chunked_topk
+
+            _, index = chunked_topk(logits, 1)
+            return index[:, 0].to(torch.int32)
         # Cast to int32 so that sampled token ids can be fed into embedding layer
         # (NKI kernels may return uint32 indices)
         return _argmax_sample(logits, tp_group).to(torch.int32)
 
-    # Derive dp_degree from all2all_group if provided
+    # Batch sharding: each rank of all2all_group samples one block of the rows.
+    # A batch that does not divide into the blocks samples every row on each rank.
+    dp_degree = 1
     if all2all_group is not None:
         import torch.distributed as dist
 
         dp_degree = dist.get_world_size(all2all_group)
-    else:
-        dp_degree = 1
+    batch_sharded = dp_degree > 1 and batch_size % dp_degree == 0
+    if batch_sharded and all2all_rank is None:
+        all2all_rank = dist.get_rank(all2all_group)
 
     # Top-k filtering (uses batch-sharded topk if DP enabled)
     logits, sorted_indices = _top_k_filter(
@@ -119,17 +142,24 @@ def sample(
         tp_group,
         max_top_k,
         dp_degree,
-        all2all_group,
+        all2all_group if batch_sharded else None,
         gather_group,
         tp_rank,
         capture_topk,
+        chunked_local_topk,
+        all2all_rank=all2all_rank,
     )
 
-    # If using DP, slice remaining sampling params to match sharded batch
-    if all2all_group is not None:
-        sharded_batch_size = logits.shape[0]
-        top_p = top_p[:sharded_batch_size, :]
-        temperature = temperature[:sharded_batch_size]
+    # The other sampling params of the rows of this block.
+    if batch_sharded:
+        top_p = _block_rows(top_p, all2all_rank, dp_degree)
+        temperature = _block_rows(temperature, all2all_rank, dp_degree)
+        if draw is None and not deterministic:
+            # Draw for the whole batch and keep the values of this block. A draw of
+            # one block on each rank gives row j of every block the same value.
+            draw = torch.rand(batch_size, device=logits.device, dtype=torch.float32)
+        if draw is not None:
+            draw = _block_rows(draw, all2all_rank, dp_degree)
 
     # Run the probability math (temperature, softmax, top-p, multinomial) in fp32.
     # top-k itself is a pure selection and runs in the native (bf16) dtype so the
@@ -153,7 +183,7 @@ def sample(
 
     # Sample: greedy for temp < eps, multinomial otherwise (vLLM pattern)
     greedy_sampled = torch.argmax(probs, dim=-1)
-    random_sampled = _multinomial(probs, deterministic)
+    random_sampled = _multinomial(probs, deterministic, draw)
     sampled_idx = torch.where(is_greedy, greedy_sampled, random_sampled)
     # Keep the indirect load in range. Neuron needs an explicit bound for the
     # runtime index.
@@ -167,10 +197,44 @@ def sample(
     )
 
     # Final gather if using DP (restore full batch on all ranks)
-    if all2all_group is not None:
+    if batch_sharded:
         result = all_gather_tensor(result, 0, group=all2all_group)
 
     return result
+
+
+def _block_rows(rows: Tensor, block: Tensor | int, num_blocks: int) -> Tensor:
+    """Return block ``block`` of ``num_blocks`` equal blocks of the rows of ``rows``.
+
+    The all-to-all of batch sharding gives rank ``p`` of the group the rows of
+    block ``p``. A one-hot sum selects the block for a rank tensor, so the
+    compiled graph is the same on each rank and runs no index_select. The sum is
+    exact only for finite rows, because 0 * inf is NaN. The sampling params are
+    finite: vLLM keeps temperature in [0, 2] and top_p in (0, 1], and the runner
+    caps top_k at 2^24.
+
+    Args:
+        rows: A tensor whose first dimension divides into ``num_blocks``.
+        block: The block number, as an int or an int tensor of one element.
+        num_blocks: The number of blocks.
+
+    Returns:
+        The rows of the block, with the dtype of ``rows``.
+
+    Example:
+        >>> _block_rows(torch.arange(6), 1, 3)
+        tensor([2, 3])
+        >>> _block_rows(torch.arange(6), torch.tensor([2], dtype=torch.int32), 3)
+        tensor([4, 5])
+    """
+    blocks = rows.reshape(num_blocks, rows.shape[0] // num_blocks, *rows.shape[1:])
+    if not isinstance(block, Tensor):
+        return blocks[block]
+    pick = torch.arange(num_blocks, device=rows.device, dtype=torch.int32) == (
+        block.reshape(1).to(torch.int32)
+    )
+    pick = pick.reshape(num_blocks, *([1] * (blocks.dim() - 1))).to(rows.dtype)
+    return (blocks * pick).sum(dim=0).to(rows.dtype)
 
 
 def _to_tensor(
@@ -204,12 +268,15 @@ def _top_k_filter(
     gather_group: ProcessGroup | None,
     rank: Tensor | None = None,
     capture_topk: bool = False,
+    chunked_local_topk: bool = False,
+    all2all_rank: Tensor | int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Apply top-k filtering with per-row k values.
 
     Uses batch-sharded topk when DP groups provided and batch divisible by dp_degree.
     The distributed/batch-sharded top-k uses the NKI kernel where it can run (see
-    ``_select_topk_method``), else ``torch.topk``.
+    ``_select_topk_method``), else ``torch.topk``. Without a process group,
+    ``chunked_local_topk`` selects ``chunked_topk``.
 
     Returns:
         Tuple of (filtered_logits, sorted_indices) where filtered_logits has values
@@ -229,10 +296,11 @@ def _top_k_filter(
             dp_degree=dp_degree,
             all2all_group=all2all_group,
             gather_group=gather_group,
-            rank=rank,
+            # The fallback all-to-all of trn2 slices by the rank in the group.
+            rank=all2all_rank,
         )
-        # After batch sharding, slice k to match sharded batch size
-        k = k[: sorted_logits.shape[0], :]
+        # The k of the rows of the block of this rank.
+        k = _block_rows(k, all2all_rank, dp_degree)
     # Use distributed topk when process_group is provided (works on both HW and CPU)
     elif process_group is not None:
         from vllm_neuron.functional.topk import topk as neuron_topk
@@ -245,6 +313,10 @@ def _top_k_filter(
             process_group=process_group,
             rank=rank,
         )
+    elif chunked_local_topk and active_topk < vocab_size:
+        from vllm_neuron.functional.topk import chunked_topk
+
+        sorted_logits, sorted_indices = chunked_topk(logits, active_topk)
     else:
         sorted_logits, sorted_indices = torch.topk(logits, active_topk, dim=-1)
 
@@ -279,7 +351,18 @@ def _top_k_filter(
 
 
 def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
-    """Apply nucleus (top-p) filtering with per-row p values using pre-sorted indices."""
+    """Apply nucleus (top-p) filtering with per-row p values to sorted probs.
+
+    A row removes each token whose mass, the token included, is above p. vLLM
+    removes a token only when the mass before it reaches p, so vLLM keeps one more
+    token. The first token always stays. A row with p >= 1 keeps all tokens, so
+    float32 rounding of the mass cannot remove a token at top_p 1.
+
+    Examples:
+        >>> probs = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
+        >>> _top_p_filter(probs, torch.tensor([[0.8]]))
+        tensor([[0.5714, 0.4286, 0.0000, 0.0000]])
+    """
     # probs are already sorted from _top_k_filter
     sorted_probs = probs
     vocab_size = sorted_probs.shape[-1]
@@ -288,8 +371,7 @@ def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     triu = torch.triu(probs.new_ones((vocab_size, vocab_size)))
     cumsum_sorted = sorted_probs @ triu
 
-    # Mask where cumsum exceeds per-row p threshold
-    sorted_mask = cumsum_sorted > p
+    sorted_mask = (cumsum_sorted > p) & (p < 1.0)
     sorted_mask[..., 0] = False  # Always keep at least one token
     sorted_probs = sorted_probs.masked_fill(sorted_mask, 0.0)
 
@@ -297,7 +379,9 @@ def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     return sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
 
 
-def _multinomial(probs: Tensor, deterministic: bool = False) -> Tensor:
+def _multinomial(
+    probs: Tensor, deterministic: bool = False, draw: Tensor | None = None
+) -> Tensor:
     """Sample from probability distribution using inverse transform sampling."""
     cdf = cumsum(probs, dim=-1)
     # Normalize CDF so final value is exactly 1.0. Cumsum of probs should sum to 1,
@@ -310,6 +394,8 @@ def _multinomial(probs: Tensor, deterministic: bool = False) -> Tensor:
     if deterministic:
         # Fixed random value for reproducibility
         rand = probs.new_full(probs.shape[:-1], 0.5)
+    elif draw is not None:
+        rand = draw
     else:
         rand = torch.rand(probs.shape[:-1], device=probs.device, dtype=probs.dtype)
     return torch.sum(rand.unsqueeze(-1) > cdf, dim=-1)

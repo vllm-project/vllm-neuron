@@ -36,6 +36,7 @@ from vllm_neuron.functional.attention.attention_decode import (
     _swizzle_packed_k,
     _unswizzle_packed_k,
     packed_fp8_viable_for_bucket as _packed_fp8_viable_for_bucket,
+    scatter_packed_k,
 )
 
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -537,7 +538,7 @@ class GptOssAttention(nn.Module):
         qkv kernel (full prefill needs raw K/V for flash attention; packed-FP8
         segmented prefill cannot use the in-kernel write). FP8 caches store
         ``fp8(clamp(tensor * scale))``; bf16 caches store directly. V is never
-        packed; packed K is un-swizzled, scattered, then re-swizzled in place.
+        packed; packed K is written as whole token pairs into its slots.
         """
         if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
             k_flat = (
@@ -566,13 +567,13 @@ class GptOssAttention(nn.Module):
         self.v_cache.index_put_(index, v_flat)
         if self.fp8_packed:
             # Packed K cache [blocks, Nkh, block_size // 2, Dh, 2]: the swizzle
-            # interleaves adjacent token positions into the trailing size-2 dim,
-            # so a per-token scatter isn't expressible directly. Un-swizzle to
-            # the standard layout, scatter, then re-swizzle back in place
-            # (matching the decode kernel's write).
-            k_unpacked = _unswizzle_packed_k(self.k_cache)
-            k_unpacked.index_put_(index, k_flat)
-            self.k_cache.copy_(_swizzle_packed_k(k_unpacked))
+            # interleaves adjacent token positions into the trailing size-2 dim.
+            # Prefill fills each block contiguously from an even position, so
+            # the new K rows are pair-aligned: write whole [Dh, 2] pairs into
+            # their slots only, not the whole layer.
+            scatter_packed_k(
+                self.k_cache, k_flat, block_indices, head_indices, position_indices
+            )
         else:
             self.k_cache.index_put_(index, k_flat)
 
@@ -634,7 +635,7 @@ class GptOssAttention(nn.Module):
             # threads back to self.k_cache / self.v_cache for the downstream
             # segmented_attention). The qkv kernel cannot emit the swizzled
             # packed-FP8 K layout, so packed FP8 falls back to a plain projection
-            # + explicit (un)swizzled scatter.
+            # + explicit scatter of K pairs.
             if not self.fp8_packed:
                 # Sanitize slot_mapping for the in-kernel scatter: the qkv NKI
                 # kernel uses slot_mapping values as direct DMA offsets into the
@@ -676,7 +677,7 @@ class GptOssAttention(nn.Module):
             else:
                 # Packed FP8 K cache: the qkv kernel cannot write the swizzled
                 # layout, so project + RoPE without the in-kernel write, then
-                # scatter K/V explicitly (un-swizzle K, scatter, re-swizzle).
+                # scatter K/V explicitly (K as whole token pairs).
                 qkv = NF.qkv_proj(
                     hidden=hidden_states.unsqueeze(0),
                     qkv_weights=self.qkv_proj_weight,
@@ -903,6 +904,7 @@ class GptOssAttention(nn.Module):
             q_head=self.num_q_heads_after_a2a,
             s_active=S_decode,
             s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
         k_cache_arg = (
             self.k_cache
@@ -1571,6 +1573,7 @@ def _precompute_decode_attn_masks(
     attn_metadata: dict,
     positions: torch.Tensor,
     num_q_heads_after_a2a: int,
+    kv_heads: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pre-compute the shared decode attention masks for one decode step.
 
@@ -1594,6 +1597,8 @@ def _precompute_decode_attn_masks(
         attn_metadata: Per-layer metadata dict from the model runner.
         positions: [B*S_decode] absolute position ids for the active tokens.
         num_q_heads_after_a2a: Query heads per rank after attention-DP A2A.
+        kv_heads: KV heads of the decode KV cache on this rank. The masks use the
+            decode kernel's folded GQA layout (gen_attention_decode_mask).
 
     Returns:
         Tuple of (swa_mask, full_mask), each
@@ -1649,6 +1654,7 @@ def _precompute_decode_attn_masks(
         if swa_start_pos_ids is not None
         else None,
         block_len=block_size,
+        kv_heads=kv_heads,
     )
 
     # --- Full causal mask (odd layers) ---
@@ -1668,6 +1674,7 @@ def _precompute_decode_attn_masks(
         s_prior=S_ctx_full,
         start_pos=None,
         block_len=block_size,
+        kv_heads=kv_heads,
     )
 
     return swa_mask, full_mask
@@ -2035,6 +2042,7 @@ class GptOssModel(nn.Module):
                 attn_metadata=attn_metadata,
                 positions=positions,
                 num_q_heads_after_a2a=self.layers[0].self_attn.num_q_heads_after_a2a,
+                kv_heads=NF.cache_kv_heads(self.layers[0].self_attn.v_cache),
             )
 
         # Run through decoder layers, collecting Eagle3 auxiliary hidden states
@@ -2514,11 +2522,15 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
         self, checkpoint: SafetensorsCheckpoint, device: torch.device
     ):
         """Load KV cache quantization scales from checkpoint if provided."""
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            warn_missing_kv_cache_scales,
+        )
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
 
+        missing_scale_keys = []
         for layer_id in range(len(self.model.layers)):
             attn = self.model.layers[layer_id].self_attn
 
@@ -2534,8 +2546,15 @@ class GptOssForCausalLM(nn.Module, SupportsEagle3):
                         dtype=torch.bfloat16, device=device
                     )
                 else:
+                    missing_scale_keys.append(key)
                     val = torch.ones(1, dtype=torch.bfloat16, device=device)
                 setattr(attn, scale_name, val.reshape(1, 1))
 
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
+
+        warn_missing_kv_cache_scales(
+            missing_scale_keys,
+            len(self.model.layers),
+            set(checkpoint._tensor_name_to_file),
+        )

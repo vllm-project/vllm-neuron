@@ -2,26 +2,43 @@
 """Factory for Qwen3-VL model selection based on platform and configuration."""
 
 import math
-
 import torch.nn as nn
 from transformers import PretrainedConfig
+from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalKwargsItem
 
 from vllm_neuron.model.interfaces import (
     SupportsDisaggEncoder,
     SupportsEncoderBudget,
+    SupportsEncoderCacheLayout,
     SupportsMaxPixels,
     SupportsSpatialMerge,
+    SupportsVideoSharding,
 )
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
+from vllm_neuron.model.qwen3_vl.processing import (
+    NeuronQwen3VLMultiModalProcessor,
+    NeuronQwen3VLProcessingInfo,
+)
 
 
+# The Neuron processor shards long videos. The general-plugin patch
+# (vllm_neuron.vllm.patches.qwen3_vl_processor_patch) installs the same
+# processor on the upstream class, which the API server and the engine core use.
+@MULTIMODAL_REGISTRY.register_processor(
+    NeuronQwen3VLMultiModalProcessor,
+    info=NeuronQwen3VLProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
 class Qwen3VLForConditionalGeneration(
     nn.Module,
     SupportsSpatialMerge,
     SupportsMaxPixels,
     SupportsDisaggEncoder,
     SupportsEncoderBudget,
+    SupportsEncoderCacheLayout,
+    SupportsVideoSharding,
 ):
     """Factory that validates config and selects the appropriate Qwen3-VL implementation.
 
@@ -94,28 +111,46 @@ class Qwen3VLForConditionalGeneration(
         return max(buckets) // cls.get_vision_token_merge_factor(hf_config)
 
     @classmethod
-    def get_max_encoder_blocks_per_request(
+    def get_encoder_cache_block_size(
         cls,
         hf_config: PretrainedConfig,
         encoder_neuron_config: EncoderNeuronConfig,
     ) -> int:
-        # One cache block holds cache_block_size embed tokens. The largest
-        # bucket is raw pre-merge tokens, so convert to embeds, then to blocks.
-        from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
+        # Default 1: any image/frame merged-token count divides it, so cache
+        # blocks pack with zero padding. NeuronPlatform.validate_request rejects
+        # a request with a frame that a larger value does not divide, and
+        # embed_multimodal checks it again before it allocates cache blocks.
+        block_size = encoder_neuron_config.encoder_cache_block_size
+        if block_size is None:
+            return 1
+        if block_size < 1:
+            raise ValueError(f"encoder_cache_block_size must be >= 1, got {block_size}")
+        return block_size
 
+    @classmethod
+    def get_encoder_cache_blocks_needed(
+        cls,
+        hf_config: PretrainedConfig,
+        encoder_neuron_config: EncoderNeuronConfig,
+        encoder_cache_size: int,
+    ) -> int:
+        # Each image and frame fills whole blocks, so the token budget and the
+        # block budget agree.
+        block_size = cls.get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+        return math.ceil(encoder_cache_size / block_size)
+
+    @classmethod
+    def get_video_shard_bucket(
+        cls,
+        hf_config: PretrainedConfig,
+        encoder_neuron_config: EncoderNeuronConfig,
+    ) -> int | None:
+        # A shard fills the largest vision bucket. Vision buckets are raw
+        # pre-merge tokens.
         buckets = encoder_neuron_config.num_encoder_input_buckets
         if not buckets:
-            return 0
-        merge_factor = cls.get_vision_token_merge_factor(hf_config)
-        max_bucket = max(buckets)
-        assert max_bucket % merge_factor == 0, (
-            f"Largest VE bucket ({max_bucket}) must be divisible by "
-            f"merge_factor ({merge_factor})"
-        )
-        cache_block_size = get_encoder_cache_block_size(
-            hf_config, encoder_neuron_config.encoder_attention_block_size
-        )
-        return math.ceil((max_bucket // merge_factor) / cache_block_size)
+            return None
+        return max(buckets)
 
     @classmethod
     def get_max_pixels_token_count(

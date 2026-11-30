@@ -15,6 +15,8 @@ from nkilib.core.utils.common_types import (
 import nki.language as nl
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -33,6 +35,7 @@ def _can_use_kernel(
         - T <= 128 for non-MX modes
         - H must be divisible by 256 (H_par * n_prgs = 128 * 2 for LNC-2)
         - I must be divisible by 128
+        - Non-MX weights need LNC 2. The kernel runs at LNC 1 only for MX weights
     """
     if not can_run_kernel(inp):
         return False
@@ -40,6 +43,10 @@ def _can_use_kernel(
     # TODO: validate MXFP8 with MoE kernel, then auto-enable
     if expert_down_weights.dtype == torch.uint16:
         return True  # MXFP4 does not have a torch flow currently, always try kernel.
+
+    # The kernel runs at LNC 1 only for MX weights.
+    if use_lnc1_fallback("moe_block_tkg", "non-MX weights need 2 cores"):
+        return False
 
     if inp.dim() == 3:
         B, S, H = inp.shape
@@ -206,17 +213,17 @@ def _torch_moe_block_tkg_impl(
 
     # Step 4: Build local expert affinities [T, E_L]
     if E_L < E_global and rank_id is not None:
-        # Expert parallelism: slice to local experts
-        rid = rank_id.squeeze().long()
-        start = E_L * rid
+        # Expert parallelism: select the E_L local experts of this rank.
+        local_experts = rank_id.reshape(-1)[:1].long() * E_L + torch.arange(
+            E_L, device=device
+        )
 
         full_expert_affinities = torch.zeros(
             num_tokens, E_global, device=device, dtype=torch.float32
         ).scatter_(1, router_indices, router_top_value)
 
-        expert_affinities = full_expert_affinities[:, start : start + E_L]
+        expert_affinities = full_expert_affinities.index_select(1, local_experts)
     else:
-        start = 0
         expert_affinities = torch.zeros(
             num_tokens, E_L, device=device, dtype=torch.float32
         ).scatter_(1, router_indices, router_top_value)
@@ -478,7 +485,7 @@ def moe_block_tkg(
 
         # Tiled MX path returns a single tensor (no router logits); other paths
         # return ``(output, router_logits[, residual_out])``. Unpack defensively.
-        result = wrapped[2](
+        result = wrapped[get_logical_nc_config()](
             inp=inp,
             gamma=gamma,
             router_weights=router_weights,

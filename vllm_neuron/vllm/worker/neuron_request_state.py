@@ -18,24 +18,32 @@ Authority table:
 There is no persistent host mirror of token history or the device count.
 
 Admission copies one ``[1, max_model_len]`` token row into the selected stable
-slot. It does not replace the full ``[max_num_reqs, max_model_len]`` state
+slot. It does not replace the full ``[num_state_rows, max_model_len]`` state
 tensor. Store integer state as ``int32`` to match sampled-token tensors.
 
+Slot-keyed state has ``num_state_rows = max_num_reqs + 1`` rows. The last row
+is the sink slot: it is never allocated, and padded graph rows read and write
+it so the step graph never writes a row that admission may fill.
+
 Store block IDs and valid counts in a minimal NumPy table for each KV-cache
-group. The supported configuration uses a pure row-width calculation without
-context-parallel sizing or allocation-to-kernel block expansion.
+group. The row width is a pure calculation from ``max_model_len``, the block
+size and the decode-context-parallel degree, with no allocation-to-kernel
+block expansion.
 
 Slot allocation invariant:
 
-* Always allocate ``min(free_indices)``. Request removals can be processed from
-  sets whose iteration order differs across tensor-parallel ranks, so LIFO or
-  insertion-order allocation can assign different slots on different ranks.
-  Any future data structure must preserve lowest-free-slot selection.
+* Allocate ``min(free_indices)``. The slot choice is local to each rank. Each
+  rank reaps quarantined slots on its own completion fences, so
+  tensor-parallel ranks can hold one request in different slots. Slot-keyed
+  state is private to the rank, and every graph reads it through
+  ``row_to_slot``. No graph may use the slot index itself as a value that
+  must agree across ranks.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import torch
@@ -45,6 +53,11 @@ import torch
 _DEFAULT_TOP_K = -1.0
 _DEFAULT_TOP_P = 1.0
 _DEFAULT_TEMPERATURE = 0.0
+# vLLM sets no upper limit on top_k, and a top_k above about 3.4e38 is inf in float32.
+# The one-hot select of the sampler graph (_select_slot_rows) then gives a NaN top_k
+# (0 * inf) to every other row of the step. A top_k past the vocab keeps every token, so
+# store a top_k above 2^24 as 2^24. This value is exact in float32.
+_MAX_TOP_K = float(1 << 24)
 NO_LOGPROBS = -1
 
 
@@ -61,25 +74,30 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def block_row_width(max_model_len: int, block_size: int) -> int:
+def block_row_width(max_model_len: int, block_size: int, dcp_size: int = 1) -> int:
     """Compute the aligned block-row width for one KV-cache group.
 
-    Round ``ceil(max_model_len / block_size)`` up to a multiple of
-    ``128 / block_size`` when ``block_size <= 128``. This calculation covers
-    the nonhybrid configuration with a context-parallel degree of one.
+    Round ``ceil(max_model_len / (block_size * dcp_size))`` up to a multiple
+    of ``128 / block_size`` when ``block_size <= 128``. With decode-context
+    parallelism each rank stores one ``block_size`` slice of every
+    ``block_size * dcp_size`` virtual block, so a row holds that many fewer
+    local blocks. This matches the upstream block table, which divides by the
+    total context-parallel degree.
 
     Args:
         max_model_len: Maximum number of tokens in a request.
         block_size: Number of tokens represented by each KV block.
+        dcp_size: Decode-context-parallel degree.
 
     Returns:
         Number of block IDs allocated to each request row.
 
     Raises:
-        AssertionError: If ``block_size`` is not positive.
+        AssertionError: If ``block_size`` or ``dcp_size`` is not positive.
     """
     assert block_size > 0, f"block_size must be positive, got {block_size}"
-    n = _cdiv(max_model_len, block_size)
+    assert dcp_size > 0, f"dcp_size must be positive, got {dcp_size}"
+    n = _cdiv(max_model_len, block_size * dcp_size)
     if block_size <= 128:
         align = 128 // block_size
         return _cdiv(n, align) * align
@@ -90,7 +108,8 @@ def _sampling_row(sampling_params, device: torch.device) -> torch.Tensor:
     """Build one device-resident sampling-parameter row.
 
     Use the greedy or disabled defaults for missing attributes. Normalize
-    ``top_k`` values of ``None`` or at most zero to the ``-1`` sentinel.
+    ``top_k`` values of ``None`` or at most zero to the ``-1`` sentinel, and cap
+    larger values at ``_MAX_TOP_K``.
 
     Args:
         sampling_params (SamplingParams | None): Sampling values to normalize.
@@ -103,7 +122,7 @@ def _sampling_row(sampling_params, device: torch.device) -> torch.Tensor:
     top_k = getattr(sampling_params, "top_k", None)
     top_p = getattr(sampling_params, "top_p", None)
     temperature = getattr(sampling_params, "temperature", None)
-    top_k = _DEFAULT_TOP_K if (top_k is None or top_k <= 0) else float(top_k)
+    top_k = _DEFAULT_TOP_K if (top_k is None or top_k <= 0) else min(top_k, _MAX_TOP_K)
     top_p = _DEFAULT_TOP_P if top_p is None else float(top_p)
     temperature = _DEFAULT_TEMPERATURE if temperature is None else float(temperature)
     return torch.tensor([top_k, top_p, temperature], dtype=torch.float32, device=device)
@@ -123,9 +142,13 @@ class NeuronRequestState:
         vocab_size: int,
         device: torch.device,
         block_sizes: list[int],
+        dcp_size: int = 1,
     ) -> None:
         self.max_num_reqs = max_num_reqs
         self.max_model_len = max_model_len
+        # Decode-context-parallel degree: each rank holds 1/dcp_size of every
+        # request's KV blocks, so the block rows are that much narrower.
+        self.dcp_size = dcp_size
         self.vocab_size = vocab_size
         self.device = device
         # Slot bookkeeping. add_request selects min(free_indices) (deterministic lowest free slot),
@@ -135,23 +158,28 @@ class NeuronRequestState:
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
         self.free_indices: list[int] = list(range(max_num_reqs))
+        # The sink slot is outside free_indices, so no request is assigned it.
+        self.sink_slot = max_num_reqs
+        self.num_state_rows = max_num_reqs + 1
+        num_state_rows = self.num_state_rows
 
         # Device-authoritative mutable state. Admission copies one row into
         # these tensors.
         self.token_ids = torch.zeros(
-            (max_num_reqs, max_model_len), dtype=torch.int32, device=device
+            (num_state_rows, max_model_len), dtype=torch.int32, device=device
         )
         self.num_computed_tokens = torch.zeros(
-            max_num_reqs, dtype=torch.int32, device=device
+            num_state_rows, dtype=torch.int32, device=device
         )
-        self.total_len = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        self.total_len = torch.zeros(num_state_rows, dtype=torch.int32, device=device)
         self.last_sampled_tokens = torch.zeros(
-            max_num_reqs, 1, dtype=torch.int32, device=device
+            num_state_rows, 1, dtype=torch.int32, device=device
         )
 
-        # Host-authoritative immutable metadata.
+        # Host-authoritative immutable metadata. prefill_len is uploaded whole
+        # as a slot-keyed graph operand, so it includes the sink row.
         self.prompt_len = np.zeros(max_num_reqs, dtype=np.int32)
-        self.prefill_len = np.zeros(max_num_reqs, dtype=np.int32)
+        self.prefill_len = np.zeros(num_state_rows, dtype=np.int32)
         self.max_seq_len = np.zeros(max_num_reqs, dtype=np.int32)
         self.num_logprobs = np.full(max_num_reqs, NO_LOGPROBS, dtype=np.int32)
 
@@ -165,7 +193,7 @@ class NeuronRequestState:
         # index_select AND advanced-index gather FAIL eager on Neuron ("Expected self.dtype() ==
         # dst.dtype()"), and an on-device index cast (idx.to(dev).long()) is illegal — so this gather
         # is a COMPILED-path op, not an eager one, and the index must arrive already int64.
-        # Build the [max_num_reqs, 3] defaults table CONTIGUOUS on the host (np.repeat of the [1,3] row
+        # Build the [num_state_rows, 3] defaults table CONTIGUOUS on the host (np.repeat of the [1,3] row
         # along axis 0), then a single H2D copy. Building and repeating the
         # default row eagerly on device can produce a non-contiguous layout
         # rejected by Neuron. The host construction guarantees a contiguous
@@ -176,7 +204,7 @@ class NeuronRequestState:
                     [[_DEFAULT_TOP_K, _DEFAULT_TOP_P, _DEFAULT_TEMPERATURE]],
                     dtype=np.float32,
                 ),
-                max_num_reqs,
+                num_state_rows,
                 axis=0,
             )
         ).to(device)
@@ -195,7 +223,12 @@ class NeuronRequestState:
     # ------------------------------------------------------------------
     # block rows (host NumPy, per KV group)
     # ------------------------------------------------------------------
-    def configure_block_sizes(self, block_sizes: list[int]) -> None:
+    def configure_block_sizes(
+        self,
+        block_sizes: list[int],
+        *,
+        max_num_blocks_per_req: list[int | None] | None = None,
+    ) -> None:
         """Configure empty rows for the resolved KV-cache groups.
 
         Replace the constructor's placeholder geometry with validated group
@@ -204,19 +237,47 @@ class NeuronRequestState:
 
         Args:
             block_sizes: Block size for each KV-cache group.
+            max_num_blocks_per_req: Optional row width for each cache group.
+                A ``None`` entry uses the attention row-width calculation.
+                A recurrent group uses the width from its cache specification.
 
         Raises:
-            AssertionError: If requests are active or no block size is given.
+            AssertionError: If requests are active or the geometry is invalid.
         """
-        assert self.num_reqs == 0, "cannot change block sizes while requests are active"
+        assert self.num_reqs == 0, (
+            "Requests are active. Remove all requests before you change cache geometry."
+        )
         sizes = list(block_sizes)
-        assert sizes, "at least one KV cache block size is required"
+        assert sizes, (
+            "The cache has no block size. Give one block size per cache group."
+        )
+        widths = (
+            [None] * len(sizes)
+            if max_num_blocks_per_req is None
+            else list(max_num_blocks_per_req)
+        )
+        assert len(widths) == len(sizes), (
+            f"The cache has {len(sizes)} groups but {len(widths)} row widths. "
+            "Give one row width per cache group."
+        )
+        for size, width in zip(sizes, widths):
+            assert size > 0, (
+                f"Block size {size} is not positive. Use a positive block size."
+            )
+            assert width is None or (isinstance(width, int) and width > 0), (
+                f"Block row width {width} is not positive. Use a positive row width."
+            )
         tables = [
             np.zeros(
-                (self.max_num_reqs, block_row_width(self.max_model_len, block_size)),
+                (
+                    self.max_num_reqs,
+                    block_row_width(self.max_model_len, block_size, self.dcp_size)
+                    if width is None
+                    else width,
+                ),
                 dtype=np.int32,
             )
-            for block_size in sizes
+            for block_size, width in zip(sizes, widths)
         ]
         counts = np.zeros((len(sizes), self.max_num_reqs), dtype=np.int32)
         self.block_sizes = sizes
@@ -289,6 +350,61 @@ class NeuronRequestState:
         )
         table[pad_mask] = PAD_SLOT_ID
         return table
+
+    @contextlib.contextmanager
+    def synthetic_block_rows(
+        self, slots: np.ndarray, num_kv_blocks: int | None
+    ) -> Iterator[None]:
+        """Give synthetic rows their own block IDs while the context is open.
+
+        A warmup input uses slots that hold no blocks. Every such row then
+        resolves its KV writes to the null block, so all rows write the same
+        cache slots, which a real step never does. Inside the context, row
+        ``i`` of ``slots`` holds block ``1 + (c * len(slots) + i) %
+        (num_kv_blocks - 1)`` in column ``c`` of every group, with every column
+        valid. The low columns, which warmup positions reach, then differ
+        between rows as long as the cache holds ``len(slots)`` blocks besides
+        the null block. The rows and counts are restored on exit.
+
+        Args:
+            slots: Stable slots of the synthetic rows, in row order.
+            num_kv_blocks: Number of KV-cache blocks including the null block
+                0, or ``None`` before the KV cache exists. With ``None`` or
+                fewer than two blocks, the rows stay unchanged.
+
+        Yields:
+            None.
+
+        Example:
+            >>> with state.synthetic_block_rows(np.arange(2), num_kv_blocks=8):
+            ...     state.block_table(0)[:2, :2].tolist()
+            [[1, 3], [2, 4]]
+        """
+        slots = np.asarray(slots, dtype=np.int64)
+        if num_kv_blocks is None or num_kv_blocks < 2 or slots.size == 0:
+            yield
+            return
+        saved = [
+            (table[slots].copy(), self._num_blocks[group, slots].copy())
+            for group, table in enumerate(self._block_tables)
+        ]
+        num_rows = slots.shape[0]
+        try:
+            for table in self._block_tables:
+                width = table.shape[1]
+                ids = (
+                    np.arange(width, dtype=np.int64)[None, :] * num_rows
+                    + np.arange(num_rows, dtype=np.int64)[:, None]
+                )
+                table[slots] = 1 + ids % (num_kv_blocks - 1)
+            self._num_blocks[:, slots] = np.array(
+                [table.shape[1] for table in self._block_tables], dtype=np.int32
+            )[:, None]
+            yield
+        finally:
+            for group, (rows, counts) in enumerate(saved):
+                self._block_tables[group][slots] = rows
+                self._num_blocks[group, slots] = counts
 
     def _check_block_groups(self, block_ids: tuple[list[int], ...]) -> None:
         """Validate that block IDs contain one list per group.
@@ -482,7 +598,7 @@ class NeuronRequestState:
             )
         assert self.free_indices, "NeuronRequestStateV2: no free slot after release"
 
-        # Choose the lowest free slot so every rank makes the same choice.
+        # Choose the lowest free slot. The free slots of the ranks can differ.
         slot = min(self.free_indices)
         self.free_indices.remove(slot)
         self.req_id_to_index[req_id] = slot

@@ -25,12 +25,12 @@ not filling KV. What each piece does, and why it is needed:
      exist and fail. (This also pairs with the scheduler-side last-token
      reclassify in vllm/core/scheduler.py.)
 
-3. Worker builds the HMA (hybrid KV cache manager) group-to-layers mapping
-   from kv_cache_config (register_kv_caches).
+3. The worker's HMA (hybrid KV cache manager) group-to-layers mapping comes
+   from kv_cache_config.
    → GPT-OSS splits KV into multiple groups (e.g. full-attention vs
-     sliding-window) with different block layouts. The upstream parent assumes
-     a single group; on a hybrid model that mapping is wrong. This is the one
-     override that does real functional work on Neuron.
+     sliding-window) with different block layouts. Upstream builds the
+     per-group mapping itself since vLLM 0.30 (#54647); before that this
+     plugin overrode register_kv_caches to do it.
 
 4. Worker tracks "filled" requests and reports them finished (start_fill_kv /
    get_finished) to satisfy the connector handshake.
@@ -59,11 +59,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import torch
-
-# SupportsHMA and the DecodeBenchConnector* base classes are provided by the
-# pinned vllm (vllm==0.21.0 in requirements/core.txt); both paths are present
-# there. Re-verify these private vllm.* paths on any vLLM version bump.
+# SupportsHMA and the DecodeBenchConnector* base classes come from the pinned
+# vllm (requirements/core.txt). Re-verify these private vllm.* paths and the
+# base constructor/update_state_after_alloc contracts on any vLLM version bump.
 from vllm.distributed.kv_transfer.kv_connector.v1 import SupportsHMA
 from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
     DecodeBenchConnector,
@@ -76,6 +74,7 @@ from vllm.logger import init_logger
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -114,17 +113,37 @@ class NeuronDecodeBenchConnectorScheduler(DecodeBenchConnectorScheduler):
         )
         return num_uncomputed_tokens, True
 
+    def update_state_after_alloc(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ) -> None:
+        """Record the request as filled, without upstream's N-1 block-range math.
+
+        vLLM 0.30 (#54878) derives the external block range from
+        ``request.num_tokens - 1`` because its scheduler reports N-1 tokens. This
+        scheduler reports all N (see get_num_new_matched_tokens), so upstream's
+        local-computed count becomes ``num_computed - 1`` and its range assert
+        fires on every cold request (``-1 // block_size == -1``). _fill_blocks is
+        a no-op on Neuron, so only the bookkeeping matters: the worker must still
+        see the request in reqs_to_fill to report it finished, or the async
+        request never runs.
+        """
+        if num_external_tokens == 0:
+            return
+        req_id = request.request_id
+        self._pending_fills[req_id] = (
+            tuple(list(group) for group in blocks.get_block_ids()),
+            num_external_tokens,
+        )
+        self._filled_requests.add(req_id)
+
 
 class NeuronDecodeBenchConnectorWorker(DecodeBenchConnectorWorker):
-    """Worker side: tracks which requests are "filled" and builds the HMA
-    group-to-layers mapping. The actual KV fill is a no-op on Neuron
-    (see _fill_blocks)."""
+    """Worker side: tracks which requests are "filled". The HMA group-to-layers
+    mapping is upstream's since vLLM 0.30 (#54647). The actual KV fill is a
+    no-op on Neuron (see _fill_blocks)."""
 
-    def __init__(
-        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig | None" = None
-    ):
-        super().__init__(vllm_config)
-        self._kv_cache_config = kv_cache_config
+    def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
+        super().__init__(vllm_config, kv_cache_config)
         self._filled_req_ids: set[str] = set()
 
     def start_fill_kv(self, metadata: DecodeBenchConnectorMetadata):
@@ -159,42 +178,6 @@ class NeuronDecodeBenchConnectorWorker(DecodeBenchConnectorWorker):
             )
         return set(), done
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
-        """Build correct group-to-layers mapping for HMA compatibility.
-
-        Intentionally does not call ``super().register_kv_caches``: the parent
-        only sets ``self.kv_caches`` and ``self.group_to_layers`` (the latter
-        always to a single group 0), both of which we overwrite here with the
-        real multi-group HMA mapping. There is no other parent-side state to
-        preserve, so skipping super() is safe.
-        """
-        self.kv_caches = kv_caches
-        if self._kv_cache_config is not None:
-            self.group_to_layers = {
-                idx: group.layer_names
-                for idx, group in enumerate(self._kv_cache_config.kv_cache_groups)
-            }
-        else:
-            self.group_to_layers = {0: list(kv_caches.keys())}
-        logger.debug(
-            "NeuronDecodeBenchConnector[WORKER]: register_kv_caches: "
-            "%d layers, %d groups, group_sizes=%s",
-            len(kv_caches),
-            len(self.group_to_layers),
-            {idx: len(names) for idx, names in self.group_to_layers.items()},
-        )
-        for idx, names in self.group_to_layers.items():
-            if names:
-                sample_cache = kv_caches.get(names[0])
-                shape = sample_cache.shape if sample_cache is not None else "NOT_FOUND"
-                logger.debug(
-                    "  group %d: %d layers, sample_layer=%s, cache_shape=%s",
-                    idx,
-                    len(names),
-                    names[0],
-                    shape,
-                )
-
     def _fill_blocks(self, group_idx: int, block_ids: list[int], num_tokens: int):
         """No-op: we do not fill the KV cache, decode runs against whatever the
         default block allocation contains.
@@ -227,14 +210,16 @@ class NeuronDecodeBenchConnector(DecodeBenchConnector, SupportsHMA):
         self,
         vllm_config: "VllmConfig",
         role: "KVConnectorRole",
-        kv_cache_config: "KVCacheConfig | None" = None,
+        kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
         from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = NeuronDecodeBenchConnectorScheduler(vllm_config)
+            self.connector_scheduler = NeuronDecodeBenchConnectorScheduler(
+                vllm_config, kv_cache_config
+            )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = NeuronDecodeBenchConnectorWorker(
                 vllm_config, kv_cache_config

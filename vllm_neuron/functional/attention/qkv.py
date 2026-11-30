@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from typing import Optional
 from torch import Tensor
+import inspect
 import torch
 
 import nki
@@ -19,17 +20,43 @@ from nkilib.core.utils.allocator import SbufManager
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
 
 # qkv_cte allocates the packed-FP8 store buffer with ``dtype=cfg.kv_dtype`` and
 # only treats an NKI dtype (or the ``"float8e4"`` sentinel) as FP8; a ``torch``
 # dtype falls through to bf16, breaking the packed ``.view(bf16)`` free-dim math.
 # The public API takes torch dtypes (CPU fallback uses ``.to(kv_dtype)``), so map
-# to the NKI dtype only for the on-device kernel dispatch. Mirrors
-# ``permute_routed_tokens._TORCH_NKI_DTYPE_MAP``.
-_TORCH_NKI_KV_DTYPE_MAP = {
-    torch.float8_e4m3fn: nl.float8_e4m3fn,
-    torch.float8_e5m2: nl.float8_e5m2,
-}
+# to the NKI dtype only for the on-device kernel dispatch.
+def _to_nki_kv_dtype(kv_dtype: Optional[torch.dtype]) -> object:
+    """Return the NKI dtype for a torch FP8 KV cache dtype, else ``kv_dtype``.
+
+    The store buffer must have the FP8 type that NKI gives the ``k_cache``
+    operand. A different FP8 type makes neuronx-cc reject the graph with
+    ``NCC_EOCP001``. On TRN2 with ``UNSAFE_FP8FNCAST=1``, that type is legacy
+    ``nl.float8_e4m3``, not ``nl.float8_e4m3fn``.
+    """
+    if kv_dtype == torch.float8_e4m3fn:
+        from vllm_neuron.utils.dtype_utils import resolve_nki_fp8_e4m3fn_dtype
+
+        return resolve_nki_fp8_e4m3fn_dtype()
+    if kv_dtype == torch.float8_e5m2:
+        return nl.float8_e5m2
+    return kv_dtype
+
+
+def _qkv_writes_head_split_kv() -> bool:
+    """Whether this nkilib's qkv() can write the 4D paged K/V cache
+    ``[num_blocks, num_kv_heads, block_size, d_head]`` directly
+    (``head_split_kv_cache``)."""
+    try:
+        params = inspect.signature(nki_qkv_kernel).parameters
+    except (TypeError, ValueError):
+        return False
+    return "head_split_kv_cache" in params
+
+
+_QKV_HEAD_SPLIT_KV = _qkv_writes_head_split_kv()
 
 
 def _validate_in_kernel_kv_cache_write_args(
@@ -61,6 +88,45 @@ def _validate_in_kernel_kv_cache_write_args(
     )
     assert slot_mapping is not None and block_size is not None, (
         "slot_mapping and block_size are required when use_block_kv=True"
+    )
+
+
+def _kv_staging_buffers(
+    k_cache: Tensor, v_cache: Tensor, slot_mapping: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """3D K/V buffers for the kernel's block-KV write, sized to this call's
+    tokens, and the slot mapping that writes token i to row i."""
+    _, num_kv_heads, block_size, d_head = k_cache.shape
+    num_tokens = slot_mapping.numel()
+    num_blocks = -(-num_tokens // block_size)
+    shape = (num_blocks, block_size, num_kv_heads * d_head)
+    staged_slots = torch.arange(
+        num_tokens, dtype=slot_mapping.dtype, device=slot_mapping.device
+    ).reshape(slot_mapping.shape)
+    return k_cache.new_empty(shape), v_cache.new_empty(shape), staged_slots
+
+
+def _scatter_staged_kv(
+    k_cache: Tensor,
+    v_cache: Tensor,
+    k_staged: Tensor,
+    v_staged: Tensor,
+    slot_mapping: Tensor,
+) -> None:
+    """Write staged token i to ``slot_mapping[i]`` of the 4D paged caches."""
+    _, num_kv_heads, block_size, d_head = k_cache.shape
+    num_tokens = slot_mapping.numel()
+    slot = slot_mapping.reshape(num_tokens).to(torch.long)
+    # Staged rows are token-major, head-minor; build the index in that order.
+    block_index = (slot // block_size).repeat_interleave(num_kv_heads)
+    pos_index = (slot % block_size).repeat_interleave(num_kv_heads)
+    head_index = torch.arange(num_kv_heads, device=k_cache.device).repeat(num_tokens)
+    rows = num_tokens * num_kv_heads
+    k_cache.index_put_(
+        (block_index, head_index, pos_index), k_staged.reshape(-1, d_head)[:rows]
+    )
+    v_cache.index_put_(
+        (block_index, head_index, pos_index), v_staged.reshape(-1, d_head)[:rows]
     )
 
 
@@ -97,6 +163,12 @@ def _torch_compatible_qkv_kernel(
     use_dma_transpose: bool = True,
     store_output_in_sbuf: bool = False,
     bias: Optional[Tensor] = None,
+    # LoRA
+    lora_q_A: Optional[Tensor] = None,
+    lora_k_A: Optional[Tensor] = None,
+    lora_v_A: Optional[Tensor] = None,
+    lora_qkv_B: Optional[Tensor] = None,
+    adapter_ids: Optional[Tensor] = None,
     norm_b: Optional[Tensor] = None,
     hidden_actual: Optional[int] = None,
     cos_cache: Optional[Tensor] = None,
@@ -143,6 +215,7 @@ def _torch_compatible_qkv_kernel(
     fp8_packed: bool = False,
     block_size: Optional[int] = None,
     slot_mapping: Optional[Tensor] = None,
+    head_split_kv_cache: bool = False,
 ):
     sbm = _maybe_build_sbm(
         sbm_lower_bound=sbm_lower_bound,
@@ -195,13 +268,31 @@ def _torch_compatible_qkv_kernel(
         else None
     )
 
-    return nki_qkv_kernel(
+    # Pass the LoRA arguments only when LoRA is in use, so that the base model
+    # also runs with an nkilib build whose kernel has no LoRA parameters.
+    _lora_active = any(
+        _t is not None for _t in (lora_q_A, lora_k_A, lora_v_A, lora_qkv_B)
+    )
+    _lora_kwargs = (
+        dict(
+            lora_q_A=lora_q_A,
+            lora_k_A=lora_k_A,
+            lora_v_A=lora_v_A,
+            lora_qkv_B=lora_qkv_B,
+            adapter_ids=adapter_ids,
+        )
+        if _lora_active
+        else {}
+    )
+    kernel_args = dict(
         # Core inputs
         input=hidden,
         fused_qkv_weights=qkv_weights,
         output_layout=output_layout,
         # Bias
         bias=bias,
+        # LoRA
+        **_lora_kwargs,
         # Quantization
         quantization_type=quantization_type,
         qkv_w_scale=qkv_w_scale,
@@ -258,6 +349,11 @@ def _torch_compatible_qkv_kernel(
         # FP8 dtype: AUTO resolves to OCP (e4m3fn) on TRN3, NON_OCP on TRN2
         dtype_mode=DtypeMode.AUTO,
     )
+
+    if head_split_kv_cache:
+        # Only passed when set: an older qkv() has no such parameter.
+        return nki_qkv_kernel(**kernel_args, head_split_kv_cache=True)
+    return nki_qkv_kernel(**kernel_args)
 
 
 def _apply_qk_norm(
@@ -803,6 +899,12 @@ def qkv_proj(
     fp8_packed: bool = False,
     block_size: Optional[int] = None,
     slot_mapping: Optional[Tensor] = None,
+    # LoRA
+    lora_q_A: Optional[Tensor] = None,
+    lora_k_A: Optional[Tensor] = None,
+    lora_v_A: Optional[Tensor] = None,
+    lora_qkv_B: Optional[Tensor] = None,
+    adapter_ids: Optional[Tensor] = None,
 ) -> "Tensor | tuple[Tensor, Tensor, Tensor]":
     """
     QKV Projection API that automatically selects between NKI kernel and PyTorch fallback.
@@ -875,6 +977,13 @@ def qkv_proj(
         qk_norm_post_rope_k_gamma: Per-head gamma for K heads applied after RoPE [1, d_head]
         qk_norm_post_rope_q_beta: Per-head beta for Q heads applied after RoPE [1, d_head]
         qk_norm_post_rope_k_beta: Per-head beta for K heads applied after RoPE [1, d_head]
+        lora_q_A, lora_k_A, lora_v_A: Optional per-slot LoRA A weights of Q, K
+            and V [num_slots, H, max_lora_rank]. Slot 0 is the base model and
+            holds zeros. LoRA needs the NKI kernel; the torch fallback raises.
+        lora_qkv_B: Optional fused per-slot LoRA B weight
+            [num_slots, max_lora_rank, fused_qkv_dim].
+        adapter_ids: Slot index of each token, int32 [B * S, 1]. Required when a
+            LoRA weight is given.
 
     Returns:
         Output tensor with shape determined by output_layout. With a KV cache
@@ -946,40 +1055,35 @@ def qkv_proj(
 
         wrapped_kernel = wrap_nki(_torch_compatible_qkv_kernel)
 
-        # Reshape vLLM-Neuron's 4D paged K/V cache to the kernel's documented
-        # 3D contract. The kernel internally does
-        # ``cache_hbm.reshape((num_blocks*block_size, kv_dim))`` (see
-        # ``nkilib/core/qkv/qkv_cte.py:762``) which assumes the input is
-        # row-major-3D ``[num_blocks, block_size, num_kv_heads*d_head]``.
-        # vLLM-Neuron's canonical buffer is 4D
-        # ``[num_blocks, num_kv_heads, block_size, d_head]``; the strides
-        # only coincide when ``num_kv_heads == 1``. Without this reshape,
-        # ``num_kv_heads > 1`` configs (e.g. Llama-3.2-1B at TP=2) get K/V
-        # written at wrong slot offsets because the kernel walks the buffer
-        # with the wrong strides.
-        # contiguous() forces the row-major-3D copy so the kernel's DMA
-        # strides match; the writeback below mirrors the post-kernel state
-        # back into the original 4D buffers so downstream readers
-        # (segmented_attention, FX aliasing pass) see consistent updates.
-        # Packed-FP8 K cache is 5D per-head
-        # ``[num_blocks, num_kv_heads, block_size//2, d_head, 2]`` — it already
-        # matches the kernel's packed-write contract, so it must be passed
-        # through as-is (NOT reshaped). Only the bf16 unpacked 4D paged cache
-        # needs the 4D->3D bridge below.
-        _reshape_kv_4d_to_3d = (
+        # The kernel's default block-KV layout is 3D [num_blocks, block_size,
+        # kv_dim], which matches the 4D paged cache only at one KV head. With
+        # head_split_kv_cache the kernel writes the 4D cache in place. On an
+        # nkilib without it, stage this call's tokens (token i -> row i) and
+        # scatter them to their slots. Either way only those slots are written.
+        # Packed-FP8 K already matches the kernel layout.
+        paged_4d_kv = (
             use_block_kv
             and k_cache is not None
             and k_cache.dim() == 4
             and not transpose_k_cache
             and not fp8_packed
         )
-        if _reshape_kv_4d_to_3d:
-            nb_, nkh_, bs_, dh_ = k_cache.shape
-            k_cache_arg = k_cache.permute(0, 2, 1, 3).reshape(nb_, bs_, nkh_ * dh_)
-            v_cache_arg = v_cache.permute(0, 2, 1, 3).reshape(nb_, bs_, nkh_ * dh_)
+        # Above one KV head, qkv_cte finds a slot's block with a right shift, so
+        # head_split_kv_cache needs a power-of-2 block_size.
+        head_split_kv = (
+            paged_4d_kv
+            and _QKV_HEAD_SPLIT_KV
+            and (k_cache.shape[1] == 1 or block_size & (block_size - 1) == 0)
+        )
+        stage_kv = paged_4d_kv and not head_split_kv
+        if stage_kv:
+            k_cache_arg, v_cache_arg, slot_mapping_arg = _kv_staging_buffers(
+                k_cache, v_cache, slot_mapping
+            )
         else:
             k_cache_arg = k_cache
             v_cache_arg = v_cache
+            slot_mapping_arg = slot_mapping
 
         # Packed-FP8 qkv_cte loads the KV quant scales with a fixed
         # ``dma_copy(src=k_scale_hbm[0:pmax, 0:1])`` (qkv_cte.py), so the scale
@@ -996,10 +1100,10 @@ def qkv_proj(
                 v_scale_arg = v_scale_arg.reshape(1, 1).expand(_PMAX, 1).contiguous()
 
         # Translate the torch FP8 ``kv_dtype`` to the NKI dtype for the kernel
-        # dispatch (see ``_TORCH_NKI_KV_DTYPE_MAP`` above for why).
-        kv_dtype_arg = _TORCH_NKI_KV_DTYPE_MAP.get(kv_dtype, kv_dtype)
+        # dispatch (see ``_to_nki_kv_dtype`` above for why).
+        kv_dtype_arg = _to_nki_kv_dtype(kv_dtype)
 
-        result = wrapped_kernel[2](
+        result = wrapped_kernel[get_logical_nc_config()](
             hidden=hidden,
             qkv_weights=qkv_weights,
             norm_weights=norm_weights,
@@ -1012,6 +1116,11 @@ def qkv_proj(
             use_dma_transpose=use_dma_transpose,
             store_output_in_sbuf=store_output_in_sbuf,
             bias=bias,
+            lora_q_A=lora_q_A,
+            lora_k_A=lora_k_A,
+            lora_v_A=lora_v_A,
+            lora_qkv_B=lora_qkv_B,
+            adapter_ids=adapter_ids,
             norm_b=norm_b,
             hidden_actual=hidden_actual,
             cos_cache=cos_cache,
@@ -1057,21 +1166,23 @@ def qkv_proj(
             transpose_k_cache=transpose_k_cache,
             fp8_packed=fp8_packed,
             block_size=block_size,
-            slot_mapping=slot_mapping,
+            slot_mapping=slot_mapping_arg,
+            head_split_kv_cache=head_split_kv,
         )
 
-        # When we reshaped K/V into the kernel's 3D contract, the kernel
-        # wrote into the temporary 3D copy, NOT into the original 4D
-        # buffers. Mirror the writes back so downstream readers see the
-        # post-write state. Return the original 4D buffers so the FX
-        # aliasing pass rewires to the buffers segmented_attention reads.
-        if _reshape_kv_4d_to_3d:
-            q_out, k_3d_post, v_3d_post = result
-            k_cache.copy_(k_3d_post.reshape(nb_, bs_, nkh_, dh_).permute(0, 2, 1, 3))
-            v_cache.copy_(v_3d_post.reshape(nb_, bs_, nkh_, dh_).permute(0, 2, 1, 3))
+        if stage_kv:
+            # Return the paged caches so the FX aliasing pass rewires readers
+            # (segmented_attention) to the buffers the scatter wrote.
+            q_out, k_staged, v_staged = result
+            _scatter_staged_kv(k_cache, v_cache, k_staged, v_staged, slot_mapping)
             return q_out, k_cache, v_cache
         return result
     else:
+        if any(w is not None for w in (lora_q_A, lora_k_A, lora_v_A, lora_qkv_B)):
+            raise NotImplementedError(
+                "LoRA needs the NKI QKV kernel. The PyTorch QKV fallback does not "
+                "apply LoRA weights."
+            )
         if quantization_type != QuantizationType.NONE:
             raise NotImplementedError(
                 "QKV Projection torch fallback currently does not support quantization"

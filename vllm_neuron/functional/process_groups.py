@@ -10,19 +10,9 @@ from torch.distributed import ProcessGroup
 
 from libtorch_neuronx_lite.compile.platform import get_platform_target
 
-logger = logging.getLogger(__name__)
+from vllm_neuron.utils.hardware_config import get_trn2_linked_chip_mesh
 
-# TRN2 8x8 mesh topology.
-TRN2_8x8_MESH = [
-    [0, 1, 2, 3, 12, 13, 14, 15],
-    [4, 5, 6, 7, 8, 9, 10, 11],
-    [16, 17, 18, 19, 28, 29, 30, 31],
-    [20, 21, 22, 23, 24, 25, 26, 27],
-    [32, 33, 34, 35, 44, 45, 46, 47],
-    [36, 37, 38, 39, 40, 41, 42, 43],
-    [48, 49, 50, 51, 60, 61, 62, 63],
-    [52, 53, 54, 55, 56, 57, 58, 59],
-]
+logger = logging.getLogger(__name__)
 
 
 def group_ranks_tensor(
@@ -126,13 +116,16 @@ def create_row_col_groups(
 
     group_size = row_size * col_size
 
-    # TRN2 requires a special mesh topology when running an 8x8 setup
-    use_8x8_mesh = (
-        group_size == 64 and row_size == 8 and get_platform_target() == "trn2"
+    # A full TRN2 instance needs the linked-chip mesh: 8x8 at LNC 2, 16x8 at LNC 1.
+    linked_chip_mesh = get_trn2_linked_chip_mesh()
+    use_linked_chip_mesh = (
+        col_size == len(linked_chip_mesh)
+        and row_size == len(linked_chip_mesh[0])
+        and get_platform_target() == "trn2"
     )
 
-    if use_8x8_mesh:
-        mesh = TRN2_8x8_MESH
+    if use_linked_chip_mesh:
+        mesh = linked_chip_mesh
     else:
         # Contiguous groups: split ranks into col_size rows of row_size each
         mesh = [list(range(i * row_size, (i + 1) * row_size)) for i in range(col_size)]

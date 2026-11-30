@@ -1972,8 +1972,13 @@ def pick_chunks(BxS: int, vocab: int, k: int) -> int:
     return best_p
 
 
-def interleaved_fold_supported(bxs: int, vocab: int, k: int, peer_width: int) -> bool:
+def interleaved_fold_supported(
+    bxs: int, vocab: int, k: int, peer_width: int, chunks: int = 0
+) -> bool:
     """True iff this kernel accepts ``interleaved_peer_width=peer_width`` at this geometry.
+
+    ``chunks`` is the chunk count of the config. ``0`` (default) means the ``pick_chunks``
+    choice, the same default as ``create_chunked_topk_config``.
 
     THE eligibility predicate for the receive-layout fold, exported so callers decide
     "fold or explicit de-interleave" with the callee's OWN rules instead of re-deriving a
@@ -1986,7 +1991,7 @@ def interleaved_fold_supported(bxs: int, vocab: int, k: int, peer_width: int) ->
     """
     if peer_width <= 0:
         return False
-    p = pick_chunks(bxs, vocab, k)
+    p = chunks if chunks else pick_chunks(bxs, vocab, k)
     if p == 1:
         return False
     width = vocab // p
@@ -4745,13 +4750,25 @@ def _sampler_stage(vals_hbm, idx_hbm, params_hbm, n_rows, k, token_out):
     nisa.dma_copy(dst=token_out[0:n_rows, :], src=tok_u32[0:n_rows, :])
 
 
-def _exchange_hops(cur, hops, rows_per_rank, vocab, k):
+# The chunk count of the stage-5 top-k on a speculative verify step, given as
+# ``topk_chunks``. pick_chunks selects 4 at BxS >= 4 (the 512-row verify step gives 4 rows
+# for each rank). That geometry returns wrong ids in the GPT-OSS verify NEFF: each row gets
+# one constant id, and the constant changes with the hop mesh. The same geometry passes
+# standalone, so the fault depends on the schedule. 8 is the pick_chunks choice at 1 row for
+# each rank. At 512 rows it gives the same greedy output as the torch tail. A plain decode
+# step keeps the pick_chunks choice that it was measured with: 8 at 128 rows, and 4 at the 512
+# rows of the C512 decode and the 1024 rows of the C1024 decode.
+TAIL_TOPK_CHUNKS = 8
+
+
+def _exchange_hops(cur, hops, rows_per_rank, vocab, k, chunks):
     """Stages 3-4, plain form: raw logits through every hop, de-interleaving between.
 
     Returns ``(full_vocab, recv_peer_width)``: the ``[rows_per_rank, vocab]`` assembled rows
     (or, when the last hop's de-interleave folds into chunked_topk, that hop's RECEIVE
     buffer with its peer width so chunked_topk reads it in place -- see
-    ``interleaved_peer_width``).
+    ``interleaved_peer_width``). ``chunks`` is the chunk count of the stage-5 top-k, with
+    ``0`` for the ``pick_chunks`` choice, so the fold predicate reads the same geometry.
     """
     cur_rows, cur_w = cur.shape
     # The LAST hop's de-interleave can be FOLDED INTO chunked_topk's own load patterns when
@@ -4787,7 +4804,9 @@ def _exchange_hops(cur, hops, rows_per_rank, vocab, k):
         fold_deint = (
             hop == len(hops) - 1
             and out_rows > 1
-            and interleaved_fold_supported(rows_per_rank, vocab, k, cur_w)
+            and interleaved_fold_supported(
+                rows_per_rank, vocab, k, cur_w, chunks=chunks
+            )
         )
         # De-interleave so peer p's block becomes columns [p*cur_w, (p+1)*cur_w). At
         # out_rows==1 the received rows are ALREADY in peer order, so laying them end to
@@ -4839,6 +4858,7 @@ def gpt_oss_tail_chunked_megakernel(
     deferred_rms: bool = True,
     skip_nan_fold: bool = True,
     a2a_batch_groups: int = 1,
+    topk_chunks: int = 0,
 ) -> Tuple[nl.NkiTensor, ...]:
     """GPT-OSS decode sampling tail with a single collective. See the module docstring.
 
@@ -4917,6 +4937,8 @@ def gpt_oss_tail_chunked_megakernel(
             ``sampling_params`` rows and every consumer of the per-rank outputs must use
             that map. Gate-validated, not bitwise: regrouping a collective changes the
             runtime's internal transfer realization.
+        topk_chunks: the chunk count of the stage-5 top-k. ``0`` (default) is the
+            ``pick_chunks`` choice. A speculative verify step passes ``TAIL_TOPK_CHUNKS``.
 
     Returns:
         ``(logits, topk_values, topk_indices)`` and, when sampling, ``tokens``.
@@ -5055,7 +5077,9 @@ def gpt_oss_tail_chunked_megakernel(
             f"a2a_batch_groups ({_bg}) must divide rows_per_rank ({rows_per_rank})",
         )
         kernel_assert(
-            interleaved_fold_supported(rows_per_rank, vocab, k, v_s),
+            interleaved_fold_supported(
+                rows_per_rank, vocab, k, v_s, chunks=topk_chunks
+            ),
             "a2a_batch_groups > 1 requires the receive-layout fold (single-hop production-class geometry)",
         )
         # OWNERSHIP CONTRACT CHANGE: with G groups rank r owns rows {g*gbs/G + r*rpc + j}
@@ -5182,7 +5206,7 @@ def gpt_oss_tail_chunked_megakernel(
         recv_peer_width = v_s
     else:
         full_vocab, recv_peer_width = _exchange_hops(
-            mirrors[0], hops, rows_per_rank, vocab, k
+            mirrors[0], hops, rows_per_rank, vocab, k, topk_chunks
         )
 
     # ---- Stage 5: the whole top-k, locally. Indices come back as GLOBAL vocab ids ----
@@ -5192,6 +5216,7 @@ def gpt_oss_tail_chunked_megakernel(
             inp_shape=(rows_per_rank, vocab),
             inp_dtype=nl.bfloat16,
             k=k,
+            chunks=topk_chunks,
             sorted=True,
             debug_taps=debug_taps,
             # The logits are this kernel's own GEMM output, provably NaN-free -- see the

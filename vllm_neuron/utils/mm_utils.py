@@ -37,37 +37,143 @@ def get_vision_token_merge_factor(hf_config: PretrainedConfig) -> int:
     return 1
 
 
+def get_encoder_cache_layout_model(hf_config: PretrainedConfig) -> type | None:
+    """Return the model class that sets its encoder-cache layout, or None.
+
+    The platform and the model runner both read the cache layout. This is the
+    one lookup path for it, so that the two cannot use different models.
+
+    Args:
+        hf_config: HuggingFace PretrainedConfig for the model.
+
+    Returns:
+        The registered model class, if it implements
+        ``SupportsEncoderCacheLayout``. Otherwise None.
+
+    Example:
+        >>> # get_encoder_cache_layout_model(qwen3_vl_hf_config)
+        >>> # -> Qwen3VLForConditionalGeneration
+    """
+    from vllm_neuron.model.interfaces import SupportsEncoderCacheLayout
+    from vllm_neuron.model.registry import get_models
+
+    model_cls = dict(get_models()).get(hf_config.architectures[0])
+    if model_cls and issubclass(model_cls, SupportsEncoderCacheLayout):
+        return model_cls
+    return None
+
+
 def get_encoder_cache_block_size(
-    hf_config: PretrainedConfig, encoder_attention_block_size: int
+    hf_config: PretrainedConfig, encoder_neuron_config: "EncoderNeuronConfig"
 ) -> int:
     """Return the merged tokens that one encoder-cache block holds.
 
-    The encoder-cache buffer stores post-merger embeds while the encoder
-    attention block size counts raw tokens, so divide by the merge factor. The
+    Looks up the model class via registry and calls its
+    SupportsEncoderCacheLayout.get_encoder_cache_block_size classmethod. The
     platform and the model runner both need this number and must agree on it:
     the platform converts a block count into the scheduler's embed budget, and
     the runner converts that budget back into a block count. A mismatch would
     make the scheduler retain a different number of items than the buffer holds.
 
+    A model that does not implement the protocol stores one attention block per
+    cache block, so a block holds ``encoder_attention_block_size //
+    merge_factor`` merged tokens.
+
     Args:
         hf_config: HuggingFace PretrainedConfig for the model.
-        encoder_attention_block_size: Raw encoder tokens per attention block, from
-            EncoderNeuronConfig.
+        encoder_neuron_config: The encoder neuron config.
 
     Returns:
         Merged (post-merger) tokens per encoder-cache block.
 
     Raises:
-        ValueError: If the attention block size is not divisible by the merge
-            factor, which would make a block hold a fractional token count.
+        ValueError: If the model rejects the configured block size, or the
+            attention block size is not divisible by the merge factor.
     """
+    model_cls = get_encoder_cache_layout_model(hf_config)
+    if model_cls is not None:
+        return model_cls.get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+
+    encoder_attention_block_size = encoder_neuron_config.encoder_attention_block_size
     merge_factor = get_vision_token_merge_factor(hf_config)
     if encoder_attention_block_size % merge_factor != 0:
         raise ValueError(
-            f"encoder_attention_block_size ({encoder_attention_block_size}) "
-            f"must be divisible by merge_factor ({merge_factor})"
+            f"The encoder attention block size ({encoder_attention_block_size}, "
+            f"the block_size of encoder_graph_shapes) must be divisible by "
+            f"merge_factor ({merge_factor})"
         )
     return encoder_attention_block_size // merge_factor
+
+
+def get_encoder_cache_blocks_needed(
+    hf_config: PretrainedConfig,
+    encoder_neuron_config: "EncoderNeuronConfig",
+    encoder_cache_size: int,
+) -> int:
+    """Return the cache blocks that hold an encoder-cache token budget.
+
+    The scheduler limits the encoder cache in embed tokens. A model whose items
+    pad their last block needs more blocks than the token count shows, so the
+    model gives the count (``SupportsEncoderCacheLayout``). Without the protocol,
+    the count is the token budget divided by the block size.
+
+    Args:
+        hf_config: HuggingFace PretrainedConfig for the model.
+        encoder_neuron_config: The encoder neuron config.
+        encoder_cache_size: The encoder-cache budget, in embed tokens.
+
+    Returns:
+        The allocatable blocks, without the scratch block.
+
+    Example:
+        >>> # Qwen3-VL at block size 1: one block for each token.
+        >>> # get_encoder_cache_blocks_needed(hf_config, cfg, 8192) -> 8192
+    """
+    model_cls = get_encoder_cache_layout_model(hf_config)
+    if model_cls is not None:
+        return model_cls.get_encoder_cache_blocks_needed(
+            hf_config, encoder_neuron_config, encoder_cache_size
+        )
+    block_size = get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+    return -(-encoder_cache_size // block_size)
+
+
+def get_encoder_cache_size_for_blocks(
+    hf_config: PretrainedConfig,
+    encoder_neuron_config: "EncoderNeuronConfig",
+    num_blocks: int,
+) -> int:
+    """Return the largest token budget that ``num_blocks`` allocatable blocks hold.
+
+    This is the inverse of ``get_encoder_cache_blocks_needed``. The platform uses
+    it to raise the scheduler budget to a user-set block count, so the runner
+    then derives a count that fits in that block count.
+
+    Args:
+        hf_config: HuggingFace PretrainedConfig for the model.
+        encoder_neuron_config: The encoder neuron config.
+        num_blocks: The allocatable blocks, without the scratch block.
+
+    Returns:
+        The largest budget in embed tokens whose block count is at most
+        ``num_blocks``.
+
+    Example:
+        >>> # Qwen3-VL at block size 256: 128 blocks hold 32768 tokens.
+        >>> # get_encoder_cache_size_for_blocks(hf_config, cfg, 128) -> 32768
+    """
+    block_size = get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+    low, high = 0, max(num_blocks, 0) * block_size
+    while low < high:
+        mid = (low + high + 1) // 2
+        if (
+            get_encoder_cache_blocks_needed(hf_config, encoder_neuron_config, mid)
+            <= num_blocks
+        ):
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def get_max_encoder_embed_budget(
@@ -100,34 +206,34 @@ def get_max_encoder_embed_budget(
     return None
 
 
-def get_max_encoder_blocks_per_request(
+def get_video_shard_bucket(
     hf_config: PretrainedConfig, encoder_neuron_config: "EncoderNeuronConfig"
-) -> int:
-    """Return the largest encoder-cache block count one request uses, or 0.
+) -> int | None:
+    """Return the vision bucket that one video shard fills, or None.
 
     Looks up the model class via registry and calls its
-    SupportsEncoderBudget.get_max_encoder_blocks_per_request classmethod. The
-    model runner sizes the per-request block gather with this value. Each
-    modality states its buckets in a different unit, so the model owns the
-    conversion. Returns 0 when the model does not implement the protocol.
+    SupportsVideoSharding.get_video_shard_bucket classmethod. Returns None
+    when the model does not implement the protocol, so its processor does not
+    split videos.
 
     Args:
         hf_config: HuggingFace PretrainedConfig for the model.
         encoder_neuron_config: The encoder neuron config with the buckets.
 
     Returns:
-        The block count, or 0 if unsupported.
+        The bucket in raw (pre-merge) tokens, or None if unsupported.
+
+    Example:
+        >>> get_video_shard_bucket(hf_config, encoder_neuron_config)  # doctest: +SKIP
+        30720
     """
-    from vllm_neuron.model.interfaces import SupportsEncoderBudget
+    from vllm_neuron.model.interfaces import SupportsVideoSharding
     from vllm_neuron.model.registry import get_models
 
-    arch = hf_config.architectures[0]
-    model_cls = dict(get_models()).get(arch)
-    if model_cls and issubclass(model_cls, SupportsEncoderBudget):
-        return model_cls.get_max_encoder_blocks_per_request(
-            hf_config, encoder_neuron_config
-        )
-    return 0
+    model_cls = dict(get_models()).get(hf_config.architectures[0])
+    if model_cls and issubclass(model_cls, SupportsVideoSharding):
+        return model_cls.get_video_shard_bucket(hf_config, encoder_neuron_config)
+    return None
 
 
 def get_max_pixels_token_count(

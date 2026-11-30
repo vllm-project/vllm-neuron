@@ -11,6 +11,7 @@ from nkilib.core.utils.common_types import (
 )
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -159,7 +160,7 @@ def moe_tkg(
 
         wrapped = wrap_nki(moe_tkg_wrapper)
 
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             hidden_input=hidden_input,
             expert_gate_up_weights=expert_gate_up_weights,
             expert_down_weights=expert_down_weights,

@@ -211,6 +211,15 @@ def main(argv: Optional[Sequence[str]] = None) -> PipelineResult:
         ),
     )
     parser.add_argument("--limit", type=int, default=EVAL_LIMIT)
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help=(
+            "HF datasets cache dir that has the eval dataset. Set it to run "
+            "the eval with HF_HUB_OFFLINE=1. If omitted, the eval gets the "
+            "dataset from the HF Hub."
+        ),
+    )
     args = parser.parse_args(argv)
 
     output_dir = resolve_output_dir(args.output_dir)
@@ -233,6 +242,7 @@ def main(argv: Optional[Sequence[str]] = None) -> PipelineResult:
         limit=args.limit,
         gen_kwargs=GEN_KWARGS,
         batch_size=BATCH_SIZE,
+        data_dir=args.data_dir,
     )
 
     if args.mode == "task_only":

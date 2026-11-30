@@ -66,11 +66,8 @@ from .model import (
 )
 from .quantization import QuantScheme, QuantizationSpec
 
-from ..kv_cache import paged_slot_indices
+from ..kv_cache import paged_slot_indices, scatter_new_kv
 
-# TODO: extract these decode-time KV helpers to a model-neutral shared module so
-# dense Qwen3 does not import through the Qwen3-VL package tree.
-from ..qwen3_vl.utils.decode_kv import build_per_head_block_table, scatter_new_kv
 from .weight_loaders_mxfp8 import (
     _FP8_DTYPE,
     _PMAX,
@@ -281,6 +278,16 @@ if _QWEN3_INTREE_MLP:
 # this kernel does not do.
 _INTREE_MAX_DECODE_TOKENS = 128
 
+# The MX QKV projection of the decode attention kernel takes at most 128 tokens
+# (nkilib qkv_tkg_mx_utils: B * S <= P_MAX). forward_decode runs a wider step on
+# batch slices.
+_DECODE_ATTN_MAX_TOKENS = 128
+
+# (batch, tokens for each sequence) decode shapes that give corrupt logits at LNC2 in
+# one decode attention call. bs4 at Eagle3 k=3 is one. forward_decode runs such a
+# shape on bs1 slices.
+_LNC2_BAD_DECODE_SHAPES = frozenset({(4, 4)})
+
 _SUPPORTED_QWEN3_MXFP8_SCHEMES = {
     QuantScheme.MXFP8_DYNAMIC_PER_TOKEN_CHANNELWISE,
 }
@@ -388,6 +395,8 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
         # A decode-only pool traces no prefill graph, so its prefill-layout
         # weights are unreachable HBM. Skip them and give the KV cache the bytes.
         self.decode_only_weights = _decode_only_weights(config)
+        # Read once here: a read inside forward changes the torch.compile guards.
+        self.logical_nc = get_logical_nc_config()
 
         del self.qkv_proj_weight
         del self.o_proj_weight
@@ -891,6 +900,7 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
         decode_sp_active: bool = False,
         h_preshuffled: bool = False,
         sp_a2a_partials: torch.Tensor | None = None,
+        reduce_output: bool = True,
     ):
         """Decode via the fused megakernel. ``gamma_shuffled``/``eps``, when
         given, also fuse the input RMSNorm into the megakernel (``gamma_shuffled``
@@ -899,7 +909,9 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
         a2a composer reduces it in-kernel (``hidden_states`` must already hold
         every token: ``forward`` gathers it, except when the a2a attention
         prologue builds it); ``h_preshuffled`` says the input already holds the H-4 tile order
-        and the kernel dtype, so do not shuffle or cast again."""
+        and the kernel dtype, so do not shuffle or cast again. ``reduce_output=False``
+        returns the o_proj output un-reduced. A step wider than 128 tokens uses it for
+        each batch slice, and then does one all-reduce."""
         # gamma_shuffled and eps must be set together to fuse the input RMSNorm.
         assert (gamma_shuffled is None) == (eps is None), (
             "gamma_shuffled and eps must be passed together. Set both to fuse "
@@ -930,6 +942,60 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
             s_decode = tokens // batch_size
             assert tokens == batch_size * s_decode
 
+        bad_shape = (
+            self.logical_nc == 2 and (batch_size, s_decode) in _LNC2_BAD_DECODE_SHAPES
+        )
+        wide = tokens > _DECODE_ATTN_MAX_TOKENS
+        if not sp_a2a and not decode_sp_active and (wide or bad_shape):
+            # Run a wide decode step (Eagle3 verify, bs * (1 + k) > 128) on batch slices.
+            # Attention does not mix sequences, so the slices are exact.
+            # Use the largest power-of-two slice that holds at most 128 tokens.
+            # Run a bad LNC2 shape on bs1 slices, which is a validated shape.
+            if bad_shape:
+                chunk_bs = 1
+            else:
+                chunk_bs = 1 << ((_DECODE_ATTN_MAX_TOKENS // s_decode).bit_length() - 1)
+            # A short last slice can be a bad kernel shape: bs36 at k=3 leaves B=4, S=4,
+            # which gives corrupt logits at LNC2. Warmup traces every bucket, so this
+            # stops the server at startup.
+            if batch_size % chunk_bs:
+                raise ValueError(
+                    f"Decode batch {batch_size} with {s_decode} tokens for each sequence "
+                    f"does not split into equal slices of {chunk_bs} sequences. Set "
+                    f"--max-num-seqs and each num_seqs_buckets value above "
+                    f"{_DECODE_ATTN_MAX_TOKENS // s_decode} to a multiple of {chunk_bs}. "
+                    f"A power of two always splits equally."
+                )
+            layer_md = attn_metadata[layer_name]
+            cos, sin = position_embeddings
+            outputs = []
+            for b0 in range(0, batch_size, chunk_bs):
+                t0, t1 = b0 * s_decode, (b0 + chunk_bs) * s_decode
+                chunk_md = {
+                    **attn_metadata,
+                    layer_name: {
+                        **layer_md,
+                        "slot_mapping": slot_mapping[t0:t1],
+                        "block_table_tensor": block_table[b0 : b0 + chunk_bs],
+                    },
+                }
+                outputs.append(
+                    self.forward_decode(
+                        hidden_states[t0:t1],
+                        positions[t0:t1],
+                        (cos[t0:t1], sin[t0:t1]),
+                        chunk_md,
+                        gamma_shuffled=gamma_shuffled,
+                        eps=eps,
+                        h_preshuffled=h_preshuffled,
+                        reduce_output=False,
+                    )
+                )
+            output = torch.cat(outputs)
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
+
         assert hidden % 512 == 0, (
             f"Qwen3AttentionMxfp8 decode requires hidden_size % 512 == 0, got {hidden}."
         )
@@ -947,11 +1013,9 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
             position_embeddings, batch_size, s_decode
         )
         pos_ids_kernel = positions.view(batch_size, s_decode).to(torch.float32)
-        # The decode path addresses cache blocks per KV head, not per sequence,
-        # so expand the block table into the megakernel's per-head contract.
-        active_blocks_table = build_per_head_block_table(
-            block_table, self.num_key_value_heads_per_rank
-        )
+        # Pass vLLM's shared 2D block table as is. attention_decode builds the
+        # megakernel's per-head table from it when a rank owns more than one KV head.
+        active_blocks_table = block_table
 
         # Packed FP8 is decided per decode bucket. The cache is *stored* packed
         # (self.fp8_packed), but the packed decode kernel requires the resized
@@ -966,6 +1030,7 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
             q_head=self.num_attention_heads_per_rank,
             s_active=s_decode,
             s_prior=s_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
         # BF16 cache writes stay outside the megakernel. Decode reads through the
         # current query positions, so updating those same slots in the attention
@@ -1049,8 +1114,9 @@ class Qwen3AttentionMxfp8(Qwen3AttentionBf16):
                 self.head_dim,
             )
 
-        if decode_sp_active:
+        if decode_sp_active or not reduce_output:
             # The a2a MLP block reduces these partials on the PE in-kernel, so return them un-reduced.
+            # A batch slice of a wide decode step returns un-reduced too; the caller reduces once.
             pass
         elif self.world_size > 1:
             self.tp_group.all_reduce(output)
@@ -1442,15 +1508,9 @@ class Qwen3MLPMxfp8(Qwen3MLPBf16):
                 f"{_MLP_TKG_BS_SEQLEN_THRESHOLD}."
             )
         elif use_intree:
-            # The in-tree kernel does not consult the nkilib TKG threshold, so a
-            # decode batch above it is legal here. Its own bound is the down
-            # projection's stationary free size, which nc_matmul_mx caps at 128.
-            assert n_tokens <= _INTREE_MAX_DECODE_TOKENS, (
-                f"Qwen3MLPMxfp8 decode token count {n_tokens} exceeds "
-                f"{_INTREE_MAX_DECODE_TOKENS}, the largest the in-tree kernel "
-                f"takes in one entry (the down projection caps its stationary "
-                f"free size at 128). Lower max_num_seqs, or tile the token axis."
-            )
+            # The in-tree kernel does not use the nkilib TKG threshold. Its own cap is
+            # 128 tokens (the down projection), so a wider decode step runs on slices below.
+            pass
         else:
             # nkilib fallback. NF.mlp derives AUTO, and nkilib's is_mlp_tkg then
             # splits TKG from CTE by B*S: a token count above the threshold would
@@ -1471,17 +1531,31 @@ class Qwen3MLPMxfp8(Qwen3MLPBf16):
             # nkilib below (see _intree_mlp_reject_reason). ln_w fuses the RMSNorm
             # into the kernel, and hidden_states is then the raw pre-norm
             # activation. Without ln_w it is already normalized.
-            output = _qwen3_intree_decode_fn(
-                hidden_states,
-                gate_w,
-                up_w,
-                down_w,
-                gate_w_scale,
-                up_w_scale,
-                down_w_scale,
-                ln_w=ln_w,
-                eps=eps,
-            )
+            def _intree(h: torch.Tensor) -> torch.Tensor:
+                return _qwen3_intree_decode_fn(
+                    h,
+                    gate_w,
+                    up_w,
+                    down_w,
+                    gate_w_scale,
+                    up_w_scale,
+                    down_w_scale,
+                    ln_w=ln_w,
+                    eps=eps,
+                )
+
+            # Call the kernel once for 128 tokens or fewer, so the graph has no slice or cat.
+            # Slice only a wider decode step.
+            cap = _INTREE_MAX_DECODE_TOKENS
+            if n_tokens <= cap:
+                output = _intree(hidden_states)
+            else:
+                output = torch.cat(
+                    [
+                        _intree(hidden_states[t0 : t0 + cap])
+                        for t0 in range(0, n_tokens, cap)
+                    ]
+                )
         else:
             output = NF.mlp(
                 hidden_states,
@@ -1513,9 +1587,10 @@ class Qwen3MLPMxfp8(Qwen3MLPBf16):
         Only the in-tree kernel has a norm stage. The nkilib fallback, which runs
         at every tensor-parallel degree except 8, needs a normalized activation.
 
-        The token count declines the fusion at the counts in
-        ``_ILSA901_TOKEN_COUNTS``. Omit it to ask only whether this kernel has a
-        norm stage at all.
+        The token count declines the fusion when the last 128-token slice of the
+        step has a count in ``_ILSA901_TOKEN_COUNTS``. A step of 128 tokens or fewer
+        is one slice. Omit the count to ask only whether this kernel has a norm
+        stage at all.
 
         Args:
             n_tokens: The token count of the activation. Omit it for a
@@ -1526,7 +1601,11 @@ class Qwen3MLPMxfp8(Qwen3MLPBf16):
         """
         if not self._use_intree_mlp:
             return False
-        return n_tokens is None or n_tokens not in _ILSA901_TOKEN_COUNTS
+        if n_tokens is None:
+            return True
+        # forward() runs a wider step on 128-token slices. Only the last slice can be short.
+        tail = n_tokens % _INTREE_MAX_DECODE_TOKENS or _INTREE_MAX_DECODE_TOKENS
+        return tail not in _ILSA901_TOKEN_COUNTS
 
     def use_prefill_cte(self, local_tokens: int) -> bool:
         # The nkilib threshold is defined on the gathered token count, so scale
@@ -1827,12 +1906,9 @@ class Qwen3ModelMxfp8(Qwen3ModelBf16):
         nn.Module.__init__(self)
         self.config = config
 
-        # Set by the runner via set_aux_hidden_state_layers(); the inherited
-        # BF16 forward references it (Eagle3 aux-hidden-state path). MXFP8 has
-        # no Eagle3 but shares that forward, so the attribute must exist. This
-        # __init__ bypasses Qwen3ModelBf16.__init__ (which sets it), so set it
-        # here to match the bf16/llama3/gpt_oss inner models. Empty = no aux
-        # capture.
+        # The runner sets this for Eagle3 via set_aux_hidden_state_layers(), and
+        # the inherited BF16 forward reads it. This __init__ bypasses
+        # Qwen3ModelBf16.__init__, so set it here. Empty means no aux capture.
         self.aux_hidden_state_layers = []
 
         self.tp_group = get_tp_group()
@@ -1975,6 +2051,17 @@ class Qwen3ForCausalLMMxfp8(Qwen3ForCausalLMBf16):
             )
         return spec
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # Only Eagle3 sets aux layers. An Eagle3 pool also compiles a 1-token decode
+        # graph, and sequence-parallel decode cannot capture aux states in that graph.
+        if layers and self.model.decode_sp_enabled:
+            raise ValueError(
+                "Eagle3 does not support sequence-parallel decode. Set "
+                "enable_decode_sequence_parallel to false, or remove "
+                "--speculative-config."
+            )
+        super().set_aux_hidden_state_layers(layers)
+
     @classmethod
     def from_configs(
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig
@@ -1991,7 +2078,14 @@ class Qwen3ForCausalLMMxfp8(Qwen3ForCausalLMBf16):
 
         mappings: dict[str, str | list[str]] = {
             "model.embed_tokens.weight": "model.embed_tokens.weight",
-            "lm_head.weight": "lm_head.weight",
+            # A tied checkpoint (Qwen3-0.6B/1.7B/4B) ships no lm_head.weight.
+            # As in the BF16 load_weights, load the embedding tensor through the
+            # LM head's own loader, which also transposes it to "in_out".
+            "lm_head.weight": (
+                "model.embed_tokens.weight"
+                if self.config.tie_word_embeddings
+                else "lm_head.weight"
+            ),
             "model.norm.weight": "model.norm.weight",
         }
 
@@ -2074,10 +2168,12 @@ class Qwen3ForCausalLMMxfp8(Qwen3ForCausalLMBf16):
         # Fail before sharded load if the checkpoint contract is incomplete;
         # otherwise missing MX tensors surface later as harder-to-debug runtime
         # layout errors. Raise (not assert) so the check survives `python -O`.
-        for fqn, keys in mappings.items():
-            for key in [keys] if isinstance(keys, str) else keys:
-                if key not in available:
-                    raise KeyError(f"missing MXFP8 key {key!r} for {fqn}")
+        # A dummy checkpoint has no tensors, so skip the check.
+        if not checkpoint.is_dummy:
+            for fqn, keys in mappings.items():
+                for key in [keys] if isinstance(keys, str) else keys:
+                    if key not in available:
+                        raise KeyError(f"missing MXFP8 key {key!r} for {fqn}")
 
         result = checkpoint.load_sharded_pipelined(
             tp_rank, tp_size, self, mappings, device, strict=False

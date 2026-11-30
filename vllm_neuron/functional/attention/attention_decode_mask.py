@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import logging
+
 import torch
 from typing import Optional
 
@@ -7,6 +9,7 @@ from torch import Tensor
 import nki
 import math
 
+from nkilib.core.attention.attention_tkg_utils import uses_flash_attention
 from nkilib.core.attention.gen_mask_tkg import gen_mask_tkg_hbm
 
 # QK-swap mask layout: newer nkilib ``attention_block_tkg`` selects a transposed,
@@ -33,6 +36,7 @@ def maybe_transpose_mask_for_qk_swap(
     d_head: int,
     is_fp8_kv: bool = False,
     fp8_packed: bool = False,
+    kv_heads: int = 1,
 ) -> Optional[Tensor]:
     """Transpose a pre-generated decode mask to the kernel's QK-swap layout when
     ``attention_block_tkg`` will select that path for the mask's shape.
@@ -50,6 +54,10 @@ def maybe_transpose_mask_for_qk_swap(
     invokes the predicate for the decode path; ``d_head``/fp8 flags only gate the
     predicate's early returns. kwargs are filtered to the installed signature so
     nkilib parameter drift (e.g. added ``p_max``/``kv_heads``) doesn't break the call.
+
+    ``kv_heads`` is the KV head count of the cache. The kernel folds the KV heads
+    into the batch and asks the predicate with the real count, so the mask layout
+    must be decided with the same count.
     """
     if (
         _nki_is_qk_swapped is None
@@ -73,6 +81,7 @@ def maybe_transpose_mask_for_qk_swap(
         "is_2byte_kv": not is_fp8_kv,
         "fp8_packed": fp8_packed,
         "fuse_rope": False,
+        "kv_heads": kv_heads,
     }
     swapped = _nki_is_qk_swapped(
         **{k: v for k, v in kwargs.items() if k in _QK_SWAP_PARAMS}
@@ -84,6 +93,31 @@ def maybe_transpose_mask_for_qk_swap(
     return attention_mask.permute(1, 2, 3, 0).contiguous()
 
 
+def cache_kv_heads(V_cache: Tensor) -> int:
+    """Derive kv_heads from the KV-cache layout — the single source of truth.
+
+    Model convention (V_cache is never packed, so geometry is read from it):
+      4D ``[num_blocks, kv_heads, block_len, d_head]`` → ``kv_heads`` at dim 1,
+      3D ``[num_blocks, block_len, d_head]``            → ``kv_heads == 1``.
+    The NKI decode kernel infers kv_heads from the cache shape the same way. Pass
+    the result to ``gen_attention_decode_mask(kv_heads=...)`` so the mask layout
+    matches the kernel that reads it.
+
+    Example:
+        >>> cache_kv_heads(torch.zeros(8, 2, 32, 64))
+        2
+    """
+    assert V_cache is not None, (
+        "attention_decode requires a 3D/4D V_cache to infer kv_heads; got None."
+    )
+    assert V_cache.dim() in (3, 4), (
+        f"V_cache must be 3D [num_blocks, block_len, d_head] or 4D "
+        f"[num_blocks, kv_heads, block_len, d_head]; got {V_cache.dim()}D "
+        f"{tuple(V_cache.shape)}."
+    )
+    return 1 if V_cache.dim() == 3 else V_cache.shape[1]
+
+
 jitted_gen_mask = nki.jit()(gen_mask_tkg_hbm)
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -92,6 +126,102 @@ from vllm_neuron import envs
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 P_MAX = 128
+
+logger = logging.getLogger(__name__)
+
+# Decode geometries already checked by _warn_if_block_len_resized. Every layer
+# calls the decode kernel, so the check runs once for each compiled decode shape.
+_CHECKED_BLOCK_LEN_GEOMETRIES: set[tuple[int, int, int, int, int, int]] = set()
+
+# Suggest a larger decode context only up to this factor. A larger context reads
+# more KV on each step, so it can cost more than the reduced block length.
+_MAX_SUGGESTED_CONTEXT_FACTOR = 2
+
+
+def _full_block_len_s_prior(
+    block_len: int, bs: int, q_head: int, s_active: int, s_prior: int, kv_heads: int
+) -> Optional[int]:
+    """Return the smallest decode context at or above ``s_prior`` that keeps ``block_len``.
+
+    Return None if no context below ``_MAX_SUGGESTED_CONTEXT_FACTOR * s_prior``
+    keeps it. A short context, or a long context whose flash-attention tiles
+    also resize the blocks, then gives None.
+    """
+    step = P_MAX * block_len
+    candidate = math.ceil(s_prior / step) * step
+    while candidate < _MAX_SUGGESTED_CONTEXT_FACTOR * s_prior:
+        resized = _resize_block_len(
+            block_len, bs, q_head, s_active, candidate, kv_heads=kv_heads
+        )
+        if resized == block_len:
+            return candidate
+        candidate += step
+    return None
+
+
+# A bare logger call inside the traced decode graph is a hard Dynamo failure.
+# assume_constant_result runs this off-graph, once at trace time.
+@torch._dynamo.assume_constant_result
+def _warn_if_block_len_resized(
+    block_len: int, bs: int, q_head: int, s_active: int, s_prior: int, kv_heads: int
+) -> None:
+    """Warn when the decode kernel reduces the KV block length for this context.
+
+    The decode kernel needs a block count per request that is a multiple of the
+    P_MAX load width. If not, it reduces the block length silently, and decode
+    becomes slower. Warn only when a context less than 2x larger keeps the
+    block length, so that the suggestion does not make decode read much more KV.
+
+    Example:
+        >>> _warn_if_block_len_resized(32, 32, 4, 1, 8320, 1)  # warns: 32 -> 1
+    """
+    key = (block_len, bs, q_head, s_active, s_prior, kv_heads)
+    if key in _CHECKED_BLOCK_LEN_GEOMETRIES:
+        return
+    _CHECKED_BLOCK_LEN_GEOMETRIES.add(key)
+
+    resized = _resize_block_len(
+        block_len, bs, q_head, s_active, s_prior, kv_heads=kv_heads
+    )
+    if resized <= 0 or resized >= block_len:
+        return
+    suggested = _full_block_len_s_prior(
+        block_len, bs, q_head, s_active, s_prior, kv_heads
+    )
+    if suggested is None:
+        return
+    logger.warning(
+        "Decode attention reduces the KV block length from %d to %d tokens at a "
+        "decode context of %d tokens and batch %d. This makes decode slower. "
+        "Use a decode context of %d tokens to keep the full block length: set "
+        "--max-model-len or decode_context_length_buckets to a multiple of %d.",
+        block_len,
+        resized,
+        s_prior,
+        bs,
+        suggested,
+        P_MAX * block_len,
+    )
+
+
+def warn_if_kernel_block_len_resized(
+    bs: int,
+    s_active: int,
+    W_qkv: Tensor,
+    V_cache: Tensor,
+    active_blocks_table: Tensor,
+    kv_heads: int,
+) -> None:
+    """Run the block-length check with the geometry of a decode kernel call.
+
+    Call this only where the NKI decode kernel runs. The torch fallback keeps
+    the full block length, so a warning there would be wrong.
+    """
+    q_head = W_qkv.shape[1] // V_cache.shape[-1] - 2 * kv_heads
+    # V_cache is never packed, so its block axis is the logical block length.
+    block_len = V_cache.shape[1] if V_cache.dim() == 3 else V_cache.shape[2]
+    s_prior = active_blocks_table.shape[-1] * block_len
+    _warn_if_block_len_resized(block_len, bs, q_head, s_active, s_prior, kv_heads)
 
 
 def gen_attention_decode_mask(
@@ -105,12 +235,21 @@ def gen_attention_decode_mask(
     local_filled_slots: Optional[Tensor] = None,
     dcp_active_mask: Optional[Tensor] = None,
     is_causal: bool = True,
+    kv_heads: int = 1,
 ) -> Tensor:
     """
     Generate an attention mask for token-generation (TKG).
 
     Automatically selects between the NKI ``gen_mask_tkg_hbm`` kernel and a
     PyTorch fallback based on hardware constraints and tensor placement.
+
+    For block KV the s_prior axis uses the shuffled layout of the decode kernel,
+    which depends on the block length the kernel resizes to. At ``kv_heads > 1``
+    the decode kernel folds the KV heads into the batch and resizes for
+    ``(bs * kv_heads, q_head // kv_heads)``, so the mask is built for that folded
+    geometry (``_resize_block_len``). The folded mask
+    ``[s_prior, bs * kv_heads, q_head // kv_heads, s_active]`` and the returned
+    ``[s_prior, bs, q_head, s_active]`` are the same memory.
 
     Args:
         pos_ids:      [1, bs * s_active]  Position IDs per-batchline.
@@ -128,6 +267,8 @@ def gen_attention_decode_mask(
                       broadcast the same way as ``local_filled_slots``.
         is_causal:    Whether active tokens use causal attention. DFlash passes
                       ``False`` for bidirectional block attention.
+        kv_heads:     KV heads of the decode KV cache on this rank. Must match
+                      the cache the mask is used with.
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
@@ -177,10 +318,13 @@ def gen_attention_decode_mask(
                 None,
                 block_len,
                 active_mask.contiguous(),
+                kv_heads=kv_heads,
             )
 
         if block_len > 0:
-            block_len = _resize_block_len(block_len, bs, q_head, s_active, s_prior)
+            block_len = _resize_block_len(
+                block_len, bs, q_head, s_active, s_prior, kv_heads=kv_heads
+            )
             seq_pos = _build_block_kv_iota(
                 s_prior, block_len, pos_ids.device, torch.float32
             ).view(s_prior, 1)
@@ -238,6 +382,7 @@ def gen_attention_decode_mask(
             start_pos,
             block_len,
             active_mask,
+            kv_heads=kv_heads,
         )
 
     return _torch_gen_attention_decode_mask_impl(
@@ -249,6 +394,7 @@ def gen_attention_decode_mask(
         start_pos=start_pos,
         block_len=block_len,
         active_mask=active_mask,
+        kv_heads=kv_heads,
     )
 
 
@@ -261,21 +407,43 @@ def _gen_mask_via_kernel(
     start_pos: Optional[Tensor],
     block_len: int,
     active_mask: Tensor,
+    kv_heads: int = 1,
 ) -> Tensor:
-    """Dispatch to the gen_mask_tkg_hbm NKI kernel (mask built in SBUF → HBM)."""
+    """Dispatch to the gen_mask_tkg_hbm NKI kernel (mask built in SBUF → HBM).
+
+    At ``kv_heads > 1`` the mask kernel runs on the folded geometry of the decode
+    kernel: each request's positions repeat once per KV head, and each KV head
+    gets ``q_head // kv_heads`` query heads. The output then reshapes back to
+    ``[s_prior, bs, q_head, s_active]`` with no copy.
+    """
     wrapped = wrap_nki(jitted_gen_mask)
     pos_ids = pos_ids.to(torch.float32)
+    if kv_heads > 1:
+        # [1, bs * s_active] -> [1, bs * kv_heads * s_active], request-major.
+        def fold(t):
+            return (
+                t.reshape(bs, s_active)
+                .repeat_interleave(kv_heads, dim=0)
+                .reshape(1, -1)
+            )
 
-    return wrapped[get_logical_nc_config()](
+        pos_ids = fold(pos_ids)
+        start_pos = fold(start_pos) if start_pos is not None else None
+        active_mask = active_mask.reshape(
+            s_active, bs * kv_heads, q_head // kv_heads, s_active
+        )
+
+    mask = wrapped[get_logical_nc_config()](
         pos_ids,
-        bs=bs,
-        q_head=q_head,
+        bs=bs * kv_heads,
+        q_head=q_head // kv_heads,
         s_active=s_active,
         s_prior=s_prior,
         start_pos_hbm=start_pos,
         block_len=block_len,
         active_mask=active_mask,
     )
+    return mask.reshape(s_prior, bs, q_head, s_active)
 
 
 def _can_use_kernel(
@@ -307,6 +475,7 @@ def _resize_block_len(
     q_head: int,
     s_active: int,
     s_prior: int,
+    kv_heads: int = 1,
 ) -> int:
     """Apply the same block_len resize that the NKI kernel applies internally.
 
@@ -316,12 +485,21 @@ def _resize_block_len(
     and batch is not sharded (batch sharding takes priority; it kicks in when
     ``bs % lnc == 0 AND (bs*q_head*s_active >= P_MAX OR s_prior <= lnc * P_MAX)``).
 
+    At ``kv_heads > 1`` the decode kernel folds the KV heads into the batch and
+    resizes for ``(bs * kv_heads, q_head // kv_heads)``, so this function does
+    the same. An odd ``bs`` at ``s_prior <= lnc * P_MAX`` is s_prior-sharded
+    unfolded but batch-sharded folded, which gives a different block length.
+
     NOTE: the threshold must match the kernel's is_batch_sharded literal
     (currently ``s_prior <= lnc * P_MAX``); if it drifts the decode mask breaks.
+
+    The resize also applies the flash-attention tile rule of nkilib. See
+    ``_resize_cache_block_len_for_attention_tkg_kernel``.
     """
     if block_len <= 0:
         return block_len
 
+    bs, q_head = bs * kv_heads, q_head // kv_heads
     lnc = get_logical_nc_config()
     batch_sharded = (bs % lnc == 0) and (
         bs * q_head * s_active >= P_MAX or s_prior <= lnc * P_MAX
@@ -355,7 +533,11 @@ def _resize_cache_block_len_for_attention_tkg_kernel(
       block_len: The size of each block.
       n_prgs: Sharding level.
       p_max: Maximum number of partitions.
-      full_sprior: Maximum KV cache capacity (bucket size). Used for warning suggestions.
+
+    When nkilib uses flash-attention tiles for the s_prior of one shard, each tile
+    must hold whole resized blocks. nkilib attention_block_tkg always enables this
+    tiling, and uses_flash_attention gives the tile size. Keep the gcd steps in sync
+    with resize_cache_block_len_for_attention_tkg_kernel in nkilib attention_tkg_utils.
 
     NOTE: This function is borrowed from NKI due to them having prints which aren't dynamo safe.
     """
@@ -364,7 +546,15 @@ def _resize_cache_block_len_for_attention_tkg_kernel(
     min_multiple = n_prgs * p_max
 
     # Find the greatest multiple of block_len that also divides the maximum block length.
-    reduced_blk_len = math.gcd(block_len, bucket_len // min_multiple)
+    divisor = bucket_len // min_multiple
+    s_prior_per_shard = bucket_len // n_prgs
+    use_fa, fa_tile_size = uses_flash_attention(True, s_prior_per_shard)
+    if use_fa:
+        divisor = math.gcd(divisor, fa_tile_size // p_max)
+        last_tile = s_prior_per_shard % fa_tile_size
+        if last_tile:
+            divisor = math.gcd(divisor, last_tile // p_max)
+    reduced_blk_len = math.gcd(block_len, divisor)
     resize_factor = block_len // reduced_blk_len
 
     return reduced_blk_len, resize_factor
@@ -440,6 +630,7 @@ def _torch_gen_attention_decode_mask_impl(
     start_pos: Optional[Tensor] = None,
     block_len: int = 0,
     active_mask: Optional[Tensor] = None,
+    kv_heads: int = 1,
 ) -> Tensor:
     """
     PyTorch reference implementation of attention mask generation for TKG.
@@ -467,6 +658,8 @@ def _torch_gen_attention_decode_mask_impl(
         active_mask: [s_active, bs, q_head, s_active] active-token mask
                      loaded into the positions corresponding to the last
                      ``s_active`` sequence slots.  **Always required**.
+        kv_heads:    KV heads of the decode KV cache. The s_prior layout follows
+                     the decode kernel's folded geometry (``_resize_block_len``).
 
     Returns:
         Tensor of shape [s_prior, bs, q_head, s_active] with values in {0, 1}.
@@ -485,7 +678,9 @@ def _torch_gen_attention_decode_mask_impl(
     dtype = torch.float32
 
     # Apply the same block_len resize the kernel does internally
-    block_len = _resize_block_len(block_len, bs, q_head, s_active, s_prior)
+    block_len = _resize_block_len(
+        block_len, bs, q_head, s_active, s_prior, kv_heads=kv_heads
+    )
 
     # Build the block-KV shuffled iota: [s_prior, 1, 1, 1]
     iota = _build_block_kv_iota(s_prior, block_len, device, dtype)

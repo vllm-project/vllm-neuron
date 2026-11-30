@@ -11,8 +11,9 @@ NEFF, with its own TP/EP collectives. So the per-layer modules here
 (``GptOssAttention`` / ``GptOssExperts`` / ...) declare NO weight params and
 have NO forward. Each one exposes its weights' loaders instead, and those
 loaders build the [L, ...] stacks the kernel reads. Prefill runs on the native per-layer
-model (``model_mxfp4``, ``gk_decode`` unset) over disaggregated inference;
-speculative decoding / Eagle3 are not supported on this path.
+model (``model_mxfp4``, ``gk_decode`` unset) over disaggregated inference. As an EAGLE3
+target, the model verifies the drafts with the spec-decode kernel (``c128spec``), which
+also returns the auxiliary hidden states of the draft.
 
 MXFP4 specifics retained (needed to LOAD + stack the weights the kernel reads):
 - Expert weights stored in MXFP4 tiled format (uint16 blocks + uint8 scales).
@@ -31,6 +32,7 @@ import math
 import torch
 from torch import nn
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import SupportsEagle3
 
 
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -44,7 +46,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from transformers import PretrainedConfig
-from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.model.neuron_config import GK_DLOC_VARIANTS, NeuronConfig
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.functional.gpt_oss_tail import (
     TailMode,
@@ -57,7 +59,9 @@ from vllm_neuron.functional.gpt_oss_tail import (
 )
 
 import vllm_neuron.envs as envs
+import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.nn.embedding import EmbedDimShardedEmbedding, VocabDimShardedEmbedding
 
 # <-- MXFP4: Weight loaders for the MXFP4 tiled format with shuffling. This
@@ -79,6 +83,7 @@ from vllm_neuron.model.gpt_oss.weight_loaders_mxfp4 import (
 )
 
 from .config import GptOssConfig
+from vllm_neuron.model.gpt_oss.mega_decode import decode_tokens_per_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -745,6 +750,18 @@ class GptOssModel(nn.Module):
             self.embedding_dp_size,
             envs.VLLM_NEURON_TAIL_FLAT_ROW_GATHER,
         )
+        # The c512 and c1024 kernels have no fused embedding or fused RoPE inputs. Fail before the
+        # weights load.
+        gk_variant = getattr(config.neuron_config, "gk_variant", None)
+        if gk_variant in GK_DLOC_VARIANTS and (
+            self._gk_fuse_embed or self._gk_fuse_rope
+        ):
+            raise ValueError(
+                f"gk_variant={gk_variant!r} does not support VLLM_NEURON_MEGA_FUSE_EMBED or "
+                f"VLLM_NEURON_MEGA_FUSE_ROPE (embed={self._gk_fuse_embed}, "
+                f"rope={self._gk_fuse_rope}). Set both to 0 for the {gk_variant} decode "
+                "server."
+            )
         if self._gk_fuse_embed_hidden:
             self.embed_tokens = EmbedDimShardedEmbedding(
                 vocab_size=config.vocab_size,
@@ -819,6 +836,13 @@ class GptOssModel(nn.Module):
         # Count of per-group KV buffers set as K_cache_buf_i / V_cache_buf_i attrs
         # by set_kv_cache_buffers.
         self._gk_kv_buf_count = 0
+        # The stacked [group_size, ...] K and V of c512 and c1024 (set_kv_cache_stack).
+        # The spec-decode kernel of an EAGLE3 verify step reads them too.
+        self.K_cache_stack = None
+        self.V_cache_stack = None
+        # EAGLE3: the layers whose input residual stream goes to the draft model.
+        # Empty until set_aux_hidden_state_layers runs.
+        self.aux_hidden_state_layers = []
         from vllm_neuron.model.gpt_oss.mega_decode import MegaDecodeRunner
 
         self._mega_decode = MegaDecodeRunner(self)
@@ -837,7 +861,12 @@ class GptOssModel(nn.Module):
         rank=None,
         skip_final_norm=False,
         return_sp_shard=False,
+        aux_layer_ids=(),
     ):
+        # With a non-empty aux_layer_ids the result is (hidden_states, aux). aux is a
+        # list with one [T, H] tensor for each index, or None after the single-token
+        # kernel, which emits no auxiliary states. set_aux_hidden_state_layers turns
+        # the fused embedding off, so only the unfused path below gets aux layers.
         # GK FUSED RoPE: the giga-kernel computes cos/sin on-chip, so the host rotary_emb does
         # not run and passes no cos/sin.
         fuse_rope = self._gk_fuse_rope
@@ -909,7 +938,11 @@ class GptOssModel(nn.Module):
             position_embeddings,
             attn_metadata,
             return_sp_shard=return_sp_shard,
+            aux_layer_ids=aux_layer_ids,
         )
+        aux = None
+        if aux_layer_ids:
+            hidden_states, aux = hidden_states
 
         # The fused sampling tail applies this norm itself, on the far side of the row slice,
         # index_select and lm_head-DP gather the caller runs. RMSNorm is row-wise, so moving it
@@ -917,6 +950,8 @@ class GptOssModel(nn.Module):
         # normed tile in SBUF, instead of round-tripping [T, H] through HBM.
         if not skip_final_norm:
             hidden_states = self.norm(hidden_states)
+        if aux_layer_ids:
+            return hidden_states, aux
         return hidden_states
 
 
@@ -925,10 +960,20 @@ class GptOssModel(nn.Module):
 # =============================================================================
 
 
-class GptOssForCausalLM(nn.Module):
+def _runs_gk_dloc(model) -> bool:
+    """True when ``model`` runs the GK decode with a DLoC kernel (``gk_variant`` "c512" or
+    "c1024")."""
+    return model.use_stacked_kv_cache and (
+        getattr(model.config.neuron_config, "gk_variant", None) in GK_DLOC_VARIANTS
+    )
+
+
+class GptOssForCausalLM(nn.Module, SupportsEagle3):
     """DECODE-ONLY GPT-OSS giga-kernel model (selected when neuron_config.gk_decode
     is set). Prefill is served by the native per-layer model over disaggregated
-    inference; speculative decoding / Eagle3 are not supported on the GK path."""
+    inference. As an EAGLE3 target on the V2 model runner, the model runs the
+    spec-decode kernel (c128spec) on a verify step and returns the auxiliary
+    hidden states. The V2 verify graph accepts the drafts."""
 
     # The forward assembles the decode input_ids on the device, so the runner may send the
     # in-graph reorder arguments. A model without this attribute keeps the host swap path.
@@ -1032,8 +1077,8 @@ class GptOssForCausalLM(nn.Module):
 
         self.tail_kernel_ep = get_neuron_ep_degree()
         # The all-to-all decomposition, whose hop sizes must multiply to the lm_head TP size. A
-        # deployment selects it with neuron_config.gpt_oss_tail_hops. The (8, 16) default is the only
-        # tuple the gate admits and the measured one. (128,) is refused by the gate and falls back to torch.
+        # deployment selects it with neuron_config.gpt_oss_tail_hops. The (8, 16) default runs on
+        # any runtime build; the GK decode recipes set (128,), one hop. See _SUPPORTED_HOPS.
         self.tail_kernel_hops = tuple(config.neuron_config.gpt_oss_tail_hops)
         self.tail_identity_rows = self._tail_identity_rows_ok()
         # [H, V_s] copy of the lm_head shard. The chunked kernel takes lm_head_weight_t as [H, V_s],
@@ -1103,11 +1148,39 @@ class GptOssForCausalLM(nn.Module):
         return reason is None
 
     # >>> GK: whole-stack decode giga-kernel capability flag <<<
-    # The runner reads this to compile with --logical-nc-config=1 and to allocate the per-group
-    # KV buffers. Delegates to the inner GptOssModel.
+    # The runner reads this to require lnc=1 and to allocate the per-group KV buffers. Delegates to the inner GptOssModel.
     @property
     def use_stacked_kv_cache(self) -> bool:
         return getattr(self.model, "use_gk_decode", False)
+
+    # The KV layout that the GK kernel reads. "per_buffer" (c128): one base-0 buffer for each HMA
+    # group. "stacked" (c512 and c1024): one [2, group_size, nb, kv, block, d] allocation, given
+    # to the kernel as one [group_size, ...] K and one V. The spec-decode kernel (c128spec) of an
+    # EAGLE3 verify step also reads the stack, so c128 with aux layers is "stacked" too. The V2
+    # runner sets the aux layers in load_model. The worker sizes the KV budget and the runner
+    # allocates the cache after load_model, so both see the aux layers.
+    @property
+    def gk_kv_layout(self) -> str:
+        if _runs_gk_dloc(self) or (
+            self.use_stacked_kv_cache and self.model.aux_hidden_state_layers
+        ):
+            return "stacked"
+        return "per_buffer"
+
+    # Extra arguments of the GK decode compile. The c512 kernel is tuned and validated with
+    # OCP-compliant MX scale computation. The c1024 kernel is a copy of the c512 package, so it
+    # gets the same argument.
+    @property
+    def gk_compiler_args(self) -> tuple[str, ...]:
+        if _runs_gk_dloc(self):
+            return ("--enable-ocp-compliant-scale-computation",)
+        return ()
+
+    def set_kv_cache_stack(self, k_stack, v_stack):
+        """Store the K and V of the "stacked" layout as two tensor attributes, so the fork-child
+        meta-swap tracks them."""
+        self.model.K_cache_stack = k_stack
+        self.model.V_cache_stack = v_stack
 
     def set_kv_cache_buffers(self, k_bufs, v_bufs):
         """Store the per-group KV buffers as individual ``K_cache_buf_i`` / ``V_cache_buf_i`` attributes.
@@ -1117,6 +1190,48 @@ class GptOssForCausalLM(nn.Module):
         for i, (k, v) in enumerate(zip(k_bufs, v_bufs)):
             setattr(self.model, f"K_cache_buf_{i}", k)
             setattr(self.model, f"V_cache_buf_{i}", v)
+
+    # >>> EAGLE3: the draft reads the residual stream that enters these layers <<<
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers is None:
+            return
+        self.model.aux_hidden_state_layers = list(layers)
+        if not layers:
+            return
+        # c128spec is the speculative-decoding form of the c128 kernel. The c512 and
+        # c1024 kernels have none, and their requirements refuse speculative decoding,
+        # so this raises only for a configuration that skipped them.
+        gk_variant = getattr(self.config.neuron_config, "gk_variant", None)
+        if gk_variant in GK_DLOC_VARIANTS:
+            raise ValueError(
+                "EAGLE3 on the GPT-OSS decode giga-kernel verifies the drafts with "
+                f"the c128spec kernel, which needs gk_variant 'c128'. The {gk_variant} "
+                "giga-kernel has no speculative-decoding form."
+            )
+        # The spec-decode kernel has no fused embedding and no fused RoPE. The two
+        # switches apply to every decode graph of the model, so turn both off.
+        if self.model._gk_fuse_embed_hidden:
+            raise ValueError(
+                "EAGLE3 on the GPT-OSS decode giga-kernel needs the unfused embedding, "
+                "but VLLM_NEURON_MEGA_FUSE_EMBED_HIDDEN builds a hidden-dim embedding "
+                "shard that only the fused embedding can read. Unset "
+                "VLLM_NEURON_MEGA_FUSE_EMBED_HIDDEN."
+            )
+        self.model._gk_fuse_embed = False
+        self.model._gk_fuse_rope = False
+        if can_run_kernel(is_lnc1_kernel=True):
+            NF.require_gpt_oss_spec_mega_decode()
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.model.aux_hidden_state_layers:
+            return tuple(self.model.aux_hidden_state_layers)
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
+
+    # The shuffled hidden layout of model_mxfp4: 4 groups of unpadded_hidden_size // 4
+    # real values, each followed by padding. The draft loads its fc in this layout.
+    def get_eagle3_hidden_pad_groups(self) -> int:
+        return 4
 
     @torch.no_grad()
     def forward(
@@ -1129,8 +1244,8 @@ class GptOssForCausalLM(nn.Module):
         logit_mask=None,
         rank=None,
         **kwargs,  # absorb runner-passed args this decode-only path ignores
-        # (spec_decode_metadata=None, inputs_embeds/is_token_ids/rotary_* — no
-        # prefill, prompt-embeds, or speculative decoding on the GK decode path).
+        # (inputs_embeds/is_token_ids/rotary_* — no prefill or prompt-embeds on the
+        # GK decode path, and the V2 verify graph accepts the drafts).
     ):
         # Assemble the decode input_ids on the device.
         #
@@ -1157,6 +1272,17 @@ class GptOssForCausalLM(nn.Module):
             )
 
         positions = positions.to(torch.int32)
+
+        # EAGLE3: set_aux_hidden_state_layers names the aux layers. The model then also
+        # returns the auxiliary hidden states of every token for the draft graph.
+        aux_layer_ids = tuple(self.model.aux_hidden_state_layers)
+        # The step kind: with aux layers, more than one token for each sequence is a
+        # verify step. The giga kernel selects c128spec by the same rule, so the two
+        # decisions agree.
+        is_spec_verify = (
+            bool(aux_layer_ids)
+            and decode_tokens_per_sequence(positions, attn_metadata) > 1
+        )
 
         # >>> FUSED SAMPLING TAIL: decide before the stack runs <<<
         # The kernel norms its own input, so "skip the final norm" and "call the kernel" are one
@@ -1197,6 +1323,7 @@ class GptOssForCausalLM(nn.Module):
                 ep=self.tail_kernel_ep,
                 hops=self.tail_kernel_hops,
                 lm_head_tp_ranks=self.tail_kernel_tp_ranks,
+                is_spec_verify=is_spec_verify,
                 mode=tail_mode,
             )
             is not None
@@ -1205,8 +1332,11 @@ class GptOssForCausalLM(nn.Module):
 
         # >>> FLAT ROW GATHER: one all_gather over the lm_head TP group <<<
         # Needs mlp_dp_size == 1 and sampling_positions identity over the local rows.
+        # The flat gather and its local-rows form are not measured on a verify step, so a
+        # verify step keeps the gathered form.
         flat_row_gather = (
             envs.VLLM_NEURON_TAIL_FLAT_ROW_GATHER
+            and not is_spec_verify
             and tail_mode is TailMode.CHUNKED
             and self.mlp_dp_group.world_size == 1
             and self.lm_head_dp_size > 1
@@ -1225,7 +1355,24 @@ class GptOssForCausalLM(nn.Module):
             rank=rank,
             skip_final_norm=tail_mode.skips_model_final_norm,
             return_sp_shard=flat_row_gather,
+            aux_layer_ids=aux_layer_ids,
         )
+        aux_hidden_states = None
+        if aux_layer_ids:
+            hidden_states, aux_list = hidden_states
+            if aux_list is None:
+                # A step with one token for each row runs the single-token kernel,
+                # which emits no auxiliary states. Only a row within K + 1 tokens of
+                # max_model_len gives such a step. Zeros keep the output contract. The
+                # draft graph still runs and proposes from the zeros. The next verify
+                # step checks these drafts as usual, so they cost acceptance only.
+                aux_hidden_states = torch.zeros(
+                    (positions.shape[0], self.config.hidden_size * len(aux_layer_ids)),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            else:
+                aux_hidden_states = torch.cat(aux_list, dim=-1)
         _glue_zero = tail_glue_anchor_zero(hidden_states) if tail_local_rows else None
         if _glue_zero is not None:
             sampling_params = sampling_params + _glue_zero.to(sampling_params.dtype)
@@ -1340,6 +1487,8 @@ class GptOssForCausalLM(nn.Module):
                 hidden_actual=self.config.unpadded_hidden_size,
                 zero_interleaved_pad=True,
                 local_rows_rank=_local_rows_rank,
+                # The verify step pins the chunk count of the kernel's top-k.
+                is_spec_verify=is_spec_verify,
             )
             if tail_local_rows:
                 sampled_tokens = self.tp_group.all_gather(owned_tokens, dim=0)
@@ -1417,6 +1566,8 @@ class GptOssForCausalLM(nn.Module):
             )
             sampled_tokens = sampled_tokens.index_select(0, _idx_s)
 
+        if aux_hidden_states is not None:
+            return sampled_tokens, aux_hidden_states, gathered_logits
         return sampled_tokens, gathered_logits
 
     @classmethod
@@ -1668,11 +1819,15 @@ class GptOssForCausalLM(nn.Module):
         self, checkpoint: SafetensorsCheckpoint, device: torch.device
     ):
         """Load KV cache quantization scales from checkpoint if provided."""
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            warn_missing_kv_cache_scales,
+        )
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
 
+        missing_scale_keys = []
         for layer_id in range(len(self.model.layers)):
             attn = self.model.layers[layer_id].self_attn
 
@@ -1688,8 +1843,15 @@ class GptOssForCausalLM(nn.Module):
                         dtype=torch.bfloat16, device=device
                     )
                 else:
+                    missing_scale_keys.append(key)
                     val = torch.ones(1, dtype=torch.bfloat16, device=device)
                 setattr(attn, scale_name, val.reshape(1, 1))
 
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
+
+        warn_missing_kv_cache_scales(
+            missing_scale_keys,
+            len(self.model.layers),
+            set(checkpoint._tensor_name_to_file),
+        )

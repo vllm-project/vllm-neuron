@@ -29,6 +29,8 @@ from nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx import (
 
 from vllm_neuron import envs
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import LNC2_ACTION, use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -221,8 +223,10 @@ def moe_cte(
         - gate_up_proj_scale and down_proj_scale must both be provided or neither
         - For shard_on_block: only PING_PONG strategy is currently supported
         - For shard_on_block_mx: H must be in [512, 8192] and divisible by 512,
-          is_tensor_update_accumulating must be True, requires exactly 2 NeuronCores,
+          is_tensor_update_accumulating must be True, runs on 1 or 2 NeuronCores,
           weights must be pre-quantized in MXFP4/MXFP8 tiled format
+        - At LNC 1: the non-MX implementations use the PyTorch fallback, and
+          shard_on_i_mx / shard_on_i_mx_hybrid raise NotImplementedError
         - For shard_on_block_mx with conditions: conditions.shape[0] must equal N + 2
         - For shard_on_block_mx: n_static_blocks > 0 must be < N
         - For shard_on_i_hybrid: conditions tensor is required
@@ -312,7 +316,7 @@ def moe_cte(
                 f"{int(envs.VLLM_NEURON_DISABLE_NKI_KERNELS)}."
             )
         wrapped_kernel = wrap_nki(_torch_compatible_moe_cte_static_mx_kernel)
-        output = wrapped_kernel[2](
+        output = wrapped_kernel[get_logical_nc_config()](
             hidden_states=hidden_states,
             expert_affinities_masked=expert_affinities_masked,
             gate_up_proj_weight=gate_up_proj_weight,
@@ -346,11 +350,11 @@ def moe_cte(
             down_in_scale=down_in_scale,
         )
         # ``bwmm_shard_on_block_mx`` returns a [2, T, H] accumulating buffer
-        # under ``is_tensor_update_accumulating=True``; trim to [T, H] to
-        # match the standard return.
+        # under ``is_tensor_update_accumulating=True`` at LNC 2, and a [T, H]
+        # buffer at LNC 1. Trim to [T, H] to match the standard return.
         if is_tensor_update_accumulating:
             T, H = hidden_states.shape[0], hidden_states.shape[-1]
-            output = output[0, :T, :H]
+            output = output[0, :T, :H] if output.ndim == 3 else output[:T, :H]
         return output
 
     if _can_use_moe_cte_kernel(
@@ -361,7 +365,7 @@ def moe_cte(
         down_proj_scale,
     ):
         wrapped_kernel = wrap_nki(_torch_compatible_moe_cte_kernel)
-        output = wrapped_kernel[2](
+        output = wrapped_kernel[get_logical_nc_config()](
             hidden_states=hidden_states,
             expert_affinities_masked=expert_affinities_masked,
             gate_up_proj_weight=gate_up_proj_weight,
@@ -400,11 +404,18 @@ def moe_cte(
             use_packed_scales=use_packed_scales,
         )
 
-        if is_tensor_update_accumulating and implementation in [
-            MoECTEImplementation.shard_on_block_mx,
-            MoECTEImplementation.shard_on_i_mx,
-            MoECTEImplementation.shard_on_i_mx_hybrid,
-        ]:
+        # The MX kernels return a [2, T, H] accumulating buffer at LNC 2. At LNC 1
+        # shard_on_block_mx returns [T, H], which needs no trim.
+        if (
+            is_tensor_update_accumulating
+            and implementation
+            in [
+                MoECTEImplementation.shard_on_block_mx,
+                MoECTEImplementation.shard_on_i_mx,
+                MoECTEImplementation.shard_on_i_mx_hybrid,
+            ]
+            and output.ndim == 3
+        ):
             output = output[0, ...]
         elif (
             is_tensor_update_accumulating
@@ -626,6 +637,7 @@ def _can_use_moe_cte_kernel(
 
     if implementation in [
         MoECTEImplementation.shard_on_block_mx,
+        MoECTEImplementation.shard_on_block_mx_v2,
         MoECTEImplementation.shard_on_i_mx,
         MoECTEImplementation.shard_on_i_mx_hybrid,
     ]:
@@ -638,9 +650,31 @@ def _can_use_moe_cte_kernel(
         if str(hidden_states.device) == "cpu":
             raise RuntimeError("MX quantized compute not supported on CPU")
 
+        if (
+            implementation
+            in [
+                MoECTEImplementation.shard_on_i_mx,
+                MoECTEImplementation.shard_on_i_mx_hybrid,
+            ]
+            and get_logical_nc_config() == 1
+        ):
+            raise NotImplementedError(
+                f"moe_cte {implementation.name} cannot run at "
+                "NEURON_LOGICAL_NC_CONFIG=1. The kernel shards I across 2 cores, and "
+                "MX weights have no torch path. Use shard_on_block_mx_v2. Or, "
+                f"{LNC2_ACTION}"
+            )
+
         return True
     else:
         if not can_run_kernel(hidden_states):
+            return False
+
+        # The non-MX kernels need 2 cores: shard_on_block strides the blocks by 2,
+        # and shard_on_I asserts 2 shards.
+        if use_lnc1_fallback(
+            f"moe_cte.{implementation.name}", "the non-MX kernel needs 2 cores"
+        ):
             return False
 
         return True

@@ -1,6 +1,6 @@
 # Core dependencies with Neuron-compatible constraints
 setuptools-scm>=8
-urllib3>=2.6.0
+urllib3>=2.8.0
 
 # Neuron torch compile/runtime framework
 # Left unpinned to resolve based on vLLM's torch requirement
@@ -11,7 +11,7 @@ neuronx-cc
 nki
 
 # vLLM installation
-vllm==0.29.0
+vllm==0.32.0
 
 # Pin <0.137: 0.137's `_IncludedRouter` breaks prometheus-fastapi-instrumentator
 fastapi[standard]>=0.115.0,<0.137
@@ -19,10 +19,10 @@ fastapi[standard]>=0.115.0,<0.137
 # Ceiling only: the floor comes transitively from vllm's own requirement.
 # Majors break silently (v4->v5 moved rope config keys -> garbage logits,
 # see #2164), so block the next one from being resolved in unreviewed.
-# vllm 0.29.0 sets no ceiling. transformers 5.19.0 changes the video
-# processor mapping values from strings to dicts, and vllm 0.29.0 cannot
-# read a dict value, so each video request fails. Use the vllm 0.31.0
-# ceiling until the vllm pin includes the fix (vllm PR #60381).
+# Pinned below 5.18.0: 5.18.0 and later make the HF image processor about 20%
+# slower on the host (huggingface/transformers#50100, caused by #48897).
+# Remove the pin when an upstream release fixes it. transformers 5.17 needs
+# huggingface_hub<2.0, so pip also installs a 1.x huggingface_hub.
 transformers<5.18.0
 
 # Prometheus metrics

@@ -10,11 +10,24 @@ import nki.language as nl
 
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
 
 # TODO: Need to test and extend to max allowed RG size
-_TP4_GROUP_SIZE = 4
+# The kernel runs on the ranks of one Trn2 chip: 4 ranks at LNC 2 and 8 ranks at
+# LNC 1. A chip holds 8 physical NeuronCores.
+_CHIP_PHYSICAL_CORES = 8
+
+
+def _chip_group_size() -> int:
+    """Return the number of ranks on one Trn2 chip at the LNC degree of this process.
+
+    Example:
+        >>> _chip_group_size()  # at LNC 2
+        4
+    """
+    return _CHIP_PHYSICAL_CORES // get_logical_nc_config()
 
 
 def all_gather_v(
@@ -99,7 +112,7 @@ def all_gather_v(
 
     wrapped = wrap_nki(_all_gather_v_nki)
 
-    return wrapped[2](
+    return wrapped[get_logical_nc_config()](
         input=input,
         output=output,
         group=group,
@@ -122,7 +135,7 @@ def _validate_all_gather_v(group, metadata, has_rdispls):
         - Metadata must have uint32 dtype
         - Metadata must have 3 rows (send_counts, send_displs, recv_counts)
         - Metadata must have the same number of columns as group size
-        - Group size must be exactly 4 (TP4, intra-chip, LNC=2)
+        - Group size must be the ranks of one chip: 4 at LNC 2, 8 at LNC 1
 
     ``priority`` is passed straight through to the underlying instruction, which
     validates it against the target hardware (NeuronCore-v4+ only).
@@ -145,9 +158,10 @@ def _validate_all_gather_v(group, metadata, has_rdispls):
     assert metadata.shape[1] == len(group), (
         f"Expected dim1 of metadata equal to process group size, but got {metadata.shape=}, {len(group)=}"
     )
-    assert len(group) == _TP4_GROUP_SIZE, (
-        f"all_gather_v collective is scoped to require replica group size: {_TP4_GROUP_SIZE} ranks "
-        f"in the collective group, but got {len(group)=}"
+    group_size = _chip_group_size()
+    assert len(group) == group_size, (
+        f"all_gather_v collective is scoped to require replica group size: {group_size} ranks "
+        f"in the collective group at LNC {get_logical_nc_config()}, but got {len(group)=}"
     )
 
 

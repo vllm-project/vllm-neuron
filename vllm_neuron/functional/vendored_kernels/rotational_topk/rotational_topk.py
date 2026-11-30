@@ -30,6 +30,7 @@ from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 from .cascaded_max_utils import predicated_folded_load, unfolded_store
 from .rotational_topk_utils import (
     HW_PARAMS,
+    _get_dtype_lowest,
     RotationalTopkConfig,
     TopkConfig,
     build_rotation_matrix,
@@ -222,6 +223,27 @@ def rotational_topk(
         engine=nisa.vector_engine,
     )
 
+    # Mark the pad slots (global index >= vocab_size) once for all tiles.
+    n_pad_cols = 0
+    pad_mask = None
+    neg_inf = None
+    if config.vocab_size != n_stages * stage_free_size:
+        remainder = config.vocab_size % stage_free_size
+        n_pad_cols = stage_free_size - remainder
+        pad_mask = nl.ndarray(
+            (total_partition_dim, n_pad_cols), dtype=nl.uint8, buffer=nl.sbuf
+        )
+        nisa.tensor_scalar(
+            dst=pad_mask,
+            data=indices[:, nl.ds(remainder, n_pad_cols)],
+            op0=nl.greater_equal,
+            operand0=float(config.vocab_size),
+        )
+        neg_inf = nl.ndarray(
+            (total_partition_dim, n_pad_cols), dtype=inp.dtype, buffer=nl.sbuf
+        )
+        nisa.memset(dst=neg_inf, value=float("-inf"))
+
     for tile_idx in nl.sequential_range(n_bxs_tiles):
         tile_batch_start = lnc_batch_start + tile_idx * tile_size
         tile_batch_end = min(
@@ -236,6 +258,9 @@ def rotational_topk(
             rotation=rotation,
             rotation_f32=rotation_f32,
             indices=indices,
+            n_pad_cols=n_pad_cols,
+            pad_mask=pad_mask,
+            neg_inf=neg_inf,
         )
 
         tile_bxs = tile_batch_end - tile_batch_start
@@ -289,6 +314,9 @@ def _topk_rotated_core(
     rotation: nl.NkiTensor,
     rotation_f32: nl.NkiTensor,
     indices: nl.NkiTensor,
+    n_pad_cols: int = 0,
+    pad_mask=None,
+    neg_inf=None,
 ) -> Tuple[nl.NkiTensor, nl.NkiTensor]:
     """
     Core rotational top-k algorithm implementation.
@@ -340,13 +368,41 @@ def _topk_rotated_core(
         (total_partition_dim, concatenated_stage_free_dim), dtype=inp.dtype
     )
 
+    # Pad the last fold with -inf, so a pad loses to every real value, also to a
+    # masked logit (finfo.min). Each fold holds local_top_k_per_stage real elements
+    # (_folds_hold_local_k), so a stage never selects a pad.
     predicated_folded_load(
         data_hbm=inp,
         fold_factor=n_stages,
         data_sb=values,
         batch_start=batch_start,
         batch_end=batch_end,
+        fill_value=float("-inf"),
     )
+
+    # Use only the partitions that the load writes. The others are not
+    # initialized in a partial BxS tile. (Upstream nkilib b781f0b9b.)
+    valid_pdim = (batch_end - batch_start) * n_stages
+    values = values[0:valid_pdim, :]
+    indices = indices[0:valid_pdim, :]
+    rotation = rotation[0:valid_pdim, 0:valid_pdim]
+    rotation_f32 = rotation_f32[0:valid_pdim, 0:valid_pdim]
+
+    # Change -inf input to the lowest finite value. In the rotation matmul,
+    # 0 * -inf gives NaN for every row of the tile. Then put -inf back in the pads.
+    nisa.tensor_scalar(
+        dst=values[:, nl.ds(0, stage_free_size)],
+        data=values[:, nl.ds(0, stage_free_size)],
+        op0=nl.maximum,
+        operand0=_get_dtype_lowest(inp.dtype),
+    )
+    if n_pad_cols > 0:
+        remainder = stage_free_size - n_pad_cols
+        nisa.tensor_copy_predicated(
+            dst=values[:, nl.ds(remainder, n_pad_cols)],
+            src=neg_inf[0:valid_pdim, :],
+            predicate=pad_mask[0:valid_pdim, :],
+        )
 
     for stage_idx in nl.static_range(n_stages):
         offset = stage_free_size + (local_top_k_per_stage * stage_idx)

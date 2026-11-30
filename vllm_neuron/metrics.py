@@ -42,8 +42,9 @@ NEFF_EXECUTION_COUNT = Counter(
 
 COMPILATION_TIME = Gauge(
     "vllm_neuron:compilation_time_seconds",
-    "Time spent compiling Neuron graphs (FX trace + neuronxcc compile). Includes compile cache hits.",
-    labelnames=["model_name", "bucket_name"],
+    "Worker wall time for graph extraction, compilation, and warmup. "
+    "Includes cache hits and rank barriers.",
+    labelnames=["model_name"],
     multiprocess_mode="max",
 )
 
@@ -57,6 +58,14 @@ STARTUP_TIME = Gauge(
 MODEL_LOAD_TIME = Gauge(
     "vllm_neuron:model_load_time_seconds",
     "Time spent loading model weights to device (host to HBM transfer).",
+    labelnames=["model_name"],
+    multiprocess_mode="max",
+)
+
+INIT_DURATION = Gauge(
+    "vllm_neuron:init_duration_seconds",
+    "Worker startup outside weight loading, device transfer, compilation, and "
+    "warmup. The maximum over the workers.",
     labelnames=["model_name"],
     multiprocess_mode="max",
 )

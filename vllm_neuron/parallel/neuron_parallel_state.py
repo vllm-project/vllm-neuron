@@ -206,6 +206,11 @@ def init_model_parallel_group(
     )
 
 
+# The factory that the vLLM patch installs. The patch installs this reference,
+# not the module-level name, so a later change of the name does not change the
+# factory in vLLM. The patch is applied one time for each process.
+_NEURON_INIT_MODEL_PARALLEL_GROUP = init_model_parallel_group
+
 _vllm_factory_patched = False
 
 
@@ -229,7 +234,7 @@ def _patch_vllm_init_model_parallel_group() -> None:
     global _vllm_factory_patched
     if _vllm_factory_patched:
         return
-    vllm_parallel_state.init_model_parallel_group = init_model_parallel_group
+    vllm_parallel_state.init_model_parallel_group = _NEURON_INIT_MODEL_PARALLEL_GROUP
     _vllm_factory_patched = True
     logger.debug("Patched vllm.distributed.parallel_state.init_model_parallel_group")
 
@@ -273,6 +278,11 @@ def init_world_group(
     )
 
 
+# The world-group factory that the vLLM patch installs. See
+# _NEURON_INIT_MODEL_PARALLEL_GROUP for why this is a separate reference.
+_NEURON_INIT_WORLD_GROUP = init_world_group
+
+
 def _patch_vllm_init_world_group() -> None:
     """Route vLLM's world-group creation through the Neuron coordinator.
 
@@ -287,7 +297,7 @@ def _patch_vllm_init_world_group() -> None:
     global _vllm_world_group_patched
     if _vllm_world_group_patched:
         return
-    vllm_parallel_state.init_world_group = init_world_group
+    vllm_parallel_state.init_world_group = _NEURON_INIT_WORLD_GROUP
     _vllm_world_group_patched = True
     logger.debug("Patched vllm.distributed.parallel_state.init_world_group")
 
@@ -386,9 +396,11 @@ def _build_2d_mesh(
     """
     Build a 2D mesh of ranks and return (row_groups, col_groups).
 
-    On TRN2 with a 64-rank 8x8 setup, uses a special non-contiguous mesh
-    topology unless ``VLLM_NEURON_SWITCH_CC`` is set. All parallelism dimensions
-    (EP, Sampling DP) share this mesh logic.
+    On a full TRN2 instance, uses a special non-contiguous mesh topology unless
+    ``VLLM_NEURON_SWITCH_CC`` is set. Each row of that mesh holds two linked
+    chips (see ``get_trn2_linked_chip_mesh``): 8 rows of 8 ranks at LNC 2, and 8
+    rows of 16 ranks at LNC 1. All parallelism dimensions (EP, Sampling DP)
+    share this mesh logic.
 
     TODO: Remove VLLM_NEURON_SWITCH_CC and derive topology from instance type.
 
@@ -405,21 +417,18 @@ def _build_2d_mesh(
       col_groups: [[0,4], [1,5], [2,6], [3,7]]
     """
     from vllm_neuron import envs
+    from vllm_neuron.utils.hardware_config import get_trn2_linked_chip_mesh
 
     total = row_size * num_rows
+    linked_chip_mesh = get_trn2_linked_chip_mesh()
 
-    # Special case: 8x8 topology for TRN2
-    if not envs.VLLM_NEURON_SWITCH_CC and total == 64 and row_size == 8:
-        mesh = [
-            [0, 1, 2, 3, 12, 13, 14, 15],
-            [4, 5, 6, 7, 8, 9, 10, 11],
-            [16, 17, 18, 19, 28, 29, 30, 31],
-            [20, 21, 22, 23, 24, 25, 26, 27],
-            [32, 33, 34, 35, 44, 45, 46, 47],
-            [36, 37, 38, 39, 40, 41, 42, 43],
-            [48, 49, 50, 51, 60, 61, 62, 63],
-            [52, 53, 54, 55, 56, 57, 58, 59],
-        ]
+    # Special case: the linked-chip topology of a full TRN2 instance.
+    if (
+        not envs.VLLM_NEURON_SWITCH_CC
+        and num_rows == len(linked_chip_mesh)
+        and row_size == len(linked_chip_mesh[0])
+    ):
+        mesh = linked_chip_mesh
     else:
         mesh = [ranks[i * row_size : (i + 1) * row_size] for i in range(num_rows)]
 
@@ -1737,6 +1746,13 @@ def get_neuron_embedding_dp_group() -> GroupCoordinator:
     return _NEURON_EMBEDDING_DP
 
 
+def get_neuron_embedding_dp_size() -> int:
+    """Return the Embedding DP degree (1 if not initialized)."""
+    if _NEURON_EMBEDDING_DP is None:
+        return 1
+    return _NEURON_EMBEDDING_DP.world_size
+
+
 def get_neuron_lm_head_tp_group() -> GroupCoordinator:
     """Return the LM Head TP GroupCoordinator (TP * lm_head_dp_size ranks)."""
     assert _NEURON_LM_HEAD_TP is not None, (
@@ -1753,6 +1769,13 @@ def get_neuron_lm_head_dp_group() -> GroupCoordinator:
         "Call initialize_neuron_parallel_state() with lm_head_dp_size > 1."
     )
     return _NEURON_LM_HEAD_DP
+
+
+def get_neuron_lm_head_dp_size() -> int:
+    """Return the LM Head DP degree (1 if not initialized)."""
+    if _NEURON_LM_HEAD_DP is None:
+        return 1
+    return _NEURON_LM_HEAD_DP.world_size
 
 
 def get_neuron_mlp_tp_group() -> GroupCoordinator:

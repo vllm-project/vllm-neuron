@@ -42,6 +42,7 @@ from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
 # Trailing packed-token-index columns in the MoE-combine input ([N, H+2]): 2 bf16 cols
@@ -225,7 +226,7 @@ def _reduce_scatter_v_combine(
     n_dyn_tensor = torch.tensor([[n_dyn]], dtype=torch.int32, device=input.device)
 
     wrapped = wrap_nki(_reduce_scatter_v_combine_nki)
-    return wrapped[2](
+    return wrapped[get_logical_nc_config()](
         input=input,
         metadata=metadata,
         n_dyn_tensor=n_dyn_tensor,

@@ -582,7 +582,7 @@ class Qwen3ASREncoder(nn.Module):
         bound_max: torch.Tensor,
         chunk_slots: torch.Tensor,
         encoder_cache_buffer: torch.Tensor | None = None,
-        write_block_ids: torch.Tensor | None = None,
+        write_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the full audio encoder on one packed feature stream.
 
@@ -604,15 +604,19 @@ class Qwen3ASREncoder(nn.Module):
                 in block-local index space.
             chunk_slots: ``[num_blocks * slots_per_block]`` int64, the gather
                 index from ``AudioBlockAssignment.chunk_slots()`` used by the
-                ``index_select`` below. Entry ``s`` is the conv-output chunk
-                index that fills block slot ``s``. A real slot points at its base
-                chunk; a padding slot points at chunk 0 (a harmless duplicate),
+                ``index_select`` below. Entry ``s`` is the base chunk index that
+                fills block slot ``s``. At DP > 1 the gather runs on the mel
+                chunks, before the conv frontend; at DP 1 it runs on the conv
+                output. A real slot points at its base chunk; a
+                padding slot points at chunk 0 (a harmless duplicate),
                 and the bounds give it an empty span so it does not attend.
             encoder_cache_buffer: optional ``[num_cache_blocks, cache_block_size, output_dim]``.
                 Pre-allocated device cache (input-output alias). The last dim is
                 output_dim (post-projector), not d_model.
-            write_block_ids: ``[num_ve_blocks]`` int64. It maps encoder output
-                block ``i`` to a cache buffer block index.
+            write_indices: ``[num_blocks * block_size]`` int64. It maps each
+                flattened encoder output row to a flattened cache buffer row
+                (``cache_block * cache_block_size + offset``). Padding rows map
+                to the scratch block. See ``compute_audio_cache_scatter_indices``.
 
         Returns:
             The updated ``encoder_cache_buffer`` (same tensor, aliased). It returns
@@ -626,7 +630,15 @@ class Qwen3ASREncoder(nn.Module):
             num_chunks               = base chunks in this input            [feature_length / num_mel_frames_per_chunk]
             block_size               = post-CNN tokens per block, kernel-aligned, from the bounds
             slots_per_block          = whole chunk slots in one block       [block_size // num_tokens_per_chunk]
-            num_blocks               = attention blocks, from the bounds
+            num_blocks               = attention blocks, from the bounds (after the DP scatter: this rank)
+            num_slots                = chunk slots that this rank runs  [num_blocks * slots_per_block]
+
+        ``num_chunks`` and ``num_slots`` are different counts. ``num_chunks`` is
+        the size of the gather source. ``num_slots`` is the size of this rank's
+        gather output, after the DP scatter. They are equal only at DP 1 when the
+        caller pads the mel to whole slots, as the top-level model does. A caller
+        can also pass the compact stream (``AudioBlockAssignment.feature_length``),
+        which has fewer chunks than slots.
 
         The input is one packed feature stream, so the leading batch dim is
         always 1. The code expresses batching across num_blocks.
@@ -662,9 +674,9 @@ class Qwen3ASREncoder(nn.Module):
         if nc is not None and block_size != nc.encoder_attention_block_size:
             raise ValueError(
                 f"The bounds block size ({block_size}) does not match "
-                f"neuron_config.encoder_attention_block_size "
-                f"({nc.encoder_attention_block_size}). Fix the preprocessing or "
-                f"the bucket block size."
+                f"the encoder attention block size ({nc.encoder_attention_block_size}, "
+                f"the block_size of encoder_graph_shapes). Fix the preprocessing "
+                f"or the block size."
             )
 
         num_chunks = feature_length // num_mel_frames_per_chunk
@@ -686,16 +698,43 @@ class Qwen3ASREncoder(nn.Module):
             )  # moves num_chunks to the batch dim
         )  # this single permute is valid only because the batch dim is 1
 
-        # Step 2: Conv frontend (3x s2p1 -> 8x downsample): [num_chunks, C, freq, time_steps].
+        # Step 2: Gather base chunks into their block slots, and shard the slots
+        # across DP ranks. The conv frontend runs on each base chunk on its own
+        # (chunks are the batch dim), so conv(index_select(mel)) equals
+        # index_select(conv(mel)). The gather can run before or after the conv:
+        # - DP > 1: gather and shard BEFORE the conv, so that each rank runs the
+        #   conv on its own blocks only.
+        # - DP 1: gather AFTER the conv. Then the conv runs once per base chunk,
+        #   not once per slot (padding slots repeat chunk 0), which is less work
+        #   when a short clip is padded up to its block.
+        if self.dp_size > 1:
+            # >>> PARALLELISM: DP scatter — each rank takes its slice of blocks <<<
+            # Blocks are independent, so each rank only needs its own.
+            # shard_select keeps the offset a runtime graph input, so all ranks
+            # share one graph.
+            assert num_blocks % self.dp_size == 0, (
+                f"num_blocks ({num_blocks}) must be a multiple of dp_size "
+                f"({self.dp_size}). Fix the dp-aligned block padding in "
+                f"plan_audio_blocks."
+            )
+            # [num_chunks, 1, mel, frames] -> [num_slots, 1, mel, frames]
+            chunked = chunked.index_select(0, chunk_slots)
+            chunked = shard_select(chunked, 0, self.dp_group)
+            bound_min = shard_select(bound_min, 0, self.dp_group)
+            bound_max = shard_select(bound_max, 0, self.dp_group)
+            num_blocks = num_blocks // self.dp_size
+
+        # Step 3: Conv frontend (3x s2p1 -> 8x downsample): [n, C, freq, time_steps],
+        # where n is this rank's slots (DP > 1) or the base chunks (DP 1).
         x = gelu(self._conv1_addmm(chunked))
         x = gelu(self.conv2d2(x))
         x = gelu(self.conv2d3(x))
-        _, conv_channels, freq_bins, time_steps = x.shape
+        n, conv_channels, freq_bins, time_steps = x.shape
         x = self.conv_out(
             x.permute(0, 3, 1, 2)
             .contiguous()
-            .view(num_chunks, time_steps, conv_channels * freq_bins)
-        )  # [num_chunks, time_steps, d_model]
+            .view(n, time_steps, conv_channels * freq_bins)
+        )  # [n, time_steps, d_model]
         # Sinusoidal position embedding, added per base chunk (no RoPE).
         x = x + self.positional_embedding(time_steps).to(x.dtype)
 
@@ -705,9 +744,11 @@ class Qwen3ASREncoder(nn.Module):
             f"{self.config.max_position_embeddings}."
         )
 
-        # Step 3: Gather base chunks into their block slots.
-        # [num_chunks, t, H] -> [num_slots, t, H]
-        x = x.index_select(0, chunk_slots)
+        if self.dp_size == 1:
+            # [num_chunks, t, H] -> [num_slots, t, H]
+            x = x.index_select(0, chunk_slots)
+
+        # Pack the chunk slots into blocks.
         # -> [num_blocks, slots_per_block * t, H]
         x = x.reshape(num_blocks, slots_per_block * time_steps, -1)
         # Pad the block tail up to the kernel-aligned block size, e.g.
@@ -716,19 +757,6 @@ class Qwen3ASREncoder(nn.Module):
         seq_pad = block_size - x.shape[1]
         if seq_pad > 0:
             x = F.pad(x, (0, 0, 0, seq_pad))
-
-        # >>> PARALLELISM: DP scatter — each rank takes its slice of blocks <<<
-        # Blocks are independent, so each rank only needs its own. shard_select
-        # keeps the offset a runtime graph input, so all ranks share one graph.
-        if self.dp_size > 1:
-            assert num_blocks % self.dp_size == 0, (
-                f"num_blocks ({num_blocks}) must be a multiple of dp_size "
-                f"({self.dp_size}). Fix the dp-aligned block padding in "
-                f"plan_audio_blocks."
-            )
-            x = shard_select(x, 0, self.dp_group)
-            bound_min = shard_select(bound_min, 0, self.dp_group)
-            bound_max = shard_select(bound_max, 0, self.dp_group)
 
         # Step 4: Transformer layers
         for layer in self.layers:
@@ -745,8 +773,17 @@ class Qwen3ASREncoder(nn.Module):
             x = self.dp_group.all_gather(x, dim=0)
 
         # Step 6:  Write to the encoder cache buffer.
+        # write_indices maps each flattened output row to a flat cache row.
+        # Split it into (block, offset) and index the 3D buffer directly: an
+        # in-place write through a reshaped view does not reach the aliased
+        # buffer on the XLA backend.
         if encoder_cache_buffer is not None:
-            encoder_cache_buffer.index_put_((write_block_ids,), x)
+            cache_block_size = encoder_cache_buffer.shape[1]
+            output_dim = encoder_cache_buffer.shape[-1]
+            encoder_cache_buffer.index_put_(
+                (write_indices // cache_block_size, write_indices % cache_block_size),
+                x.reshape(-1, output_dim),
+            )
             return encoder_cache_buffer
         # Module tests pass no cache, use the returned embeddings directly.
         return x

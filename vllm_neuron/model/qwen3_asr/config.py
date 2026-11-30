@@ -15,6 +15,7 @@ from dataclasses import dataclass, fields
 import torch
 from transformers import PretrainedConfig
 
+from vllm_neuron.model.config_utils import hoist_rope_parameters
 from vllm_neuron.model.neuron_config import EncoderNeuronConfig, NeuronConfig
 from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import (
     _ATTN_SEQ_ALIGN,
@@ -48,6 +49,7 @@ def _from_hf_sub_config(cls, hf_sub_config, neuron_config=None):
     else:
         raise TypeError(f"Unsupported config type: {type(hf_sub_config)}")
 
+    config_dict = hoist_rope_parameters(config_dict)
     field_names = {f.name for f in fields(cls)}
     filtered = {k: v for k, v in config_dict.items() if k in field_names}
 
@@ -210,16 +212,18 @@ class Qwen3ASRAudioConfig:
             block_size = self.neuron_config.encoder_attention_block_size
             if block_size % _ATTN_SEQ_ALIGN != 0:
                 raise ValueError(
-                    f"encoder_attention_block_size ({block_size}) must be a "
-                    f"multiple of {_ATTN_SEQ_ALIGN}; the attention kernel reads "
+                    f"The encoder attention block size ({block_size}, the "
+                    f"block_size of encoder_graph_shapes) must be a multiple of "
+                    f"{_ATTN_SEQ_ALIGN}; the attention kernel reads "
                     f"the bounds with a per-block stride of "
                     f"{_ATTN_SEQ_ALIGN} * ceil(block_size / {_ATTN_SEQ_ALIGN})."
                 )
             # Attention is block-local, so a block must hold at least one whole window
             if block_size < self.window_tokens:
                 raise ValueError(
-                    f"encoder_attention_block_size ({block_size}) must be at "
-                    f"least window_tokens ({self.window_tokens}); one inference "
+                    f"The encoder attention block size ({block_size}, the "
+                    f"block_size of encoder_graph_shapes) must be at least "
+                    f"window_tokens ({self.window_tokens}); one inference "
                     f"window cannot span two attention blocks."
                 )
 

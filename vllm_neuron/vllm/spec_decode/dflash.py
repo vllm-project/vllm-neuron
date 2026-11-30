@@ -18,7 +18,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_neuron import envs
 from vllm_neuron.metrics import (
-    COMPILATION_TIME,
     MODEL_LOAD_SIZE,
     MODEL_LOAD_TIME,
     NEFF_EXECUTION_COUNT,
@@ -31,6 +30,155 @@ from vllm_neuron.model.registry import get_models
 from vllm_neuron.utils.neuron_utils import model_forward_context
 
 logger = logging.getLogger(__name__)
+
+
+def dflash_checkpoint_block_size(draft_hf_config: Any) -> int:
+    """Return the query-block length of a DFlash draft checkpoint.
+
+    The block holds the bonus token and one mask token per draft, so the
+    checkpoint proposes ``block_size - 1`` drafts. The value is read from
+    ``dflash_config`` when present, else from the top-level config.
+
+    Args:
+        draft_hf_config: Draft model Hugging Face configuration.
+
+    Returns:
+        The block size.
+
+    Raises:
+        ValueError: If neither place defines ``block_size``.
+
+    Example:
+        >>> from types import SimpleNamespace
+        >>> dflash_checkpoint_block_size(
+        ...     SimpleNamespace(dflash_config={"block_size": 10})
+        ... )
+        10
+    """
+    nested = getattr(draft_hf_config, "dflash_config", {}) or {}
+    if "block_size" in nested:
+        return nested["block_size"]
+    if hasattr(draft_hf_config, "block_size"):
+        return draft_hf_config.block_size
+    raise ValueError(
+        "DFlash draft config must define block_size either directly or in dflash_config"
+    )
+
+
+def validate_dflash_config(
+    num_speculative_tokens: int, max_num_seqs: int, draft_hf_config: Any
+) -> None:
+    """Check that a speculative configuration fits a DFlash draft checkpoint.
+
+    Args:
+        num_speculative_tokens: Configured drafts per step ``K``.
+        max_num_seqs: Largest number of decode rows per step.
+        draft_hf_config: Draft model Hugging Face configuration.
+
+    Raises:
+        AssertionError: If one step verifies more than 256 tokens.
+        ValueError: If ``K`` differs from the checkpoint's ``block_size - 1``.
+    """
+    num_verify_tokens = max_num_seqs * (num_speculative_tokens + 1)
+    # TODO: Remove this guard once the distributed argmax kernel supports
+    # more than 256 verification rows.
+    assert num_verify_tokens <= 256, (
+        "DFlash currently supports at most 256 verification tokens; "
+        f"max_num_seqs={max_num_seqs} with "
+        f"num_speculative_tokens={num_speculative_tokens} would verify "
+        f"{num_verify_tokens} tokens at once"
+    )
+    checkpoint_block_size = dflash_checkpoint_block_size(draft_hf_config)
+    checkpoint_draft_width = checkpoint_block_size - 1
+    if num_speculative_tokens != checkpoint_draft_width:
+        raise ValueError(
+            "DFlash num_speculative_tokens must equal the draft checkpoint width "
+            f"(block_size - 1 = {checkpoint_draft_width}); got "
+            f"{num_speculative_tokens} for block_size={checkpoint_block_size}"
+        )
+
+
+def dflash_target_layer_ids(draft_hf_config: Any) -> list[int]:
+    """Return the checkpoint's target layer ids.
+
+    The ids follow the Hugging Face ``output_hidden_states`` convention: id
+    ``i`` is the output of target layer ``i``.
+
+    Args:
+        draft_hf_config: Draft model Hugging Face configuration.
+
+    Returns:
+        The target layer ids, from ``dflash_config`` when present.
+
+    Raises:
+        ValueError: If neither place defines ``target_layer_ids``.
+    """
+    dflash_cfg = getattr(draft_hf_config, "dflash_config", None)
+    if isinstance(dflash_cfg, dict) and "target_layer_ids" in dflash_cfg:
+        return list(dflash_cfg["target_layer_ids"])
+    if hasattr(draft_hf_config, "target_layer_ids"):
+        return list(draft_hf_config.target_layer_ids)
+    raise ValueError(
+        "DFlash draft config must provide target_layer_ids either directly "
+        "or under dflash_config"
+    )
+
+
+def dflash_aux_hidden_state_layers(
+    draft_hf_config: Any, target_num_layers: int
+) -> tuple[int, ...]:
+    """Return the target layers whose input hidden states feed a DFlash draft.
+
+    The checkpoint stores output-hidden-state layer ids, and the Neuron target
+    captures the input of each layer, so each id maps to ``id + 1``. A reduced
+    target used only for profiling has too few layers for the trained ids, and
+    gets evenly spaced capture layers instead.
+
+    Args:
+        draft_hf_config: Draft model Hugging Face configuration.
+        target_num_layers: Number of target decoder layers.
+
+    Returns:
+        The capture layer indices, one per checkpoint target layer.
+
+    Raises:
+        AssertionError: If the target has fewer layers than the checkpoint
+            reads.
+        ValueError: If the checkpoint defines no target layer ids.
+
+    Example:
+        >>> from types import SimpleNamespace
+        >>> cfg = SimpleNamespace(dflash_config={"target_layer_ids": [1, 8, 15]})
+        >>> dflash_aux_hidden_state_layers(cfg, 32)
+        (2, 9, 16)
+    """
+    target_layer_ids = dflash_target_layer_ids(draft_hf_config)
+    num_aux_layers = len(target_layer_ids)
+    assert target_num_layers >= num_aux_layers, (
+        f"DFlash needs >= {num_aux_layers} target layers to source "
+        f"{num_aux_layers} aux hidden states, got {target_num_layers}"
+    )
+
+    configured_capture_layers = tuple(t + 1 for t in target_layer_ids)
+    if all(0 <= layer < target_num_layers for layer in configured_capture_layers):
+        return configured_capture_layers
+
+    step = target_num_layers / num_aux_layers
+    fallback_capture_layers = tuple(
+        int(step * (layer_idx + 0.5)) for layer_idx in range(num_aux_layers)
+    )
+    logger.warning(
+        "DFlash checkpoint target layers %s map to capture layers %s, but "
+        "the target has only %d layers. Using evenly spaced capture layers "
+        "%s for profiling only; generation quality is not expected to be "
+        "valid. This may indicate that the wrong DFlash checkpoint was "
+        "selected for the target model.",
+        target_layer_ids,
+        configured_capture_layers,
+        target_num_layers,
+        fallback_capture_layers,
+    )
+    return fallback_capture_layers
 
 
 class DFlashProposer:
@@ -61,36 +209,11 @@ class DFlashProposer:
         self.on_device_sampling = on_device_sampling
         self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
 
-        max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
-        num_verify_tokens = max_num_seqs * (self.num_speculative_tokens + 1)
-        # TODO: Remove this guard once the distributed argmax kernel supports
-        # more than 256 verification rows.
-        assert num_verify_tokens <= 256, (
-            "DFlash currently supports at most 256 verification tokens; "
-            f"max_num_seqs={max_num_seqs} with "
-            f"num_speculative_tokens={self.num_speculative_tokens} would verify "
-            f"{num_verify_tokens} tokens at once"
+        validate_dflash_config(
+            self.num_speculative_tokens,
+            self.vllm_config.scheduler_config.max_num_seqs,
+            self.draft_model_config.hf_config,
         )
-
-        draft_hf_config = self.draft_model_config.hf_config
-        nested_dflash_config = getattr(draft_hf_config, "dflash_config", {}) or {}
-        if "block_size" in nested_dflash_config:
-            checkpoint_block_size = nested_dflash_config["block_size"]
-        elif hasattr(draft_hf_config, "block_size"):
-            checkpoint_block_size = draft_hf_config.block_size
-        else:
-            raise ValueError(
-                "DFlash draft config must define block_size either directly "
-                "or in dflash_config"
-            )
-
-        checkpoint_draft_width = checkpoint_block_size - 1
-        if self.num_speculative_tokens != checkpoint_draft_width:
-            raise ValueError(
-                "DFlash num_speculative_tokens must equal the draft checkpoint width "
-                f"(block_size - 1 = {checkpoint_draft_width}); got "
-                f"{self.num_speculative_tokens} for block_size={checkpoint_block_size}"
-            )
 
         self.model: nn.Module | None = None
         self.attn_layer_names: list[str] = []
@@ -157,6 +280,7 @@ class DFlashProposer:
                 "DFlashProposer requires target_hidden_size because it consumes "
                 "target hidden states."
             )
+        self._weight_load_intervals = []
         if target_hidden_pad_groups != 1:
             # A deinterleaved target hidden layout needs the same fc treatment as
             # the Eagle3 draft. Raise rather than warn: the draft would read
@@ -171,7 +295,8 @@ class DFlashProposer:
                 f"serve this target without DFlash speculation."
             )
 
-        target_num_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
+        target_text_config = self.vllm_config.model_config.hf_text_config
+        target_num_layers = target_text_config.num_hidden_layers
         self.model = self.compile_and_load_draft_model(
             start_layer_idx=target_num_layers,
             target_hidden_size=target_hidden_size,
@@ -401,6 +526,7 @@ class DFlashProposer:
             )
             self.model = self.model.to("meta")
 
+        self._weight_load_intervals = [(load_start, time.perf_counter())]
         debug_mode = envs.VLLM_NEURON_DEBUG_MODE
         fullgraph_enabled = not debug_mode
         compile_backend = envs.get_compile_backend_name()
@@ -432,63 +558,18 @@ class DFlashProposer:
         self.compile_kwargs = {"backend": compile_backend, **compile_kwargs}
         return torch.compile(self.model, **self.compile_kwargs)
 
-    def _target_layer_ids_from_config(self, hf_config: Any) -> list[int]:
-        dflash_cfg = getattr(hf_config, "dflash_config", None)
-        if isinstance(dflash_cfg, dict) and "target_layer_ids" in dflash_cfg:
-            return list(dflash_cfg["target_layer_ids"])
-        if hasattr(hf_config, "target_layer_ids"):
-            return list(hf_config.target_layer_ids)
-
-        raise ValueError(
-            "DFlash draft config must provide target_layer_ids either directly "
-            "or under dflash_config"
-        )
-
     def get_target_aux_hidden_state_layers(self) -> tuple[int, ...]:
         """Return target layers that the DFlash drafter consumes.
 
-        DFlash checkpoints store HF output-hidden-state layer ids. Neuron target
-        capture records pre-layer states, so the runner must request each id + 1.
-        For a reduced target used only for profiling, fall back to evenly spaced
-        capture layers when the checkpoint's trained layer ids do not fit.
+        See :func:`dflash_aux_hidden_state_layers`.
         """
-        target_layer_ids = self._target_layer_ids_from_config(
-            self.draft_model_config.hf_config
+        target_text_config = self.vllm_config.model_config.hf_text_config
+        return dflash_aux_hidden_state_layers(
+            self.draft_model_config.hf_config, target_text_config.num_hidden_layers
         )
-        num_aux_layers = len(target_layer_ids)
-        target_num_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
-
-        assert target_num_layers >= num_aux_layers, (
-            f"DFlash needs >= {num_aux_layers} target layers to source "
-            f"{num_aux_layers} aux hidden states, got {target_num_layers}"
-        )
-
-        configured_capture_layers = tuple(t + 1 for t in target_layer_ids)
-        if all(0 <= layer < target_num_layers for layer in configured_capture_layers):
-            return configured_capture_layers
-
-        step = target_num_layers / num_aux_layers
-        fallback_capture_layers = tuple(
-            int(step * (layer_idx + 0.5)) for layer_idx in range(num_aux_layers)
-        )
-        logger.warning(
-            "DFlash checkpoint target layers %s map to capture layers %s, but "
-            "the target has only %d layers. Using evenly spaced capture layers "
-            "%s for profiling only; generation quality is not expected to be "
-            "valid. This may indicate that the wrong DFlash checkpoint was "
-            "selected for the target model.",
-            target_layer_ids,
-            configured_capture_layers,
-            target_num_layers,
-            fallback_capture_layers,
-        )
-        return fallback_capture_layers
 
     def _num_aux_hidden_state_layers(self) -> int:
-        target_layer_ids = self._target_layer_ids_from_config(
-            self.draft_model_config.hf_config
-        )
-        return len(target_layer_ids)
+        return len(dflash_target_layer_ids(self.draft_model_config.hf_config))
 
     def alias_target_weights(self, target_model: nn.Module) -> None:
         """Alias target weights after both models have been loaded."""
@@ -584,7 +665,6 @@ class DFlashProposer:
         base_model = getattr(self.model, "_orig_mod", self.model)
         backbone = base_model.model
         block_len = backbone.config.block_size
-        model_forward_start = time.perf_counter()
         with (
             contextlib.nullcontext()
             if is_warmup
@@ -602,17 +682,10 @@ class DFlashProposer:
                 cur_num_draft_tokens=cur_num_draft_tokens,
             )
             draft_token_ids, drafts_only = model_output[:2]
-        model_forward_elapsed = time.perf_counter() - model_forward_start
 
-        bucket_name = f"dflash_block{block_len}"
-        if is_warmup:
-            COMPILATION_TIME.labels(
-                model_name=self.speculative_config.model,
-                bucket_name=bucket_name,
-            ).set(model_forward_elapsed)
-        else:
+        if not is_warmup:
             NEFF_EXECUTION_COUNT.labels(
                 model_name=self.speculative_config.model,
-                bucket_name=bucket_name,
+                bucket_name=f"dflash_block{block_len}",
             ).inc()
         return draft_token_ids, drafts_only

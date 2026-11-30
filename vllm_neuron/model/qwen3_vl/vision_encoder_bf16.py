@@ -764,7 +764,7 @@ class Qwen3VLVisionModel(nn.Module):
         bound_min: torch.Tensor,
         bound_max: torch.Tensor,
         encoder_cache_buffer: torch.Tensor,
-        write_block_ids: torch.Tensor,
+        write_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Full vision encoder forward with cache-write.
 
@@ -773,7 +773,7 @@ class Qwen3VLVisionModel(nn.Module):
         bounds masking), not shape changes.
 
         Scatter-writes the merged fat tensor directly into the encoder cache
-        buffer at positions specified by write_block_ids via index_put_.
+        buffer at positions specified by write_indices via index_put_.
 
         Args:
             pixel_values: ``[num_blocks, block_size, patch_dim]``
@@ -783,10 +783,14 @@ class Qwen3VLVisionModel(nn.Module):
             sin: ``[num_blocks, block_size, head_dim]``
             bound_min: ``[num_blocks, block_size, 1]`` int32
             bound_max: ``[num_blocks, block_size, 1]`` int32
-            encoder_cache_buffer: ``[num_cache_blocks, cache_block_size, fat_dim]``
-                Pre-allocated cache buffer on device (input-output alias).
-            write_block_ids: ``[num_ve_blocks]`` int64
-                Maps VE output block i to cache buffer block index.
+            encoder_cache_buffer: ``[num_cache_blocks, encoder_cache_block_size,
+                fat_dim]`` Pre-allocated encoder cache buffer on device
+                (input-output alias).
+            write_indices: ``[num_ve_blocks * merged_bs]`` int64
+                Maps each merged VE output row (flattened in block-major order)
+                to a flat encoder cache slot
+                ``encoder_cache_block * encoder_cache_block_size + slot``.
+                Padding / unused rows map to the scratch block.
 
         Returns:
             Updated encoder_cache_buffer (same tensor, aliased).
@@ -880,8 +884,19 @@ class Qwen3VLVisionModel(nn.Module):
         else:
             fat_blocks = main_merged
 
-        # Scatter-write into encoder cache buffer
-        encoder_cache_buffer.index_put_((write_block_ids,), fat_blocks)
+        # Scatter-write each merged row into the encoder cache buffer.
+        # write_indices maps each flattened VE output row ([num_ve_blocks *
+        # merged_bs]) to a flat cache row (a frame may span multiple cache
+        # blocks, and multiple frames may share a VE attention block). Split the
+        # flat row into (block, offset) and index the 3D buffer directly: an
+        # in-place write through a reshaped view does not reach the aliased
+        # buffer on the XLA backend.
+        cache_block_size = encoder_cache_buffer.shape[1]
+        fat_dim = encoder_cache_buffer.shape[-1]
+        encoder_cache_buffer.index_put_(
+            (write_indices // cache_block_size, write_indices % cache_block_size),
+            fat_blocks.reshape(-1, fat_dim),
+        )
         return encoder_cache_buffer
 
     # ------------------------------------------------------------------

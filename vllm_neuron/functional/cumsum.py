@@ -91,8 +91,10 @@ def _can_use_nki_cumsum(tensor: Tensor, dim: int) -> bool:
     Requirements:
     - Simulator available (in CPU mode) or on Neuron device
     - dim must be the last dimension (NKI kernel only supports this)
+
+    The launch grid follows the process LNC degree, so the kernel runs at LNC=1.
     """
-    if not can_run_kernel(tensor):
+    if not can_run_kernel(tensor, is_lnc1_kernel=True):
         return False
 
     # NKI kernel only works on last dimension

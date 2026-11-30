@@ -17,6 +17,8 @@ import torch
 from vllm.distributed.parallel_state import get_world_group
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import LNC2_ACTION, use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 _TILE_H = 512
@@ -99,7 +101,7 @@ def topk_reduce(
 
     if _can_use_kernel(input):
         wrapped = wrap_nki(_topk_reduce_nki)
-        return wrapped[2](input, T, K, token_base_index)
+        return wrapped[get_logical_nc_config()](input, T, K, token_base_index)
     else:
         return _cpu_topk_reduce(input, T, token_base_index)
 
@@ -112,6 +114,12 @@ def _validate_inputs(input: torch.Tensor, T: int, K: int) -> None:
     # TODO: take away this check when torch impl works on HW
     TK_padded = input.shape[0]
     H = input.shape[1] - 2
+    if str(input.device) != "cpu" and get_logical_nc_config() == 1:
+        raise NotImplementedError(
+            "topk_reduce cannot run at NEURON_LOGICAL_NC_CONFIG=1 on a Neuron device. "
+            "The NKI kernel splits H across 2 cores, and the torch path runs on the "
+            f"CPU only. {LNC2_ACTION}"
+        )
     if not _can_use_kernel(input) and str(input.device) != "cpu":
         raise ValueError(
             f"Expected input.shape[0] in [1, {_P_TILE_MAX}] or a multiple of {_P_TILE_MAX}, "
@@ -124,10 +132,13 @@ def _can_use_kernel(input: torch.Tensor) -> bool:
 
     Kernel constraints:
         - Device must support NKI kernels (can_run_kernel)
+        - LNC 2: the kernel splits H across 2 cores (``H_shard = H // 2``)
         - input.shape[0] (TK_padded) in [1, 128] or a multiple of 128
         - H (input.shape[1] - 2) must be divisible by 1024
     """
     if not can_run_kernel(input):
+        return False
+    if use_lnc1_fallback("topk_reduce", "the kernel splits H across 2 cores"):
         return False
 
     H = input.shape[1] - 2

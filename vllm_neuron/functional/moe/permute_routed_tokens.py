@@ -18,6 +18,8 @@ import torch
 
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from ..argsort_unstable import argsort_unstable, _argsort_unstable_nki
 
@@ -129,7 +131,7 @@ def permute_routed_tokens(
         affinity_slice_size,
     ):
         wrapped = wrap_nki(_permute_one_token_nki)
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             hidden_states=hidden_input,
             expert_affinities=expert_affinities_masked,
             expert_index=expert_index,
@@ -153,7 +155,7 @@ def permute_routed_tokens(
             else None
         )
         wrapped = wrap_nki(_permute_routed_tokens_a2av_nki)
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             hidden_input=hidden_input,
             expert_index=expert_index,
             expert_affinities_masked=expert_affinities_masked,
@@ -271,8 +273,13 @@ def _can_use_one_token_kernel(
         - dtypes: hidden bf16, expert_index int32, affinities bf16
         - pack_expert_index is True
         - affinities are full-width (affinity_slice_size == E)
+        - LNC 2: program 0 writes the affinities, program 1 writes the indices
     """
     if not can_run_kernel(hidden_input):
+        return False
+    if use_lnc1_fallback(
+        "permute_one_token", "program 1 writes the token and expert indices"
+    ):
         return False
     return (
         hidden_input.shape[0] == 1  # T = 1
@@ -459,7 +466,7 @@ def _bitcast(data, dtype):
     elif str(data.device) != "cpu":
         wrapped = wrap_nki(_bitcast_nki)
         nki_dtype = _TORCH_NKI_DTYPE_MAP[dtype]
-        return wrapped[2](data, nki_dtype)
+        return wrapped[get_logical_nc_config()](data, nki_dtype)
     else:
         return data.view(dtype)
 

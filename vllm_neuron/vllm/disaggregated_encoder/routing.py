@@ -39,19 +39,34 @@ def hrw_pick(key: str, candidates: Sequence[str]) -> str:
     """
     if not candidates:
         raise ValueError("hrw_pick requires at least one candidate")
+    return max(candidates, key=lambda candidate: _hrw_score(key, candidate))
 
-    def score(candidate: str) -> tuple[bytes, str]:
-        # Separate key and candidate with a NUL byte so e.g. ("a", "bc") and
-        # ("ab", "c") cannot collide into the same hash input. Append the candidate id
-        # as a secondary key so a digest tie resolves by id rather
-        # than by candidate ordering — keeping the result order-independent.
-        digest = hashlib.blake2b(
-            key.encode("utf-8") + b"\x00" + candidate.encode("utf-8"),
-            digest_size=8,
-        )
-        return digest.digest(), candidate
 
-    return max(candidates, key=score)
+def hrw_rank(key: str, candidates: Sequence[str]) -> list[str]:
+    """Return the candidates in hrw_pick order: the hrw_pick choice first.
+
+    A policy with a load limit takes the first candidate in this order that has
+    room, so an item keeps its VE while that VE has room.
+
+    Example:
+        >>> hrw_rank("k", ["ve-0", "ve-1"])[0] == hrw_pick("k", ["ve-0", "ve-1"])
+        True
+    """
+    return sorted(
+        candidates, key=lambda candidate: _hrw_score(key, candidate), reverse=True
+    )
+
+
+def _hrw_score(key: str, candidate: str) -> tuple[bytes, str]:
+    # Separate key and candidate with a NUL byte so e.g. ("a", "bc") and
+    # ("ab", "c") cannot collide into the same hash input. Append the candidate id
+    # as a secondary key so a digest tie resolves by id rather
+    # than by candidate ordering — keeping the result order-independent.
+    digest = hashlib.blake2b(
+        key.encode("utf-8") + b"\x00" + candidate.encode("utf-8"),
+        digest_size=8,
+    )
+    return digest.digest(), candidate
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -491,15 +491,15 @@ def plan_audio_blocks(
     if buckets is not None:
         if not buckets:
             raise ValueError(
-                "buckets is empty. Configure num_encoder_input_buckets with at "
-                "least one block count for audio."
+                "buckets is empty. Set encoder_graph_shapes with at least one "
+                "[block_size, num_blocks] graph for audio."
             )
         resolved = next((b for b in sorted(buckets) if b >= needed_blocks), None)
         if resolved is None:
             raise ValueError(
                 f"Audio needs {needed_blocks} blocks, above the largest bucket "
-                f"({max(buckets)}). Add a larger num_encoder_input_buckets entry "
-                f"instead of dropping audio."
+                f"({max(buckets)}). Add a graph with more blocks to "
+                f"encoder_graph_shapes instead of dropping audio."
             )
     elif num_blocks is None:
         resolved = needed_blocks
@@ -556,3 +556,120 @@ def plan_audio_blocks(
         clip_slots=tuple(clip_slots),
         one_item_per_block=one_item_per_block,
     )
+
+
+def allocate_audio_cache_blocks(
+    plan: AudioBlockAssignment,
+    mm_hashes: Sequence[str],
+    allocate: Callable[[str, list[int]], list[int]],
+    cache_block_size: int,
+) -> dict[int, list[int]]:
+    """Allocate encoder-cache blocks for each clip and map each slot to them.
+
+    Each real chunk slot owns its own run of ``chunk_len / cache_block_size``
+    fully packed cache blocks, so no two chunks share a block. A clip's run is
+    the concatenation of its real slots' runs, in embedding (slot) order. The
+    token count of each clip must divide ``cache_block_size``. Then each chunk
+    divides it too, because ``cache_block_size`` divides the chunk length.
+
+    Args:
+        plan: The block-packed layout from ``plan_audio_blocks``.
+        mm_hashes: One mm_hash per clip, in clip order.
+        allocate: ``EncoderCacheBlocks.allocate``. It takes an mm_hash and the
+            real tokens of each block, and returns the block ids.
+        cache_block_size: Tokens per encoder-cache block. It must divide
+            ``plan.num_tokens_per_chunk``.
+
+    Returns:
+        Map from each real chunk slot to the cache block ids it owns.
+
+    Raises:
+        ValueError: If ``cache_block_size`` does not divide the chunk length, or
+            the token count of a clip. The check runs before the first
+            allocation, so no block is orphaned.
+
+    Example:
+        >>> # A 26-token clip: two full 13-token chunks.
+        >>> # With cache_block_size=13, each chunk slot gets one block.
+        >>> # allocate_audio_cache_blocks(plan, ["a"], cache.allocate, 13)
+        >>> # -> {0: [b0], 1: [b1]}, with tokens_per_block [13, 13]
+    """
+    if plan.num_tokens_per_chunk % cache_block_size != 0:
+        raise ValueError(
+            f"cache_block_size={cache_block_size} must divide the chunk length "
+            f"num_tokens_per_chunk={plan.num_tokens_per_chunk}."
+        )
+    clips_real_slots = [
+        sorted(s for s in clip if plan.chunk_lens[s] > 0) for clip in plan.clip_slots
+    ]
+    for clip, real_slots in enumerate(clips_real_slots):
+        num_tokens = sum(plan.chunk_lens[s] for s in real_slots)
+        if num_tokens % cache_block_size != 0:
+            raise ValueError(
+                f"Audio clip {clip} has {num_tokens} audio tokens, which is not a "
+                f"multiple of encoder_cache_block_size ({cache_block_size}). Send "
+                f"audio whose length is a multiple of 1 s, or set "
+                f"encoder_cache_block_size in encoder_neuron_config to 1."
+            )
+    slot_blocks: dict[int, list[int]] = {}
+    for real_slots, mm_hash in zip(clips_real_slots, mm_hashes, strict=True):
+        tokens_per_block: list[int] = []
+        blocks_per_slot: list[int] = []
+        for s in real_slots:
+            run = [cache_block_size] * (plan.chunk_lens[s] // cache_block_size)
+            tokens_per_block.extend(run)
+            blocks_per_slot.append(len(run))
+        block_ids = allocate(mm_hash, tokens_per_block)
+        cursor = 0
+        for s, n in zip(real_slots, blocks_per_slot):
+            slot_blocks[s] = block_ids[cursor : cursor + n]
+            cursor += n
+    return slot_blocks
+
+
+def compute_audio_cache_scatter_indices(
+    plan: AudioBlockAssignment,
+    slot_blocks: dict[int, list[int]],
+    cache_block_size: int,
+    scratch_block_id: int,
+) -> torch.Tensor:
+    """Map each audio encoder output row to its encoder-cache row.
+
+    The encoder output is ``[num_blocks, block_size, D]``. Flattened, row
+    ``b * block_size + (s % slots_per_block) * num_tokens_per_chunk + j`` holds
+    token ``j`` of chunk slot ``s``. A real token goes to row
+    ``slot_blocks[s][j // cache_block_size] * cache_block_size + j %
+    cache_block_size`` of the flattened cache. All other rows (padding slots,
+    the pad tail of a partial chunk, and rows past the last slot of a block)
+    go to the scratch block.
+
+    Args:
+        plan: The block-packed layout from ``plan_audio_blocks``.
+        slot_blocks: The slot -> cache block map from
+            ``allocate_audio_cache_blocks``.
+        cache_block_size: Tokens per encoder-cache block.
+        scratch_block_id: The cache block that absorbs padding writes.
+
+    Returns:
+        ``[num_blocks * block_size]`` int64 flat cache rows (``write_indices``).
+
+    Example:
+        >>> # One 7-token chunk in slot 0 of a 16-token block, cache block 5,
+        >>> # cache_block_size 13, scratch block 9: rows 0..6 -> 65..71, rest
+        >>> # -> 117 (9 * 13).
+    """
+    num_rows = plan.num_blocks * plan.block_size
+    write_indices = torch.full(
+        (num_rows,), scratch_block_id * cache_block_size, dtype=torch.int64
+    )
+    offsets = torch.arange(plan.num_tokens_per_chunk, dtype=torch.int64)
+    for s, blocks in slot_blocks.items():
+        chunk_len = plan.chunk_lens[s]
+        block, slot_in_block = divmod(s, plan.slots_per_block)
+        src = block * plan.block_size + slot_in_block * plan.num_tokens_per_chunk
+        j = offsets[:chunk_len]
+        run = torch.as_tensor(blocks, dtype=torch.int64)
+        write_indices[src : src + chunk_len] = (
+            run[j // cache_block_size] * cache_block_size + j % cache_block_size
+        )
+    return write_indices

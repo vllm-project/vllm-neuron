@@ -53,7 +53,10 @@ except ModuleNotFoundError:
 from vllm_neuron.accuracy.accuracy_debugger.utils.report_utils import generate_report
 from vllm_neuron.accuracy.lm_eval import run_accuracy_gsm8k_cot
 
-TP_SIZE = 8
+# TP16 fits GPT-OSS-20B BF16 at a max model length of 10240 at the default
+# LNC 1. An LNC 1 core has half the HBM of an LNC 2 core, so TP8 fits at LNC 2
+# only.
+TP_SIZE = 16
 MAX_MODEL_LEN = 10240
 BATCH_SIZE = 1
 EVAL_LIMIT = 20
@@ -217,6 +220,15 @@ def main(argv: Optional[Sequence[str]] = None) -> PipelineResult:
         ),
     )
     parser.add_argument("--limit", type=int, default=EVAL_LIMIT)
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help=(
+            "HF datasets cache dir that has the eval dataset. Set it to run "
+            "the eval with HF_HUB_OFFLINE=1. If omitted, the eval gets the "
+            "dataset from the HF Hub."
+        ),
+    )
     args = parser.parse_args(argv)
 
     output_dir = resolve_output_dir(args.output_dir)
@@ -237,6 +249,7 @@ def main(argv: Optional[Sequence[str]] = None) -> PipelineResult:
         limit=args.limit,
         gen_kwargs=GEN_KWARGS,
         batch_size=BATCH_SIZE,
+        data_dir=args.data_dir,
     )
 
     if args.mode == "task_only":

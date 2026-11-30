@@ -31,6 +31,7 @@ from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
+from vllm_neuron.nn.split_sampling import SplitSamplingMixin
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
@@ -42,8 +43,7 @@ from vllm_neuron.utils.weight_loader import (
 
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
-from ..kv_cache import paged_slot_indices
-from ..qwen3_vl.utils.decode_kv import build_per_head_block_table, scatter_new_kv
+from ..kv_cache import paged_slot_indices, scatter_new_kv
 from .config import Qwen3Config
 
 logger = logging.getLogger(__name__)
@@ -451,15 +451,14 @@ class Qwen3Attention(nn.Module):
                 s_prior=S_ctx,
                 start_pos=None,
                 block_len=block_size,
+                kv_heads=NF.cache_kv_heads(self.v_cache),
             )
 
-        # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head 32B model) reaches the fused
-        # decode megakernel only via a per-head 3D block table + the 4D cache
-        # kept as-is; a 2D table routes GQA to the slow torch fallback.
+        # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head 32B model) keeps the 4D cache
+        # and passes vLLM's shared 2D block table as is. attention_decode builds
+        # the kernel's per-head table from it.
         if nkh > 1:
-            active_blocks_table = build_per_head_block_table(block_table, nkh).to(
-                torch.int32
-            )
+            active_blocks_table = block_table.to(torch.int32)
 
             output, K_new, V_new = NF.attention_decode(
                 X=X,
@@ -950,11 +949,12 @@ class Qwen3Model(nn.Module):
 
 
 @async_speculative_decoding
-class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
+class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
     """Qwen3 model with LM head.
 
     >>> PARALLELISM: Column-parallel LM head. <<<
-    <-- MODEL-SPECIFIC: No tied embeddings (tie_word_embeddings=False).
+    <-- MODEL-SPECIFIC: tie_word_embeddings is honoured; the smaller Qwen3
+    checkpoints tie the LM head to the embedding.
 
     Implements ``SupportsEagle3``, so this model can be the *target* (verifier)
     for an Eagle3 draft head: the backbone collects aux hidden states at the
@@ -984,7 +984,6 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
             config.neuron_config is not None and config.neuron_config.max_logprobs != 0
         ) or debug_logits_enabled
 
-        # <-- MODEL-SPECIFIC: No tied embeddings — separate lm_head weight
         # >>> PARALLELISM: Column-parallel LM head <<<
         self.lm_head = neuron_nn.ColumnParallelLinear(
             config.hidden_size,
@@ -1070,6 +1069,9 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
             )
 
         logits = self.lm_head(hidden_states_for_logits)
+
+        if self._split_sampling:
+            return self._split_sampling_output(logits, sampling_positions.shape[0])
 
         # ── No on-device sampling: return logits directly ─────────────────
         if self.on_device_sampling_config is None:
@@ -1182,7 +1184,14 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
 
         # Embedding and LM head
         mappings["model.embed_tokens.weight"] = "model.embed_tokens.weight"
-        mappings["lm_head.weight"] = "lm_head.weight"
+        # Smaller Qwen3 checkpoints (0.6B/1.7B/4B) tie the LM head to the
+        # embedding and ship no lm_head.weight. Load the same checkpoint tensor
+        # through the LM head's own loader, as the other tied models do. Costs
+        # one extra vocab x hidden shard per rank.
+        if self.config.tie_word_embeddings:
+            mappings["lm_head.weight"] = "model.embed_tokens.weight"
+        else:
+            mappings["lm_head.weight"] = "lm_head.weight"
         mappings["model.norm.weight"] = "model.norm.weight"
 
         for layer_id in range(len(self.model.layers)):
@@ -1254,11 +1263,15 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
     def _load_kv_cache_scales(
         self, checkpoint: SafetensorsCheckpoint, device: torch.device
     ):
-        from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
+        from vllm_neuron.utils.dtype_utils import (
+            QUANTIZED_KV_CACHE_DTYPES,
+            warn_missing_kv_cache_scales,
+        )
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
 
+        missing_scale_keys = []
         for layer_id in range(len(self.model.layers)):
             attn = self.model.layers[layer_id].self_attn
 
@@ -1272,8 +1285,15 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
                         dtype=torch.bfloat16, device=device
                     )
                 else:
+                    missing_scale_keys.append(key)
                     val = torch.ones(1, dtype=torch.bfloat16, device=device)
                 setattr(attn, scale_name, val.reshape(1, 1))
 
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
+
+        warn_missing_kv_cache_scales(
+            missing_scale_keys,
+            len(self.model.layers),
+            set(checkpoint._tensor_name_to_file),
+        )

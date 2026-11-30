@@ -621,6 +621,7 @@ def attention_decode_sp_a2a(
     )
     from vllm_neuron.functional.attention.attention_decode_mask import (
         gen_attention_decode_mask,
+        warn_if_kernel_block_len_resized,
     )
 
     pos_ids = megakernel_kwargs.get("pos_ids")
@@ -655,6 +656,7 @@ def attention_decode_sp_a2a(
                 if swa_start_pos_ids is not None
                 else None,
                 block_len=block_len_local,
+                kv_heads=kv_heads,
             )
             pos_ids = None
             swa_start_pos_ids = None
@@ -673,6 +675,17 @@ def attention_decode_sp_a2a(
             active_blocks_table=active_blocks_table,
             k_scale=k_scale,
             fp8_packed=fp8_packed,
+        )
+    # This entry always runs the NKI kernel, on both mask paths. The composer
+    # runs one token per sequence.
+    if active_blocks_table is not None:
+        warn_if_kernel_block_len_resized(
+            sp_partials.shape[0],
+            1,
+            W_qkv,
+            V_cache,
+            active_blocks_table,
+            _infer_kv_heads(V_cache),
         )
     megakernel_kwargs["pos_ids"] = pos_ids
     megakernel_kwargs["swa_start_pos_ids"] = swa_start_pos_ids

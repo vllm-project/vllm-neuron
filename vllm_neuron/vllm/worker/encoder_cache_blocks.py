@@ -36,6 +36,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -86,6 +87,18 @@ class SlotEntry:
     # [block_size, ..., remainder]. Readers use this to skip pad and enforce the
     # invariant: sum(tokens_per_block) == total valid tokens, len(tokens_per_block)
     # == len(block_ids) == block count.
+
+
+def _block_range(block_ids: list[int]) -> str:
+    """Return a short text for a block list, for a log message.
+
+    Example:
+        >>> _block_range([4, 5, 6, 9])
+        '[4..9](4)'
+    """
+    if not block_ids:
+        return "[]"
+    return f"[{block_ids[0]}..{block_ids[-1]}]({len(block_ids)})"
 
 
 class EncoderCacheBlocks:
@@ -237,9 +250,10 @@ class EncoderCacheBlocks:
     ) -> list[int]:
         """Reserve blocks for an mm_item. No data is written.
 
-        The caller passes the returned block_ids to the encoder graph
-        as `write_block_ids` so it can scatter-write directly into
-        `self.buffer` at those positions.
+        The caller maps the returned block_ids into the encoder graph's per-row
+        `write_indices` (vision: compute_cache_scatter_indices, audio:
+        compute_audio_cache_scatter_indices), so the graph can scatter-write
+        directly into `self.buffer` at those blocks.
 
         Self-healing: if free blocks are insufficient, attempts to reclaim
         expired held blocks. If still insufficient and held blocks exist
@@ -350,12 +364,10 @@ class EncoderCacheBlocks:
         # the embedding. This orders the tag write ahead of the embedding write.
         # If a block's embedding changes, its tag changed first. An EPD consumer
         # reads the tag to confirm the bytes it pulls belong to this mm_hash.
-        fp = mm_hash_fingerprint(mm_hash)
-        for block_id in block_ids:
-            self.mm_hash_tags[block_id] = fp
+        self._fill_tags(block_ids, mm_hash_fingerprint(mm_hash))
         elapsed_ms = (time.monotonic() - t0) * 1000
         logger.debug(
-            "[EncoderCacheBlocks] allocate(%s): %d tokens → %d blocks, free=%d, active=%d, held=%d, took=%.1fms",
+            "[EncoderCacheBlocks] allocate(%s): %d tokens -> %d blocks, free=%d, active=%d, held=%d, took=%.1fms",
             mm_hash[:12],
             sum(tokens_per_block),
             num_needed,
@@ -365,6 +377,22 @@ class EncoderCacheBlocks:
             elapsed_ms,
         )
         return block_ids
+
+    def _fill_tags(self, block_ids: list[int], value: int) -> None:
+        """Write one content-tag value to a list of blocks in one device operation.
+
+        The tag tensor is on the device. A Python loop of scalar writes issues
+        one host-to-device operation for each block, which is slow when an item
+        has many small blocks (block size 1 gives one block for each token).
+
+        Args:
+            block_ids: The blocks to write.
+            value: The tag value, an mm_hash fingerprint or 0 for an empty block.
+        """
+        if not block_ids:
+            return
+        index = torch.tensor(block_ids, dtype=torch.int64).to(self.mm_hash_tags.device)
+        self.mm_hash_tags.index_fill_(0, index, value)
 
     def mark_written(self, mm_hash: str) -> None:
         """Update write_time after data is valid in the buffer.
@@ -501,7 +529,7 @@ class EncoderCacheBlocks:
                     "(elapsed=%.0fms < hold=%.0fms), free=%d, active=%d, held=%d",
                     mm_hash[:12],
                     len(entry.block_ids),
-                    entry.block_ids,
+                    _block_range(entry.block_ids),
                     elapsed_ms,
                     self.min_hold_time_ms,
                     len(self._free_queue),
@@ -515,15 +543,14 @@ class EncoderCacheBlocks:
             if entry.write_time > 0.0
             else None
         )
-        for block_id in entry.block_ids:
-            self._free_queue.append(block_id)
-            self.mm_hash_tags[block_id] = 0
+        self._free_queue.extend(entry.block_ids)
+        self._fill_tags(entry.block_ids, 0)
         logger.info(
             "[EncoderCacheBlocks] evict(%s): FREED %d blocks=%s (elapsed=%s), "
             "free=%d, active=%d, held=%d",
             mm_hash[:12],
             len(entry.block_ids),
-            entry.block_ids,
+            _block_range(entry.block_ids),
             f"{elapsed_ms_free:.0f}ms" if elapsed_ms_free is not None else "unwritten",
             len(self._free_queue),
             len(self._slot_map),
@@ -549,9 +576,8 @@ class EncoderCacheBlocks:
 
         for mm_hash in expired:
             block_ids, _ = self._held_blocks.pop(mm_hash)
-            for block_id in block_ids:
-                self._free_queue.append(block_id)
-                self.mm_hash_tags[block_id] = 0
+            self._free_queue.extend(block_ids)
+            self._fill_tags(block_ids, 0)
             reclaimed += len(block_ids)
 
         return reclaimed
@@ -614,3 +640,116 @@ class EncoderCacheBlocks:
         """Iterate (mm_hash, tensor) pairs. Used by snapshot/serialization."""
         for mm_hash in self._slot_map:
             yield mm_hash, self.get(mm_hash)
+
+
+def create_encoder_cache_blocks(
+    vllm_config: Any,
+    encoder_neuron_config: Any,
+    mm_registry: Any,
+    device: torch.device | str,
+) -> EncoderCacheBlocks:
+    """Create the on-device encoder cache, sized from the scheduler budget.
+
+    The V1 and the V2 model runners share this function, so both size the cache
+    the same way as the platform and the scheduler.
+
+    The block count comes from the scheduler's ``encoder_cache_size``, the
+    embed-token budget that its ``EncoderCacheManager`` uses to keep and evict
+    items: ``max(max_num_batched_tokens, largest item)``, or the budget that
+    ``NeuronPlatform._resolve_encoder_cache_size`` derived from a user-set
+    ``encoder_cache_num_blocks``. The model converts the budget to blocks
+    (``get_encoder_cache_blocks_needed``). One scratch block is added. It
+    absorbs encoder padding writes and never holds an item.
+
+    Args:
+        vllm_config: The vLLM configuration.
+        encoder_neuron_config: The resolved ``EncoderNeuronConfig``.
+        mm_registry: The multimodal registry for ``MultiModalBudget``.
+        device: Device of the cache buffer.
+
+    Returns:
+        The encoder cache.
+
+    Raises:
+        ValueError: If a user-set ``encoder_cache_num_blocks`` is below the
+            derived count.
+
+    Example:
+        >>> from vllm.multimodal import MULTIMODAL_REGISTRY
+        >>> cache = create_encoder_cache_blocks(  # doctest: +SKIP
+        ...     vllm_config, enc_cfg, MULTIMODAL_REGISTRY, device)
+    """
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+
+    from vllm_neuron.utils.mm_utils import (
+        get_encoder_cache_block_size,
+        get_encoder_cache_blocks_needed,
+    )
+
+    model_config = vllm_config.model_config
+    hf_config = model_config.hf_config
+
+    # fat_dim = encoder_dim * (1 + num_deepstack_levels), the embedding width
+    # stored for each token in the cache buffer.
+    vis_config = getattr(hf_config, "vision_config", None)
+    if vis_config is not None:
+        encoder_dim = getattr(
+            vis_config, "out_hidden_size", model_config.get_hidden_size()
+        )
+        num_deepstack = len(getattr(vis_config, "deepstack_visual_indexes", None) or [])
+    else:
+        encoder_dim = model_config.get_hidden_size()
+        num_deepstack = 0
+    fat_dim = encoder_dim * (1 + num_deepstack)
+
+    # Post-merger tokens per cache block, owned by the model. It is decoupled
+    # from the encoder attention block size. The prefill read graph gathers per
+    # row, so its size does not depend on this value.
+    cache_block_size = get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+
+    num_blocks = encoder_neuron_config.encoder_cache_num_blocks
+    mm_budget = MultiModalBudget(vllm_config, mm_registry)
+    min_blocks_needed = (
+        get_encoder_cache_blocks_needed(
+            hf_config, encoder_neuron_config, mm_budget.encoder_cache_size
+        )
+        + 1
+    )
+    if num_blocks is None:
+        logger.info(
+            "Derive encoder_cache_num_blocks=%d from the scheduler "
+            "encoder_cache_size of %d merged tokens (%d blocks + 1 scratch "
+            "block).",
+            min_blocks_needed,
+            mm_budget.encoder_cache_size,
+            min_blocks_needed - 1,
+        )
+        num_blocks = min_blocks_needed
+    elif num_blocks < min_blocks_needed:
+        raise ValueError(
+            f"encoder_cache_num_blocks={num_blocks} cannot hold the scheduler "
+            f"encoder_cache_size of {mm_budget.encoder_cache_size} merged "
+            f"tokens, which needs {min_blocks_needed} blocks (including 1 "
+            f"scratch block, at encoder_cache_block_size={cache_block_size}). "
+            f"Set encoder_cache_num_blocks to at least {min_blocks_needed}, "
+            f"or remove it to derive the count."
+        )
+
+    blocks = EncoderCacheBlocks(
+        num_blocks=num_blocks,
+        block_size=cache_block_size,
+        fat_dim=fat_dim,
+        dtype=torch.bfloat16,
+        device=device,
+        min_hold_time_ms=encoder_neuron_config.encoder_cache_min_hold_time_ms or 0.0,
+        model_id=model_config.model,
+    )
+    logger.info(
+        "On-device encoder cache: num_blocks=%d, block_size=%d, "
+        "fat_dim=%d, buffer_size_mb=%.1f",
+        num_blocks,
+        cache_block_size,
+        fat_dim,
+        num_blocks * cache_block_size * fat_dim * 2 / (1024 * 1024),
+    )
+    return blocks

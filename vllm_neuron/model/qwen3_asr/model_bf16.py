@@ -25,6 +25,7 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from nkilib.core.utils.common_types import NormType
+from vllm_neuron.model.interfaces import SupportsEncoderWarmup
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
@@ -38,11 +39,16 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader_with_padding,
 )
 
-from ..kv_cache import build_per_head_slot_mapping, paged_slot_indices
-from ..qwen3_vl.utils.decode_kv import build_per_head_block_table
+from ..kv_cache import (
+    paged_slot_indices,
+)
 from .audio_encoder_bf16 import Qwen3ASREncoder
 from .config import Qwen3ASRConfig, Qwen3ASRTextConfig
-from .utils.audio_preprocessing import plan_audio_blocks
+from .utils.audio_preprocessing import (
+    allocate_audio_cache_blocks,
+    compute_audio_cache_scatter_indices,
+    plan_audio_blocks,
+)
 from .utils.merge_audio_embeds import merge_audio_embeddings
 
 logger = logging.getLogger(__name__)
@@ -184,10 +190,6 @@ class Qwen3ASRTextAttention(nn.Module):
         # KV caches bound externally
         self.k_cache = None
         self.v_cache = None
-        # 3D views of the caches, for the nkh == 1 decode kernel. bind_kv_cache
-        # makes them, because the decode graph must not make the view itself.
-        self.k_cache_3d = None
-        self.v_cache_3d = None
 
         self._setup_weight_loaders()
 
@@ -411,7 +413,6 @@ class Qwen3ASRTextAttention(nn.Module):
 
         hidden_states = hidden_states.to(self.dtype)
         S_ctx = max_blocks_per_seq * block_size
-        nkh = self.num_key_value_heads_per_rank
 
         X = hidden_states.view(B, S_decode, hidden)
 
@@ -444,6 +445,7 @@ class Qwen3ASRTextAttention(nn.Module):
                 s_prior=S_ctx,
                 start_pos=None,
                 block_len=block_size,
+                kv_heads=NF.cache_kv_heads(self.v_cache),
             )
 
         # Fold the pre-attention RMSNorm into the megakernel. The kernel reads
@@ -451,69 +453,13 @@ class Qwen3ASRTextAttention(nn.Module):
         rmsnorm_X_gamma = self.input_layernorm.weight.view(1, -1)
         rmsnorm_X_eps = self.input_layernorm.variance_epsilon
 
-        # GQA (nkh > 1, e.g. TP=4 on the 8-KV-head model) reaches the fused
-        # decode megakernel only via a per-head 3D block table + the 4D cache
-        # kept as-is; a 2D table routes GQA to the slow torch fallback.
-        # In-kernel KV cache update (update_cache=True): the kernel writes the new
-        # K/V into the paged cache, so no scatter runs after it and K/V never go to
-        # HBM and back. The kernel then returns the attention output only.
-        # The slots index the flat num_blocks * kv_heads pool, the same pool that
-        # the per-head block table targets. The kernel reads uint32.
-        kv_cache_update_idx = build_per_head_slot_mapping(
-            slot_mapping, block_size, nkh, B
-        ).to(torch.uint32)
-
-        if nkh > 1:
-            active_blocks_table = build_per_head_block_table(block_table, nkh).to(
-                torch.int32
-            )
-
-            output = NF.attention_decode(
-                X=X,
-                X_hidden_dim_actual=self.hidden_size,
-                rmsnorm_X_enabled=True,
-                rmsnorm_X_eps=rmsnorm_X_eps,
-                rmsnorm_X_gamma=rmsnorm_X_gamma,
-                W_qkv=self.qkv_proj_weight,
-                bias_qkv=None,
-                rmsnorm_QK_pre_rope_enabled=True,
-                rmsnorm_QK_pre_rope_eps=self.q_norm.variance_epsilon,
-                rmsnorm_QK_pre_rope_W_Q=self.q_norm.weight.view(1, -1),
-                rmsnorm_QK_pre_rope_W_K=self.k_norm.weight.view(1, -1),
-                rmsnorm_QK_post_rope_enabled=False,
-                cos=cos_kernel,
-                sin=sin_kernel,
-                rope_contiguous_layout=True,
-                K_cache_transposed=False,
-                active_blocks_table=active_blocks_table,
-                K_cache=self.k_cache,
-                V_cache=self.v_cache,
-                attention_mask=attention_mask,
-                softmax_scale=self.scaling,
-                sink=None,
-                update_cache=True,
-                kv_cache_update_idx=kv_cache_update_idx,
-                W_out=self.o_proj_weight,
-                bias_out=None,
-                transposed_out=False,
-                out_in_sb=False,
-                attention_dp=1,
-                attention_dp_group=None,
-                attention_dp_rank=0,
-                kv_needs_a2a=False,
-            )
-
-            if self.world_size > 1:
-                self.tp_group.all_reduce(output)
-
-            return output
-
-        # nkh == 1 (TP >= num_kv_heads): the kernel takes a 3D
-        # [num_blocks, block_len, d_head] cache + a 2D [B, num_blocks] table.
-        k_cache = self.k_cache_3d if self.k_cache_3d is not None else self.k_cache
-        v_cache = self.v_cache_3d if self.v_cache_3d is not None else self.v_cache
-
+        # Pass vLLM's shared KV mapping as is: the 2D block table and the slots
+        # [B, S]. attention_decode builds the kernel's per-head mapping from them.
+        # Pass the bound 4D cache itself and not a view of it, because the kernel
+        # writes the new K/V into it in place (update_cache=True). The kernel then
+        # returns the attention output only.
         active_blocks_table = block_table.to(torch.int32)
+        kv_cache_update_idx = slot_mapping.view(B, S_decode).to(torch.uint32)
 
         # <-- MODEL-SPECIFIC: rmsnorm_QK_pre_rope_enabled=True for QK-norm;
         # must pass learned gamma weights so decode matches prefill.
@@ -535,8 +481,8 @@ class Qwen3ASRTextAttention(nn.Module):
             rope_contiguous_layout=True,
             K_cache_transposed=False,
             active_blocks_table=active_blocks_table,
-            K_cache=k_cache,
-            V_cache=v_cache,
+            K_cache=self.k_cache,
+            V_cache=self.v_cache,
             attention_mask=attention_mask,
             softmax_scale=self.scaling,
             sink=None,
@@ -812,8 +758,7 @@ class Qwen3ASRTextModel(nn.Module):
         is_token_ids: torch.Tensor | None = None,
         # <-- On-device audio encoder cache inputs (prefill-only).
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor:
         first_layer_name = "layers.0.self_attn"
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
@@ -834,14 +779,12 @@ class Qwen3ASRTextModel(nn.Module):
         if (
             is_prefill
             and encoder_embedding_buffer is not None
-            and encoder_block_ids is not None
-            and encoder_positions is not None
+            and encoder_slot_mapping is not None
         ):
             hidden_states = merge_audio_embeddings(
                 hidden_states,
                 encoder_embedding_buffer,
-                encoder_block_ids,
-                encoder_positions,
+                encoder_slot_mapping,
                 rank=self.tp_group.rank_in_group_tensor,
             )
 
@@ -884,11 +827,11 @@ class Qwen3ASRTextModel(nn.Module):
 # =============================================================================
 
 
-class Qwen3ASRForConditionalGeneration(nn.Module):
+class Qwen3ASRForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
     """Composed Qwen3-ASR model: audio encoder + Qwen3 text decoder.
 
-    Decode-only today (see module docstring). ``SupportsEncoderWarmup`` and the
-    audio-fusion path are added in the fusion/bucket follow-up commits.
+    ``SupportsEncoderWarmup`` lets the shared encoder warmup compile the audio
+    tower for each block bucket before the first request.
     """
 
     # Bare flag, not the SupportsTranscription protocol: the upstream Qwen3-ASR
@@ -1031,6 +974,53 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         return scoped_compiler_args(args)
 
     # ------------------------------------------------------------------
+    # Encoder warmup (SupportsEncoderWarmup)
+    # ------------------------------------------------------------------
+
+    def get_encoder(self) -> torch.nn.Module | None:
+        """Return the audio tower. None on a language-only PD pool."""
+        return self.audio_tower
+
+    def build_encoder_synthetic_inputs(
+        self,
+        bucket: int,
+        encoder_neuron_config: EncoderNeuronConfig,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        """Build shape-only audio tower inputs for one block-count bucket.
+
+        Use the planner that embed_multimodal uses, so the shapes match serving.
+        """
+        audio_config = self.config.audio_config
+        plan = plan_audio_blocks(
+            [2 * audio_config.n_window],
+            block_size=encoder_neuron_config.encoder_attention_block_size,
+            window_tokens=audio_config.window_tokens,
+            n_window=audio_config.n_window,
+            n_window_infer=audio_config.n_window_infer,
+            num_blocks=bucket,
+            one_item_per_block=True,
+            dp_size=encoder_neuron_config.dp_size,
+        )
+        bound_min, bound_max = plan.block_bounds()
+        num_frames = plan.num_slots * plan.num_mel_frames_per_chunk
+        return {
+            "input_features": torch.zeros(
+                1,
+                audio_config.num_mel_bins,
+                num_frames,
+                dtype=audio_config.torch_dtype,
+                device=device,
+            ),
+            "bound_min": bound_min.to(device),
+            "bound_max": bound_max.to(device),
+            "chunk_slots": plan.chunk_slots().to(device),
+            "write_indices": torch.zeros(
+                plan.num_blocks * plan.block_size, dtype=torch.int64, device=device
+            ),
+        }
+
+    # ------------------------------------------------------------------
     # Factory
     # ------------------------------------------------------------------
 
@@ -1075,8 +1065,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         # <-- On-device audio encoder cache inputs (prefill-only), injected by
         #     the runner as mm_kwargs.
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Audio-prefill / text-decode step."""
@@ -1106,8 +1095,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
             encoder_embedding_buffer=encoder_embedding_buffer,
-            encoder_block_ids=encoder_block_ids,
-            encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
 
         hidden_states_for_logits = torch.index_select(
@@ -1160,17 +1148,8 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
                     f"KV cache for layer {layer_name} is not initialized. "
                     "Call bind_kv_cache() before the first forward pass."
                 )
-            k_cache = kv_caches[layer_name][0]
-            v_cache = kv_caches[layer_name][1]
-            layer.self_attn.k_cache = k_cache
-            layer.self_attn.v_cache = v_cache
-            # Prefill keeps the 4D cache, because its index_put_ gives a head
-            # index. Decode at nkh == 1 needs a 3D cache. Make that view here,
-            # one time, so the decode graph gets a plain input and the in-place
-            # cache update needs no copy of the pool.
-            if k_cache.dim() == 4 and k_cache.shape[1] == 1:
-                layer.self_attn.k_cache_3d = k_cache.squeeze(1)
-                layer.self_attn.v_cache_3d = v_cache.squeeze(1)
+            layer.self_attn.k_cache = kv_caches[layer_name][0]
+            layer.self_attn.v_cache = kv_caches[layer_name][1]
 
     # ------------------------------------------------------------------
     # Weight loading
@@ -1331,7 +1310,8 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         buckets = audio_neuron_config.num_encoder_input_buckets
         if not buckets:
             raise ValueError(
-                "num_encoder_input_buckets must be configured (non-empty) for audio."
+                "The audio encoder must be configured with at least one graph. "
+                "Set encoder_graph_shapes in encoder_neuron_config."
             )
         plan = plan_audio_blocks(
             feature_lens,
@@ -1345,20 +1325,16 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
         )
         num_blocks = plan.num_blocks
         needed_blocks = plan.min_blocks
-        slots_per_block = plan.slots_per_block
 
-        # 3. Allocate cache blocks per clip. The block count follows the plan (one
-        #    clip per block run), NOT dense output tokens, so the cache reserves
-        #    the same blocks the encoder writes. Real tokens per block sum the
-        #    clip's chunk lengths in that block and skip the pad tail.
-        cache_block_map: list[list[int]] = []
-        for i in range(num_clips):
-            slots = plan.clip_slots[i]
-            tokens_per_block = [
-                sum(plan.chunk_lens[s] for s in slots[b : b + slots_per_block])
-                for b in range(0, len(slots), slots_per_block)
-            ]
-            cache_block_map.append(cache.allocate(mm_hashes[i], tokens_per_block))
+        # 3. Allocate cache blocks per clip. The cache block size
+        #    (encoder_cache_block_size, 1 by default) is decoupled from the
+        #    attention block size. Each real chunk slot owns its own run of
+        #    chunk_len / cache_block_size fully packed cache blocks.
+        #    allocate_audio_cache_blocks rejects a clip whose token count does
+        #    not divide the cache block size, before any block is allocated.
+        cache_slot_blocks = allocate_audio_cache_blocks(
+            plan, mm_hashes, cache.allocate, cache.block_size
+        )
 
         # 4. CPU preprocessing off the plan.
         chunk_slots = plan.chunk_slots()
@@ -1390,13 +1366,12 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
                 input_features, (0, target_F - input_features.shape[-1])
             )
 
-        # 6. write_block_ids: flatten the per-clip cache blocks in clip order; pad
-        #    the trailing (bucket) blocks with the scratch block id.
-        flat_cache_blocks = [b for blocks in cache_block_map for b in blocks]
-        write_block_ids = torch.tensor(
-            flat_cache_blocks
-            + [cache.scratch_block_id] * (num_blocks - len(flat_cache_blocks)),
-            dtype=torch.int64,
+        # 6. write_indices: map each encoder output row to its cache row. Real
+        #    chunk rows go to their slot's cache blocks; padding rows (pad slots,
+        #    the pad tail of a partial chunk, and rows past the last slot) go to
+        #    the scratch block.
+        write_indices = compute_audio_cache_scatter_indices(
+            plan, cache_slot_blocks, cache.block_size, cache.scratch_block_id
         )
 
         # 7. Move to device, dispatch the encoder in cache-write mode (input-output
@@ -1411,7 +1386,7 @@ class Qwen3ASRForConditionalGeneration(nn.Module):
                 bound_max.to(device),
                 chunk_slots.to(device),
                 cache.buffer,
-                write_block_ids.to(device),
+                write_indices.to(device),
             )
         logger.debug(
             "[embed_multimodal] %d clips, %d blocks (needed %d): %.1fms",
