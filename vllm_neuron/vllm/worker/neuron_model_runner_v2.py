@@ -40,11 +40,13 @@ from vllm_neuron.utils.neuron_utils import model_forward_context
 
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 from vllm.v1.utils import record_function_or_nullcontext
+from vllm.distributed.kv_transfer import ensure_kv_transfer_shutdown
 from vllm.v1.worker.gpu.kv_connector import (
     NO_OP_KV_CONNECTOR,
     KVConnector,
-    get_kv_connector,
 )
+
+from vllm_neuron.vllm.kv_connector.neuron_cpu_offload import get_kv_connector
 
 from .neuron_forward_adapter import (
     NeuronForwardAdapter,
@@ -498,7 +500,7 @@ class NeuronModelRunnerV2:
     # selector, so on the dense serve path there is nothing to do -- these are no-ops. They exist so the
     # worker never AttributeErrors on a symbol the V1 runner had.
     def ensure_kv_transfer_shutdown(self) -> None:
-        pass  # no KV-transfer group in the first cell (DI denylisted)
+        ensure_kv_transfer_shutdown()  # KV connectors (DI, offloading) do run on V2
 
     def maybe_register_ec_cache(self) -> None:
         pass  # no EC connector in the first cell (EPD/EC denylisted)
@@ -1213,7 +1215,9 @@ class NeuronModelRunnerV2:
         # present; otherwise ActiveKVConnector registers the full (2, ...) views. Reused verbatim from
         # upstream MRv2 -- the connector is device-neutral and set_host_xfer_buffer_ops self-neuters on
         # Neuron (device-to-device transfer).
-        self.kv_connector = get_kv_connector(self.vllm_config, kv_cache_full_tensors)
+        self.kv_connector = get_kv_connector(
+            self.vllm_config, kv_cache_full_tensors, lambda: self._last_async_output
+        )
         return kv_caches
 
     # ------------------------------------------------------------------

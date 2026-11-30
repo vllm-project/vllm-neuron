@@ -241,8 +241,6 @@ def get_neuron_model_runner_v2_policy(
         unsupported.append("reasoning configuration")
 
     if cache_config is not None:
-        if getattr(cache_config, "kv_offloading_size", None) is not None:
-            unsupported.append("KV offloading")
         if getattr(cache_config, "kv_sharing_fast_prefill", False):
             unsupported.append("KV sharing fast prefill")
 
