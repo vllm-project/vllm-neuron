@@ -17,8 +17,7 @@ tokens, confidences and window-cache rows) and ~2.6-2.7x faster there. `mk_kerne
 the prefill phase keeps the original kernels and weights.
 """
 
-from ... import blockquant  # noqa: F401
-from . import draft_batched, draft_seq, layout, mk_common, mk_compress, mk_moe, mk_mx  # noqa: F401
+from . import blockquant, draft_batched, draft_seq, layout, mk_common, mk_compress, mk_moe, mk_mx  # noqa: F401
 
 #: the single-sequence entry (`draft_seq`) reads the head rows K-major, `[dim // 128, 128, part]` (= head_w.T):
 #: its head GEMM runs in the PE's column-tiling mode (`mk_compress._gemm_ct`); `mk_model.draft_weights_decode

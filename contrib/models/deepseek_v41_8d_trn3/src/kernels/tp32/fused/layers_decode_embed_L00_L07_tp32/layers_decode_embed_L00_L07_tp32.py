@@ -24,7 +24,7 @@ import nki
 
 from . import moe_tp
 from .fused_member import member
-from ..head import head_kernel
+from .head import head_kernel
 from .r0_decode import r0_decode
 from .r0_e_decode import r0_e_decode
 from .r2_src_idx_decode import r2_src_idx_decode

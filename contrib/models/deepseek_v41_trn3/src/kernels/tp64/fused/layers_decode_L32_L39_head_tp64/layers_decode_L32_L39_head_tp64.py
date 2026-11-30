@@ -27,7 +27,7 @@ from .fused_member import member
 from .r1_idx_decode import r1_idx_decode
 from .r1_decode import r1_decode
 from .r1_tap_decode import r1_tap_decode
-from ..head import head_kernel
+from .head import head_kernel
 
 
 @nki.jit

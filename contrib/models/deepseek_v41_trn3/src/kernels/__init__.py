@@ -122,3 +122,8 @@ kernels rely on: `test/unit/probe_mx.py`, `probe_dyn.py`, `probe_ti.py`.
                                  `blockquant` and their
                                  attention is `sparse_attn`
 """
+
+from .sources import install as _install_sources
+
+# (one file for the modules several kernel packages carry identical copies of: `sources.py`)
+_install_sources(__name__)

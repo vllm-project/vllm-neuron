@@ -17,5 +17,4 @@ tokens, confidences and window-cache rows) and ~2.6-2.7x faster there. `mk_kerne
 the prefill phase keeps the original kernels and weights.
 """
 
-from ... import blockquant  # noqa: F401
-from . import draft_batched, draft_seq, layout, mk_common, mk_compress, mk_moe, mk_mx  # noqa: F401
+from . import blockquant, draft_batched, draft_seq, layout, mk_common, mk_compress, mk_moe, mk_mx  # noqa: F401

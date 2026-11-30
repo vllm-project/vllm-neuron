@@ -5,5 +5,4 @@ with this archetype's sections of the generic body. `mk_kernels.layer` routes
 (decode, (1, 0, 1, 0, 0), tp64) here.
 """
 
-from ... import blockquant  # noqa: F401
-from . import mk_common, mk_compress, mk_moe, mk_mx, r1_idx_decode  # noqa: F401
+from . import blockquant, mk_common, mk_compress, mk_moe, mk_mx, r1_idx_decode  # noqa: F401

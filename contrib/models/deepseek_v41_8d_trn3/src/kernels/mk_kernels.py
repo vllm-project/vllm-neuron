@@ -35,10 +35,8 @@ the plan it was written from (its `plan.json`).
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import functools
-import glob
 import hashlib
 import importlib
 import inspect
@@ -51,6 +49,7 @@ import nki
 import nki.language as _nl
 
 from . import batched as _batched
+from . import sources
 from . import tp32 as _tp32
 
 #: The scheme's kernel package: its own block kernel, drafter and helpers.
@@ -388,42 +387,15 @@ def plan_signature(kernels: tuple, plan: tuple, nparams: int, returns: tuple) ->
             "returns": " ".join(ref(r) for r in returns)}
 
 
-def import_closure(paths, exclude=()) -> list:
-    """`paths` and every file they reach through relative imports, transitively (`exclude`d
-    files are neither included nor followed). A kernel's helpers may live outside its own
-    package (one copy shared by several launches), so its hash has to cover them too."""
-    exclude = {os.path.abspath(p) for p in exclude}
-    seen, todo = set(), [os.path.abspath(p) for p in paths]
-    while todo:
-        path = todo.pop()
-        if path in seen or path in exclude or not os.path.isfile(path):
-            continue
-        seen.add(path)
-        with open(path, "rb") as fh:
-            tree = ast.parse(fh.read())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.level:
-                base = os.path.dirname(path)
-                for _ in range(node.level - 1):
-                    base = os.path.dirname(base)
-                for part in (node.module.split(".") if node.module else []):
-                    todo.append(os.path.join(base, "__init__.py"))   # (run on import)
-                    base = os.path.join(base, part)
-                todo += [base + ".py", os.path.join(base, "__init__.py")]
-                for a in node.names:
-                    todo += [os.path.join(base, a.name) + ".py", os.path.join(base, a.name, "__init__.py")]
-    return sorted(seen)
-
-
 def _tree_hash(root: str) -> int:
     """A hash of an optimized launch's sources (every file of its package, and `mk_host.py`,
     which builds the index columns it reads), put in its entry's source: the NKI compile
     caches key a kernel on its own function source (see `mk_model.kernel_version`)."""
     h = hashlib.sha256()
-    files = import_closure(glob.glob(os.path.join(root, "**", "*.py"), recursive=True))
-    for path in files + [os.path.join(root, "plan.json"), _MK_HOST]:
+    files = sources.files(root, recursive=True)
+    for path, src in files + [(os.path.join(root, "plan.json"),) * 2, (_MK_HOST,) * 2]:
         h.update(os.path.basename(path).encode())
-        with open(path, "rb") as fh:
+        with open(src, "rb") as fh:
             h.update(fh.read())
     return int.from_bytes(h.digest()[:4], "little") & 0x7FFFFFFF
 
