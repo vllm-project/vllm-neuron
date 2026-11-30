@@ -6,9 +6,29 @@ import os
 import sys
 import warnings
 
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
+# Hide CUDA devices with "-1", not "". vLLM reads an empty value as a Ray actor
+# that is still starting, so its Triton probe keeps Triton on with no driver.
+# With "-1", vLLM disables Triton and its host ops use the PyTorch path.
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+# Seed the LNC degree HERE, before the first Lite import. Lite sets
+# NEURON_LOGICAL_NC_CONFIG to its own default when the variable is unset, and NRT,
+# the compiler flag, and the NKI launch grids all read the variable. So the
+# vLLM Neuron default applies only if this module writes it first. ``setdefault``
+# keeps an explicit value.
+from vllm_neuron.utils.hardware_config import _DEFAULT_LNC_CONFIG
+
+os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", str(_DEFAULT_LNC_CONFIG))
+
+# Disable Lite's vocab-sharding FX pass. The pass is for training, and it can
+# slow an inference graph.
+os.environ.setdefault("TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE", "1")
 
 from vllm_neuron import envs as envs
+
+# neuron_config imports only the standard library at module level. Keep it so: the seeds below must
+# run before the first nkilib import.
+from vllm_neuron.model.neuron_config import GK_DLOC_VARIANTS as _GK_DLOC_VARIANTS
 
 # The kernel configuration the shipped GPT-OSS giga-kernel DMA order was derived on. nkilib derived
 # it with these flags set, and several of them rename or split the DMAs the order names: the batched
@@ -35,9 +55,20 @@ _MEGA_DMA_ORDER_KERNEL_FLAGS = {
     "VLLM_NEURON_MEGA_GU_IOUTER": "2",
     "VLLM_NEURON_MEGA_GU_PREFETCH_HSPLIT": "1",
 }
-if (envs.VLLM_NEURON_MEGA_DMA_ORDER_CONSTRAINTS_FILE or "").strip():
+
+# A c512 or c1024 decode server sets VLLM_NEURON_MEGA_GIGA to its variant on every process. These
+# DLoC kernel packages read some of the c128 names above, so they do not get the c128 seed.
+_MEGA_GIGA_DLOC = envs.VLLM_NEURON_MEGA_GIGA in _GK_DLOC_VARIANTS
+_MEGA_DMA_ORDER_FILE = (envs.VLLM_NEURON_MEGA_DMA_ORDER_CONSTRAINTS_FILE or "").strip()
+if _MEGA_DMA_ORDER_FILE and not _MEGA_GIGA_DLOC:
     for _name, _value in _MEGA_DMA_ORDER_KERNEL_FLAGS.items():
         os.environ.setdefault(_name, _value)
+# The c512 and c1024 kernels write the KV cache in place only when VLLM_NEURON_MEGA_KV_UPDATE is not
+# empty. Unset or "" skips the write with no error, and decode then reads a KV cache without the
+# current token. Seed "1" for an unset or empty value. Any other value wins ("0" also turns the
+# write on, because the kernels test the value for truth).
+if _MEGA_GIGA_DLOC and not os.environ.get("VLLM_NEURON_MEGA_KV_UPDATE"):
+    os.environ["VLLM_NEURON_MEGA_KV_UPDATE"] = "1"
 
 # Initialize logging early so VLLM_NEURON_LOG_LEVEL takes effect
 from vllm_neuron.logging_config import setup_logging as _setup_logging
@@ -254,16 +285,16 @@ try:
 except (ImportError, KeyError):
     pass
 
+# Set UNSAFE_FP8FNCAST on Trn2 at package import, after _init_backend() loads Lite.
+# Each process that imports vLLM Neuron gets the value before its first kernel
+# trace: workers, MPExecutor workers, tests that call a kernel directly, and eager
+# use. Child processes inherit the value.
+envs.set_unsafe_fp8fncast_for_target()
+envs.set_nki_cache_urls_default()
+
 from vllm_neuron.vllm.patches.port_hold_patch import apply_port_hold_patch
 
 apply_port_hold_patch()
-
-# vLLM's pooling path pins host memory via a cached PIN_MEMORY constant; force
-# it off to match NeuronPlatform.is_pin_memory_available() (privateuse1 has no
-# pinned-memory hooks in CPU mode). See the patch module docstring.
-from vllm_neuron.vllm.patches.pin_memory_patch import apply_pin_memory_patch
-
-apply_pin_memory_patch()
 
 # vLLM's cleanup_dist_env_and_memory calls torch.accelerator.empty_cache() on
 # engine shutdown; torch asserts the accelerator has a caching DeviceAllocator,

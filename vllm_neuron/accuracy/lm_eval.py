@@ -32,6 +32,59 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+# Chat template kwargs that each chat request sends by default.
+#
+# The Llama-3.2 chat template writes "Today Date: <date>" into the system
+# prompt. If the request does not supply ``date_string``, the template uses the
+# current date. Thus the prompt changes every day, and the greedy answers and
+# the score change with it. This value pins the date. It is the fallback date
+# of the Llama-3.2 template and the fixed date of the Llama-3.1 and Llama-3.3
+# templates, so the prompts of those models do not change. vLLM removes a kwarg
+# that the chat template does not use, so this value has no effect on the other
+# models.
+DEFAULT_CHAT_TEMPLATE_KWARGS: Dict[str, Any] = {"date_string": "26 Jul 2024"}
+
+
+def _add_chat_template_kwargs(
+    gen_kwargs: str, chat_template_kwargs: Dict[str, Any]
+) -> str:
+    """Add ``chat_template_kwargs`` to an lm_eval ``--gen_kwargs`` string.
+
+    lm_eval copies each generation kwarg into the body of the chat request.
+    vLLM then gives ``chat_template_kwargs`` to the chat template. A key that
+    *gen_kwargs* already holds in its own ``chat_template_kwargs`` keeps its
+    value.
+
+    Only an empty string or a JSON object can hold a nested value. For a
+    ``key=value`` string, the function logs a warning and returns *gen_kwargs*
+    unchanged.
+
+    Usage::
+
+        _add_chat_template_kwargs('{"max_tokens": 6144}', {"date_string": "26 Jul 2024"})
+        # -> '{"max_tokens": 6144, "chat_template_kwargs": {"date_string": "26 Jul 2024"}}'
+    """
+    if not chat_template_kwargs:
+        return gen_kwargs
+    text = (gen_kwargs or "").strip()
+    if not text:
+        return json.dumps({"chat_template_kwargs": dict(chat_template_kwargs)})
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "gen_kwargs %r is not a JSON object, so the chat template kwargs %s "
+            "are not sent. Write gen_kwargs as a JSON object to send them.",
+            gen_kwargs,
+            chat_template_kwargs,
+        )
+        return gen_kwargs
+    existing = parsed.get("chat_template_kwargs") or {}
+    parsed["chat_template_kwargs"] = {**chat_template_kwargs, **existing}
+    return json.dumps(parsed)
+
 
 def _get_latest_results(results_dir: str) -> str:
     """Find the latest results JSON file."""
@@ -87,6 +140,7 @@ def run_lm_eval(
     timeout: int = 7200,
     extra_args: Optional[list] = None,
     data_dir: Optional[str] = None,
+    chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """Run an lm_eval benchmark against a served model and return its metrics.
 
@@ -123,7 +177,14 @@ def run_lm_eval(
             as ``HF_DATASETS_CACHE`` for the subprocess so gated datasets the
             caller synced ahead of time resolve locally. The caller populates it;
             when omitted, lm_eval resolves datasets through its normal
-            HuggingFace path.
+            HuggingFace path. The runner keeps ``HF_HUB_OFFLINE`` as the caller
+            set it. With ``HF_HUB_OFFLINE=1``, lm_eval reads only local data.
+        chat_template_kwargs: Kwargs for the chat template that each chat
+            request sends. ``None`` (default) sends
+            :data:`DEFAULT_CHAT_TEMPLATE_KWARGS`, which pins the date in the
+            Llama-3.2 system prompt. Pass ``{}`` to send no kwargs. The runner
+            adds them to *gen_kwargs*, so *gen_kwargs* must be empty or a JSON
+            object. Ignored if *use_chat* is ``False``.
 
     Returns:
         Tuple ``(results, results_file)`` where ``results`` is lm_eval's raw
@@ -138,9 +199,11 @@ def run_lm_eval(
     """
     os.environ["OPENAI_API_KEY"] = "EMPTY"
     os.environ["OPENAI_API_BASE"] = f"{base_url}/v1"
-    os.environ.pop("HF_HUB_OFFLINE", None)
+    # Give HF_DATASETS_CACHE to the lm_eval subprocess only, so later
+    # processes of the caller keep their own datasets cache.
+    env = dict(os.environ)
     if data_dir:
-        os.environ["HF_DATASETS_CACHE"] = str(data_dir)
+        env["HF_DATASETS_CACHE"] = str(data_dir)
 
     venv_python = sys.executable
 
@@ -178,6 +241,10 @@ def run_lm_eval(
         cmd.append("--apply_chat_template")
     if fewshot_as_multiturn:
         cmd.append("--fewshot_as_multiturn")
+    if use_chat:
+        if chat_template_kwargs is None:
+            chat_template_kwargs = DEFAULT_CHAT_TEMPLATE_KWARGS
+        gen_kwargs = _add_chat_template_kwargs(gen_kwargs, chat_template_kwargs)
     if num_fewshot is not None:
         cmd.extend(["--num_fewshot", str(num_fewshot)])
     if gen_kwargs:
@@ -194,7 +261,7 @@ def run_lm_eval(
         lf.write(f"Command: {' '.join(cmd)}\n\n")
         lf.flush()
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env
         )
         for line in proc.stdout:
             sys.stdout.write(line)

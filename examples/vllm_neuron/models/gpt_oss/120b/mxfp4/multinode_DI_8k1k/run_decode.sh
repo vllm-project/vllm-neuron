@@ -5,10 +5,13 @@
 # the node at NEURON_LOGICAL_NC_CONFIG=1: 128 logical cores = TP8 x DP16,
 # with expert parallelism over all 128 ranks (one expert for each rank).
 #
-# vLLM Neuron fuses the whole decode graph into one megakernel when the
-# quantization is mxfp4, the platform is Trn3, NEURON_LOGICAL_NC_CONFIG is 1,
-# and the server is the kv_consumer of a disaggregated deployment. No flag
-# turns it on.
+# vLLM Neuron runs the whole decode graph in one megakernel, c128_trn3_gen1,
+# when the server meets all of its requirements: GPT-OSS 120B in
+# mxfp4 on Trn3 at NEURON_LOGICAL_NC_CONFIG=1, the kv_consumer role,
+# TP8 x DP16 x EP128, a decode batch of 8 for each DP rank, and the KV cache
+# and context below.
+# This script meets them. Set "gk_decode": false in neuron_config to turn the
+# megakernel off.
 #
 # The log goes to $SERVER_LOG_DIR/decode.log.
 #
@@ -59,12 +62,9 @@ export VLLM_NEURON_TAIL_FLAT_ROW_GATHER=1
 # handshake by itself.
 ENGINE_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 
-# The decode server takes the rank after the last prefill replica.
 KV_TRANSFER_CONFIG=$(cat <<EOF
 {"kv_connector": "NeuronNixlConnector", "kv_role": "kv_consumer",
  "kv_buffer_device": "cuda", "engine_id": "$ENGINE_ID",
- "kv_ip": "$PREFILL_HOST", "kv_rank": $NUM_PREFILL,
- "kv_parallel_size": $((NUM_PREFILL + 1)),
  "kv_connector_extra_config": {"backends": ["LIBFABRIC"],
    "prefill_ips": ["$PREFILL_HOST"], "decode_ips": ["$DECODE_HOST"]}}
 EOF

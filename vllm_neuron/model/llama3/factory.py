@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Factory for Llama model selection based on platform and configuration."""
 
+import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
 
@@ -59,8 +60,10 @@ class LlamaForCausalLM(nn.Module):
         re-parses it and attaches the :class:`QuantizationSpec` to the
         config object. Re-parsing costs nothing (pure-Python dict walk)
         and keeps the factory stateless.
+
+        Also rejects LoRA on a configuration that the Llama LoRA kernels do
+        not support. See :meth:`_validate_lora`.
         """
-        del neuron_config  # reserved for future validation rules
         from .quantization import QuantizationSpec
 
         quant_cfg = None
@@ -74,6 +77,54 @@ class LlamaForCausalLM(nn.Module):
         # Raises ValueError on unsupported scheme / malformed config;
         # returns None when the checkpoint is unquantized.
         QuantizationSpec.from_hf_quantization_config(quant_cfg)
+        cls._validate_lora(quant_cfg, neuron_config)
+
+    @classmethod
+    def _validate_lora(
+        cls, quant_cfg: dict | None, neuron_config: NeuronConfig | None
+    ) -> None:
+        """Reject LoRA on a model that the Llama LoRA kernels do not support.
+
+        The Llama LoRA path supports only an unquantized bfloat16 model with
+        bfloat16 LoRA weights. The nkilib LoRA guards reject quantized MLP
+        weights and MX QKV weights. The prefill QKV LoRA kernel keeps its LoRA
+        intermediate in bfloat16, and the o_proj prefill LoRA multiplies the
+        bfloat16 activations by the LoRA weights directly. Do nothing when LoRA
+        is not enabled in vLLM.
+
+        Raises:
+            ValueError: If LoRA is enabled and one of these is true: the
+                checkpoint has a ``quantization_config``,
+                ``neuron_config.quantization`` is not None or ``bf16``, the
+                model dtype is not bfloat16, or the LoRA dtype is not bfloat16.
+        """
+        from vllm.config import get_current_vllm_config
+
+        # This needs a vLLM config context. NeuronWorker.load_model sets it.
+        vllm_config = get_current_vllm_config()
+        lora_config = vllm_config.lora_config
+        if lora_config is None:
+            return
+        problems = []
+        if quant_cfg is not None:
+            problems.append("the checkpoint has a quantization_config")
+        quantization = neuron_config.quantization if neuron_config else None
+        if quantization not in (None, "bf16"):
+            problems.append(f"neuron_config.quantization is {quantization!r}")
+        dtype = vllm_config.model_config.dtype
+        if dtype != torch.bfloat16:
+            problems.append(f"the model dtype is {dtype}")
+        # vLLM sets --lora-dtype auto to the model dtype, so check the LoRA
+        # dtype only for a bfloat16 model.
+        elif lora_config.lora_dtype != torch.bfloat16:
+            problems.append(f"the LoRA dtype is {lora_config.lora_dtype}")
+        if problems:
+            raise ValueError(
+                "Multi-LoRA on Llama supports only an unquantized bfloat16 "
+                f"model with bfloat16 LoRA weights, but {'; '.join(problems)}. "
+                "Use an unquantized bfloat16 model with --dtype bfloat16 and "
+                "--lora-dtype bfloat16, or disable LoRA."
+            )
 
 
 class Eagle3LlamaForCausalLM(nn.Module):

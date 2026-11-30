@@ -52,7 +52,12 @@ def _make_shm_decode(original):
             store = _get_reader_store(
                 desc["name"], desc["buffer_bytes"], desc["max_object_size"]
             )
-            return store.get(desc["address"], desc["monotonic_id"])
+            return store.get(
+                desc["address"],
+                desc["monotonic_id"],
+                signature=desc["signature"],
+                key=desc["key"],
+            )
         return original(data)
 
     return _shm_decode

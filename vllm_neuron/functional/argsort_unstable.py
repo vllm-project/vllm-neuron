@@ -9,6 +9,7 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 import torch
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
 _ELEMS_PER_PASS = 8
 
@@ -42,7 +43,9 @@ def argsort_unstable(
 
     if _can_use_kernel(data):
         wrapped = wrap_nki(_argsort_unstable_nki)
-        return wrapped[2](data=data, descending=descending, output_in_sbuf=False)
+        return wrapped[get_logical_nc_config()](
+            data=data, descending=descending, output_in_sbuf=False
+        )
     else:
         return _torch_argsort_unstable(data, descending)
 

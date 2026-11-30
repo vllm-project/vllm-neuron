@@ -8,44 +8,8 @@ from transformers import PretrainedConfig
 
 from libtorch_neuronx_lite.compile.platform import get_platform_target
 from vllm_neuron.model.neuron_config import NeuronConfig
-from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
 logger = logging.getLogger(__name__)
-
-
-def should_use_gk_decode(
-    quantization: str | None, platform_target: str | None, kv_role: str | None
-) -> bool:
-    """Return True when the GPT-OSS decode giga-kernel is the right path.
-
-    vLLM-Neuron owns this choice; the customer does not set it.
-
-    The giga-kernel runs only when all four conditions hold. Quantization is mxfp4. The platform
-    is trn3. The logical-NC config is 1, because the kernel is traced at grid[1]. And this is the
-    decode engine of a disaggregated deployment, meaning a kv_transfer role that is not
-    kv_producer. A fused or prefill engine needs lnc2 per-layer prefill instead.
-
-    Args:
-        quantization: The resolved quantization, for example "mxfp4".
-        platform_target: The platform target, for example "trn3".
-        kv_role: The kv_transfer role, or None when kv_transfer is not set.
-
-    Returns:
-        bool: True to select the giga-kernel decode model.
-
-    Examples:
-        >>> should_use_gk_decode("mxfp4", "trn3", "kv_consumer")  # doctest: +SKIP
-        True
-    """
-    if quantization != "mxfp4":
-        return False
-    if not (platform_target or "").startswith("trn3"):
-        return False
-    if get_logical_nc_config() != 1:
-        return False
-    if kv_role is None or kv_role == "kv_producer":
-        return False
-    return True
 
 
 def _log_model_choice(module: str, quantization, platform: str, why: str) -> None:
@@ -101,8 +65,8 @@ class GptOssForCausalLM(nn.Module):
         quantization = neuron_config.quantization if neuron_config else None
 
         # Every path below names the module it picked. Grep "[gpt_oss] model=".
-        # gk_decode is derived by should_use_gk_decode() in platform
-        # check_and_update_config, not set by the customer.
+        # NeuronPlatform._resolve_gk_decode sets gk_decode in
+        # check_and_update_config (see gk_decode_constraints).
         gk_decode = bool(neuron_config and neuron_config.gk_decode)
         if gk_decode:
             from .model_mxfp4_perf import GptOssForCausalLM as Model

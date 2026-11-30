@@ -19,10 +19,12 @@ CPU Mode:
     This is useful for testing and debugging without Neuron hardware.
 """
 
+import contextlib
 import logging
 import os
 import time
 import traceback
+from collections.abc import Iterator, Mapping
 from queue import Empty
 
 import torch
@@ -40,6 +42,13 @@ mp = mp.get_context("fork")
 
 from vllm_neuron import envs
 from vllm_neuron.parallel.neuron_parallel_state import stamp_spmd_rank_tensors
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import (
+    LNC_ENV,
+    convert_visible_cores,
+    resolve_logical_nc_config,
+    validate_logical_nc_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +185,35 @@ def _join_group(processes: list, timeout: float) -> list:
     return [p for p in processes if p.is_alive()]
 
 
+_LNC_ARG_SOURCE = "MPExecutor(logical_nc_config)"
+
+
+@contextlib.contextmanager
+def _scoped_environ(env: Mapping[str, str]) -> Iterator[None]:
+    """Set environment variables for the scope, then restore the old values.
+
+    A forked worker copies the environment when it starts, so a scope around
+    ``Process.start()`` gives the worker the variables. The parent keeps its own.
+
+    Args:
+        env: The variables to set. An empty mapping changes nothing.
+
+    Example:
+        >>> with _scoped_environ({"NEURON_LOGICAL_NC_CONFIG": "2"}):
+        ...     p.start()
+    """
+    old = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for key, value in old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 # TODO(CHRS-746): Make WorkerPool threadsafe.
 class _WorkerPool:
     """Module-level singleton that keeps at most one worker group alive.
@@ -222,6 +260,7 @@ class _WorkerPool:
         encoder_dp_size=1,
         dcp_size=1,
         load_timeout=_LOAD_TIMEOUT_S,
+        logical_nc_config=None,
     ):
         """Acquire workers. Reuses existing group if config matches, else respawns.
 
@@ -229,8 +268,17 @@ class _WorkerPool:
             tuple: (num_local_ranks, processes, input_queues, output_pipes)
         """
         num_local_ranks = world_size // nnodes
+        # The workers read the LNC degree at start, so a new degree needs new workers.
+        if logical_nc_config is not None:
+            logical_nc_config = resolve_logical_nc_config(
+                validate_logical_nc_config(logical_nc_config, _LNC_ARG_SOURCE),
+                _LNC_ARG_SOURCE,
+            )
+        worker_lnc = (
+            get_logical_nc_config() if logical_nc_config is None else logical_nc_config
+        )
         # Hard key: params that determine process topology — must respawn.
-        key = (world_size, device)
+        key = (world_size, device, worker_lnc)
         # Soft key: Neuron sub-group params — can reinit in-place.
         parallel_kwargs = dict(
             ep_degree=ep_degree,
@@ -312,6 +360,7 @@ class _WorkerPool:
             dcp_size=dcp_size,
             nnodes=nnodes,
             model_load=model_load,
+            logical_nc_config=logical_nc_config,
         )
         if model_load is not None:
             self._wait_for_load(num_local_ranks, load_timeout)
@@ -410,7 +459,10 @@ class _WorkerPool:
         dcp_size=1,
         nnodes=1,
         model_load=None,
+        logical_nc_config=None,
     ):
+        parent_lnc = get_logical_nc_config()
+        worker_lnc = parent_lnc if logical_nc_config is None else logical_nc_config
         visible_cores_env = os.environ.get("NEURON_RT_VISIBLE_CORES")
         explicit_core_ids = None
         if visible_cores_env:
@@ -427,6 +479,24 @@ class _WorkerPool:
             else:
                 start_core_id = int(visible_cores_env)
                 num_visible = 1
+            if worker_lnc != parent_lnc:
+                # NEURON_RT_VISIBLE_CORES counts cores at the LNC of this process.
+                # Count the same physical cores at the LNC of the workers.
+                visible_ids = explicit_core_ids or list(
+                    range(start_core_id, start_core_id + num_visible)
+                )
+                explicit_core_ids = convert_visible_cores(
+                    visible_ids, parent_lnc, worker_lnc
+                )
+                if len(explicit_core_ids) < num_local_ranks:
+                    raise ValueError(
+                        f"NEURON_RT_VISIBLE_CORES holds {num_visible} cores at LNC "
+                        f"{parent_lnc}, which is {len(explicit_core_ids)} cores at "
+                        f"LNC {worker_lnc}. The executor needs {num_local_ranks}. "
+                        "Make more cores visible, or use fewer ranks."
+                    )
+                start_core_id = explicit_core_ids[0]
+                num_visible = len(explicit_core_ids)
             if num_visible < num_local_ranks:
                 raise ValueError(
                     f"NEURON_RT_VISIBLE_CORES specifies {num_visible} cores "
@@ -437,6 +507,9 @@ class _WorkerPool:
 
         self._master_port = _get_unique_collectives_port(start_core_id)
         root_comm_id = _get_unique_root_comm_id(start_core_id)
+        worker_env = (
+            {} if logical_nc_config is None else {LNC_ENV: str(logical_nc_config)}
+        )
 
         self._processes = []
         self._input_queues = []
@@ -479,7 +552,9 @@ class _WorkerPool:
                     root_comm_id,
                 ),
             )
-            p.start()
+            # The worker is a fork, so it gets the environment at start.
+            with _scoped_environ(worker_env):
+                p.start()
             child_conn.close()
             self._processes.append(p)
             self._input_queues.append(input_queue)
@@ -548,7 +623,7 @@ class MPExecutor:
     via queues, and distributed coordination.
 
     Workers are pooled via a module-level ``_WorkerPool`` singleton. When consecutive
-    MPExecutor instances share the same config (world_size, device),
+    MPExecutor instances share the same config (world_size, device, LNC degree),
     existing workers are reused and only the model is reloaded. workers are cleaned
     up at session teardown via ``_worker_pool.shutdown_all()``.
 
@@ -610,6 +685,13 @@ class MPExecutor:
             Defaults to 1 (disabled). Passed to initialize_neuron_parallel_state.
         load_timeout (float): Seconds to wait for each worker's LOAD handshake.
             Defaults to 300. Covers reading the checkpoint
+        logical_nc_config (int | None): The LNC degree of the workers, 1 or 2.
+            Defaults to None, and the workers then use the LNC degree of this
+            process. The workers get the degree at start, and the parent keeps
+            its own. When ``NEURON_LOGICAL_NC_CONFIG`` holds another degree, the
+            argument wins, and the executor logs a warning. ``NEURON_RT_VISIBLE_CORES``
+            counts cores at the LNC degree of this process, and the executor
+            converts the cores to the degree of the workers.
     """
 
     def __init__(
@@ -631,6 +713,7 @@ class MPExecutor:
         encoder_dp_size=1,
         dcp_size=1,
         load_timeout=_LOAD_TIMEOUT_S,
+        logical_nc_config=None,
     ) -> None:
         self.world_size = world_size
         self.dp_size = dp_size
@@ -660,6 +743,7 @@ class MPExecutor:
             encoder_dp_size=encoder_dp_size,
             dcp_size=dcp_size,
             load_timeout=load_timeout,
+            logical_nc_config=logical_nc_config,
         )
 
     def dispatch(self, *args):

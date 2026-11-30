@@ -132,7 +132,7 @@ def _read_replica(capture_dir: str) -> List[CapturedForwardPass]:
                 except ValueError:
                     continue
                 pt_path = os.path.join(module_path, pt_file)
-                rank_tensors[rank] = torch.load(pt_path, weights_only=False)
+                rank_tensors[rank] = torch.load(pt_path, weights_only=True)
             if rank_tensors:
                 tensors[entry] = rank_tensors
 

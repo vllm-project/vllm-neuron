@@ -39,13 +39,9 @@ export VLLM_NIXL_SIDE_CHANNEL_PORT="$NIXL_PORT"
 # handshake by itself.
 ENGINE_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 
-# Replica i takes rank i in the KV transfer group. The decode server takes
-# the rank after the last replica, so the group has NUM_PREFILL + 1 members.
 KV_TRANSFER_CONFIG=$(cat <<EOF
 {"kv_connector": "NeuronNixlConnector", "kv_role": "kv_producer",
  "kv_buffer_device": "cuda", "engine_id": "$ENGINE_ID",
- "kv_ip": "$PREFILL_HOST", "kv_rank": $INDEX,
- "kv_parallel_size": $((NUM_PREFILL + 1)),
  "kv_connector_extra_config": {"backends": ["LIBFABRIC"],
    "prefill_ips": ["$PREFILL_HOST"], "decode_ips": ["$DECODE_HOST"]}}
 EOF

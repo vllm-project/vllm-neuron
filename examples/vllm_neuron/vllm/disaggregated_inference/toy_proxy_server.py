@@ -16,8 +16,6 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 _CONNECTION_RETRIES = 3
-# Connection-level failures: the request never reached the app, so retrying is
-# safe (the prefill call is max_tokens=1 and idempotent).
 _RETRYABLE_ERRORS = (
     httpx.ConnectError,
     httpx.ReadError,
@@ -32,10 +30,17 @@ async def lifespan(app: FastAPI):
     """
     Lifespan context manager to handle startup and shutdown events.
     """
+    # A worker process imports this module without running the __main__ block.
+    # Parse the command line here, so every worker has the same arguments.
+    global global_args
+    if "global_args" not in globals():
+        global_args = parse_args()
+
     # Startup: Initialize client pools for prefiller and decoder services
     app.state.prefill_clients = []
     app.state.decode_clients = []
 
+    # Backend idle timeouts can race with reuse. Close completed connections.
     # Create prefill clients
     for i, (host, port) in enumerate(global_args.prefiller_instances):
         prefiller_base_url = f"http://{host}:{port}/v1"
@@ -46,7 +51,7 @@ async def lifespan(app: FastAPI):
                     base_url=prefiller_base_url,
                     limits=httpx.Limits(
                         max_connections=None,
-                        max_keepalive_connections=None,
+                        max_keepalive_connections=0,
                     ),
                 ),
                 "host": host,
@@ -65,7 +70,7 @@ async def lifespan(app: FastAPI):
                     base_url=decoder_base_url,
                     limits=httpx.Limits(
                         max_connections=None,
-                        max_keepalive_connections=None,
+                        max_keepalive_connections=0,
                     ),
                 ),
                 "host": host,
@@ -124,6 +129,14 @@ def parse_args():
         "--decoder-ports", "--decoder-port", type=int, nargs="+", default=[8200]
     )
 
+    # One Python process relays about 25k streamed tokens per second. Use more
+    # worker processes for more than one decode node.
+    parser.add_argument("--workers", type=int, default=1)
+    # Uvicorn closes an idle client connection after 5 s by default. A benchmark
+    # client that reuses the connection can send a request at the moment of the
+    # close, and the request fails without a trace in this log.
+    parser.add_argument("--timeout-keep-alive", type=int, default=75)
+
     args = parser.parse_args()
 
     # Extend hosts to match ports length (repeat last host if fewer hosts).
@@ -169,12 +182,9 @@ def get_next_client(app, service_type: str):
 async def _post_with_retry(
     client: httpx.AsyncClient, endpoint: str, req_data: dict, headers: dict
 ):
-    """POST to a backend, retrying connection-level failures.
+    """Send a POST request with bounded retries for connection errors.
 
-    Under load the backend's keep-alive timeout can close a pooled connection
-    while the pool still believes it is usable; the next send then fails with
-    httpx.ReadError before reaching the app. httpx discards the dead connection
-    on failure, so a retry dials a fresh one and succeeds.
+    HTTP error responses propagate to the caller.
     """
     last_exc = None
     for attempt in range(_CONNECTION_RETRIES):
@@ -242,12 +252,10 @@ async def send_request_to_service(
 async def stream_service_response(
     client_info: dict, endpoint: str, req_data: dict, request_id: str
 ):
-    """
-    Asynchronously stream response from a service using a client from the pool.
+    """Stream the backend response.
 
-    Opening the stream reads the response headers, so it can hit the same stale
-    keep-alive connection as a plain POST. Retries cover the open only: once a
-    chunk has been yielded downstream the response cannot be replayed.
+    Retry connection errors before the first response chunk.
+    Propagate later errors to prevent a replay of a partial response.
     """
     headers = {
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
@@ -491,4 +499,20 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    if global_args.workers > 1:
+        # Workers need an import string. Each worker parses the same command line.
+        uvicorn.run(
+            "toy_proxy_server:app",
+            app_dir=os.path.dirname(os.path.abspath(__file__)),
+            host=global_args.host,
+            port=global_args.port,
+            workers=global_args.workers,
+            timeout_keep_alive=global_args.timeout_keep_alive,
+        )
+    else:
+        uvicorn.run(
+            app,
+            host=global_args.host,
+            port=global_args.port,
+            timeout_keep_alive=global_args.timeout_keep_alive,
+        )

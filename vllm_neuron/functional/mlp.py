@@ -18,9 +18,11 @@ from libtorch_neuronx_lite.compile.platform import get_platform_target
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.functional.rmsnorm_quant import rmsnorm_quant
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import LNC2_ACTION
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 wrapped_mlp = wrap_nki(nkilib_mlp)
+
 
 # nkilib kernel tiling constraints; some checks depend on the active LNC degree.
 # from nkilib source code
@@ -258,6 +260,15 @@ def mlp(
     up_clamp_lower_limit: float | None = None,
     gate_up_w_layout=None,
     column_tiling: bool | None = None,
+    # LoRA (Multi-LoRA serving)
+    lora_gate_A: Tensor | None = None,
+    lora_gate_B: Tensor | None = None,
+    lora_up_A: Tensor | None = None,
+    lora_up_B: Tensor | None = None,
+    lora_down_A: Tensor | None = None,
+    lora_down_B: Tensor | None = None,
+    adapter_ids: Tensor | None = None,
+    lora_shared_adapter: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """MLP API that automatically selects between nkilib NKI kernel and PyTorch fallback.
 
@@ -299,6 +310,17 @@ def mlp(
             off for all MX dtypes. ``False`` turns tiling off regardless of dtype.
             ``True`` is a no-op (the default already enables tiling for non-MX and
             the kernel requires tiling off for MX, so ``True`` cannot force it on).
+        lora_gate_A, lora_up_A, lora_down_A: Optional per-slot LoRA A weights
+            with shape [num_slots, in_features, max_lora_rank]. Slot 0 is the
+            base model and holds zeros.
+        lora_gate_B, lora_up_B, lora_down_B: Optional per-slot LoRA B weights
+            with shape [num_slots, max_lora_rank, out_features].
+        adapter_ids: Slot index of each token, int32 with shape [T, 1]
+            (``adapter_ids.to(torch.int32).reshape(-1, 1)``). Required when a
+            LoRA weight is given.
+        lora_shared_adapter: Every token uses ``adapter_ids[0]`` (a prefill of one
+            request). The kernel then loads only that adapter. Mixed ids give wrong
+            results. Ignored by an nkilib without the argument.
 
     Returns:
         Tensor with shape [T, H] normally, or tuple[Tensor, Tensor] when
@@ -332,6 +354,17 @@ def mlp(
         ln_w = None
 
     T, H = hidden.shape
+    lora_weights_given = any(
+        w is not None
+        for w in (
+            lora_gate_A,
+            lora_gate_B,
+            lora_up_A,
+            lora_up_B,
+            lora_down_A,
+            lora_down_B,
+        )
+    )
 
     # Fused static-FP8 RMSNorm is the decode contract; prefill is prequantized.
     # DECODE keeps the fused path at any T -- only claim it where the kernel is
@@ -437,6 +470,20 @@ def mlp(
                 if gate_up_w_layout is not None
                 else {}
             ),
+            **(
+                {
+                    "lora_gate_A": lora_gate_A,
+                    "lora_gate_B": lora_gate_B,
+                    "lora_up_A": lora_up_A,
+                    "lora_up_B": lora_up_B,
+                    "lora_down_A": lora_down_A,
+                    "lora_down_B": lora_down_B,
+                    "adapter_ids": adapter_ids,
+                    "lora_shared_adapter": lora_shared_adapter,
+                }
+                if lora_weights_given
+                else {}
+            ),
         )
 
         # Handle return value: nkilib returns list/tuple when store_fused_add_result
@@ -446,6 +493,14 @@ def mlp(
             return result[0].squeeze(0)
         return result.squeeze(0)
     else:
+        if lora_weights_given:
+            raise NotImplementedError(
+                "LoRA needs the NKI MLP kernel. The PyTorch MLP fallback does not "
+                "apply LoRA weights."
+            )
+        _check_quantized_fallback_at_lnc1(
+            hidden, gate_w, gate_b, up_b, down_b, quantization_type, computation_mode
+        )
         return _torch_mlp_impl(
             hidden=hidden,
             ln_w=ln_w,
@@ -651,14 +706,84 @@ def _can_use_kernel(
     # CTE: PSUM bank constraint on intermediate dimension
     I = gate_w.shape[1]
     has_bias = gate_b is not None or up_b is not None or down_b is not None
+    return _cte_i_tiles_fit(T, H, I, has_bias, lnc_degree)
+
+
+def _cte_i_tiles_fit(T: int, H: int, I: int, has_bias: bool, lnc: int) -> bool:
+    """Whether the CTE intermediate-dim tiles fit the PSUM banks at ``lnc``.
+
+    CTE shards I across the ``lnc`` cores only when ``H``, ``I`` and ``T`` are in
+    the I-sharding range and the call has no bias. Then each core holds ``I // lnc``.
+
+    Example:
+        >>> _cte_i_tiles_fit(256, 7168, 8192, False, 2)
+        True
+        >>> _cte_i_tiles_fit(256, 7168, 8192, False, 1)
+        False
+    """
     can_shard_on_i = (
         H >= _MIN_H_FOR_I_SHARDING
         and I >= _MIN_I_FOR_I_SHARDING
         and T <= _MAX_T_FOR_I_SHARDING
         and not has_bias
     )
-    effective_i = I // lnc_degree if can_shard_on_i else I
+    effective_i = I // lnc if can_shard_on_i else I
     return math.ceil(effective_i / _SRC_PROJ_INT_DIM_TILE_SIZE) <= _NUM_HW_PSUM_BANKS
+
+
+def _check_quantized_fallback_at_lnc1(
+    hidden: Tensor,
+    gate_w: Tensor,
+    gate_b: Tensor | None,
+    up_b: Tensor | None,
+    down_b: Tensor | None,
+    quantization_type: QuantizationType,
+    computation_mode: ComputationMode,
+) -> None:
+    """Reject a quantized call that only LNC 1 sends to the torch fallback.
+
+    At LNC 1, CTE does not shard I, so an I that fits the PSUM banks at LNC 2 can
+    fail the bank check. The call then reaches ``_torch_mlp_impl``, which applies
+    no dequantization, so the output is wrong. LNC 2 runs the kernel for the same
+    shape, so this check changes nothing at LNC 2.
+
+    Native MX never reaches the bank check, so it is out of scope.
+
+    Raises:
+        ValueError: The call is quantized, it runs at LNC 1, and only the LNC 1
+            bank check sends it to the torch fallback.
+
+    Example:
+        >>> hidden = torch.zeros(32, 256)
+        >>> gate_w = torch.zeros(256, 512)
+        >>> _check_quantized_fallback_at_lnc1(
+        ...     hidden, gate_w, None, None, None,
+        ...     QuantizationType.NONE, ComputationMode.AUTO,
+        ... )
+    """
+    if quantization_type in (QuantizationType.NONE, QuantizationType.MX):
+        return
+    if not can_run_kernel(hidden):
+        return
+    if get_logical_nc_config() != 1:
+        return
+    T, H = hidden.shape
+    if computation_mode == ComputationMode.DECODE or T <= _TKG_H_SHARDING_T_LIMIT:
+        return
+    if H % 128 != 0:
+        return
+    I = gate_w.shape[1]
+    has_bias = gate_b is not None or up_b is not None or down_b is not None
+    if _cte_i_tiles_fit(T, H, I, has_bias, 1) or not _cte_i_tiles_fit(
+        T, H, I, has_bias, 2
+    ):
+        return
+    raise ValueError(
+        f"The MLP intermediate size I={I} does not fit the PSUM banks at "
+        f"NEURON_LOGICAL_NC_CONFIG=1 for T={T} and H={H}. The torch fallback does "
+        f"not apply the {quantization_type.name} dequantization, so its output is "
+        f"wrong. {LNC2_ACTION}"
+    )
 
 
 def _get_activation_fn(act_fn: ActFnType):

@@ -28,8 +28,8 @@ required attribute is missing, rather than an opaque ``AttributeError`` later in
 
 from __future__ import annotations
 
+import itertools
 import logging
-import math
 import time as _time
 
 import torch
@@ -42,6 +42,7 @@ from transformers import PretrainedConfig
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import (
+    compiled_block_count,
     NeuronConfig,
     EncoderNeuronConfig,
 )
@@ -60,10 +61,13 @@ from vllm_neuron.functional.merge_multimodal_embeddings import (
 )
 from .utils.mrope import compute_mrope_positions
 from .utils.vision_block_packing import (
+    BlockAssignment,
+    BlockPackBuffer,
     compute_block_bounds,
-    ffd_pack_images,
-    scatter_to_blocks,
-    select_vision_bucket,
+    compute_cache_scatter_indices,
+    pack_into_blocks,
+    pack_vision_run,
+    split_items_for_bucket,
 )
 from .utils.vision_preprocessing import (
     compute_position_indices_and_weights,
@@ -71,6 +75,71 @@ from .utils.vision_preprocessing import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _vision_pack_reserve_blocks(encoder_neuron_config) -> dict[int, int]:
+    """Return the largest block count of each attention block size.
+
+    Empty without buckets.
+    """
+    reserve: dict[int, int] = {}
+    if encoder_neuron_config and encoder_neuron_config.num_encoder_input_buckets:
+        for shape in encoder_neuron_config.get_encoder_graph_shapes():
+            reserve[shape.block_size] = max(
+                reserve.get(shape.block_size, 0), shape.num_blocks
+            )
+    return reserve
+
+
+def _vision_pack_buffers(
+    encoder_neuron_config,
+) -> dict[int, dict[str, BlockPackBuffer]]:
+    """Return the reused CPU pack buffers, one set for each attention block size.
+
+    Each buffer reserves the largest block count of its size.
+    """
+    return {
+        block_size: {
+            name: BlockPackBuffer(reserve_blocks=reserve_blocks)
+            for name in ("pixels", "cos", "sin", "idx", "weight")
+        }
+        for block_size, reserve_blocks in _vision_pack_reserve_blocks(
+            encoder_neuron_config
+        ).items()
+    }
+
+
+def _pixel_views_for_packing(
+    pixel_values: torch.Tensor,
+    tokens_per_source: list[int],
+) -> list[torch.Tensor]:
+    """Split flat pixels into one view per packing source (an image or a video frame).
+
+    Raises:
+        ValueError: If the pixel rows do not agree with the token counts.
+    """
+    if pixel_values.shape[0] != sum(tokens_per_source):
+        raise ValueError(
+            f"pixel_values has {pixel_values.shape[0]} rows, but the grid gives "
+            f"{sum(tokens_per_source)} tokens. Supply pixels that agree with the "
+            "grid."
+        )
+    return list(pixel_values.split(tokens_per_source))
+
+
+def _pack_into_buffer(
+    buffer: BlockPackBuffer,
+    sources: list[torch.Tensor],
+    assignment: BlockAssignment,
+) -> torch.Tensor:
+    """Pack ``[tokens, ...]`` sources into a view of the reused block buffer."""
+    view = buffer.get(
+        assignment.num_blocks,
+        assignment.block_size,
+        tuple(sources[0].shape[1:]),
+        sources[0].dtype,
+    )
+    return pack_into_blocks(sources, assignment, view)
 
 
 class Qwen3VLTextBackboneForwardMixin:
@@ -165,8 +234,7 @@ class Qwen3VLTextBackboneForwardMixin:
         rank: torch.Tensor | None = None,
         # <-- On-device encoder cache inputs (prefill-only)
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with optional vision inputs.
 
@@ -179,13 +247,10 @@ class Qwen3VLTextBackboneForwardMixin:
             encoder_embedding_buffer: On-device encoder cache buffer, shape
                 ``[num_blocks, block_size, fat_dim]`` where
                 fat_dim = out_hidden_size * (1 + num_deepstack_levels). The graph
-                gathers the needed blocks via ``index_select`` for scatter.
-            encoder_block_ids: ``[max_num_encoder_blocks]`` int64 block indices to
-                gather from the buffer (padded with the scratch block id).
-            encoder_positions: Position mapping for on-device cache path.
-                Shape ``[max_num_encoder_blocks, block_size]`` int64.
-                ``encoder_positions[i, j]`` = batch position for token j in
-                block i. Sentinel value = num_tokens (writes to +1 dummy row).
+                gathers the needed rows via ``index_select`` for scatter.
+            encoder_slot_mapping: ``[num_tokens]`` int32 flat cache slot
+                (``block_id * block_size + offset``) per batch position, or a
+                value >= ``num_blocks * block_size`` for a text position.
         """
         first_layer_name = "layers.0.self_attn"
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
@@ -204,14 +269,12 @@ class Qwen3VLTextBackboneForwardMixin:
         if (
             is_prefill
             and encoder_embedding_buffer is not None
-            and encoder_block_ids is not None
-            and encoder_positions is not None
+            and encoder_slot_mapping is not None
         ):
             hidden_states, deepstack_vision_embeds = merge_multimodal_embeddings(
                 hidden_states,
                 encoder_embedding_buffer,
-                encoder_block_ids,
-                encoder_positions,
+                encoder_slot_mapping,
                 rank=self.tp_group.rank_in_group_tensor,
             )
 
@@ -341,6 +404,9 @@ class Qwen3VLGenerationMixin:
         )
         self.config = config
         self.text_config = config.text_config
+        # Reused CPU buffers for the packed encoder inputs, one set for each
+        # attention block size. Each reserves the largest bucket at its size.
+        self._vision_pack_buffers = _vision_pack_buffers(encoder_neuron_config)
 
         # Vision encoder (skipped on a language-only PD pool)
         if not self.mm_language_model_only:
@@ -428,8 +494,7 @@ class Qwen3VLGenerationMixin:
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         positions = positions.to(torch.int32)
 
@@ -453,8 +518,7 @@ class Qwen3VLGenerationMixin:
             rank=rank,
             rotary_position_ids=rotary_position_ids,
             encoder_embedding_buffer=encoder_embedding_buffer,
-            encoder_block_ids=encoder_block_ids,
-            encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
 
         hidden_states_for_logits = torch.index_select(
@@ -559,110 +623,127 @@ class Qwen3VLGenerationMixin:
         head_dim = vc.hidden_size // vc.num_heads
         num_grid_per_side = int(vc.num_position_embeddings**0.5)
         merge_factor = vc.spatial_merge_size**2
-        configured_block_size = encoder_neuron_config.encoder_attention_block_size
-        block_size = configured_block_size
+        block_sizes = encoder_neuron_config.get_attention_block_sizes()
+        # Encoder cache storage granularity (post-merger tokens), decoupled from
+        # the attention block size. See EncoderCacheBlocks / _init_encoder_cache.
+        encoder_cache_block_size = cache.block_size
         grid_rows = image_grid_thw.tolist()
 
         # A video is packed per FRAME, not as one T*H*W item: each [T,H,W] grid
-        # row expands to T rows of [1,H,W] so its frames distribute across blocks
-        # (and DP ranks) instead of forcing block_size >= the whole video. Rules:
-        #   - A frame must fit within one block (per_frame H*W <= block_size) so
-        #     its block-local attention stays complete: a frame is never split
-        #     across blocks. This is the only floor; frames need NOT tile the
-        #     block evenly. (block_size % 128 == 0 is handled separately inside
-        #     the vision encoder, which pads the attention sequence.)
-        #   - A block holds WHOLE frames plus a trailing pad on non-last blocks;
-        #     the cache records each block's real (non-pad) merged token count
-        #     (tokens_per_block) so the read path skips the pad. This is what
-        #     lets block_size not be a multiple of per_frame.
-        #   - group_ids keeps each video's frames in its own block run, so a
-        #     block never mixes frames from two videos.
-        # Images are unchanged: one grid row per item, each its own group.
+        # row expands to T rows of [1,H,W]. Each frame is an independent item for
+        # attention packing (FFD) and owns its own encoder cache block run. Rules:
+        #   - A frame must fit within one attention block (per_frame H*W <=
+        #     block_size) so its block-local attention stays complete: a frame is
+        #     never split across attention blocks. (block_size % 128 == 0 is
+        #     handled separately inside the vision encoder, which pads the
+        #     attention sequence.)
+        #   - Attention blocks may pack MULTIPLE frames/images together;
+        #     compute_block_bounds isolates each via block-local attention bounds.
+        #   - Encoder cache storage is separate: each frame occupies whole
+        #     encoder cache blocks (divisibility enforced below), never shared
+        #     with another frame.
         if is_video:
             frames_per_item = image_grid_thw[:, 0]
             grid_for_ve = image_grid_thw.repeat_interleave(frames_per_item, dim=0)
             grid_for_ve[:, 0] = 1
-            group_ids = torch.repeat_interleave(
-                torch.arange(image_grid_thw.shape[0]), frames_per_item
-            ).tolist()
-            # Enforce the frame-fits-in-block floor across ALL items before step 1
-            # allocates any block (an oversized frame must not leave orphan blocks).
-            for t, h, w in grid_rows:
-                if h * w > block_size:
-                    raise ValueError(
-                        f"encoder_attention_block_size={block_size} is smaller "
-                        f"than the per-frame token count {h * w} (H*W); a frame "
-                        "must fit within one block so its attention is complete. "
-                        "Increase the bucket/block size."
-                    )
         else:
             grid_for_ve = image_grid_thw
-            group_ids = None
-            # Enforce the per-item-fits-in-block floor for images too, before
-            # allocate() to avoid orphaned blocks.
-            for t, h, w in grid_rows:
-                if t * h * w > block_size:
-                    raise ValueError(
-                        f"encoder_attention_block_size={block_size} is smaller "
-                        f"than the per-image token count {t * h * w} (T*H*W); an "
-                        "image must fit within one block so its attention is complete. "
-                        "Increase the bucket/block size."
-                    )
+
+        # The frames of one step can need more attention blocks than one
+        # bucket holds (see split_items_for_bucket). Encode each run of items
+        # in its own call. Do this before step 1 allocates any cache block.
+        frame_tokens_per_item = [
+            [h * w] * t if is_video else [t * h * w] for t, h, w in grid_rows
+        ]
+        runs = split_items_for_bucket(
+            frame_tokens_per_item,
+            block_sizes,
+            encoder_neuron_config.num_encoder_input_buckets,
+            dp_size=encoder_neuron_config.dp_size,
+            buckets_by_size=encoder_neuron_config.get_buckets_by_block_size(),
+        )
+        if len(runs) > 1:
+            pixel_key = "pixel_values_videos" if is_video else "pixel_values"
+            grid_key = "video_grid_thw" if is_video else "image_grid_thw"
+            row_ends = list(itertools.accumulate(sum(f) for f in frame_tokens_per_item))
+            logger.info(
+                "[embed_multimodal] %d items do not fit one bucket together. "
+                "Encode them in %d runs.",
+                len(grid_rows),
+                len(runs),
+            )
+            for run in runs:
+                first, last = run[0], run[-1]
+                row_start = row_ends[first - 1] if first > 0 else 0
+                self.embed_multimodal(
+                    encoder_cache=encoder_cache,
+                    mm_hashes=mm_hashes[first : last + 1],
+                    **{
+                        pixel_key: pixel_values[row_start : row_ends[last]],
+                        grid_key: image_grid_thw[first : last + 1],
+                    },
+                )
+            return
 
         tokens_per_image = grid_for_ve.prod(dim=1).tolist()
         total_tokens = sum(tokens_per_image)
-
-        # 1. Allocate cache blocks per item (one mm_hash each). Images use
-        #    allocate's dense default (one run, only the last block partial).
-        #    A video packs WHOLE frames per block (see above), so it passes an
-        #    explicit tokens_per_block: block j holds min(frames_per_block,
-        #    frames_left) frames * per_frame_merged real tokens, then pad.
-        cache_block_map: list[list[int]] = []
-        for i, (t, h, w) in enumerate(grid_rows):
-            raw_tokens = t * h * w
-            num_merged = raw_tokens // merge_factor
-            if is_video:
-                per_frame_raw = h * w
-                per_frame_merged = per_frame_raw // merge_factor
-                frames_per_block = block_size // per_frame_raw
-                num_item_blocks = math.ceil(t / frames_per_block)
-                tokens_per_block: list[int] = []
-                frames_left = t
-                for _ in range(num_item_blocks):
-                    k = min(frames_per_block, frames_left)
-                    tokens_per_block.append(k * per_frame_merged)
-                    frames_left -= k
-                block_ids = cache.allocate(mm_hashes[i], tokens_per_block)
-            else:
-                block_ids = cache.allocate(
-                    mm_hashes[i], cache.dense_tokens_per_block(num_merged, block_size)
-                )
-            cache_block_map.append(block_ids)
-
-        # 2. Bucket selection (CPU). Whole-frame packing can need more blocks than
-        #    ceil(total_tokens/block_size), and step 1 already derived the exact
-        #    per-video block count, so size the bucket from that to guarantee the
-        #    chosen (warmed) bucket and the packer both have enough blocks.
-        if group_ids is not None:
-            required_blocks = sum(len(blocks) for blocks in cache_block_map)
-            bucket_tokens = max(total_tokens, required_blocks * block_size)
-        else:
-            bucket_tokens = total_tokens
-        _bucket, num_blocks = select_vision_bucket(
-            bucket_tokens,
-            encoder_neuron_config.num_encoder_input_buckets,
-            configured_block_size,
-            dp_size=encoder_neuron_config.dp_size,
-        )
-
-        # 3. FFD packing with one-item-per-block constraint (CPU)
-        assignment = ffd_pack_images(
+        # 2-3. FFD packing and bucket selection (CPU), before step 1 allocates
+        #    cache blocks. Then a run that no compiled graph holds leaves no
+        #    orphan blocks. Multiple items/frames may share one attention block.
+        #    compute_block_bounds isolates each via block-local bounds. FFD keeps
+        #    each frame whole, so the packing can need more blocks than
+        #    ceil(total_tokens / block_size). pack_vision_run uses the smallest
+        #    block size that holds the largest frame, or a larger size if no
+        #    bucket holds that packing. NeuronPlatform.validate_request rejects a
+        #    request that no bucket can hold.
+        _bucket, assignment = pack_vision_run(
             tokens_per_image,
-            block_size,
-            num_blocks,
-            one_item_per_block=True,
-            group_ids=group_ids,
+            block_sizes,
+            encoder_neuron_config.num_encoder_input_buckets,
+            dp_size=encoder_neuron_config.dp_size,
+            buckets_by_size=encoder_neuron_config.get_buckets_by_block_size(),
         )
+        # Check the pixel rows before step 1 allocates cache blocks.
+        pixel_sources = _pixel_views_for_packing(pixel_values, tokens_per_image)
+
+        # Per-frame merged token counts. Each image/frame fills whole encoder
+        # cache blocks with zero padding (the cache stores one image/frame per
+        # block run). NeuronPlatform.validate_request rejects a user request
+        # whose frame does not divide encoder_cache_block_size. Check again here,
+        # before any cache block is allocated, for inputs that do not go through
+        # validate_request (warmup, direct calls).
+        frame_merged = [t // merge_factor for t in tokens_per_image]
+        for f, fm in enumerate(frame_merged):
+            if fm % encoder_cache_block_size != 0:
+                raise ValueError(
+                    f"Vision frame {f} has {fm} merged tokens, which is not a "
+                    f"multiple of encoder_cache_block_size "
+                    f"({encoder_cache_block_size}). Set encoder_cache_block_size "
+                    f"to a value that divides the merged-token count of every "
+                    f"image and frame. The value 1 always works."
+                )
+
+        # 1. Allocate encoder cache blocks per mm_hash. Each image/frame owns a
+        #    contiguous run of frame_merged/encoder_cache_block_size fully-packed
+        #    blocks (no frame shares a block); a video's mm_hash run is the
+        #    concatenation of its frames' runs. Track, per VE frame, the encoder
+        #    cache block ids it owns for the scatter-index build (step 6).
+        per_item_encoder_cache_blocks: list[list[int]] = [[] for _ in tokens_per_image]
+        frame_cursor = 0
+        for i, (t, h, w) in enumerate(grid_rows):
+            num_frames = t if is_video else 1
+            item_frames = range(frame_cursor, frame_cursor + num_frames)
+            tokens_per_block: list[int] = []
+            for f in item_frames:
+                n_blocks = frame_merged[f] // encoder_cache_block_size
+                tokens_per_block.extend([encoder_cache_block_size] * n_blocks)
+            block_ids = cache.allocate(mm_hashes[i], tokens_per_block)
+            bcur = 0
+            for f in item_frames:
+                n_blocks = frame_merged[f] // encoder_cache_block_size
+                per_item_encoder_cache_blocks[f] = block_ids[bcur : bcur + n_blocks]
+                bcur += n_blocks
+            frame_cursor += num_frames
 
         # 4. CPU preprocessing
         cos, sin = compute_rotary_pos_emb(grid_for_ve, head_dim, vc.spatial_merge_size)
@@ -673,34 +754,49 @@ class Qwen3VLGenerationMixin:
             tokens_per_image, assignment, grid_for_ve
         )
 
-        # 5. Scatter into block layout (CPU)
-        packed_pixels = scatter_to_blocks(pixel_values, tokens_per_image, assignment)
-        packed_cos = scatter_to_blocks(cos, tokens_per_image, assignment)
-        packed_sin = scatter_to_blocks(sin, tokens_per_image, assignment)
+        # 5. Scatter into block layout (CPU), into the reused buffers.
+        buffers = self._vision_pack_buffers[assignment.block_size]
+        packed_pixels = _pack_into_buffer(buffers["pixels"], pixel_sources, assignment)
+        packed_cos = _pack_into_buffer(
+            buffers["cos"], list(cos.split(tokens_per_image)), assignment
+        )
+        packed_sin = _pack_into_buffer(
+            buffers["sin"], list(sin.split(tokens_per_image)), assignment
+        )
+        # The encoder takes idx and weight channels first: [4, num_blocks, block_size].
         packed_idx = (
-            scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment)
+            _pack_into_buffer(
+                buffers["idx"], list(pos_emb_idx.T.split(tokens_per_image)), assignment
+            )
             .permute(2, 0, 1)
             .contiguous()
         )
         packed_weight = (
-            scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment)
+            _pack_into_buffer(
+                buffers["weight"],
+                list(pos_emb_weight.T.split(tokens_per_image)),
+                assignment,
+            )
             .permute(2, 0, 1)
             .contiguous()
         )
 
         t_preprocess = _time.perf_counter()
 
-        # 6. Build write_block_ids: map each VE output block to a cache block.
-        #    Each item/group owns a contiguous run of VE blocks in item order, so
-        #    flattening the per-hash cache block ids in order gives the 1:1 VE ->
-        #    cache mapping; trailing (unused) VE blocks write to scratch.
-        flat_cache_blocks = [b for blocks in cache_block_map for b in blocks]
-        write_block_ids_list = flat_cache_blocks + [cache.scratch_block_id] * (
-            num_blocks - len(flat_cache_blocks)
+        # 6. Build the encoder-cache scatter index: map each merged VE output row
+        #    to its slot in the encoder cache buffer. Real rows -> their frame's
+        #    encoder cache blocks; padding/unused rows -> the scratch block.
+        write_indices = compute_cache_scatter_indices(
+            tokens_per_image,
+            assignment,
+            per_item_encoder_cache_blocks,
+            vc.spatial_merge_size,
+            encoder_cache_block_size,
+            cache.scratch_block_id,
         )
-        write_block_ids = torch.tensor(write_block_ids_list, dtype=torch.int64)
 
-        # 7. Move to device, dispatch VE in cache-write mode. Scope the "encoder"
+        # 7. Move to device, dispatch VE in cache-write mode. Keep the copies
+        # blocking: the next call reuses the CPU buffers. Scope the "encoder"
         # graph's resolved arguments, so the compiled encoder graph hashes to the
         # same arguments (-O3) as the capture and the warmup.
         with record_function_or_nullcontext("embed_multimodal: device_execution"):
@@ -715,16 +811,18 @@ class Qwen3VLGenerationMixin:
                     bound_min.to(device),
                     bound_max.to(device),
                     cache.buffer,
-                    write_block_ids.to(device),
+                    write_indices.to(device),
                 )
         t_device = _time.perf_counter()
         fat_tensor = visual_output
 
         logger.debug(
-            "[embed_multimodal] %d images, %d tokens: "
-            "cpu_preprocess=%.1fms, device_exec=%.1fms",
+            "[embed_multimodal] %d images, %d tokens, block_size=%d, "
+            "num_blocks=%d: cpu_preprocess=%.1fms, device_exec=%.1fms",
             len(tokens_per_image),
             total_tokens,
+            assignment.block_size,
+            assignment.num_blocks,
             (t_preprocess - t_start) * 1000,
             (t_device - t_preprocess) * 1000,
         )
@@ -751,31 +849,73 @@ class Qwen3VLGenerationMixin:
         head_dim = vc.hidden_size // vc.num_heads
         spatial_merge_size = vc.spatial_merge_size
 
-        # Pad num_blocks to be divisible by dp_size for the encoder's DP scatter.
-        dp = encoder_neuron_config.dp_size
-        num_blocks = math.ceil(math.ceil(bucket / block_size) / dp) * dp
+        # Pad num_encoder_attention_blocks to be divisible by dp_size for the
+        # encoder's DP scatter.
+        num_encoder_attention_blocks = compiled_block_count(
+            bucket, block_size, encoder_neuron_config.dp_size
+        )
+
+        # write_indices has one entry per merged VE output row (the graph flattens
+        # [num_encoder_attention_blocks, merged_bs, fat_dim] before the scatter
+        # into the encoder cache buffer). Shape-only zeros suffice for
+        # tracing/warmup.
+        merge_factor = spatial_merge_size**2
+        merged_bs = block_size // merge_factor
 
         return {
             "pixel_values": torch.zeros(
-                num_blocks, block_size, patch_dim, dtype=torch.bfloat16, device=device
+                num_encoder_attention_blocks,
+                block_size,
+                patch_dim,
+                dtype=torch.bfloat16,
+                device=device,
             ),
             "pos_emb_idx": torch.zeros(
-                4, num_blocks, block_size, dtype=torch.int32, device=device
+                4,
+                num_encoder_attention_blocks,
+                block_size,
+                dtype=torch.int32,
+                device=device,
             ),
             "pos_emb_weight": torch.zeros(
-                4, num_blocks, block_size, dtype=torch.bfloat16, device=device
+                4,
+                num_encoder_attention_blocks,
+                block_size,
+                dtype=torch.bfloat16,
+                device=device,
             ),
             "cos": torch.zeros(
-                num_blocks, block_size, head_dim, dtype=torch.float32, device=device
+                num_encoder_attention_blocks,
+                block_size,
+                head_dim,
+                dtype=torch.float32,
+                device=device,
             ),
             "sin": torch.zeros(
-                num_blocks, block_size, head_dim, dtype=torch.float32, device=device
+                num_encoder_attention_blocks,
+                block_size,
+                head_dim,
+                dtype=torch.float32,
+                device=device,
             ),
             "bound_min": torch.zeros(
-                num_blocks, block_size, 1, dtype=torch.int32, device=device
+                num_encoder_attention_blocks,
+                block_size,
+                1,
+                dtype=torch.int32,
+                device=device,
             ),
             "bound_max": torch.zeros(
-                num_blocks, block_size, 1, dtype=torch.int32, device=device
+                num_encoder_attention_blocks,
+                block_size,
+                1,
+                dtype=torch.int32,
+                device=device,
+            ),
+            "write_indices": torch.zeros(
+                num_encoder_attention_blocks * merged_bs,
+                dtype=torch.int64,
+                device=device,
             ),
         }
 

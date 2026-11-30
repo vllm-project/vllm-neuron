@@ -244,11 +244,16 @@ def build_graph_entry(
     )
 
 
-def _native_neff_stat(cache_key: str) -> _NeffInfo:
+def _native_neff_stat(
+    cache_key: str, persistent_key: Optional[str] = None
+) -> _NeffInfo:
     """Stat native's NEFF for ``cache_key``, or all-``None`` if unresolvable.
 
-    Native stores a bare ``<pk>.neff`` in a digest-partitioned tree, so the key
-    resolves through Lite's own two-hop lookup rather than a directory name.
+    Native stores a bare ``<pk>.neff`` in a digest-partitioned tree. Use the
+    ``persistent_key`` that the worker wrote to the ledger when it is given.
+    Otherwise resolve the key through Lite's own two-hop lookup. That lookup
+    reads an index entry named by a digest of the compiler environment of
+    this process, so it can miss a graph that another process recorded.
     """
     try:
         from libtorch_neuronx_lite.compile.native_backend import (
@@ -263,7 +268,8 @@ def _native_neff_stat(cache_key: str) -> _NeffInfo:
             get_neff_cache_dir,
         )
 
-        persistent_key = _lookup_persistent_key(cache_key)
+        if not persistent_key:
+            persistent_key = _lookup_persistent_key(cache_key)
         if not persistent_key:
             raise KeyError(f"no key-index entry for {cache_key!r}")
         cache_dir = get_neff_cache_dir(NATIVE_BACKEND_NAME)
@@ -288,12 +294,20 @@ def build_native_graph_entry(
     ranks: list[int],
     input_shapes: Optional[list[str]] = None,
     compiler_flags: Optional[str] = None,
+    persistent_key: Optional[str] = None,
 ) -> GraphEntry:
     """Assemble one ``graphs[]`` record for a graph the NATIVE route compiled.
 
     ``hlo_path``/``output_shapes`` stay empty: native writes no ``graph.hlo``.
+    ``persistent_key`` names the NEFF directly. It comes from the ledger line
+    that the worker writes when the graph first runs.
+
+    Example:
+        >>> build_native_graph_entry(  # doctest: +SKIP
+        ...     "06dc...", ranks=[0], input_shapes=["512,"], persistent_key="a1b2..."
+        ... )
     """
-    neff = _native_neff_stat(cache_key)
+    neff = _native_neff_stat(cache_key, persistent_key)
 
     return GraphEntry(
         graph_hash=cache_key,
@@ -342,8 +356,8 @@ def _group_records(records: list[dict]) -> list[dict]:
 
     ``ranks`` is the union of every contributor's ledger ``rank`` (the writer's
     TP-local ``rank_in_group``), sorted; :func:`build_manifest` maps these to
-    global ranks. ``input_shapes``/``compiler_flags`` carry through (first
-    non-empty). Records missing ``key`` are dropped.
+    global ranks. ``input_shapes``/``compiler_flags``/``persistent_key`` carry
+    through (first non-empty). Records missing ``key`` are dropped.
     """
     out: dict[str, dict] = {}
     for rec in records:
@@ -358,6 +372,7 @@ def _group_records(records: list[dict]) -> list[dict]:
                 "input_shapes": rec.get("input_shapes") or [],
                 "compiler_flags": rec.get("compiler_flags"),
                 "backend": rec.get("backend"),  # build_manifest routes on it
+                "persistent_key": rec.get("persistent_key"),
             },
         )
         if isinstance(rec.get("rank"), int):
@@ -368,6 +383,8 @@ def _group_records(records: list[dict]) -> list[dict]:
             g["compiler_flags"] = rec["compiler_flags"]
         if g["backend"] is None and rec.get("backend") is not None:
             g["backend"] = rec["backend"]
+        if g["persistent_key"] is None and rec.get("persistent_key"):
+            g["persistent_key"] = rec["persistent_key"]
     # Sort the accumulated ranks for deterministic output.
     for g in out.values():
         g["ranks"] = sorted(g["ranks"])
@@ -424,6 +441,7 @@ def build_manifest(
                         ranks=ranks,
                         input_shapes=rec.get("input_shapes"),
                         compiler_flags=rec.get("compiler_flags"),
+                        persistent_key=rec.get("persistent_key"),
                     )
                 )
                 continue

@@ -34,7 +34,6 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import Qwen3VLConfig, Qwen3VLTextConfig
-from .utils.decode_kv import build_per_head_block_table, scatter_new_kv
 from ..kv_cache import paged_slot_indices
 from .model_common import (
     Qwen3VLGenerationMixin,
@@ -542,11 +541,12 @@ class Qwen3VLTextAttention(nn.Module):
         K_cache: torch.Tensor,
         V_cache: torch.Tensor,
         pos_ids_kernel: torch.Tensor,
+        kv_cache_update_idx: torch.Tensor,
         **quant_kwargs,
     ):
         """Invoke the fused decode mega-kernel (QKV+QK-norm+RoPE+attn+O-proj).
 
-        The QK-norm / RoPE / softmax-scale / no-cache-update plumbing is identical
+        The QK-norm / RoPE / softmax-scale / cache-update plumbing is identical
         for BF16 and native-MX; ``model_mxfp8``'s standalone attention keeps a
         matching method that supplies the parts that differ via ``quant_kwargs``
         (``quantization_type_qkv/out``, ``weight_dequant_scale_*``,
@@ -554,8 +554,9 @@ class Qwen3VLTextAttention(nn.Module):
         ``active_blocks_table`` / ``K_cache`` / ``V_cache`` it prepared. Here (BF16)
         ``quant_kwargs`` is empty, so every MX-only arg defaults to NONE/None/False in
         ``NF.attention_decode`` — i.e. byte-identical to the pre-refactor BF16 call.
-        Returns ``(output, K_new, V_new)``; the caller does the layout-specific
-        KV-cache scatter (3D BF16-fallback K_new vs 4D MX-kernel K_new differ).
+        The kernel writes the new K/V into ``K_cache``/``V_cache`` in place at
+        ``kv_cache_update_idx`` (``update_cache=True``), so it returns ``output``
+        only and the caller does no scatter.
         """
         W_q_norm = self.q_layernorm.weight.view(self.head_dim, 1)
         W_k_norm = self.k_layernorm.weight.view(self.head_dim, 1)
@@ -579,7 +580,8 @@ class Qwen3VLTextAttention(nn.Module):
             pos_ids=pos_ids_kernel,
             swa_start_pos_ids=None,
             softmax_scale=self.scaling,
-            update_cache=False,
+            update_cache=True,
+            kv_cache_update_idx=kv_cache_update_idx,
             W_out=self._decode_o_proj_weight,
             transposed_out=False,
             out_in_sb=False,
@@ -605,7 +607,6 @@ class Qwen3VLTextAttention(nn.Module):
         assert tokens == B * S_decode
 
         hidden_states = hidden_states.to(self.dtype)
-        nkh = self.num_key_value_heads_per_rank
 
         X = hidden_states.view(B, S_decode, hidden)
 
@@ -613,89 +614,22 @@ class Qwen3VLTextAttention(nn.Module):
 
         pos_ids_kernel = positions.view(B, S_decode).to(torch.float32)
 
-        # GQA (kv_heads_per_rank > 1, e.g. TP=4 on the 8-KV-head 32B model) reaches
-        # the fused decode mega-kernel only via a PER-HEAD 3D block table + the 4D cache
-        # kept as-is; a 2D table + squeezed cache would route GQA to the slow torch
-        # fallback (see _can_use_attention_block_kernel). When kv_heads_per_rank == 1
-        # (TP >= num_kv_heads, e.g. TP=8) the single-head pool table + 3D cache is
-        # kernel-eligible directly, so keep the original squeeze path.
-        if nkh > 1:
-            active_blocks_table = build_per_head_block_table(block_table, nkh)
-            output, K_new, V_new = self._run_decode_megakernel(
-                X,
-                cos_kernel,
-                sin_kernel,
-                active_blocks_table,
-                self.k_cache,
-                self.v_cache,
-                pos_ids_kernel,
-            )
+        # Pass vLLM's shared KV mapping as is: the 2D block table and the slots
+        # [B, S]. attention_decode builds the kernel's per-head mapping from them.
+        # Pass the bound 4D cache itself and not a view of it, because the kernel
+        # writes the new K/V into it in place (update_cache=True).
+        active_blocks_table = block_table
+        kv_cache_update_idx = slot_mapping.view(B, S_decode).to(torch.uint32)
 
-            # With nkh > 1 the kernel always returns 4D per-head K_new
-            # [d_head, B, kv, S] / V_new [B, kv, S, d_head], so no unsqueeze is needed
-            # here (unlike the MX decode path, where kv_heads == 1 drops K to 3D and it
-            # re-inserts the singleton head axis). scatter_new_kv asserts the 4D
-            # contract, so a future kernel divergence is caught at runtime.
-            scatter_new_kv(
-                self.k_cache,
-                self.v_cache,
-                K_new,
-                V_new,
-                slot_mapping,
-                block_size,
-                nkh,
-                self.head_dim,
-            )
-
-            # >>> PARALLELISM: TP all-reduce after megakernel <<<
-            if self.world_size > 1:
-                self.tp_group.all_reduce(output)
-
-            return output
-
-        # Squeeze the head axis for a 4D cache; the kernel takes a 3D
-        # [num_blocks, block_len, d_head] cache + 2D [B, num_blocks] table.
-        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 else self.k_cache
-        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
-
-        output, K_new, V_new = self._run_decode_megakernel(
+        output = self._run_decode_megakernel(
             X,
             cos_kernel,
             sin_kernel,
-            block_table,
-            k_cache,
-            v_cache,
+            active_blocks_table,
+            self.k_cache,
+            self.v_cache,
             pos_ids_kernel,
-        )
-
-        # Manual KV cache update
-        block_indices, position_indices = paged_slot_indices(
-            slot_mapping, block_size, self.k_cache.shape[0]
-        )
-        num_tokens = slot_mapping.shape[0]
-
-        k_new = (
-            K_new.permute(1, 2, 0)
-            .reshape(B, nkh, S_decode, self.head_dim)
-            .transpose(0, 1)
-            .reshape(nkh, B * S_decode, self.head_dim)
-        )
-        k_new_flat = k_new.reshape(-1, self.head_dim)
-        v_new_flat = V_new.transpose(0, 1).reshape(-1, self.head_dim)
-
-        head_indices_for_put = torch.arange(
-            nkh, dtype=torch.long, device=hidden_states.device
-        ).repeat_interleave(num_tokens)
-        block_indices_for_put = block_indices.repeat(nkh)
-        position_indices_for_put = position_indices.repeat(nkh)
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_new_flat.to(self.k_cache.dtype),
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_new_flat.to(self.v_cache.dtype),
+            kv_cache_update_idx,
         )
 
         # >>> PARALLELISM: TP all-reduce after megakernel <<<

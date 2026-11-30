@@ -10,6 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
     segmented_prefill_supports_q_len,
@@ -171,6 +172,101 @@ logging.getLogger(__name__).info(
 # Maximum head dimension supported by the NKI kernel (SBUF partition constraint).
 _MAX_HEAD_DIM = 128
 
+# The engine switch of the segmented NKI kernel. The model runner sets it one
+# time, before the first trace (see set_segmented_kernel_allowed).
+_SEGMENTED_KERNEL_ALLOWED = True
+
+
+def segmented_kernel_supported(
+    head_dim: int,
+    kv_segment_size: int,
+    block_size: int,
+    sliding_window: Optional[int] = None,
+) -> bool:
+    """Return True if the segmented NKI kernel accepts these static shapes.
+
+    The conditions mirror the ``kernel_assert`` checks of
+    ``attention_segmented_cte``. They depend only on the layer geometry, so a
+    model runner can use this function before a trace to find out whether the
+    kernel or the torch fallback computes a segmented prefill.
+    ``_can_use_segmented_kernel`` calls this function, so the two cannot
+    differ. The torch fallback has none of these limits.
+
+    The per-call conditions are not part of this function: the device (see
+    ``can_run_kernel``), the engine switch (see
+    ``set_segmented_kernel_allowed``) and the Q length of the chunk.
+
+    Args:
+        head_dim: The head dimension of the attention layer.
+        kv_segment_size: The KV segment size of the segmented prefill.
+        block_size: The KV cache block size of the layer.
+        sliding_window: The sliding window of the layer. None or 0 means full
+            attention.
+
+    Returns:
+        True when the kernel accepts the shapes.
+
+    Example:
+        >>> segmented_kernel_supported(128, 1024, 512)
+        True
+        >>> segmented_kernel_supported(256, 1024, 512)  # head_dim > 128
+        False
+        >>> segmented_kernel_supported(128, 1024, 448)  # 448 does not divide 1024
+        False
+    """
+    if _wrapped_attention_segmented_cte is None:
+        return False
+    # head_dim must fit in a single SBUF partition (128 elements).
+    if head_dim > _MAX_HEAD_DIM:
+        return False
+    # kv_segment_size must be a supported size and must tile the cache blocks.
+    if kv_segment_size not in SUPPORTED_KV_SEGMENT_SIZES:
+        return False
+    if kv_segment_size % block_size != 0:
+        return False
+    # sliding_window must tile the cache blocks when set.
+    if sliding_window and sliding_window % block_size != 0:
+        return False
+    return True
+
+
+def set_segmented_kernel_allowed(allowed: bool) -> None:
+    """Allow or refuse the segmented NKI kernel in the graphs of this process.
+
+    The kernel reads the tokens of a chunk from block
+    ``prior_tokens // block_size``, so it gives wrong attention for a chunk
+    that starts inside a KV block. The torch fallback is exact for each start.
+    A model runner refuses the kernel when a prefix hit can start a chunk
+    inside a block. Then each segmented prefill of the process uses the
+    fallback. Models call ``segmented_attention`` and need no argument.
+
+    Call this function before the first trace. A compiled graph keeps the
+    attention of its trace.
+
+    Args:
+        allowed: False to refuse the kernel.
+
+    Example:
+        >>> set_segmented_kernel_allowed(False)
+        >>> segmented_kernel_allowed()
+        False
+        >>> set_segmented_kernel_allowed(True)
+    """
+    global _SEGMENTED_KERNEL_ALLOWED
+    _SEGMENTED_KERNEL_ALLOWED = bool(allowed)
+
+
+# The switch is fixed before the first trace, so the trace folds it to a constant.
+@torch._dynamo.assume_constant_result
+def segmented_kernel_allowed() -> bool:
+    """Return False when the engine switch refuses the segmented NKI kernel.
+
+    Example:
+        >>> segmented_kernel_allowed()
+        True
+    """
+    return _SEGMENTED_KERNEL_ALLOWED
+
 
 def _decode_packed_to_unpacked(k_cache: Tensor) -> Tensor:
     """Un-swizzle the decode-packed 5D per-head K cache to standard block layout.
@@ -243,6 +339,39 @@ def _dequantize_cache(cached: Tensor, dequant_scale: Tensor) -> Tensor:
     return cached.float() * scale
 
 
+def _effective_sliding_window(
+    sliding_window: Optional[int], block_tables: Tensor, block_size: int
+) -> Optional[int]:
+    """Drop a sliding window that is at least the KV span of the block table.
+
+    The SWA path of the attention_segmented_cte kernel loads
+    ``ceil((sliding_window - 1) / block_size)`` block-table entries, and it does
+    not clamp that count to the table width. When the window is at least the
+    span that the table can address (``max_blocks_per_seq * block_size``), the
+    load reads past the table, and the runtime rejects the NEFF at load time
+    ("OOB access detected in NEFF"). An example is a 4096 window with
+    max_model_len 2048 and block_size 32.
+
+    Such a window cannot exclude a token: every key position is less than the
+    span, so ``q_pos - k_pos < sliding_window`` always holds. Full attention
+    then gives the same result, so return None. The shapes are static, so the
+    decision is made at trace time.
+
+    Example:
+        >>> import torch
+        >>> table = torch.zeros((1, 64), dtype=torch.int32)
+        >>> _effective_sliding_window(4096, table, 32) is None
+        True
+        >>> _effective_sliding_window(1024, table, 32)
+        1024
+    """
+    if not sliding_window:
+        return sliding_window
+    if sliding_window >= block_tables.shape[-1] * block_size:
+        return None
+    return sliding_window
+
+
 def _can_use_segmented_kernel(
     q: Tensor,
     kv_segment_size: int,
@@ -253,12 +382,14 @@ def _can_use_segmented_kernel(
     """
     Check if the segmented attention NKI kernel can be used.
 
-    Returns False if the kernel is unavailable, the device is CPU without the
-    NKI simulator enabled, or an input violates a kernel constraint. Every
-    constraint below is a kernel-only restriction — the torch fallback gathers
-    the full padded prior KV and places no bound on head_dim, kv_segment_size,
-    sliding_window, or the Q seqlen — so these route to the fallback rather
-    than raising.
+    Returns False if the kernel is unavailable, the engine switch refuses it
+    (see ``set_segmented_kernel_allowed``), the device is CPU without the NKI
+    simulator enabled, or an input violates a kernel constraint. The static
+    shape constraints are in ``segmented_kernel_supported``. Every constraint
+    is a kernel-only restriction — the torch fallback gathers the full padded
+    prior KV and places no bound on head_dim, kv_segment_size,
+    sliding_window, the Q seqlen, or the prior token count — so these route
+    to the fallback rather than raising.
 
     Constraint mismatches are deliberately not logged here: this predicate runs
     under ``fullgraph`` tracing, where a per-call log risks a graph break (see
@@ -267,28 +398,16 @@ def _can_use_segmented_kernel(
     ``_prefill_compile_targets``, which route a non-conforming Q chunk to full
     prefill; this check only keeps a bypass from reaching the kernel.
     """
-    if _wrapped_attention_segmented_cte is None:
-        return False
     if not can_run_kernel(q):
         return False
+    if not segmented_kernel_allowed():
+        return False
 
-    # The constraints below mirror the kernel_assert checks in the NKI kernel.
-
-    # head_dim must fit in a single SBUF partition (128 elements).
     d_head = q.shape[2] if tp_q else q.shape[1]
-    if d_head > _MAX_HEAD_DIM:
+    if not segmented_kernel_supported(
+        d_head, kv_segment_size, block_size, sliding_window
+    ):
         return False
-
-    # kv_segment_size must be a supported size and must tile the cache blocks.
-    if kv_segment_size not in SUPPORTED_KV_SEGMENT_SIZES:
-        return False
-    if kv_segment_size % block_size != 0:
-        return False
-
-    # sliding_window must tile the cache blocks when set.
-    if sliding_window is not None and sliding_window > 0:
-        if sliding_window % block_size != 0:
-            return False
 
     # Q seqlen must tile over SBUF partitions. Reaching the kernel instead
     # yields the far more opaque "[NCC_INKI016] Query seqlen N must be a
@@ -594,9 +713,6 @@ def _torch_segmented_attention_cp_impl(
     return output
 
 
-_LNC_SIZE = 2
-
-
 def _get_cp_seg_size(seq_len: int) -> int:
     """Pick the segment size for the KV-parallel segmented CP kernel.
 
@@ -645,7 +761,8 @@ def _can_use_segmented_cp_kernel(
     if cp_kv_cache_interleave_size != block_size:
         return False
     total_heads = Nh_local * cp_world_size
-    if total_heads % _LNC_SIZE != 0:
+    # The kernel splits the heads across the cores of the launch grid.
+    if total_heads % get_logical_nc_config() != 0:
         return False
     if (
         _needs_packed_fp8_kvp_kernel(fp8_packed, k_scale, v_scale)
@@ -810,7 +927,7 @@ def _nki_segmented_attention_cp_impl(
         q = q.transpose(1, 2)
 
     Nh_local, S, D = q.shape
-    lnc_degree = _LNC_SIZE
+    lnc_degree = get_logical_nc_config()
     group_size = cp_world_size
 
     # Largest supported segment size that divides S. The kernel iterates
@@ -945,7 +1062,9 @@ def segmented_attention(
         k_cache: Block KV cache for keys [num_blocks, num_kv_heads, block_size, D]
         v_cache: Block KV cache for values [num_blocks, num_kv_heads, block_size, D]
         block_tables: Block table mapping sequences to cache blocks [B_kv, max_blocks_per_seq]
-        prior_tokens: Number of prior cached tokens, shape [Nh, 1]. Must be multiple of block_size.
+        prior_tokens: Number of prior cached tokens, shape [Nh, 1]. The NKI
+            kernel needs a multiple of block_size. The torch fallback takes
+            each count. See the note below.
         block_size: Size of each block in the KV cache
         kv_segment_size: Segment size for iterative prior KV processing
         scale: Scaling factor for attention scores. Default: 1/sqrt(d_head).
@@ -978,6 +1097,14 @@ def segmented_attention(
         gathers the full padded prior KV and has no such constraints. See
         ``_can_use_segmented_kernel``.
 
+        The kernel reads the tokens of the chunk from block
+        ``prior_tokens // block_size``. A prior count that is not a multiple
+        of block_size gives wrong attention without an error. The prior
+        count is a tensor, so this function cannot route on it. The model
+        runner refuses the kernel for the whole process when a prefix hit
+        can start a chunk inside a block (see
+        ``set_segmented_kernel_allowed``).
+
         The segmented kernel does not yet support tp_q=False natively; when that
         flag is set, Q is transposed at the boundary. tp_out is passed through
         directly to exercise the kernel's native [B, D, S_q] output path.
@@ -989,6 +1116,8 @@ def segmented_attention(
         passed straight through on the kernel path (only the CPU fallback
         un-swizzles it to the standard block layout).
     """
+    sliding_window = _effective_sliding_window(sliding_window, block_tables, block_size)
+
     # The K cache is stored in the decode-packed 5D per-head layout
     # ``[num_blocks, kv_heads, block_size//2, head_dim, 2]`` — the single shared
     # cache the runner allocates. As of nki_library 1.0.14244, the segmented
@@ -1064,7 +1193,7 @@ def segmented_attention(
             "ships the segmented packed FP8 read path."
         )
 
-    result = _wrapped_attention_segmented_cte[2](
+    result = _wrapped_attention_segmented_cte[get_logical_nc_config()](
         q=q_seg,
         k_cache=k_cache,
         v_cache=v_cache,

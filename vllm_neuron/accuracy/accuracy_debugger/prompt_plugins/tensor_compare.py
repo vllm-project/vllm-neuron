@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import shutil
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
@@ -21,6 +21,9 @@ from vllm_neuron.accuracy.accuracy_debugger.prompt_plugins.base import (
     PluginContext,
     PromptPlugin,
 )
+
+if TYPE_CHECKING:
+    from vllm_neuron.accuracy.tensor_compare import ThreeWayComparisonResult
 
 logger = logging.getLogger("accuracy_debugger")
 
@@ -281,15 +284,58 @@ def _default_reconstruct(
     return tensor
 
 
+def decode_steps_before_divergence(
+    prompt_results: dict[int | str, list[ThreeWayComparisonResult]],
+) -> list[list[ThreeWayComparisonResult]]:
+    """Return the decode steps before the first token divergence.
+
+    The list stops before the first step whose model_embed_tokens shows that
+    Neuron selected a different token than HuggingFace (bc < 0.95 and
+    l2_ratio >= 1.0). A greedy tie-break can cause this. That step and all
+    later steps compare different inputs, so their ratios do not apply.
+
+    Args:
+        prompt_results: Decode results of one prompt, keyed by decode step.
+            Each value is the list of module comparisons of that step.
+
+    Returns:
+        The module comparisons of each step before the first divergence, in
+        step order.
+
+    Example:
+        >>> for step_results in decode_steps_before_divergence(steps):
+        ...     assert all(r.l2_ratio <= 3.0 for r in step_results)
+    """
+    kept = []
+    for step in sorted(prompt_results.keys(), key=int):
+        step_results = prompt_results[step]
+        embed_diverged = any(
+            r.name.startswith("model_embed_tokens")
+            and r.shape_match
+            and r.bc < 0.95
+            and r.l2_ratio >= 1.0
+            for r in step_results
+        )
+        if embed_diverged:
+            logger.info(
+                "Skipping decode step %s and beyond: the token selected "
+                "at the previous step differs between baseline (HF) and "
+                "target (Neuron) due to greedy tie-breaking "
+                "(model_embed_tokens bc < 0.95, l2_ratio >= 1.0)",
+                step,
+            )
+            break
+        kept.append(step_results)
+    return kept
+
+
 def _evaluate_results(
     prefill_results: dict, decode_results: dict, max_l2_ratio: float = 3.0
 ) -> bool:
     """Evaluate pass/fail based on L2 ratios across all modules.
 
-    Decode steps where the input embedding diverges (bc < 0.5 on
-    embed_tokens) indicate a greedy tie-break picked a different token
-    than HuggingFace — all subsequent modules/steps diverge by definition.
-    These steps are excluded from the assertion.
+    Decode steps after a greedy tie-break are excluded (see
+    decode_steps_before_divergence).
     """
     for prompt_results in prefill_results.values():
         for step_results in prompt_results.values():
@@ -300,24 +346,7 @@ def _evaluate_results(
                     return False
 
     for prompt_results in decode_results.values():
-        for step in sorted(prompt_results.keys(), key=int):
-            step_results = prompt_results[step]
-            embed_diverged = any(
-                r.name.startswith("model_embed_tokens")
-                and r.shape_match
-                and r.bc < 0.95
-                and r.l2_ratio >= 1.0
-                for r in step_results
-            )
-            if embed_diverged:
-                logger.info(
-                    "Skipping decode step %s and beyond: the token selected "
-                    "at the previous step differs between baseline (HF) and "
-                    "target (Neuron) due to greedy tie-breaking "
-                    "(model_embed_tokens bc < 0.95, l2_ratio >= 1.0)",
-                    step,
-                )
-                break
+        for step_results in decode_steps_before_divergence(prompt_results):
             for r in step_results:
                 if not r.shape_match:
                     return False

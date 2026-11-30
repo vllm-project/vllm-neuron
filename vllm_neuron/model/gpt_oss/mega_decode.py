@@ -36,8 +36,9 @@ Weight layouts the kernel expects (per layer, before the leading L-stack):
                            so the host remaps it at weight load when the kernel
                            confirms that it reads the packed layout
   expert_down_scale/bias : the model's packed scale/bias tensors, unchanged
-  K/V buffers            : group_size per-group base-0 tensors (see the runner's
-                           GK initialize_kv_cache + set_kv_cache_buffers)
+  K/V buffers            : c128: group_size per-group base-0 tensors (see the runner's
+                           GK initialize_kv_cache + set_kv_cache_buffers). c512 and c1024:
+                           one [group_size, ...] K and one V (set_kv_cache_stack).
 """
 
 import logging
@@ -62,7 +63,28 @@ try:
     )
 except ImportError:  # pragma: no cover - no nkilib, or one without the helper
     _mega_flag_default_on = None
+# The c512 package has its own copy of the helper, which its gate/up scale switch reads. A c512
+# package without the helper has no PACK64 path, so the fallback is the unpacked layout.
+try:
+    from nkilib.models.gpt_oss.c512_giga_kernel.core.utils.kernel_helpers import (
+        mega_flag_default_on as _c512_mega_flag_default_on,
+    )
+except ImportError:  # pragma: no cover - no nkilib, or one without the helper
+    _c512_mega_flag_default_on = None
+# The c1024 package also has its own copy of the helper.
+try:
+    from nkilib.models.gpt_oss.c1024_giga_kernel.core.utils.kernel_helpers import (
+        mega_flag_default_on as _c1024_mega_flag_default_on,
+    )
+except ImportError:  # pragma: no cover - no nkilib, or one without the helper
+    _c1024_mega_flag_default_on = None
 from vllm_neuron.model.gpt_oss.weight_loaders_mxfp4 import Q_WIDTH
+from vllm_neuron.model.neuron_config import (
+    GK_DLOC_VARIANTS,
+    GK_VARIANT_C128,
+    GK_VARIANT_C512,
+    GK_VARIANT_C1024,
+)
 from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
 
 logger = logging.getLogger(__name__)
@@ -70,6 +92,75 @@ logger = logging.getLogger(__name__)
 
 def _kernel_packs_gate_up_scale() -> bool:
     return kernel_packs_gate_up_scale(_mega_flag_default_on)
+
+
+def _c512_kernel_packs_gate_up_scale() -> bool:
+    return kernel_packs_gate_up_scale(_c512_mega_flag_default_on)
+
+
+def _c1024_kernel_packs_gate_up_scale() -> bool:
+    return kernel_packs_gate_up_scale(_c1024_mega_flag_default_on)
+
+
+# The DLoC MoE token block of the c512 and c1024 kernels. moe_tkg accepts it only when it divides
+# T_ep and is at most T_ep / 2. This is not the vLLM KV block size.
+_DLOC_BLOCK_SIZE = 128
+
+
+def assert_dloc_t_ep(t_shard: int, ep_size: int, gk_variant: str) -> None:
+    """Check that T_ep = t_shard * ep_size is a multiple of 128 and at least 256.
+
+    The c512 and c1024 kernels assert the same inside the trace, which takes much longer to
+    fail.
+
+    Raises:
+        ValueError: if T_ep is not a multiple of 128, or is less than 256.
+
+    Example:
+        >>> assert_dloc_t_ep(4, 128, "c512")  # max_num_seqs=32 at tp=8: T_ep=512
+        >>> assert_dloc_t_ep(8, 128, "c1024")  # max_num_seqs=64 at tp=8: T_ep=1024
+    """
+    t_ep = t_shard * ep_size
+    if t_ep % _DLOC_BLOCK_SIZE != 0 or t_ep < 2 * _DLOC_BLOCK_SIZE:
+        raise ValueError(
+            f"The {gk_variant} GK decode needs T_ep = t_shard * ep_size ({t_shard} * "
+            f"{ep_size} = {t_ep}) to be a multiple of {_DLOC_BLOCK_SIZE} and at least "
+            f"{2 * _DLOC_BLOCK_SIZE}. Change max_num_seqs (t_shard = max_num_seqs * "
+            "S_decode / tp_size), for example max_num_seqs=32 (c512) or max_num_seqs=64 "
+            "(c1024) at tp=8 and ep=128."
+        )
+
+
+def check_gk_variant_marker(gk_variant: str) -> None:
+    """Check that VLLM_NEURON_MEGA_GIGA agrees with ``neuron_config.gk_variant``.
+
+    ``vllm_neuron/__init__.py`` seeds the kernel flags from the marker before any config is
+    read, so a marker that does not agree with the config gives the wrong flags.
+
+    Raises:
+        ValueError: if the marker and the variant do not agree.
+
+    Example:
+        >>> check_gk_variant_marker("c128")  # VLLM_NEURON_MEGA_GIGA unset
+    """
+    marker = envs.VLLM_NEURON_MEGA_GIGA or ""
+    # A DLoC variant needs its own name as the marker. c128 needs no marker, or "c128".
+    dloc = gk_variant in GK_DLOC_VARIANTS
+    if marker not in ((gk_variant,) if dloc else ("", GK_VARIANT_C128)):
+        if dloc:
+            action = (
+                f"Set VLLM_NEURON_MEGA_GIGA={gk_variant} on every process of the "
+                f"{gk_variant} decode server."
+            )
+        else:
+            action = (
+                "Leave VLLM_NEURON_MEGA_GIGA unset for c128. Set it only together with "
+                "gk_variant c512 or c1024."
+            )
+        raise ValueError(
+            f"neuron_config.gk_variant is {gk_variant!r}, but VLLM_NEURON_MEGA_GIGA is "
+            f"{marker or 'unset'!r}. {action}"
+        )
 
 
 # Prefix for the model buffers holding each leading-[L, ...] stacked weight.
@@ -160,6 +251,19 @@ def _gk_fuse_rope_enabled() -> bool:
     return bool(envs.VLLM_NEURON_MEGA_FUSE_ROPE)
 
 
+def decode_tokens_per_sequence(positions, attn_metadata) -> int:
+    """Give the tokens of each sequence in one giga-kernel decode step (``S_decode``).
+
+    The block table has one row for each sequence, so ``S_decode`` is the position count
+    divided by the block-table rows. On an EAGLE3 target (a model with aux layers), more
+    than one token for each sequence is a speculative verify step: the spec-decode kernel
+    runs, and the fused sampling tail admits the verify row count. One token is a plain
+    decode step, or a verify step of a row within ``K + 1`` tokens of max_model_len.
+    """
+    full_bt = attn_metadata["layers.1.self_attn"]["block_table_tensor"]
+    return positions.shape[0] // full_bt.shape[0]
+
+
 def _tp_and_ep_meshes(tp_size: int, ep_size: int) -> tuple[tuple, tuple]:
     """Return (tp_mesh, ep_mesh) tuples-of-tuples of GLOBAL ranks.
 
@@ -192,6 +296,11 @@ class MegaDecodeRunner:
     def __init__(self, model):
         self._model = model
         self._logged_invoke = False  # one-shot "[GK] mega decode invoked" marker
+        # NeuronConfig.gk_variant. A model without a neuron_config runs c128.
+        neuron_config = getattr(model.config, "neuron_config", None)
+        self._gk_variant = getattr(neuron_config, "gk_variant", GK_VARIANT_C128)
+        check_gk_variant_marker(self._gk_variant)
+        logger.info("[GK] giga-kernel variant: %s", self._gk_variant)
 
     # ── weight stacking ──────────────────────────────────────────────────
     def _assert_layer_invariant_kv_scale(self) -> None:
@@ -245,8 +354,14 @@ class MegaDecodeRunner:
             )
 
         # Decide ONCE and report the DECISION. A log line written before the choice, or one that
-        # names a fixed layout, is identical on both paths and witnesses nothing.
-        _packs_scale = _kernel_packs_gate_up_scale()
+        # names a fixed layout, is identical on both paths and witnesses nothing. Each variant is
+        # its own kernel package, so ask the package of the variant that runs.
+        if self._gk_variant == GK_VARIANT_C512:
+            _packs_scale = _c512_kernel_packs_gate_up_scale()
+        elif self._gk_variant == GK_VARIANT_C1024:
+            _packs_scale = _c1024_kernel_packs_gate_up_scale()
+        else:
+            _packs_scale = _kernel_packs_gate_up_scale()
         logger.info(
             "[GK] gate/up MX scale layout: %s", "PACK64" if _packs_scale else "UNPACKED"
         )
@@ -388,7 +503,7 @@ class MegaDecodeRunner:
         block_size = attn_metadata[full_name]["block_size"]
         full_bt = attn_metadata[full_name]["block_table_tensor"]
         B_local = full_bt.shape[0]
-        S_decode = positions.shape[0] // B_local
+        S_decode = decode_tokens_per_sequence(positions, attn_metadata)
 
         half_d = head_dim // 2
         if position_embeddings is None:
@@ -489,6 +604,7 @@ class MegaDecodeRunner:
         input_ids=None,
         rank=None,
         return_sp_shard=False,
+        aux_layer_ids=(),
     ):
         """Run the fused whole-stack decode.
 
@@ -502,6 +618,17 @@ class MegaDecodeRunner:
         ``rank`` and NO ``hidden_states``. The kernel then builds layer 0's input from
         this rank's embedding shard, so the host does not compute the embedding and the
         embedded hidden state does not go to HBM.
+
+        SPECULATIVE DECODE. ``aux_layer_ids`` names the EAGLE3 auxiliary layers. When it
+        is not empty and each sequence has more than one token (``S_decode > 1``), the
+        step is an EAGLE3 verify step: the spec-decode kernel (c128spec) runs in place of
+        the single-token kernel. It reads the STACKED KV cache that ``set_kv_cache_stack``
+        binds, and it has no fused embedding and no fused RoPE. A non-empty tuple makes
+        this method return ``(hidden, aux)``. ``aux`` is a list with one TP-replicated
+        ``[B_local*S_decode, H]`` tensor for each index: the residual stream that enters
+        that layer. The single-token kernel emits no auxiliary states, so ``aux`` is
+        ``None`` on that path. Without aux layers, every step calls the kernel of the
+        variant at ``S_tkg = S_decode``.
         """
         model = self._model
         attn0 = model.layers[0].self_attn
@@ -662,24 +789,52 @@ class MegaDecodeRunner:
                 bool(attn0.fp8_packed),
             )
 
-        # Read the per-group buffers from individual attrs so the fork-child
-        # meta-swap tracks them. The meta-swap skips a list attribute.
-        _n = model._gk_kv_buf_count
-        _k_bufs = [getattr(model, f"K_cache_buf_{i}") for i in range(_n)]
-        _v_bufs = [getattr(model, f"V_cache_buf_{i}") for i in range(_n)]
+        # c128 reads the per-group buffers from individual attrs so the fork-child meta-swap
+        # tracks them. The meta-swap skips a list attribute. c512 and c1024 read the stacked K/V.
+        gk_variant = self._gk_variant
+        if gk_variant in GK_DLOC_VARIANTS:
+            assert_dloc_t_ep(shard, ep_size, gk_variant)
+            kv_inputs = {
+                "K_cache": model.K_cache_stack,
+                "V_cache": model.V_cache_stack,
+                "k_bufs": None,
+                "v_bufs": None,
+            }
+            # The c512 and c1024 kernels do the layer-0 AllGather themselves.
+            x_first_full = None
+            # The c512 and c1024 kernels load rank_id into a uint32 tile with a HWDGE DMA, which
+            # cannot convert dtypes (NCC_IBIR098). Ranks 0..127 have the same bits in int32 and
+            # uint32.
+            rank_id = rank_id.to(torch.uint32)
+            # The inputs of the tuned c512 kernel, which the c1024 kernel keeps: fp32 KV scales,
+            # and v_scale on all 128 partitions (the shape selects the v_scale DMA that the tuned
+            # schedule names).
+            if k_scale is not None:
+                k_scale = k_scale.to(torch.float32)
+            if v_scale is not None:
+                v_scale = (
+                    v_scale.to(torch.float32).reshape(1, 1).expand(128, 1).contiguous()
+                )
+        else:
+            _n = model._gk_kv_buf_count
+            kv_inputs = {
+                "K_cache": None,
+                "V_cache": None,
+                "k_bufs": [getattr(model, f"K_cache_buf_{i}") for i in range(_n)],
+                "v_bufs": [getattr(model, f"V_cache_buf_{i}") for i in range(_n)],
+            }
+            # Full TP-replicated first-layer input -> kernel skips layer 0's
+            # redundant input AllGather.
+            x_first_full = x_full
 
-        out_shard = NF.gpt_oss_mega_decode(
-            x_shard,
+        # The layer-invariant kernel arguments that both kernels take.
+        common = dict(
             input_layernorm_weight=weights["input_layernorm_weight"],
             W_qkv=weights["W_qkv"],
             bias_qkv=weights["bias_qkv"],
             W_out=weights["W_out"],
             bias_out=weights["bias_out"],
             sink=weights["sink"],
-            K_cache=None,
-            V_cache=None,
-            k_bufs=_k_bufs,
-            v_bufs=_v_bufs,
             post_attn_layernorm_weight=weights["post_attn_layernorm_weight"],
             router_weights=weights["router_weights"],
             router_bias=weights["router_bias"],
@@ -718,28 +873,73 @@ class MegaDecodeRunner:
             k_scale=k_scale,
             v_scale=v_scale,
             kv_cache_update_idx_swa=kv_cache_update_idx_swa,
-            # Full TP-replicated first-layer input -> kernel skips layer 0's
-            # redundant input AllGather.
-            x_first_full=x_full,
-            # FUSED EMBEDDING: the kernel gathers the embedded hidden state and forms layer 0's
-            # input. All None unless the fusion is on. embed_x_shard_ids is hidden-dim shard only.
-            embed_weight=embed_weight,
-            embed_ids=embed_ids,
-            embed_x_shard_ids=embed_x_shard_ids,
-            # FUSED RoPE: the kernel computes cos/sin on-chip from pos_ids plus
-            # inv_freq. None (the default) keeps the external cos/sin path.
-            inv_freq=inv_freq,
-            rope_concentration=rope_concentration,
+            x_first_full=x_first_full,
         )
-        # Kernel may return (x, K, V) under in-kernel KV update; take the shard.
-        if isinstance(out_shard, (tuple, list)):
-            out_shard = out_shard[0]
+
+        aux_shard = None
+        if S_decode > 1 and aux_layer_ids:
+            # >>> SPEC DECODE: the c128spec kernel at S_tkg = 1 + num_speculative_tokens.
+            # It reads the stacked KV cache and emits the EAGLE3 aux states. Only an
+            # EAGLE3 target names aux layers, and set_aux_hidden_state_layers refuses
+            # them for c512 and c1024, so a step without them keeps the kernel of the
+            # variant.
+            if fuse_embed or fuse_rope:
+                raise ValueError(
+                    "The GK spec-decode kernel has no fused embedding and no fused "
+                    "RoPE. Unset VLLM_NEURON_MEGA_FUSE_EMBED, "
+                    "VLLM_NEURON_MEGA_FUSE_EMBED_HIDDEN and VLLM_NEURON_MEGA_FUSE_ROPE."
+                )
+            K_stack = model.K_cache_stack
+            V_stack = model.V_cache_stack
+            if K_stack is None or V_stack is None:
+                raise RuntimeError(
+                    "The GK spec-decode kernel needs the stacked KV cache, but "
+                    "set_kv_cache_stack did not run before the verify step."
+                )
+            out_shard, aux_shard = NF.gpt_oss_spec_mega_decode(
+                x_shard,
+                K_cache=K_stack,
+                V_cache=V_stack,
+                aux_layer_ids=tuple(aux_layer_ids),
+                **common,
+            )
+        else:
+            out_shard = NF.gpt_oss_mega_decode(
+                x_shard,
+                **kv_inputs,
+                # FUSED EMBEDDING: the kernel gathers the embedded hidden state and forms
+                # layer 0's input. All None unless the fusion is on. embed_x_shard_ids is
+                # hidden-dim shard only.
+                embed_weight=embed_weight,
+                embed_ids=embed_ids,
+                embed_x_shard_ids=embed_x_shard_ids,
+                # FUSED RoPE: the kernel computes cos/sin on-chip from pos_ids plus
+                # inv_freq. None (the default) keeps the external cos/sin path.
+                inv_freq=inv_freq,
+                rope_concentration=rope_concentration,
+                gk_variant=gk_variant,
+                **common,
+            )
+            # Kernel may return (x, K, V) under in-kernel KV update; take the shard.
+            if isinstance(out_shard, (tuple, list)):
+                out_shard = out_shard[0]
+
+        aux = None
+        if aux_shard is not None:
+            # [n_aux, T_shard, H] SP shards -> one TP-replicated [B_local*S_decode, H]
+            # tensor for each aux layer, the layout of the per-layer model.
+            aux = [
+                tp_group.all_gather(aux_shard[j], dim=0)
+                if tp_size > 1
+                else aux_shard[j]
+                for j in range(aux_shard.shape[0])
+            ]
 
         # SP shard -> TP-replicated [B_local*S_decode, H].
         # return_sp_shard keeps the SP shard instead, for a caller that gathers the rows itself
         # over a wider group. One flat gather over the lm_head TP group replaces two hops.
-        if return_sp_shard:
-            return out_shard
-        if tp_size > 1:
+        if not return_sp_shard and tp_size > 1:
             out_shard = tp_group.all_gather(out_shard, dim=0)
+        if aux_layer_ids:
+            return out_shard, aux
         return out_shard

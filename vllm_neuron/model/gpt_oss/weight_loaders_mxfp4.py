@@ -28,6 +28,14 @@ PMAX = 128  # NOTE: nl.tile_size.pmax does not have correct value until trace ti
 Q_WIDTH = 4  # (quantization block width)
 Q_HEIGHT = 8  # (quantization block height)
 
+# Packed MX scale geometry (moe_cte use_packed_scales=True). nc_matmul_mx reads a tile's
+# scales as ROWS_PER_SLOT rows in each quadrant, at offset 0, 4, 8 or 12 only.
+QUADRANT_SIZE = 32
+N_QUADRANTS = PMAX // QUADRANT_SIZE  # 4
+P_SCALE = PMAX // Q_HEIGHT  # 16 scale rows in one tile
+ROWS_PER_SLOT = P_SCALE // N_QUADRANTS  # 4
+SLOTS_PER_PACKED_BUFFER = (QUADRANT_SIZE // 2) // ROWS_PER_SLOT  # 4 tiles per buffer
+
 
 # =============================================================================
 # Non-MLP Weight Loaders
@@ -372,16 +380,19 @@ def mxfp4_gate_up_blocks_loader(
 def mxfp4_gate_up_scale_loader(
     shard_spec: ShardSpec,
     expected_shape: tuple[int, ...],
+    packed: bool = False,
 ) -> SafetensorsWeightLoader:
     """
     MXFP4 transform for gate_up_proj scales.
 
     Input: [E, 2I, H//32]
-    Output: [E, 16_H, 2, H//512, I_shard]
+    Output: [E, 16_H, 2, H//512, I_shard], or
+            [E, 128, n_packed, 2, I_shard] when packed=True
 
     Args:
         shard_spec: ShardSpec for sharding scales
         expected_shape: Expected shape after sharding and padding [E, 2I_shard, H//32]
+        packed: Emit the PACKED layout that moe_cte reads under use_packed_scales=True.
     """
 
     def transform(slices: list, rank: int):
@@ -409,6 +420,8 @@ def mxfp4_gate_up_scale_loader(
 
         # Tile
         scales = _tile_gate_up_scale(scales)
+        if packed:
+            scales = _scatter_to_packed_gate_up(scales)
 
         return scales.contiguous()
 
@@ -514,16 +527,19 @@ def mxfp4_down_weight_loader(
 def mxfp4_down_scale_loader(
     shard_spec: ShardSpec,
     expected_shape: tuple[int, ...],
+    packed: bool = False,
 ) -> SafetensorsWeightLoader:
     """
     MXFP4 transform for down_proj scales.
 
     Input: [E, H, I//32]
-    Output: [E, 16_I, I_shard//512, H]
+    Output: [E, 16_I, I_shard//512, H], or
+            [E, 128, n_packed, H] when packed=True
 
     Args:
         shard_spec: ShardSpec for sharding (along I dim, which is dim 2 in checkpoint)
         expected_shape: Expected shape after sharding and padding [E, H, I_shard//32]
+        packed: Emit the PACKED layout that moe_cte reads under use_packed_scales=True.
     """
 
     def transform(slices: list, rank: int):
@@ -541,6 +557,8 @@ def mxfp4_down_scale_loader(
 
         # Tile
         scales = _tile_down_scale(scales)
+        if packed:
+            scales = _scatter_to_packed_down(scales)
 
         return scales.contiguous()
 
@@ -881,6 +899,77 @@ def _tile_down_scale(s_down):
     return s_down
 
 
+def n_packed_buffers_for(n_tiles: int) -> int:
+    """Packed buffers that hold ``n_tiles`` scale tiles."""
+    return (n_tiles + SLOTS_PER_PACKED_BUFFER - 1) // SLOTS_PER_PACKED_BUFFER
+
+
+def _scatter_to_packed_gate_up(scale_std: torch.Tensor) -> torch.Tensor:
+    """Pack the gate/up scale. Moves bytes only; no value changes.
+
+    H512 tile ``t`` goes to buffer ``t // 4``, partitions ``[q*32 + (t%4)*4, +4)`` of
+    each quadrant.
+
+    Args:
+        scale_std: ``uint8[E, 16, 2, n_H512, I]``.
+
+    Returns:
+        ``uint8[E, 128, n_packed, 2, I]``.
+    """
+    e, p_scale, two, n_h512, i_size = scale_std.shape
+    if p_scale != P_SCALE or two != 2:
+        raise ValueError(
+            f"The standard gate/up scale must be [E, {P_SCALE}, 2, n_H512, I]; got "
+            f"{tuple(scale_std.shape)}."
+        )
+    n_packed = n_packed_buffers_for(n_h512)
+    packed = torch.zeros((e, PMAX, n_packed, 2, i_size), dtype=torch.uint8)
+    for tile_idx in range(n_h512):
+        buf = tile_idx // SLOTS_PER_PACKED_BUFFER
+        slot = tile_idx % SLOTS_PER_PACKED_BUFFER
+        for q in range(N_QUADRANTS):
+            dst = q * QUADRANT_SIZE + slot * ROWS_PER_SLOT
+            src = q * ROWS_PER_SLOT
+            packed[:, dst : dst + ROWS_PER_SLOT, buf, :, :] = scale_std[
+                :, src : src + ROWS_PER_SLOT, :, tile_idx, :
+            ]
+    return packed.contiguous()
+
+
+def _scatter_to_packed_down(scale_std: torch.Tensor) -> torch.Tensor:
+    """Pack the down scale. Moves bytes only; no value changes.
+
+    Row ``r`` goes to quadrant ``r // 4``, row ``r % 4``, in buffer ``t // 4`` at slot
+    ``t % 4``. ``p_scale`` is ``I_shard // 32`` -- 12, 6 or 3 at tp 8, 16, 32 -- so it
+    writes one row at a time and a partly filled quadrant keeps its zeros. The kernel
+    does not memset this buffer, so the zero fill is required for correctness.
+
+    Args:
+        scale_std: ``uint8[E, p_scale, n_I512, H]``.
+
+    Returns:
+        ``uint8[E, 128, n_packed, H]``.
+    """
+    e, p_scale, n_i512, h_size = scale_std.shape
+    if p_scale > P_SCALE:
+        raise ValueError(
+            f"The down scale has {p_scale} rows; the packed layout holds {P_SCALE}."
+        )
+    n_packed = n_packed_buffers_for(n_i512)
+    packed = torch.zeros((e, PMAX, n_packed, h_size), dtype=torch.uint8)
+    for tile_idx in range(n_i512):
+        buf = tile_idx // SLOTS_PER_PACKED_BUFFER
+        slot = tile_idx % SLOTS_PER_PACKED_BUFFER
+        for r in range(p_scale):
+            dst = (
+                (r // ROWS_PER_SLOT) * QUADRANT_SIZE
+                + slot * ROWS_PER_SLOT
+                + (r % ROWS_PER_SLOT)
+            )
+            packed[:, dst, buf, :] = scale_std[:, r, tile_idx, :]
+    return packed.contiguous()
+
+
 def _get_h_tiling_shard_i(H_size: int):
     """
     Calculate the number of H tiles and blocks per H tile for hidden dimension tiling.
@@ -989,6 +1078,7 @@ def expert_parallel_mxfp4_gate_up_scale_loader(
     local_expert_indices: list,
     shard_spec: ShardSpec,
     expected_shape: tuple[int, ...],
+    packed: bool = False,
 ) -> SafetensorsWeightLoader:
     """Expert parallel version of mxfp4_gate_up_scale_loader.
 
@@ -996,6 +1086,7 @@ def expert_parallel_mxfp4_gate_up_scale_loader(
         local_expert_indices: List of expert indices assigned to this rank
         shard_spec: ShardSpec for tensor parallel sharding
         expected_shape: Expected shape after sharding and padding (for all experts)
+        packed: Emit the PACKED layout that moe_cte reads under use_packed_scales=True.
 
     Returns:
         SafetensorsWeightLoader for expert parallel gate_up scales
@@ -1004,6 +1095,7 @@ def expert_parallel_mxfp4_gate_up_scale_loader(
     original_loader = mxfp4_gate_up_scale_loader(
         shard_spec=shard_spec,
         expected_shape=expected_shape,
+        packed=packed,
     )
 
     # Wrap it with expert parallel logic
@@ -1067,6 +1159,7 @@ def expert_parallel_mxfp4_down_scale_loader(
     local_expert_indices: list,
     shard_spec: ShardSpec,
     expected_shape: tuple[int, ...],
+    packed: bool = False,
 ) -> SafetensorsWeightLoader:
     """Expert parallel version of mxfp4_down_scale_loader.
 
@@ -1074,6 +1167,7 @@ def expert_parallel_mxfp4_down_scale_loader(
         local_expert_indices: List of expert indices assigned to this rank
         shard_spec: ShardSpec for tensor parallel sharding
         expected_shape: Expected shape after sharding and padding (for all experts)
+        packed: Emit the PACKED layout that moe_cte reads under use_packed_scales=True.
 
     Returns:
         SafetensorsWeightLoader for expert parallel down scales
@@ -1082,6 +1176,7 @@ def expert_parallel_mxfp4_down_scale_loader(
     original_loader = mxfp4_down_scale_loader(
         shard_spec=shard_spec,
         expected_shape=expected_shape,
+        packed=packed,
     )
 
     # Wrap it with expert parallel logic

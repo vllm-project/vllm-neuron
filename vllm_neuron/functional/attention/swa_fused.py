@@ -39,6 +39,8 @@ from torch import Tensor
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import use_lnc1_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -61,16 +63,37 @@ except Exception as e:  # noqa: BLE001
     logger.debug("swa_fused_cte kernel unavailable, will fall back to torch: %s", e)
 
 
-def _can_use_swa_fused_kernel(hidden: Tensor) -> bool:
+# The largest number of q heads that one program of the kernel holds at LNC 1.
+# The kernel keeps the q and o-proj weights of all its heads in SBUF. One
+# program holds all heads of the rank at LNC 1, so the SBUF use doubles from
+# LNC 2. An estimate for GPT-OSS gives about 166 KiB for each partition at 8
+# heads and about 223 KiB at 16 heads, and trn2 has 192 KiB.
+_LNC1_MAX_Q_HEADS = 8
+
+
+def _can_use_swa_fused_kernel(hidden: Tensor, num_q_heads: int) -> bool:
     """Return True iff the NKI kernel can serve this call.
 
     FP8 (packed) KV cache IS supported by this kernel version, so unlike the
     v1 wrapper there is no dtype rejection here — the caller passes
     ``k_scale``/``v_scale`` for the FP8 path.
+
+    Args:
+        hidden: The hidden states of the call.
+        num_q_heads: The q heads of this rank.
+
+    Returns:
+        bool: True if the kernel can serve the call.
     """
     if _wrapped_swa_fused_cte is None:
         return False
     if not can_run_kernel(hidden):
+        return False
+    if num_q_heads > _LNC1_MAX_Q_HEADS and use_lnc1_fallback(
+        "swa_fused_cte",
+        f"{num_q_heads} q heads in one program can overflow SBUF "
+        f"(the limit is {_LNC1_MAX_Q_HEADS})",
+    ):
         return False
     return True
 
@@ -86,7 +109,7 @@ def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return x * cos + torch.cat([-x2, x1], dim=-1) * sin
 
 
-def _quantize_fp8(x: Tensor, scale: float, fp8_dtype: torch.dtype) -> Tensor:
+def _quantize_fp8(x: Tensor, scale: float | Tensor, fp8_dtype: torch.dtype) -> Tensor:
     """clamp(bf16(x) / scale, ±fp8_max) cast to ``fp8_dtype``.
 
     Rounds through bf16 first so the quantization input matches the kernel's
@@ -139,15 +162,18 @@ def _torch_swa_fused_impl(
       5. ``out = attn @ op_weight + op_bias``.
     """
     fp8_packed = k_scale is not None and k_cache.dim() == 5 and k_cache.shape[-1] == 2
-    k_s = float(k_scale.flatten()[0].item()) if k_scale is not None else 1.0
-    v_s = float(v_scale.flatten()[0].item()) if v_scale is not None else 1.0
+    # Keep the scales and the prior length as tensors. A Python value from
+    # .item() is data dependent, and Dynamo cannot trace a branch on it.
+    k_s = k_scale.flatten()[0].float() if k_scale is not None else 1.0
+    v_s = v_scale.flatten()[0].float() if v_scale is not None else 1.0
 
     hidden_f = hidden_states.float()
+    device = hidden_states.device
     B, S, H = hidden_f.shape
     q_dim = num_q_heads * d_head
     kv_dim = num_kv_heads * d_head
     group_size = num_q_heads // num_kv_heads
-    prior_len = int(prior_tokens.flatten()[0].item())
+    prior_len = prior_tokens.flatten()[0].long()
     n_prior_blocks = (prior_len + block_size - 1) // block_size
 
     # 1./2. QKV projection + RoPE (+ Q scale), all in fp32 like the kernel spec.
@@ -161,32 +187,40 @@ def _torch_swa_fused_impl(
     k = _apply_rope(k, cos, sin)
 
     # Per-token physical block / slot for the ACTIVE region.
-    s_idx = torch.arange(S, device=block_tables.device)
+    s_idx = torch.arange(S, device=device)
     active_lblk = n_prior_blocks + s_idx // block_size  # [S] logical
     active_off = s_idx % block_size  # [S]
 
-    out = torch.zeros((B, S, H), dtype=torch.float32)
+    # The window reaches at most sliding_window - 1 tokens before the first
+    # active token, so gather only that fixed-size tail of the prior. A prior
+    # position below 0 does not exist, and the mask removes it.
+    n_tail = sliding_window - 1
+    p_pos = prior_len - n_tail + torch.arange(n_tail, device=device)  # [P]
+    p_idx = p_pos.clamp(min=0)
+    q_pos = (s_idx + prior_len).unsqueeze(1)  # [S, 1]
+    window_start = q_pos - (sliding_window - 1)
+    prior_mask = (p_pos.unsqueeze(0) < 0) | (p_pos.unsqueeze(0) < window_start)
+    a_pos = (s_idx + prior_len).unsqueeze(0)  # [1, S]
+    active_mask = (a_pos > q_pos) | (a_pos < window_start)
+    mask = torch.cat([prior_mask, active_mask], dim=1)  # [S, P + S]
+
+    out = hidden_f.new_zeros((B, S, H))
     for b in range(B):
         phys = block_tables[b, active_lblk].long()  # [S]
 
-        # 4a. Gather the (dequantized) prior BEFORE writing the active region.
-        if prior_len > 0:
-            p_idx = torch.arange(prior_len, device=block_tables.device)
-            pblk = block_tables[b, p_idx // block_size].long()
-            poff = p_idx % block_size
-            if fp8_packed:
-                # fp8 advanced indexing isn't implemented on CPU: gather via a
-                # uint8 bit-view, then reinterpret back to fp8.
-                k_prior_u8 = k_cache.view(torch.uint8)[pblk, :, poff // 2, :, poff % 2]
-                v_prior_u8 = v_cache.view(torch.uint8)[pblk, :, poff, :]
-                k_prior = k_prior_u8.view(k_cache.dtype).float() * k_s
-                v_prior = v_prior_u8.view(v_cache.dtype).float() * v_s
-            else:
-                k_prior = k_cache[pblk, :, poff, :].float()
-                v_prior = v_cache[pblk, :, poff, :].float()
+        # 4a. Gather the (dequantized) prior tail BEFORE writing the active region.
+        pblk = block_tables[b, p_idx // block_size].long()
+        poff = p_idx % block_size
+        if fp8_packed:
+            # fp8 advanced indexing isn't implemented on CPU: gather via a
+            # uint8 bit-view, then reinterpret back to fp8.
+            k_prior_u8 = k_cache.view(torch.uint8)[pblk, :, poff // 2, :, poff % 2]
+            v_prior_u8 = v_cache.view(torch.uint8)[pblk, :, poff, :]
+            k_prior = k_prior_u8.view(k_cache.dtype).float() * k_s
+            v_prior = v_prior_u8.view(v_cache.dtype).float() * v_s
         else:
-            k_prior = k.new_zeros((0, num_kv_heads, d_head))
-            v_prior = v.new_zeros((0, num_kv_heads, d_head))
+            k_prior = k_cache[pblk, :, poff, :].float()
+            v_prior = v_cache[pblk, :, poff, :].float()
 
         # 3. Scatter active K/V into the cache in place (prior bytes untouched).
         if fp8_packed:
@@ -200,16 +234,11 @@ def _torch_swa_fused_impl(
             k_cache[phys, :, active_off, :] = k[b].to(k_cache.dtype)
             v_cache[phys, :, active_off, :] = v[b].to(v_cache.dtype)
 
-        # 4b. SWA causal attention over prior+active, sink as extra column.
-        k_seq = torch.cat([k_prior, k[b]], dim=0)  # [T, kv, d]
+        # 4b. SWA causal attention over prior tail + active, sink as extra column.
+        k_seq = torch.cat([k_prior, k[b]], dim=0)  # [P + S, kv, d]
         v_seq = torch.cat([v_prior, v[b]], dim=0)
-        T = prior_len + S
-        k_full = k_seq.repeat_interleave(group_size, dim=1)  # [T, nq, d]
+        k_full = k_seq.repeat_interleave(group_size, dim=1)  # [P + S, nq, d]
         v_full = v_seq.repeat_interleave(group_size, dim=1)
-
-        q_pos = (torch.arange(S) + prior_len).unsqueeze(1)  # [S, 1]
-        k_pos = torch.arange(T).unsqueeze(0)  # [1, T]
-        mask = (k_pos > q_pos) | (k_pos < (q_pos - (sliding_window - 1)))
 
         # scores[h, s, t] (Q already carries the softmax scale)
         scores = torch.einsum("shd,thd->hst", q[b], k_full)
@@ -279,7 +308,7 @@ def swa_fused_attention(
     Returns ``(out, k_cache, v_cache)`` — ``out`` is ``[B, S, H]``, caches
     updated in place at the active-token positions.
     """
-    if not _can_use_swa_fused_kernel(hidden_states):
+    if not _can_use_swa_fused_kernel(hidden_states, num_q_heads):
         return _torch_swa_fused_impl(
             hidden_states=hidden_states,
             qkv_weight=qkv_weight,
@@ -315,8 +344,8 @@ def swa_fused_attention(
     if v_scale is not None and v_scale.shape[0] != _PMAX:
         v_scale = v_scale.reshape(1, 1).expand(_PMAX, 1).contiguous()
 
-    # NKI kernel uses LNC=2 sharding (head-parallel across two cores).
-    return _wrapped_swa_fused_cte[2](
+    # The kernel splits the heads across the cores of the launch grid.
+    return _wrapped_swa_fused_cte[get_logical_nc_config()](
         hidden_states=hidden_states,
         qkv_weight=qkv_weight,
         op_weight=op_weight,

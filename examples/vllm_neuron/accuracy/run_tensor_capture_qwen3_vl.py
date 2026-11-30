@@ -20,6 +20,8 @@ from PIL import Image
 from transformers import AutoProcessor
 from vllm import LLM, SamplingParams
 
+from vllm_neuron.model.neuron_config import compiled_block_count
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -84,8 +86,10 @@ def main():
                 },
             },
             "encoder_neuron_config": {
-                "num_encoder_input_buckets": [4096],
-                "encoder_attention_block_size": 2048,
+                # The graph of a 4096 token bucket, padded to the vision DP (the TP).
+                "encoder_graph_shapes": [
+                    [2048, compiled_block_count(4096, 2048, args.tp_size)]
+                ],
             },
         },
     )

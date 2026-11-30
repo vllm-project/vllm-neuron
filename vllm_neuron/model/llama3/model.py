@@ -25,13 +25,10 @@ import torch
 from torch import nn
 from nkilib.core.utils.common_types import NormType
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsLoRA
 
 import vllm_neuron.functional as NF
-from vllm_neuron.functional.attention.attention_decode import (
-    _swizzle_packed_k,
-    _unswizzle_packed_k,
-)
+from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -48,11 +45,13 @@ from vllm_neuron.utils.weight_loader import (
 
 from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.nn.split_sampling import SplitSamplingMixin
 from vllm_neuron.nn.sampler import Sampler
 
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
+from vllm_neuron.vllm.lora.model import compute_lora_contribution_single_select
 
 from .config import LlamaConfig
 from .quantization import QuantScheme
@@ -148,6 +147,65 @@ def _segmented_attention_cp_prefill(
 # Section 1: RMS Normalization
 # <-- MODEL-SPECIFIC: Llama uses standard RMSNorm (no hidden dim padding)
 # =============================================================================
+
+
+def _lora_kwargs(adapter_ids: torch.Tensor | None) -> dict:
+    """Return the LoRA keyword arguments for an attention or MLP call.
+
+    Return an empty dict when ``adapter_ids`` is None. The quantized attention
+    and MLP classes do not accept ``adapter_ids``, and LoRA is not supported
+    with a quantization spec.
+    """
+    return {} if adapter_ids is None else {"adapter_ids": adapter_ids}
+
+
+# <-- MODEL-SPECIFIC: the per-slot LoRA weights of the attention and MLP modules.
+# The framework names them from LlamaForCausalLM.get_lora_layout(), the weight
+# loaders and packed_modules_mapping (vllm_neuron.vllm.lora.model.lora_plan).
+_LORA_PARAM_NAMES = (
+    "lora_q_A",
+    "lora_k_A",
+    "lora_v_A",
+    "lora_qkv_B",
+    "lora_o_A",
+    "lora_o_B",
+    "lora_gate_A",
+    "lora_gate_B",
+    "lora_up_A",
+    "lora_up_B",
+    "lora_down_A",
+    "lora_down_B",
+)
+
+
+def _kernel_adapter_ids(
+    module: nn.Module, adapter_ids: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Return ``adapter_ids`` in the kernel layout, int32 [T, 1].
+
+    Return None when ``adapter_ids`` is None or when ``module`` has no LoRA
+    weights, so that a kernel call without LoRA weights gets no adapter ids.
+    """
+    if adapter_ids is None:
+        return None
+    if not any(getattr(module, name, None) is not None for name in _LORA_PARAM_NAMES):
+        return None
+    return adapter_ids.to(torch.int32).reshape(-1, 1)
+
+
+def _decode_lora_o_A(module: nn.Module) -> torch.Tensor | None:
+    """Return the o_proj LoRA A for the decode kernel.
+
+    The decode attention output carries the FP8 V-cache scale, so the decode
+    kernel gets ``W_out / v_scale_float``. The o_proj LoRA reads the same
+    attention output, so its A is divided by the same value.
+    """
+    lora_o_A = getattr(module, "lora_o_A", None)
+    if lora_o_A is None or module.v_scale_float == 1.0:
+        return lora_o_A
+    return lora_o_A / module.v_scale_float
+
+
 class LlamaRMSNorm(nn.Module):
     """RMS Normalization.
 
@@ -283,6 +341,29 @@ class LlamaRotaryEmbedding(nn.Module):
         freqs = (inv_freq_expanded @ positions_expanded).transpose(0, 1)  # [T, Hd/2]
         emb = torch.cat((freqs, freqs), dim=-1)  # [T, Hd]
         return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
+
+    def forward_half_transposed(
+        self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute cos/sin as [head_dim / 2, T], with no transpose.
+
+        :func:`forward` returns [T, head_dim], and the two halves of the last axis hold
+        the same values. A kernel that takes [head_dim / 2, T] then needs a transpose of
+        one half. neuronx-cc moves that transpose to slow memory and rejects it with
+        ``[NCC_IDDT901] DramToDramTranspose``. The frequency product has this layout
+        before :func:`forward` transposes it, so return it directly.
+
+        Args:
+            position_ids: Token positions [T].
+            device: The device for the frequency table.
+            dtype: The output dtype.
+
+        Returns:
+            cos, sin: both of shape [head_dim / 2, T].
+        """
+        inv_freq = self._compute_inv_freq(device)  # [Hd/2]
+        freqs = inv_freq[:, None].float() @ position_ids[None, :].float()  # [Hd/2, T]
+        return freqs.cos().to(dtype=dtype), freqs.sin().to(dtype=dtype)
 
 
 # =============================================================================
@@ -435,7 +516,7 @@ class LlamaAttention(nn.Module):
         self.v_cache = None
 
         # Packed FP8 K cache layout. Auto-detected in bind_kv_cache() from the
-        # cache rank (packed K is one dim larger than V); see _write_kv_cache /
+        # cache rank (packed K is one dim larger than V); see _write_paged_kv_cache /
         # forward_decode for the swizzle handling.
         self.fp8_packed = False
 
@@ -508,6 +589,8 @@ class LlamaAttention(nn.Module):
         positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
+        **kwargs,
     ):
         """Dispatch to prefill or decode path based on metadata.
 
@@ -525,6 +608,7 @@ class LlamaAttention(nn.Module):
                 positions,
                 position_embeddings,
                 attn_metadata,
+                adapter_ids,
             )
         else:
             # >>> PARALLELISM: All-gather from SP before attention <<<
@@ -540,9 +624,52 @@ class LlamaAttention(nn.Module):
                 positions,
                 position_embeddings,
                 attn_metadata,
+                adapter_ids,
             )
 
     # ── Prefill path ─────────────────────────────────────────────────────
+
+    def _write_paged_kv_cache(self, k, v, slot_mapping, block_size):
+        """Write K/V to the paged cache at ``slot_mapping`` positions.
+
+        FP8 caches store ``fp8(clamp(tensor * scale))``. V is never packed. A
+        packed K is written as whole token pairs into its slots.
+        """
+        blk_idx = slot_mapping // block_size
+        pos_idx = slot_mapping % block_size
+        num_slots = slot_mapping.shape[0]
+        nkh = self.num_key_value_heads_per_rank
+
+        if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
+            k_f = (
+                (k.reshape(-1, self.head_dim) * self.k_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.k_cache.dtype)
+            )
+            v_f = (
+                (v.reshape(-1, self.head_dim) * self.v_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.k_cache.dtype)
+            )
+        else:
+            k_f = k.reshape(-1, self.head_dim).to(self.k_cache.dtype)
+            v_f = v.reshape(-1, self.head_dim).to(self.v_cache.dtype)
+
+        h_idx = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
+            num_slots
+        )
+        index = (blk_idx.repeat(nkh), h_idx, pos_idx.repeat(nkh))
+        # V is never packed → scatters directly.
+        self.v_cache.index_put_(index, v_f)
+        if self.fp8_packed:
+            # Packed K cache [blocks, Nkh, block_size // 2, Dh, 2]: the
+            # swizzle interleaves adjacent token positions into the trailing
+            # size-2 dim. Prefill fills each block contiguously from an even
+            # position, so the rows are pair-aligned: write whole [Dh, 2]
+            # pairs into their slots only, not the whole layer.
+            scatter_packed_k(self.k_cache, k_f, *index)
+        else:
+            self.k_cache.index_put_(index, k_f)
 
     def forward_prefill(
         self,
@@ -550,6 +677,7 @@ class LlamaAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Prefill: full-sequence attention with flash attention.
 
@@ -585,46 +713,6 @@ class LlamaAttention(nn.Module):
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
         kv_is_fp8 = self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]
-
-        def _write_kv_cache(k_to_cache, v_to_cache, slot_map):
-            """Write K/V to paged cache using slot mapping."""
-            blk_idx = slot_map // block_size
-            pos_idx = slot_map % block_size
-            num_slots = slot_map.shape[0]
-            nkh = self.num_key_value_heads_per_rank
-
-            if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
-                k_f = (
-                    (k_to_cache.reshape(-1, self.head_dim) * self.k_scale)
-                    .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                    .to(self.k_cache.dtype)
-                )
-                v_f = (
-                    (v_to_cache.reshape(-1, self.head_dim) * self.v_scale)
-                    .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                    .to(self.k_cache.dtype)
-                )
-            else:
-                k_f = k_to_cache.reshape(-1, self.head_dim).to(self.k_cache.dtype)
-                v_f = v_to_cache.reshape(-1, self.head_dim).to(self.v_cache.dtype)
-
-            h_idx = torch.arange(
-                nkh, dtype=torch.long, device=k_to_cache.device
-            ).repeat_interleave(num_slots)
-            index = (blk_idx.repeat(nkh), h_idx, pos_idx.repeat(nkh))
-            # V is never packed → scatters directly.
-            self.v_cache.index_put_(index, v_f)
-            if self.fp8_packed:
-                # Packed K cache [blocks, Nkh, block_size // 2, Dh, 2]: the
-                # swizzle interleaves adjacent token positions into the trailing
-                # size-2 dim, so a per-token scatter isn't expressible directly.
-                # Un-swizzle to the standard layout, scatter, then re-swizzle
-                # back in place (matching the decode kernel's write).
-                k_unpacked = _unswizzle_packed_k(self.k_cache)
-                k_unpacked.index_put_(index, k_f)
-                self.k_cache.copy_(_swizzle_packed_k(k_unpacked))
-            else:
-                self.k_cache.index_put_(index, k_f)
 
         # >>> PARALLELISM: Each rank computes only its sharded Q/K/V heads <<<
         # Segmented prefill (no DCP) folds the post-RoPE K/V cache write into
@@ -662,6 +750,11 @@ class LlamaAttention(nn.Module):
                 sin_cache=sin_cache,
                 num_q_heads=self.num_attention_heads_per_rank,
                 num_kv_heads=self.num_kv_heads_for_weight,
+                lora_q_A=getattr(self, "lora_q_A", None),
+                lora_k_A=getattr(self, "lora_k_A", None),
+                lora_v_A=getattr(self, "lora_v_A", None),
+                lora_qkv_B=getattr(self, "lora_qkv_B", None),
+                adapter_ids=_kernel_adapter_ids(self, adapter_ids),
                 k_cache=self.k_cache,
                 v_cache=self.v_cache,
                 k_scale=k_scale_write,
@@ -690,6 +783,11 @@ class LlamaAttention(nn.Module):
                 sin_cache=sin_cache,
                 num_q_heads=self.num_attention_heads_per_rank,
                 num_kv_heads=self.num_kv_heads_for_weight,
+                lora_q_A=getattr(self, "lora_q_A", None),
+                lora_k_A=getattr(self, "lora_k_A", None),
+                lora_v_A=getattr(self, "lora_v_A", None),
+                lora_qkv_B=getattr(self, "lora_qkv_B", None),
+                adapter_ids=_kernel_adapter_ids(self, adapter_ids),
             ).squeeze(0)
 
             q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
@@ -727,7 +825,7 @@ class LlamaAttention(nn.Module):
             # non-owned → reserved null block 0), so the scatter drops non-owned
             # tokens harmlessly. Attention reads this rank's owned KV from cache
             # (segmented_attention_cp is cache-only). No K/V slicing. <<<
-            _write_kv_cache(k, v, slot_mapping)
+            self._write_paged_kv_cache(k, v, slot_mapping, block_size)
 
             # >>> PARALLELISM: Segmented attention with head AllGather + LSE <<<
             # <-- MODEL-SPECIFIC: no sinks, no sliding window
@@ -763,7 +861,7 @@ class LlamaAttention(nn.Module):
                 allow_vector_exp=False,
             )  # [Nh, Dh, T]
         else:
-            _write_kv_cache(k, v, slot_mapping)
+            self._write_paged_kv_cache(k, v, slot_mapping, block_size)
 
             # Full prefill: standard flash attention
             k = k.repeat_interleave(self.num_key_value_groups, dim=0)
@@ -784,10 +882,25 @@ class LlamaAttention(nn.Module):
             )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
+        lora_o_A = getattr(self, "lora_o_A", None)
+        if lora_o_A is not None:
+            # The o_proj LoRA input: [Nh, Dh, T] -> [T, Nh * Dh].
+            lora_o_input = (
+                attn_output.permute(2, 0, 1).contiguous().view(attn_output.shape[2], -1)
+            )
         attn_output = attn_output.unsqueeze(0)  # [1, Nh, Dh, T]
         attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)  # [1, T, H]
         attn_output = attn_output.squeeze(0)  # [T, H]
 
+        if lora_o_A is not None:
+            # Without adapter ids (for example in warmup), use slot 0, the base model.
+            if adapter_ids is None:
+                adapter_ids = torch.zeros(
+                    attn_output.shape[0], dtype=torch.int64, device=attn_output.device
+                )
+            attn_output = attn_output + compute_lora_contribution_single_select(
+                lora_o_input, lora_o_A, self.lora_o_B, adapter_ids
+            )
         # >>> PARALLELISM: Reduce-scatter to return to SP layout <<<
         if self.world_size > 1:
             attn_output = self.tp_group.reduce_scatter(attn_output, dim=0)
@@ -802,6 +915,7 @@ class LlamaAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
+        adapter_ids: torch.Tensor | None = None,
     ):
         """Decode: fused megakernel for single-token generation.
 
@@ -899,6 +1013,7 @@ class LlamaAttention(nn.Module):
                 s_prior=S_ctx,
                 start_pos=None,
                 block_len=block_size,
+                kv_heads=NF.cache_kv_heads(self.v_cache),
                 local_filled_slots=local_filled,
                 dcp_active_mask=dcp_active_mask if dcp_decode_active else None,
             )
@@ -964,6 +1079,14 @@ class LlamaAttention(nn.Module):
                 else None
             ),
             kv_needs_a2a=self.kv_needs_a2a,
+            # Per-slot LoRA weights. The kernel selects the slot of each token.
+            lora_qkv_A=getattr(self, "lora_q_A", None),
+            lora_k_A=getattr(self, "lora_k_A", None),
+            lora_v_A=getattr(self, "lora_v_A", None),
+            lora_qkv_B=getattr(self, "lora_qkv_B", None),
+            lora_o_A=_decode_lora_o_A(self),
+            lora_o_B=getattr(self, "lora_o_B", None),
+            adapter_ids=_kernel_adapter_ids(self, adapter_ids),
             dcp_size=self.dcp_size if dcp_decode_active else 1,
             dcp_group=self.dcp_group if dcp_decode_active else None,
         )
@@ -1084,6 +1207,7 @@ class LlamaMLP(nn.Module):
         ln_w: torch.Tensor | None = None,
         eps: float = 1e-6,
         fused_add_tensor: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         >>> PARALLELISM: SP all-gather/reduce-scatter for prefill, TP supergroup
@@ -1113,6 +1237,17 @@ class LlamaMLP(nn.Module):
             norm_type=NormType.RMS_NORM if ln_w is not None else NormType.NO_NORM,
             fused_add_tensor=fused_add_tensor,
             store_fused_add_result=fused_add_tensor is not None,
+            # Per-slot LoRA weights. The kernel selects the slot of each token.
+            lora_gate_A=getattr(self, "lora_gate_A", None),
+            lora_gate_B=getattr(self, "lora_gate_B", None),
+            lora_up_A=getattr(self, "lora_up_A", None),
+            lora_up_B=getattr(self, "lora_up_B", None),
+            lora_down_A=getattr(self, "lora_down_A", None),
+            lora_down_B=getattr(self, "lora_down_B", None),
+            adapter_ids=_kernel_adapter_ids(self, adapter_ids),
+            # A prefill step holds one request (NeuronScheduler admits one prefill
+            # per step), so all its tokens share one adapter.
+            lora_shared_adapter=is_prefill,
         )
         if fused_add_tensor is not None:
             output, fused_add_result = result
@@ -1252,12 +1387,17 @@ class LlamaDecoderLayer(nn.Module):
         positions: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         is_decode = self._is_decode(attn_metadata)
 
         if not is_decode:
             return self._forward_prefill(
-                hidden_states, positions, position_embeddings, attn_metadata
+                hidden_states,
+                positions,
+                position_embeddings,
+                attn_metadata,
+                adapter_ids,
             )
 
         # ── Decode: batch state transitions between modules ──
@@ -1289,6 +1429,7 @@ class LlamaDecoderLayer(nn.Module):
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                **_lora_kwargs(adapter_ids),
             )
         # Attention outputs at attn_dp (supergroup all-reduce, stays gathered)
 
@@ -1314,7 +1455,9 @@ class LlamaDecoderLayer(nn.Module):
         else:
             # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
             hidden_states = self.post_attention_layernorm(hidden_states)
-            hidden_states = self.mlp(hidden_states, is_prefill=False)
+            hidden_states = self.mlp(
+                hidden_states, is_prefill=False, **_lora_kwargs(adapter_ids)
+            )
         # MLP outputs at mlp_dp (supergroup all-reduce, stays gathered)
         hidden_states = residual + hidden_states
 
@@ -1326,6 +1469,7 @@ class LlamaDecoderLayer(nn.Module):
         positions: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ── Self Attention ───────────────────────────────────────────────
         residual = hidden_states
@@ -1345,6 +1489,7 @@ class LlamaDecoderLayer(nn.Module):
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                **_lora_kwargs(adapter_ids),
             )
         hidden_states = residual + hidden_states
 
@@ -1363,7 +1508,9 @@ class LlamaDecoderLayer(nn.Module):
         else:
             # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
             hidden_states = self.post_attention_layernorm(hidden_states)
-            hidden_states = self.mlp(hidden_states, is_prefill=True)
+            hidden_states = self.mlp(
+                hidden_states, is_prefill=True, **_lora_kwargs(adapter_ids)
+            )
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -1456,6 +1603,7 @@ class LlamaModel(nn.Module):
         rank: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         is_token_ids: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         first_layer_name = "layers.0.self_attn"
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
@@ -1519,6 +1667,7 @@ class LlamaModel(nn.Module):
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                adapter_ids=adapter_ids,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -1542,14 +1691,23 @@ class LlamaModel(nn.Module):
 
 
 @async_speculative_decoding
-class LlamaForCausalLM(nn.Module, SupportsEagle3):
+class LlamaForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3, SupportsLoRA):
     """Llama model with language modeling head.
 
     >>> PARALLELISM: Column-parallel linear for LM head <<<
 
     <-- MODEL-SPECIFIC: Llama-3.2-1B uses tied embeddings (lm_head shares
     weights with the embedding layer).
+
+    ``SupportsLoRA`` lets the runners add the per-slot LoRA weights. The factory
+    rejects LoRA on a quantized or non-bfloat16 model, and LoRA weights that
+    are not bfloat16 (``_validate_lora``).
     """
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
 
     def __init__(self, config: LlamaConfig):
         super().__init__()
@@ -1644,6 +1802,7 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
         **kwargs,  # @async_speculative_decoding injects async-spec args
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         positions = positions.to(torch.int32)
@@ -1670,6 +1829,7 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             rank=rank,
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
+            adapter_ids=adapter_ids,
         )
 
         # >>> PARALLELISM: Slice to local before sampling position selection <<<
@@ -1706,6 +1866,9 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
                     )
 
         logits = self.lm_head(hidden_states_for_logits)
+
+        if self._split_sampling:
+            return self._split_sampling_output(logits, sampling_positions.shape[0])
 
         # >>> PARALLELISM: Gather sharded logits for logprobs computation <<<
         # Only gather when lm_head returns sharded output (ODS mode).
@@ -1810,6 +1973,21 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
         config = LlamaConfig.from_configs(hf_config, neuron_config)
         return cls(config)
+
+    # ── LoRA ─────────────────────────────────────────────────────────────
+    # <-- MODEL-SPECIFIC: the weights whose kernels apply LoRA (qkv_proj and
+    # attention_decode, the prefill o_proj LoRA in forward_prefill, and the mlp
+    # op). The weight loaders give the split, and packed_modules_mapping gives
+    # the PEFT names.
+
+    def get_lora_layout(self) -> tuple[str, ...]:
+        return (
+            "qkv_proj_weight",
+            "o_proj_weight",
+            "gate_proj_weight",
+            "up_proj_weight",
+            "down_proj_weight",
+        )
 
     # ── KV Cache Management ──────────────────────────────────────────────
     # >>> PARALLELISM: KV spec uses per-rank head counts (TP-sharded) <<<
@@ -2130,6 +2308,14 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
             if not hasattr(owner, buffer_name):
                 continue
             buf = getattr(owner, buffer_name)
+            if checkpoint.is_dummy:
+                # A dummy checkpoint has no scales. Use scale 1.0.
+                setattr(
+                    owner,
+                    buffer_name,
+                    torch.ones(buf.shape, dtype=buf.dtype, device=device),
+                )
+                continue
             loader = get_loader(buf)
             slices = []
             for suffix in key_suffixes:
@@ -2183,11 +2369,13 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
 
         from vllm_neuron.utils.dtype_utils import (
             QUANTIZED_KV_CACHE_DTYPES,
+            warn_missing_kv_cache_scales,
         )
         from vllm.config import get_current_vllm_config
 
         vllm_config = get_current_vllm_config()
 
+        missing_scale_keys = []
         for layer_id in range(len(self.model.layers)):
             attn = self.model.layers[layer_id].self_attn
 
@@ -2205,9 +2393,16 @@ class LlamaForCausalLM(nn.Module, SupportsEagle3):
                         dtype=torch.bfloat16, device=device
                     )
                 else:
+                    missing_scale_keys.append(key)
                     val = torch.ones(1, dtype=torch.bfloat16, device=device)
                 setattr(attn, scale_name, val.reshape(1, 1))
 
             # Store scale floats
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
+
+        warn_missing_kv_cache_scales(
+            missing_scale_keys,
+            len(self.model.layers),
+            set(checkpoint._tensor_name_to_file),
+        )

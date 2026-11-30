@@ -849,6 +849,7 @@ class LlamaAttention(nn.Module):
                 s_prior=S_ctx,
                 start_pos=None,
                 block_len=block_size,
+                kv_heads=NF.cache_kv_heads(self.v_cache),
                 local_filled_slots=local_filled,
                 dcp_active_mask=dcp_active_mask,
             )
@@ -860,6 +861,7 @@ class LlamaAttention(nn.Module):
             q_head=self.num_q_heads_after_a2a,
             s_active=S_decode,
             s_prior=S_ctx,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
         packed_fallback = self.fp8_packed and not use_packed_kernel
         k_cache = _unswizzle_packed_k(self.k_cache) if packed_fallback else self.k_cache

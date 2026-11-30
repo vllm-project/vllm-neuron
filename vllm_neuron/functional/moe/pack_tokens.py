@@ -13,6 +13,7 @@ from nkilib.core.utils.kernel_helpers import (
 import torch
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -30,7 +31,7 @@ def pack_tokens(input: torch.Tensor):
 
     if _can_use_kernel(input):
         wrapped = wrap_nki(_pack_tokens_nki)
-        return wrapped[2](input)
+        return wrapped[get_logical_nc_config()](input)
 
     return _torch_impl(input)
 

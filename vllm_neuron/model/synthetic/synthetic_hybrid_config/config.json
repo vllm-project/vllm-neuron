@@ -1,0 +1,45 @@
+{
+  "architectures": [
+    "SyntheticHybridNeuronModel"
+  ],
+  "model_type": "llama",
+  "hidden_size": 128,
+  "intermediate_size": 256,
+  "num_hidden_layers": 6,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 1,
+  "head_dim": 8,
+  "vocab_size": 256,
+  "max_position_embeddings": 1048576,
+  "torch_dtype": "bfloat16",
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "pad_token_id": 0,
+  "tie_word_embeddings": false,
+  "synthetic_hybrid": {
+    "layout_name": "kimi_mla",
+    "description": "Kimi-like hybrid. Each recurrent layer has a fused q/k/v convolution state (3*H*D channels, window 3) in bfloat16 and a float32 recurrent state (H, D, D), with H=16 and D=16. Each attention layer keeps one MLA-like latent vector per token, replicated on each rank. The 16 query heads and the 16 state heads split across 8 ranks.",
+    "layer_pattern": "RRRARR",
+    "recurrent": {
+      "prefill_checkpoint_alignment": 32,
+      "states": [
+        {
+          "name": "conv",
+          "kind": "conv",
+          "shape": [768, 3],
+          "dtype": "bfloat16",
+          "tp_dim": 0,
+          "tp_pieces": [256, 256, 256]
+        },
+        {
+          "name": "recurrent",
+          "kind": "hash",
+          "shape": [16, 16, 16],
+          "dtype": "float32",
+          "tp_dim": 0
+        }
+      ]
+    },
+    "wrong_draft_period": 8
+  }
+}

@@ -11,6 +11,7 @@ import torch.nn as nn
 from vllm.distributed.parallel_state import get_tp_group
 
 from vllm_neuron.functional.attention.attention_decode_mask import (
+    cache_kv_heads,
     gen_attention_decode_mask,
 )
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
@@ -222,6 +223,7 @@ class DFlashQwen3Model(nn.Module):
                 s_active=s_active,
                 s_prior=s_prior,
                 block_len=block_size,
+                kv_heads=cache_kv_heads(attn0.v_cache),
                 is_causal=False,
             )
 
@@ -401,21 +403,15 @@ class DFlashQwen3ForCausalLM(nn.Module):
             cur_num_draft_tokens=cur_num_draft_tokens,
         )
 
-        self.model.precompute_and_store_context_kv(
+        draft_token_ids, logits = self.propose_block(
             target_hidden_states,
             context_positions,
             context_slot_mapping,
-        )
-
-        hidden_states = self.model(
             input_ids,
             positions,
             draft_attn_metadata,
+            keep_idx,
         )
-
-        drafts_hidden = torch.index_select(hidden_states, 0, keep_idx)
-        logits = self.lm_head(drafts_hidden)
-        draft_token_ids = self._sample_draft_tokens(logits)
 
         batch_size = last_token_indices.shape[0]
         block_len = self.config.block_size
@@ -428,6 +424,92 @@ class DFlashQwen3ForCausalLM(nn.Module):
         if self._return_logits:
             return draft_and_bonus_token_ids, draft_token_ids, logits
         return draft_and_bonus_token_ids, draft_token_ids
+
+    @torch.no_grad()
+    def propose_block(
+        self,
+        context_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mapping: torch.Tensor,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: dict,
+        draft_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write the context KV, run one query block, and sample its drafts.
+
+        Runs :meth:`write_context_kv` and then :meth:`propose_query_block`.
+
+        Args:
+            context_states: ``[C, n * H]`` target auxiliary hidden states.
+            context_positions: ``[C]`` position of each context token.
+            context_slot_mapping: ``[C]`` draft KV-cache slot of each context
+                token. A token that must not write KV names the null slot.
+            input_ids: ``[R * block_size]`` query-block token ids.
+            positions: ``[R * block_size]`` query-token positions.
+            attn_metadata: Per-layer metadata of the draft layers. Its
+                ``slot_mapping`` holds the KV-write slots of the query tokens.
+            draft_indices: ``[R * (block_size - 1)]`` query-token indices whose
+                hidden states predict the drafts.
+
+        Returns:
+            ``(draft_token_ids, logits)``: the flat drafts in request order,
+            and the logits they were sampled from.
+        """
+        self.write_context_kv(context_states, context_positions, context_slot_mapping)
+        return self.propose_query_block(
+            input_ids, positions, attn_metadata, draft_indices
+        )
+
+    @torch.no_grad()
+    def write_context_kv(
+        self,
+        context_states: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mapping: torch.Tensor,
+    ) -> None:
+        """Project target states into every draft layer's KV cache.
+
+        Args:
+            context_states: ``[C, n * H]`` target auxiliary hidden states.
+            context_positions: ``[C]`` position of each context token.
+            context_slot_mapping: ``[C]`` draft KV-cache slot of each context
+                token. A token that must not write KV names the null slot.
+        """
+        self.model.precompute_and_store_context_kv(
+            context_states, context_positions, context_slot_mapping
+        )
+
+    @torch.no_grad()
+    def propose_query_block(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: dict,
+        draft_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one query block over the cached context and sample its drafts.
+
+        Each request owns ``block_size`` consecutive query tokens
+        ``[bonus, mask, ..., mask]``. The query tokens attend the context KV
+        below their first position and each other.
+
+        Args:
+            input_ids: ``[R * block_size]`` query-block token ids.
+            positions: ``[R * block_size]`` query-token positions.
+            attn_metadata: Per-layer metadata of the draft layers. Its
+                ``slot_mapping`` holds the KV-write slots of the query tokens.
+            draft_indices: ``[R * (block_size - 1)]`` query-token indices whose
+                hidden states predict the drafts.
+
+        Returns:
+            ``(draft_token_ids, logits)``: the flat drafts in request order,
+            and the logits they were sampled from.
+        """
+        hidden_states = self.model(input_ids, positions, attn_metadata)
+        drafts_hidden = torch.index_select(hidden_states, 0, draft_indices)
+        logits = self.lm_head(drafts_hidden)
+        return self._sample_draft_tokens(logits), logits
 
     def _prepare_proposal_inputs(
         self,

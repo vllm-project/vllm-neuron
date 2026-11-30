@@ -16,6 +16,7 @@ from vllm.distributed.parallel_state import (
 )
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from ..cumsum import cumsum
 
@@ -85,7 +86,7 @@ def build_all2all_dispatch_metadata(
 
     if _can_use_kernel(expert_index, recv_displs, num_experts_per_node):
         wrapped = wrap_nki(_build_all2all_dispatch_metadata_one_token_nki)
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             expert_index=expert_index,
             num_experts=num_experts,
             num_elements_per_token=num_elements_per_token,

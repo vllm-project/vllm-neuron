@@ -46,13 +46,12 @@ if [ "$PROXY" = "1" ]; then
     echo "Starting proxy server with command: $PROXY_CMD"
     $PROXY_CMD
 else
-    KV_IP=$prefill_node_ip
     if [ "$PREFILL" = "1" ]; then
         PORT=8100
-        TRANSFER_CONFIG='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"kv_producer","kv_rank":0,"kv_parallel_size":2,"kv_buffer_size":2e11,"kv_ip":"'"$KV_IP"'","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+        TRANSFER_CONFIG='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"kv_producer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
     else
         PORT=8200
-        TRANSFER_CONFIG='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"kv_consumer","kv_rank":1,"kv_parallel_size":2,"kv_buffer_size":2e11,"kv_ip":"'"$KV_IP"'","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+        TRANSFER_CONFIG='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"kv_consumer","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
     fi
     echo "running di server"
     python3 -m vllm.entrypoints.openai.api_server \

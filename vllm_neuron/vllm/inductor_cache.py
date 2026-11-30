@@ -41,43 +41,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# torch._dynamo.guards logs this at WARNING for every guard that caching_precompile
-# drops, once per graph and rank: about 1,760 lines per rank on GPT-OSS 120B.
-# Dropping these guards is how precompile works, so the line has nothing to act on.
-_DROPPED_GUARD_MSG = "%s guard on %s is dropped with caching_precompile=True."
-_GUARDS_LOGGER = "torch._dynamo.guards"
-
-
-class _DroppedGuardToDebug(logging.Filter):
-    """Demote torch's dropped-guard notice to DEBUG.
-
-    The record keeps its text and passes when DEBUG is on for vllm_neuron
-    (``VLLM_NEURON_LOG_LEVEL=DEBUG``) or for torch's guards logger
-    (``TORCH_LOGS=+torch._dynamo.guards``).
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.msg != _DROPPED_GUARD_MSG:
-            return True
-        record.levelno = logging.DEBUG
-        record.levelname = logging.getLevelName(logging.DEBUG)
-        return any(
-            logging.getLogger(name).isEnabledFor(logging.DEBUG)
-            for name in ("vllm_neuron", _GUARDS_LOGGER)
-        )
-
-
-def demote_dropped_guard_warnings() -> None:
-    """Install the dropped-guard filter on torch's guards logger, once per process.
-
-    Examples:
-        >>> demote_dropped_guard_warnings()  # doctest: +SKIP
-    """
-    guards_logger = logging.getLogger(_GUARDS_LOGGER)
-    if not any(isinstance(f, _DroppedGuardToDebug) for f in guards_logger.filters):
-        guards_logger.addFilter(_DroppedGuardToDebug())
-
-
 _ENV_VAR = "TORCHINDUCTOR_CACHE_DIR"
 
 # Length of the hex fingerprint. 128 bits (like the neuronx-cc cache key) make
@@ -199,6 +162,51 @@ def resolve_dp_index(parallel_config: Any) -> int:
     return dp_index
 
 
+def _kv_cache_sizing(vllm_config: "VllmConfig") -> dict[str, Any]:
+    """Return the inputs that set the KV cache block count.
+
+    The KV cache is a static-shape graph input, so each block count compiles its
+    own graphs, and ``compute_hash()`` leaves these inputs out.
+
+    Examples:
+        >>> sorted(_kv_cache_sizing(vllm_config))  # doctest: +SKIP
+        ['gpu_memory_utilization', 'kv_cache_memory_bytes', 'kv_cap_fraction',
+         'kv_headroom_gib', 'num_gpu_blocks_override']
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return {
+        "gpu_memory_utilization": getattr(cache_config, "gpu_memory_utilization", None),
+        "num_gpu_blocks_override": getattr(
+            cache_config, "num_gpu_blocks_override", None
+        ),
+        "kv_cache_memory_bytes": getattr(cache_config, "kv_cache_memory_bytes", None),
+        "kv_cap_fraction": envs.VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION,
+        "kv_headroom_gib": envs.VLLM_NEURON_RESERVED_HEADROOM_GIB,
+    }
+
+
+def _prefix_match_unit(vllm_config: "VllmConfig") -> int | None:
+    """Return the requested prefix match unit, or None when it is unset.
+
+    ``compute_hash()`` leaves ``--prefix-match-unit`` out, because it does not
+    change the graph of a model in vLLM. On Neuron, a unit smaller than the KV
+    block of a hybrid model can send each segmented prefill to the torch
+    attention (``NeuronModelRunnerV2._select_segmented_attention``). The trace
+    folds that switch to a constant without a guard, so the unit must select
+    its own package.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> _prefix_match_unit(SimpleNamespace(
+        ...     cache_config=SimpleNamespace(prefix_match_unit=128)))
+        128
+        >>> _prefix_match_unit(SimpleNamespace()) is None
+        True
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return getattr(cache_config, "prefix_match_unit", None)
+
+
 def _neff_cache_dir() -> str:
     """Return the directory that holds the native NEFF artifacts.
 
@@ -229,21 +237,26 @@ def build_fingerprint_inputs(
 ) -> dict[str, Any]:
     """Assemble every input that the compile-cache fingerprint covers.
 
-    The inputs are the vLLM config hash, the resolved bucket sets, the platform
-    target, the compiler options, the versions, and the NEFF cache directory. The
-    bucket sets cover the Neuron config and the encoder config. The versions cover
-    the framework, the compiler, and the plugin. The result is rank-independent, so
-    every rank derives the same fingerprint.
+    The inputs are the vLLM config hash, the resolved bucket sets, the KV cache
+    sizing inputs, the prefix match unit, the platform target, the compiler
+    options, the versions, and the NEFF cache directory. The bucket sets cover
+    the Neuron config and the encoder config. The versions cover the framework,
+    the compiler, and the plugin. The result is rank-independent, so every rank
+    derives the same fingerprint.
 
     Examples:
         >>> inputs = build_fingerprint_inputs(vllm_config, neuron_config)  # doctest: +SKIP
-        >>> set(inputs) == {"config_hash", "buckets", "platform_target",
-        ...                  "compiler_options", "versions", "neff_cache_dir"}  # doctest: +SKIP
+        >>> set(inputs) == {"config_hash", "buckets", "kv_cache_sizing",
+        ...                  "prefix_match_unit", "platform_target",
+        ...                  "compiler_options", "versions",
+        ...                  "neff_cache_dir"}  # doctest: +SKIP
         True
     """
     return {
         "config_hash": vllm_config.compute_hash(),
         "buckets": _collect_buckets(neuron_config, encoder_neuron_config),
+        "kv_cache_sizing": _kv_cache_sizing(vllm_config),
+        "prefix_match_unit": _prefix_match_unit(vllm_config),
         "platform_target": _platform_target(),
         "compiler_options": _compiler_options(vllm_config),
         "versions": _versions(),
@@ -324,7 +337,6 @@ def configure_torchinductor_cache_dir(
         tp_rank,
     )
     log_precompile_state()
-    demote_dropped_guard_warnings()
     return str(cache_dir)
 
 

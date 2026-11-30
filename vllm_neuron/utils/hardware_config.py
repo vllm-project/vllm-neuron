@@ -194,15 +194,30 @@ def get_efa_interface_from_bdf(bdf: str) -> str:
     return interfaces[0]
 
 
-# Default Logical NC config. Controls how many physical NCs are grouped
-# into one logical core. Hardcoded to 2 for current Trainium chips.
-_DEFAULT_LNC_CONFIG = 2
+# The vLLM Neuron default for the Logical NC config, which sets how many physical
+# NCs make one logical core. vllm_neuron/__init__.py writes it into
+# NEURON_LOGICAL_NC_CONFIG when the variable is unset, before Lite applies its
+# own default. Lite passes the variable to neuronx-cc as --logical-nc-config, so
+# the compiler default does not apply.
+_DEFAULT_LNC_CONFIG = 1
 _SUPPORTED_LNC_CONFIGS = (1, 2)
 
-# Number of physical NeuronCores that share one HBM stack. This is a hardware
-# property of the chip, and it is not the LNC degree. Both values are 2 on the
-# current Trainium chips. A future chip can change one value and keep the other.
-_PHYSICAL_NCS_PER_HBM_STACK = 2
+# Platform families where one physical NeuronCore owns its own HBM region.
+# Every other family wires 2 physical cores to one HBM stack, which trn2 and
+# trn3 do.
+#
+# libtorch-neuronx-lite is the authority. Its runtime derives the default
+# degree from a prefix of the architecture name, so mirror the prefix rule
+# here. A family that the library adds later then gets the same degree on
+# both paths.
+_SINGLE_CORE_HBM_PREFIXES = ("trn1", "inf")
+
+
+def _default_lnc_for_family(platform_family: str) -> int:
+    """Return the LNC degree at which one logical core owns a whole HBM stack."""
+    if platform_family.startswith(_SINGLE_CORE_HBM_PREFIXES):
+        return 1
+    return 2
 
 
 def get_logical_nc_config() -> int:
@@ -210,10 +225,10 @@ def get_logical_nc_config() -> int:
 
     Reads the ``NEURON_LOGICAL_NC_CONFIG`` environment variable — the same value
     NRT reads to decide how many physical NeuronCores are fused into one logical
-    core — defaulting to ``_DEFAULT_LNC_CONFIG`` (2) when unset. The compiler must
-    be told the SAME value via ``--logical-nc-config`` so the compiled NEFF's core
-    grouping matches what NRT runs with; callers that need lnc=1 (e.g. the GPT-OSS
-    giga-kernel decode path) set the env var to 1.
+    core — defaulting to ``_DEFAULT_LNC_CONFIG`` when unset. Lite passes the
+    same variable to the compiler as ``--logical-nc-config``, so the core grouping
+    of a compiled NEFF matches the degree that NRT runs at. Callers that need
+    lnc=1 (e.g. the GPT-OSS giga-kernel decode path) set the env var to 1.
 
     The variable is process-local, so a heterogeneous prefill/decode server can
     run one degree in each process. NKI launch grids read this value too, which
@@ -238,37 +253,102 @@ def get_logical_nc_config() -> int:
         raise ValueError(
             "Only LNC-1 and LNC-2 are supported; got "
             f"NEURON_LOGICAL_NC_CONFIG={lnc_config!r}. Set the variable to 1 or 2, "
-            "or leave it unset for the default of 2."
+            f"or leave it unset for the default of {_DEFAULT_LNC_CONFIG}."
         )
     return lnc_config
 
 
-def get_logical_cores_per_hbm_stack() -> int:
-    """Return the number of logical NeuronCores that share one HBM stack.
+# A Trn2 chip holds 8 physical NeuronCores, and a trn2.48xlarge holds 16 chips.
+_TRN2_PHYSICAL_CORES_PER_CHIP = 8
+_TRN2_CHIPS_PER_INSTANCE = 16
 
-    One HBM stack serves ``_PHYSICAL_NCS_PER_HBM_STACK`` (2) physical NeuronCores
-    on the current Trainium chips. A logical core holds ``lnc`` physical cores, so
-    an LNC-2 logical core owns a full stack, and 2 LNC-1 logical cores share one.
-    The runtime reports the stack to each logical core that holds a part of it. A
-    caller that sizes a per-core memory budget must divide by this factor. Else 2
-    LNC-1 cores each plan for memory that the other also claims.
+
+def get_trn2_linked_chip_mesh() -> list[list[int]]:
+    """Return the Trn2 2D rank mesh whose rows and columns use linked chips.
+
+    The collectives of a full trn2.48xlarge need a special 2D mesh. The 16
+    chips are a 4x4 torus, and each row of 4 chips is a ring. Each mesh row
+    holds all the logical cores of two linked chips of one ring: (0, 3), (1, 2),
+    (4, 7), (5, 6), and so on. Chips 0 and 3 are linked through the end of the
+    ring. Each column then holds one rank from each of the chips
+    0, 1, 4, 5, 8, 9, 12, 13 (or 3, 2, 7, 6, 11, 10, 15, 14), which are linked
+    and form a ring. The pairs (0, 1) and (2, 3) would put a column on the
+    chips 0, 2, 4, 6, which are not linked, and the runtime rejects that group.
+
+    A rank holds one logical core, so the mesh depends on the LNC degree. At
+    LNC 2 the mesh is 8 rows of 8 ranks (64 ranks). At LNC 1 the mesh is 8 rows
+    of 16 ranks (128 ranks).
 
     Returns:
-        int: 1 at LNC 2, and 2 at LNC 1.
+        list[list[int]]: The rows of the mesh. Each row is a list of global
+        ranks.
 
     Raises:
         ValueError: ``NEURON_LOGICAL_NC_CONFIG`` holds a degree other than 1 or 2.
 
     Examples:
         >>> import os
-        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
-        >>> get_logical_cores_per_hbm_stack()
-        2
         >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "2"
-        >>> get_logical_cores_per_hbm_stack()
+        >>> get_trn2_linked_chip_mesh()[:2]
+        [[0, 1, 2, 3, 12, 13, 14, 15], [4, 5, 6, 7, 8, 9, 10, 11]]
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
+        >>> len(get_trn2_linked_chip_mesh()), len(get_trn2_linked_chip_mesh()[0])
+        (8, 16)
+    """
+    cores_per_chip = _TRN2_PHYSICAL_CORES_PER_CHIP // get_logical_nc_config()
+    rows = []
+    for first in range(0, _TRN2_CHIPS_PER_INSTANCE, 4):
+        for chip_a, chip_b in ((first, first + 3), (first + 1, first + 2)):
+            rows.append(
+                list(range(chip_a * cores_per_chip, (chip_a + 1) * cores_per_chip))
+                + list(range(chip_b * cores_per_chip, (chip_b + 1) * cores_per_chip))
+            )
+    return rows
+
+
+def get_logical_cores_per_hbm_stack(platform_family: str) -> int:
+    """Return the logical NeuronCores that share one HBM stack.
+
+    Use this to turn a whole-stack HBM figure into the share of one logical
+    core. Divide the whole-stack figure by the result.
+
+    Args:
+        platform_family: Platform family, for example ``"trn2"``. The caller
+            resolves the family first, so this parameter must be a ``str``. A
+            family that is not a trn1 or an inf family gets the trn2 and trn3
+            layout of 2 physical cores per stack. That is the conservative
+            answer: it under-reports rather than over-commits HBM.
+
+    Returns:
+        int: 1 when one logical core owns a stack, and 2 when two share one.
+        The result is never below 1, so a caller can divide by it. A family
+        with one core per stack reaches ``1 // 2 == 0`` at LNC 2, and the
+        clamp raises that result to 1.
+
+    Raises:
+        TypeError: ``platform_family`` is not a ``str``.
+        ValueError: ``NEURON_LOGICAL_NC_CONFIG`` holds a degree other than 1 or 2.
+
+    Examples:
+        >>> import os
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "1"
+        >>> get_logical_cores_per_hbm_stack("trn2")
+        2
+        >>> get_logical_cores_per_hbm_stack("trn1")
+        1
+        >>> os.environ["NEURON_LOGICAL_NC_CONFIG"] = "2"
+        >>> get_logical_cores_per_hbm_stack("trn2")
         1
     """
-    return _PHYSICAL_NCS_PER_HBM_STACK // get_logical_nc_config()
+    if not isinstance(platform_family, str):
+        raise TypeError(
+            "The platform family must be a str. "
+            f"Got {type(platform_family).__name__}. "
+            'Pass the family that normalize_target_family returns, for example "trn2".'
+        )
+    default_lnc = _default_lnc_for_family(platform_family)
+    # Keep the clamp. The only caller divides by this result.
+    return max(1, default_lnc // get_logical_nc_config())
 
 
 def get_efa_interface(local_rank: int, visible_devices: list[int]) -> str:

@@ -105,6 +105,52 @@ def get_default_kv_segment_size_buckets(
     return [max_num_batched_tokens]
 
 
+def segmented_prefill_enabled(
+    neuron_config_dict: dict,
+    max_num_batched_tokens: int,
+    max_model_len: int,
+    cache_dtype: str | None,
+) -> bool:
+    """Return True if the model runner uses segmented prefill for this config.
+
+    This is the decision of ``NeuronModelRunner`` for
+    ``kv_segment_size_buckets``: explicit buckets turn segmented prefill on,
+    an FP8 KV cache without the packed layout keeps it off, and otherwise the
+    default from :func:`get_default_kv_segment_size_buckets` applies. Keep the
+    two in step. Request validation uses this function, because it runs in the
+    frontend process, before a model runner exists.
+
+    Without segmented prefill, a prefill step attends only to its own tokens.
+    So the prompt must prefill in one step.
+
+    Args:
+        neuron_config_dict: The ``neuron_config`` dict of ``additional_config``.
+        max_num_batched_tokens: The scheduler token budget of one step.
+        max_model_len: The maximum model length.
+        cache_dtype: ``cache_config.cache_dtype``.
+
+    Returns:
+        True when the model runner uses segmented prefill.
+
+    Example:
+        >>> segmented_prefill_enabled({}, 8192, 49152, "auto")
+        True
+        >>> segmented_prefill_enabled({}, 8192, 8192, "auto")
+        False
+        >>> segmented_prefill_enabled({}, 8192, 49152, "fp8_e4m3")
+        False
+    """
+    if "kv_segment_size_buckets" in neuron_config_dict:
+        return True
+    kv_is_fp8 = isinstance(cache_dtype, str) and cache_dtype.startswith("fp8")
+    if kv_is_fp8 and not neuron_config_dict.get("fp8_packed_kv", False):
+        return False
+    return (
+        get_default_kv_segment_size_buckets(max_num_batched_tokens, max_model_len)
+        is not None
+    )
+
+
 def get_default_num_seqs_buckets(max_num_seqs: int) -> list[int]:
     """Generate default decode batch size buckets (powers of 2 starting from 1).
 

@@ -31,6 +31,9 @@ class PreprocessedItem:
             pool -- normally an EPDSHM1 shm handle. If the worker's shm segment is
             full, the item falls back to a base64-encoded blob passed inline over
             HTTP instead.
+        num_embeds: The embeddings that the encoder makes for this item. A video
+            placeholder also holds timestamp tokens, so ``length`` can be larger.
+            None: ``length``.
     """
 
     mm_hash: str
@@ -39,6 +42,7 @@ class PreprocessedItem:
     length: int
     modality: str
     pixel_descriptor: str | None = None
+    num_embeds: int | None = None
 
 
 @dataclass(frozen=True)

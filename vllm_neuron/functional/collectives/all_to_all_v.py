@@ -11,6 +11,7 @@ import nki.language as nl
 
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group
 from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.parallel.neuron_parallel_state import (
     is_internode_group,
     get_node_group,
@@ -119,7 +120,7 @@ def all_to_all_v(
     else:
         rank_in_group_id = None
 
-    return wrapped[2](
+    return wrapped[get_logical_nc_config()](
         input=input,
         output=output,
         group=group,
