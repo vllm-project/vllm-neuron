@@ -55,6 +55,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import Qwen3_5Config, Qwen3_5TextConfig
 from .deltanet import Qwen3_5GatedDeltaNet
+from .moe import Qwen3_5SparseMoeBlock
 
 HF_TEXT_PREFIX = "model.language_model"
 
@@ -703,7 +704,10 @@ class Qwen3_5DecoderLayer(nn.Module):
         else:
             self.self_attn = Qwen3_5Attention(config, layer_idx)
             self.mixer_name = self.self_attn.layer_name
-        self.mlp = Qwen3_5MLP(config)
+        # The MoE block takes the residual before ``post_attention_layernorm``
+        # and the norm module, because its decode kernel fuses the norm.
+        self.is_moe = config.is_moe
+        self.mlp = Qwen3_5SparseMoeBlock(config) if self.is_moe else Qwen3_5MLP(config)
 
     def forward(
         self,
@@ -727,8 +731,17 @@ class Qwen3_5DecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
+        if self.is_moe:
+            hidden_states = self.mlp(
+                hidden_states,
+                is_prefill=not is_decode,
+                norm=self.post_attention_layernorm,
+                positions=positions,
+                rank=rank,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
         return residual + hidden_states
 
 
@@ -801,7 +814,10 @@ class Qwen3_5TextModel(nn.Module):
 
 
 class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
-    """Text-only dense Qwen3.5, hybrid (gated DeltaNet + full attention).
+    """Text-only Qwen3.5, hybrid (gated DeltaNet + full attention).
+
+    The sparse checkpoints use the same class: ``Qwen3_5DecoderLayer`` swaps
+    the dense MLP for ``Qwen3_5SparseMoeBlock`` when ``config.is_moe``.
 
     The ``mtp.*`` tensors of the checkpoint are not loaded; speculative
     decoding is not supported.
@@ -1036,7 +1052,8 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
 
         base = list(base or [])
-        if graph_type != "decode":
+        # MoE checkpoints keep the base arguments: their NKI kernels need the threshold.
+        if graph_type != "decode" or self.text_config.is_moe:
             return base
         args = []
         for arg in base:
@@ -1061,9 +1078,24 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
             mappings[f"{ours}.post_attention_layernorm.weight"] = (
                 f"{hf}.post_attention_layernorm.weight"
             )
-            mappings[f"{ours}.mlp.gate_proj_weight"] = f"{hf}.mlp.gate_proj.weight"
-            mappings[f"{ours}.mlp.up_proj_weight"] = f"{hf}.mlp.up_proj.weight"
-            mappings[f"{ours}.mlp.down_proj_weight"] = f"{hf}.mlp.down_proj.weight"
+            if layer.is_moe:
+                # The stacked expert tensors are plain parameters: no ``.weight``.
+                mlp = {
+                    "experts_gate_up_weight": "experts.gate_up_proj",
+                    "experts_down_weight": "experts.down_proj",
+                    "router_weight": "gate.weight",
+                    "shared_gate_proj_weight": "shared_expert.gate_proj.weight",
+                    "shared_up_proj_weight": "shared_expert.up_proj.weight",
+                    "shared_down_proj_weight": "shared_expert.down_proj.weight",
+                    "shared_expert_gate_weight": "shared_expert_gate.weight",
+                }
+            else:
+                mlp = {
+                    f"{name}_weight": f"{name}.weight"
+                    for name in ("gate_proj", "up_proj", "down_proj")
+                }
+            for ours_name, hf_name in mlp.items():
+                mappings[f"{ours}.mlp.{ours_name}"] = f"{hf}.mlp.{hf_name}"
 
             if layer.is_linear_attention:
                 mixer_hf = f"{hf}.linear_attn"

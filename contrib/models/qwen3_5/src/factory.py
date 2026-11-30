@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The class that vLLM's ``ModelRegistry`` builds for the dense Qwen3.5 checkpoints.
+"""The classes that vLLM's ``ModelRegistry`` builds for Qwen3.5 checkpoints.
 
-The checkpoints declare ``Qwen3_5ForConditionalGeneration``. Register this
-class before the engine starts, from your script
+The dense checkpoints declare ``Qwen3_5ForConditionalGeneration`` and the
+sparse ones ``Qwen3_5MoeForConditionalGeneration``; both build the same
+decoder, which picks the dense MLP or the MoE block from the config. Register
+these classes before the engine starts, from your script
 (``ModelRegistry.register_model``) or with the ``vllm.general_plugins`` entry
 point of this folder's ``pyproject.toml`` (see ``plugin.py``).
 """
@@ -122,4 +124,11 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
         )
 
 
-__all__ = ["Qwen3_5ForConditionalGeneration"]
+class Qwen3_5MoeForConditionalGeneration(Qwen3_5ForConditionalGeneration):
+    """Factory for the sparse checkpoints (``model_type: qwen3_5_moe``).
+
+    A separate class only because the checkpoint declares another architecture.
+    """
+
+
+__all__ = ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"]

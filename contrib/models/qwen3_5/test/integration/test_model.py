@@ -11,7 +11,7 @@ Requirements
 
 Registering the model
 ---------------------
-The test registers the architecture itself, from this process, before it
+The test registers the architectures itself, from this process, before it
 constructs ``LLM(...)`` (Option 1 in ``contrib/README.md``). It imports the
 installed ``qwen3_5`` package if ``pip install -e contrib/models/qwen3_5`` was
 run, and otherwise loads this folder's ``src/`` under that name.
@@ -74,19 +74,18 @@ def _import_qwen3_5():
 
 
 def _register_qwen3_5() -> None:
-    """Register the Qwen3.5 architecture with vLLM (contrib/README.md, Option 1).
+    """Register the Qwen3.5 architectures with vLLM (contrib/README.md, Option 1).
 
     The engine and worker processes inherit the registration when vLLM forks
     them. If they are spawned instead, install the package, whose
-    ``vllm.general_plugins`` entry point registers the architecture in every
+    ``vllm.general_plugins`` entry point registers the architectures in every
     process.
     """
     from vllm import ModelRegistry
 
     qwen3_5 = _import_qwen3_5()
-    ModelRegistry.register_model(
-        "Qwen3_5ForConditionalGeneration", qwen3_5.Qwen3_5ForConditionalGeneration
-    )
+    for arch in ("Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"):
+        ModelRegistry.register_model(arch, getattr(qwen3_5, arch))
 
 
 # Each pair compiles a separate graph, so keep the list short. seq_len is also

@@ -1,7 +1,8 @@
 # Qwen3.5 (dense) on vLLM Neuron
 
-This directory holds the Model Runner V2 implementation of the dense Qwen3.5
-checkpoints (`Qwen3_5ForConditionalGeneration`, `model_type: qwen3_5`). The
+This directory holds the Model Runner V2 implementation of the Qwen3.5
+checkpoints: dense (`Qwen3_5ForConditionalGeneration`, `model_type: qwen3_5`)
+and MoE (`Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe`). The
 model is served text only.
 
 ## Architecture
@@ -15,6 +16,10 @@ model is served text only.
 | Linear attention | Gated DeltaNet, 16 key / 16 value heads of 128, conv kernel 4 |
 | Norms | Zero-centred RMSNorm (`x * (1 + w)`); gated RMSNorm in DeltaNet |
 | Vocabulary | 248320, tied LM head |
+
+The MoE checkpoints have the same decoder with a sparse MLP in every layer:
+Qwen3.5-35B-A3B has 40 layers, 256 experts of width 512 (top-8) and a shared
+expert of width 512 scaled by `sigmoid(shared_expert_gate(x))`.
 
 ## Caches
 
@@ -37,10 +42,17 @@ module run when a kernel rejects the shape (for example on CPU). The 6
 attention layers run in torch, because head_dim 256 is above the
 flash-attention kernel limit.
 
+`moe.py` runs the routed experts on the plugin's MoE functions:
+`NF.router`, `NF.build_blockwise_mapping` and `NF.moe_cte` in prefill, the
+fused `NF.moe_block_tkg` in decode, and `NF.moe_tkg` for top-k above 8. The
+shared expert runs in torch, because the kernels have no sigmoid gate.
+
 ## Parallelism
 
 - TP over heads. KV heads are replicated when TP exceeds 2.
 - Prefill uses sequence parallelism (all-gather in, reduce-scatter out).
+- MoE: TP over the expert width, or EP (`enable_expert_parallel` and
+  `neuron_config.ep_degree`) with the width sharded inside each EP partition.
 
 ## Feature status
 
@@ -52,4 +64,4 @@ flash-attention kernel limit.
 | Prefix caching | Not supported (vLLM disables it for this model) |
 | Speculative decoding (MTP) | Not supported; `mtp.*` weights are not loaded |
 | Vision input | Not supported |
-| MoE checkpoints (`qwen3_5_moe`) | Not supported |
+| MoE checkpoints (`qwen3_5_moe`), TP and EP | Supported |
