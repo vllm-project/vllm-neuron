@@ -21,7 +21,7 @@ import nki.language as nl
 from .. import moe_tp
 
 from . import mk_mx as X
-from .blockquant import (  # noqa: F401 - re-exported for the megakernels
+from .....blockquant import (  # noqa: F401 - re-exported for the megakernels
     BLK,
     PT,
     _gemm,

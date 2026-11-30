@@ -11,4 +11,5 @@ order can differ from the generic 128-row one by an ulp) and ~2-2.6x faster. `mk
 routes (decode, (2, 0, 0, 0, 0), tp32) here.
 """
 
-from . import blockquant, mk_common, mk_compress, mk_moe, mk_mx, r2_decode  # noqa: F401
+from ... import blockquant  # noqa: F401
+from . import mk_common, mk_compress, mk_moe, mk_mx, r2_decode  # noqa: F401

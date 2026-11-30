@@ -10,4 +10,5 @@ which every other tp32 kernel keeps using, so they live in this package.
 `mk_kernels.layer` routes (prefill, (2, 0, 0, 0, 0), tp32) here.
 """
 
-from . import blockquant, mk_common, mk_compress, mk_moe, mk_mx, r2_prefill  # noqa: F401
+from ... import blockquant  # noqa: F401
+from . import mk_common, mk_compress, mk_moe, mk_mx, r2_prefill  # noqa: F401

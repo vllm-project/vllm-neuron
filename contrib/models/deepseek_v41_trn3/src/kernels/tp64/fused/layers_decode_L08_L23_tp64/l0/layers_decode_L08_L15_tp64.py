@@ -25,11 +25,11 @@ is plan.json.
 """
 import nki
 
-from . import moe_tp
+from ...layers_decode_L08_L15_tp64 import moe_tp
 from .fused_member import member
-from .r2_src_idx_decode import r2_src_idx_decode
-from .r2_decode import r2_decode
-from .r2_src_idx_e_decode import r2_src_idx_e_decode
+from ...layers_decode_L08_L15_tp64.r2_src_idx_decode import r2_src_idx_decode
+from ...layers_decode_L08_L15_tp64.r2_decode import r2_decode
+from ...layers_decode_L08_L15_tp64.r2_src_idx_e_decode import r2_src_idx_e_decode
 
 
 #: merged launches (merge_launch.py): the previous part's b1 dict to adopt, the next part's first layer to hand

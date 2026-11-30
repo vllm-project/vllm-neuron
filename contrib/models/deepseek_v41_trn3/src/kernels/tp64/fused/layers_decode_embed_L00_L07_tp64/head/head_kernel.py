@@ -27,7 +27,7 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from .mk_common import PT, bcast_row, engram_gather, norm_rows, pad_to, tiles_of
+from ...head.mk_common import PT, bcast_row, engram_gather, norm_rows, pad_to, tiles_of
 from .mk_compress import bf16_gemm_rows
 
 NEG = -1.0e30

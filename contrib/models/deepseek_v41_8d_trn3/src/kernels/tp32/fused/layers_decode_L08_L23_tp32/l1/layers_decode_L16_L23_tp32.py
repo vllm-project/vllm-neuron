@@ -27,11 +27,11 @@ plan.json.
 """
 import nki
 
-from . import moe_tp
+from ...layers_decode_L16_L23_tp32 import moe_tp
 from .fused_member import member
-from .r2_decode import r2_decode
-from .r1_src_idx_decode import r1_src_idx_decode
-from .r1_decode import r1_decode
+from ...layers_decode_L16_L23_tp32.r2_decode import r2_decode
+from ...layers_decode_L16_L23_tp32.r1_src_idx_decode import r1_src_idx_decode
+from ...layers_decode_L16_L23_tp32.r1_decode import r1_decode
 
 
 #: merged launches (merge_launch.py): this launch's b1 share dict, and the previous part's to inherit

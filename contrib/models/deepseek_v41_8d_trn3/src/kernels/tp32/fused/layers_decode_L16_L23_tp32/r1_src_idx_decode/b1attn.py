@@ -29,7 +29,7 @@ the fp32 PV result), and the fp32 sums run in a different order.
 import nki.isa as nisa
 import nki.language as nl
 
-from .blockquant import _qdq_fp8
+from .....blockquant import _qdq_fp8
 from .mk_common import NORM_EPS, PT, ROPE_DIM, ROPE_HALF
 
 FP8_X4 = nl.float8_e4m3fn_x4
@@ -228,7 +228,7 @@ def qdq_fp8(tile, rows, n):
     """`blockquant._qdq_fp8` (blockwise fp8 round trip, scale 2^ceil(log2(amax / peak))) in fewer
     instructions: the exponent arithmetic fused two ops an instruction, the power-of-two scale and
     its reciprocal used in fp32 (exact powers of two: the same products as their bf16 copies)."""
-    from .blockquant import BLK, FP8_AMAX_FLOOR, FP8_PEAK
+    from .....blockquant import BLK, FP8_AMAX_FLOOR, FP8_PEAK
     nb = n // BLK
     blocked = tile.reshape((rows, nb, BLK))
     ab = nl.ndarray((PT, nb, BLK), dtype=nl.bfloat16, buffer=nl.sbuf)

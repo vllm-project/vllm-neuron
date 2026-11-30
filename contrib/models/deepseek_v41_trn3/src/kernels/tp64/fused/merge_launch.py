@@ -6,8 +6,8 @@
 (layers_decode_L08_L23_tp64: the L08_L15 and L16_L23 launches; layers_decode_L24_L39_head_tp64: the L24_L31 and
 L32_L39_head launches with --no-handoff -- with the hand-off that kernel compiled slower.)
 
-Writes <fused dir>/<merged name>/: `l<k>/` = launch k's package (its member packages, moe_tp, fused_member:
-their relative imports stay inside; the parts are 8-block launches, not merged ones), each part's
+Writes <fused dir>/<merged name>/: `l<k>/` = launch k's entry and `fused_member.py` (its member packages and
+moe_tp are imported from launch k's own package; the parts are 8-block launches, not merged ones), each part's
 `fused_member.py` with
 a member-index offset (scratch names `L<offset + m>_...` unique in the merged kernel), `plan.json` = the
 merged plan, and `<merged name>.py`: the merged entry, which calls the parts' bodies in order (a part's
@@ -80,8 +80,19 @@ if out.exists():
 out.mkdir()
 for k, p in enumerate(parts):
     sub = out / f"l{k}"
-    shutil.copytree(fused / p, sub, ignore=shutil.ignore_patterns("__pycache__"))
-    (sub / "plan.json").unlink()    # (not a launch of its own: FUSED_LAUNCHES lists dirs with plan.json)
+    # only the part's entry, member context and package marker: its member packages and moe_tp are
+    # imported from the part's own package (`from .x` -> `from ...<part>.x`; deeper imports one level more)
+    sub.mkdir()
+    for f in ("__init__.py", "fused_member.py", f"{p}.py"):
+        shutil.copy(fused / p / f, sub / f)
+    pf = sub / f"{p}.py"
+    lines = pf.read_text().splitlines(keepends=True)
+    for node in ast.walk(ast.parse("".join(lines))):
+        if isinstance(node, ast.ImportFrom) and node.level and node.module != "fused_member":
+            old = "." * node.level + (node.module or "")
+            new = f"...{p}" + (f".{node.module}" if node.module else "") if node.level == 1 else "." + old
+            lines[node.lineno - 1] = lines[node.lineno - 1].replace(f"from {old} ", f"from {new} ", 1)
+    pf.write_text("".join(lines))
     for fm in sub.rglob("fused_member.py"):
         s = fm.read_text()
         if "index + OFFSET" not in s:

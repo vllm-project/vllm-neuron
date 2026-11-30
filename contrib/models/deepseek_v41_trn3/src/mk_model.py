@@ -575,6 +575,7 @@ def kernel_version(kind: str = "block", scheme: str = "tp64") -> int:
         raise ValueError(f"kernel_version: unknown kind {kind!r}")
     if not os.path.isdir(kdir):
         raise ValueError(f"kernel_version: no kernel package for scheme {scheme!r}")
+    others = set()
     if kind not in own:
         files = sorted(glob.glob(os.path.join(kdir, kind, "*.py")))
         if not files:
@@ -583,6 +584,8 @@ def kernel_version(kind: str = "block", scheme: str = "tp64") -> int:
         files = sorted(glob.glob(os.path.join(kdir, "*.py")))
         others = {os.path.join(kdir, name) for k, names in own.items() if k != kind for name in names}
         files = [f for f in files if f not in others]
+    # (and the helpers they import from outside the package: shared copies)
+    files = mk_kernels.import_closure(files, exclude=others)
     files += [os.path.join(_HERE, "mk_host.py")]
     for path in files:
         with open(path, "rb") as fh:

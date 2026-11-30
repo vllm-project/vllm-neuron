@@ -22,10 +22,10 @@ is plan.json.
 """
 import nki
 
-from . import moe_tp
+from ...layers_decode_L24_L31_tp64 import moe_tp
 from .fused_member import member
-from .r1_idx_decode import r1_idx_decode
-from .r1_decode import r1_decode
+from ...layers_decode_L24_L31_tp64.r1_idx_decode import r1_idx_decode
+from ...layers_decode_L24_L31_tp64.r1_decode import r1_decode
 
 
 #: merged launches (merge_launch.py): this launch's b1 share dict, and the previous part's to inherit
