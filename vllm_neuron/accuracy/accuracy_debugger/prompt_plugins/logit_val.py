@@ -4,11 +4,61 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from vllm_neuron.accuracy.accuracy_debugger.prompt_plugins.base import (
     PluginContext,
     PromptPlugin,
 )
+
+
+def divergences_outside_tolerance(
+    result: dict[str, Any],
+) -> list[dict[str, float | int]]:
+    """Return the token divergences outside the divergence tolerance.
+
+    A divergence is a token where the target selects another token than the
+    reference. A divergence inside the tolerance is a greedy tie-break and is
+    not returned.
+
+    Args:
+        result: The dict that LogitValPlugin.run returns. Its
+            ``per_prompt_results`` holds one ``(passed, per_token)`` pair for
+            each prompt. ``per_token`` is a list of batches, and each batch is
+            a list of per-token result dicts.
+
+    Returns:
+        One dict for each divergence outside the tolerance, with the keys
+        ``prompt``, ``batch``, ``token``, ``difference`` and ``threshold``.
+        The list is empty when every divergence is inside the tolerance.
+
+    Raises:
+        ValueError: A prompt has no per-token results. This occurs when
+            logit validation did not run with baseline logits.
+
+    Example:
+        >>> outside = divergences_outside_tolerance(plugin.run(ctx))
+        >>> assert not outside, outside
+    """
+    found = []
+    for prompt_index, (_, per_token) in enumerate(result["per_prompt_results"]):
+        if per_token is None:
+            raise ValueError(
+                f"logit validation of prompt {prompt_index} has no per-token results"
+            )
+        for batch_index, batch in enumerate(per_token):
+            for token_index, token in enumerate(batch):
+                if token["divergence"] and not bool(token["divergence_in_bounds"]):
+                    found.append(
+                        {
+                            "prompt": prompt_index,
+                            "batch": batch_index,
+                            "token": token_index,
+                            "difference": float(token["divergence_difference"]),
+                            "threshold": float(token["divergence_threshold"]),
+                        }
+                    )
+    return found
 
 
 class LogitValPlugin(PromptPlugin):

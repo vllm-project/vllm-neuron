@@ -15,7 +15,6 @@ from libtorch_neuronx_lite import envs as libtorch_envs
 from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
 from vllm_neuron.utils.neuron_utils import model_forward_context
 from vllm_neuron.metrics import (
-    COMPILATION_TIME,
     MODEL_LOAD_SIZE,
     MODEL_LOAD_TIME,
     NEFF_EXECUTION_COUNT,
@@ -118,6 +117,7 @@ class EagleProposer:
         compile_options: dict | None = None,
     ) -> None:
         # Load draft model
+        self._weight_load_intervals = []
         target_num_layers = self.vllm_config.model_config.hf_config.num_hidden_layers
         self.model = self.compile_and_load_draft_model(
             start_layer_idx=target_num_layers,
@@ -466,6 +466,7 @@ class EagleProposer:
             # Explicit call to force all buffers to use meta.
             self.model = self.model.to("meta")
 
+        self._weight_load_intervals = [(load_start, time.perf_counter())]
         # Check for debug mode environment variable
         # Set VLLM_NEURON_DEBUG_MODE=1 to disable fullgraph for debugging (allows print statements)
         debug_mode = envs.VLLM_NEURON_DEBUG_MODE
@@ -576,7 +577,6 @@ class EagleProposer:
         # Single fused forward: KV cache update + unrolled recurrent decode loop.
         draft_model_name = self.speculative_config.model
 
-        model_forward_start = time.perf_counter()
         with (
             contextlib.nullcontext()
             if is_warmup
@@ -597,15 +597,9 @@ class EagleProposer:
                 prev_num_draft_tokens=prev_num_draft_tokens,
                 req_indices_per_token=req_indices_per_token,
             )
-        model_forward_elapsed = time.perf_counter() - model_forward_start
-        bucket_name = f"draft_fused_s{num_tokens}"
-        if is_warmup:
-            COMPILATION_TIME.labels(
-                model_name=draft_model_name, bucket_name=bucket_name
-            ).set(model_forward_elapsed)
-        else:
+        if not is_warmup:
             NEFF_EXECUTION_COUNT.labels(
-                model_name=draft_model_name, bucket_name=bucket_name
+                model_name=draft_model_name, bucket_name=f"draft_fused_s{num_tokens}"
             ).inc()
 
         return draft_token_ids, drafts_only

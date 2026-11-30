@@ -49,10 +49,9 @@ DEFAULT_AUDIO_ASSET = "mary_had_lamb"
 SAMPLING_RATE = 16000
 
 # At block size 128 one block holds one inference window, and
-# one window is about 8 s of audio. So 8 blocks give an encoder budget of about
-# 64 s. The default clip is about 16 s, which uses 2 blocks.
-AUDIO_BLOCK_BUCKETS = [8]
-AUDIO_BLOCK_SIZE = 128
+# one window is about 8 s of audio. So one graph of 8 blocks gives an encoder
+# budget of about 64 s. The default clip is about 16 s, which uses 2 blocks.
+AUDIO_GRAPH_SHAPES = [[128, 8]]
 
 
 def create_audio_input(processor: AutoProcessor, audio: tuple) -> dict:
@@ -133,8 +132,7 @@ def main():
                 "on_device_sampling_config": {"all_greedy": True},
             },
             "encoder_neuron_config": {
-                "num_encoder_input_buckets": AUDIO_BLOCK_BUCKETS,
-                "encoder_attention_block_size": AUDIO_BLOCK_SIZE,
+                "encoder_graph_shapes": AUDIO_GRAPH_SHAPES,
             },
         },
     )

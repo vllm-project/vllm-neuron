@@ -33,12 +33,18 @@ def align_placeholders_to_tokens(
 
     Validation-only: when a teacher-forcing caller replaces the rendered prompt
     tokens, the renderer's placeholder offsets (computed against the renderer's
-    layout) may no longer point at the image-pad runs in the new stream. Locate
-    the contiguous image-pad runs in override_ids (the pad token id is read
-    from the renderer's own stream at the first item's offset, so this is
-    model-agnostic) and reassign offsets in order, preserving each item's
-    mm_hash / mm_kwargs_item / length. Raises if the run count or lengths don't
-    match the items -- a loud failure beats silently misaligning vision blocks.
+    layout) may no longer point at the image-pad runs in the new stream.
+
+    An override stream that starts with the rendered prompt keeps every item
+    at its rendered offset. This is the only path for a video item, because
+    its placeholder also holds timestamp and marker tokens.
+
+    Otherwise, locate the contiguous image-pad runs in override_ids (the pad
+    token id is read from the renderer's own stream at the first item's
+    offset, so this is model-agnostic) and reassign offsets in order,
+    preserving each item's mm_hash / mm_kwargs_item / length. Raises if the
+    run count or lengths don't match the items -- a loud failure beats
+    silently misaligning vision blocks.
 
     Args:
         pre: The renderer-derived preprocessed request (items in prompt order).
@@ -50,6 +56,9 @@ def align_placeholders_to_tokens(
     """
     override = list(override_ids)
     if not pre.items:
+        return replace(pre, prompt_token_ids=override)
+    rendered = list(pre.prompt_token_ids)
+    if override[: len(rendered)] == rendered:
         return replace(pre, prompt_token_ids=override)
     pad_id = pre.prompt_token_ids[pre.items[0].offset]
     # Collect contiguous runs of pad_id in the override stream.
@@ -87,6 +96,7 @@ def build_renderer(
     *,
     media_io_kwargs: Mapping[str, Any] | None = None,
     mm_processor_kwargs: Mapping[str, Any] | None = None,
+    encoder_neuron_config: Mapping[str, Any] | None = None,
 ) -> "BaseRenderer":
     """Build a vLLM renderer for HF preprocessing.
 
@@ -102,23 +112,38 @@ def build_renderer(
             quantization_config is rejected by the Neuron platform validator
             unless the CPU-dequant quantization is declared here.
         media_io_kwargs: Per-modality media-loader kwargs forwarded to the HF
-            media loader, e.g. {"video": {"num_frames": 60}}.
+            media loader, e.g. {"video": {"min_frames": 58, "max_frames": 58}}.
+            The Qwen3-VL loader ignores num_frames.
         mm_processor_kwargs: Extra kwargs for the HF multimodal processor, e.g.
             {"max_pixels": 262144} to cap per-frame resolution so a high-res input
             fits the VE's compiled num_encoder_input_buckets.
+        encoder_neuron_config: The VE's encoder_neuron_config. Preprocessing
+            reads its vision buckets and its long-video sharding settings, so the
+            Router splits a long video into the same shards that the VE can
+            encode. The Router ignores ``tp_size`` and ``dp_size``. None: the
+            Router does not split long videos, because it does not know the VE
+            buckets.
 
     Returns:
         A constructed BaseRenderer.
     """
     from vllm.engine.arg_utils import EngineArgs
-    from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.renderers.registry import renderer_from_config
 
     engine_kwargs: dict = dict(model=model)
+    additional_config: dict[str, Any] = {}
     if quantization:
-        engine_kwargs["additional_config"] = {
-            "neuron_config": {"quantization": quantization}
+        additional_config["neuron_config"] = {"quantization": quantization}
+    if encoder_neuron_config:
+        # The Router has no encoder ranks. The parallel sizes of the VE would
+        # fail the check against the one rank of the Router, so drop them.
+        additional_config["encoder_neuron_config"] = {
+            key: value
+            for key, value in encoder_neuron_config.items()
+            if key not in ("tp_size", "dp_size")
         }
+    if additional_config:
+        engine_kwargs["additional_config"] = additional_config
     if media_io_kwargs:
         engine_kwargs["media_io_kwargs"] = dict(media_io_kwargs)
     if mm_processor_kwargs:
@@ -127,15 +152,8 @@ def build_renderer(
     vllm_config = engine_args.create_engine_config()
     # Offload HF preprocessing across threads (native decode/transform release the GIL).
     vllm_config.model_config.renderer_num_workers = renderer_num_workers
-    renderer = renderer_from_config(vllm_config)
-
-    # Force a local "processor_only" cache: the default single-process "lru" cache drops pixel_values on a hit, but the Router must forward pixels to the VE every request.
-    mm_processor = getattr(renderer, "mm_processor", None)
-    if mm_processor is not None:
-        mm_processor.cache = MULTIMODAL_REGISTRY.processor_only_cache_from_config(
-            vllm_config
-        )
-    return renderer
+    # render_request picks the processor-only cache per request (skip_mm_cache=True).
+    return renderer_from_config(vllm_config)
 
 
 async def render_request(
@@ -167,8 +185,12 @@ async def render_request(
             default_media_io_kwargs=getattr(mm_config, "media_io_kwargs", None),
             default_mm_processor_kwargs=getattr(mm_config, "mm_processor_kwargs", None),
         )
+    # skip_mm_cache=True processes against the renderer's processor-only cache,
+    # which returns the full item on a hit. The default sender cache ("lru" for a
+    # single-process router) drops pixel_values on a hit, but the Router must
+    # forward pixels to the VE on every request.
     _conversations, eng_prompts = await renderer.render_chat_async(
-        [list(messages)], chat_params
+        [list(messages)], chat_params, skip_mm_cache=True
     )
     eng = eng_prompts[0]
 
@@ -192,8 +214,6 @@ async def render_request(
                 f"{len(kwargs_items)} kwargs, {len(hashes)} hashes, "
                 f"{len(placeholders)} placeholders"
             )
-        # TODO: future long-video per-frame splitting — split a video item into per-frame
-        # mm_hash'd sub-items here so each frame routes independently to distribute load.
         for kwargs_item, mm_hash, placeholder in zip(
             kwargs_items, hashes, placeholders, strict=True
         ):
@@ -204,6 +224,7 @@ async def render_request(
                     offset=placeholder.offset,
                     length=placeholder.length,
                     modality=modality,
+                    num_embeds=placeholder.get_num_embeds(),
                 )
             )
     return PreprocessedRequest(prompt_token_ids=token_ids, items=items)

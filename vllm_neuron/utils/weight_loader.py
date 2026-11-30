@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable
 
 import torch
@@ -26,6 +26,78 @@ class ShardSpec:
     num_shards: int
 
 
+@dataclass(frozen=True)
+class TensorParallelSpec:
+    """The layout of the tensor that a weight loader gives on one rank.
+
+    The spec says which rows (or columns) of the checkpoint tensors the loader
+    gives to this rank, and how it joins them. The standard loader factories
+    record it: ``sharding_weight_loader``, ``fused_qkv_weight_loader``,
+    ``with_rank_override``, and the expert-parallel loaders around an inner
+    loader whose spec describes one expert. A loader with a custom transform
+    has no spec, unless its author gives one. A spec of None means that the
+    layout is not known. ``ShardSpec`` is different: it is an input of the
+    GPT-OSS MX loaders.
+
+    The spec describes the tensor that the loader gives, in the dimensions of
+    that tensor. The loader on rank ``r`` (``rank_override`` if it is set)
+    gives shard ``(r % num_shards) // replicas`` of each part. Thus a part has
+    ``num_shards // replicas`` shards, and the checkpoint holds
+    ``size * (num_shards // replicas)`` rows of the part (fewer with
+    ``pad_shard``).
+
+    Args:
+        shard_dim: The dimension that the loader shards, as in
+            ``sharding_weight_loader``. For a linear weight that the loader
+            gives as ``[in, out]`` (``is_storage_transposed=True``), 0 is the
+            input dimension (row-parallel), and 1 is the output dimension
+            (column-parallel).
+        num_shards: The number of shards.
+        parts: The ``(size on this rank, replicas)`` of each part of
+            ``shard_dim``, in order. The sizes add up to the size of
+            ``shard_dim`` on this rank, padding included. A plain shard has
+            one part. The fused QKV weight has the parts q, k and v, and the
+            KV replicas are the replicas of k and v.
+        is_storage_transposed: True if the tensor is the transpose of the
+            checkpoint tensor. A linear weight is then ``[in, out]``.
+        rank_override: The rank that ``with_rank_override`` gives, or None.
+            The loader uses it in place of the rank that it gets.
+        groups: The number of parts that each checkpoint tensor gives, in
+            order, for a loader that joins tensors with different numbers of
+            parts. For example, ``(3, 1)`` for a fused ``[q | k | v]`` tensor
+            and a ``z`` tensor. None means one part for each tensor, or all
+            the parts from one tensor.
+        pad_shard: True if the loader pads a short shard with zeros to the part
+            size (``pad_shard=True`` of ``sharding_weight_loader``). The
+            checkpoint then has fewer than ``size * num_shards`` rows.
+        logical_shape: The logical ``(in_features, out_features)`` of the
+            weight on this rank, for a loader that gives the weight in another
+            shape or format, for example a packed weight. None means that the
+            tensor has the logical shape.
+        experts: ``(first expert, number of experts)`` for a spec that describes
+            one expert. The tensor is then ``[number of experts, ...]``, with
+            the experts on dimension 0, and the other fields describe the slice
+            of one expert (``tensor[e]``). An inner loader that stacks the
+            experts that it gets gives ``(0, number of experts)``. An
+            expert-parallel loader around it sets the first expert of this
+            rank. None means that the other fields describe the whole tensor.
+
+    Example:
+        >>> TensorParallelSpec(shard_dim=1, num_shards=2, parts=((64, 1),),
+        ...                    is_storage_transposed=True)  # doctest: +SKIP
+    """
+
+    shard_dim: int
+    num_shards: int
+    parts: tuple[tuple[int, int], ...]
+    is_storage_transposed: bool
+    rank_override: int | None = None
+    groups: tuple[int, ...] | None = None
+    pad_shard: bool = False
+    logical_shape: tuple[int, int] | None = None
+    experts: tuple[int, int] | None = None
+
+
 @dataclass
 class SafetensorsWeightLoader:
     """Defines how to load checkpoint tensor(s) from a Safetensor slice into a parameter.
@@ -40,6 +112,9 @@ class SafetensorsWeightLoader:
             objects (one per checkpoint key from mappings) and the current rank.
             Returns the final tensor to load into the parameter.
             If None, loads the first slice as-is (identity transform).
+        spec: The layout of the tensor that the transform gives, or None. The
+            standard factories set it. Give it for a custom transform, so that
+            code that reads the layout of a loader can use the loader.
 
     Example:
         Column-parallel sharding (shard along dim 0)::
@@ -53,6 +128,7 @@ class SafetensorsWeightLoader:
     """
 
     transform: Callable[[list["PySafeSlice"], int], torch.Tensor] = None
+    spec: TensorParallelSpec | None = None
 
     def load(self, slices: list["PySafeSlice"], rank: int) -> torch.Tensor:
         """Load and transform checkpoint slices into a tensor.
@@ -102,6 +178,24 @@ def get_weight_loader(param: nn.Parameter) -> SafetensorsWeightLoader:
     return getattr(param, _WEIGHT_LOADER_ATTR, SafetensorsWeightLoader())
 
 
+def has_weight_loader(param: nn.Parameter) -> bool:
+    """Return True if ``set_weight_loader`` attached a loader to the parameter.
+
+    ``load_state_dict(assign=True)`` replaces the parameters, so their loaders
+    are gone after the weight load.
+
+    Args:
+        param: The parameter to check.
+
+    Returns:
+        True if the parameter has a loader.
+
+    Example::
+        has_weight_loader(model.lm_head.weight)
+    """
+    return getattr(param, _WEIGHT_LOADER_ATTR, None) is not None
+
+
 def with_rank_override(
     loader: SafetensorsWeightLoader, rank: int
 ) -> SafetensorsWeightLoader:
@@ -126,8 +220,13 @@ def with_rank_override(
         # Load shard for local attention TP rank, not global TP rank
         loader = with_rank_override(base_loader, rank=attn_tp_rank)
     """
+    spec = loader.spec
+    if spec is not None and spec.rank_override is None:
+        spec = replace(spec, rank_override=rank)
+    # A loader with a rank override ignores the rank that it gets, so its spec
+    # keeps its own rank.
     return SafetensorsWeightLoader(
-        transform=lambda slices, _: loader.load(slices, rank)
+        transform=lambda slices, _: loader.load(slices, rank), spec=spec
     )
 
 
@@ -229,7 +328,14 @@ def sharding_weight_loader(
 
         return result
 
-    return SafetensorsWeightLoader(transform=transform)
+    spec = TensorParallelSpec(
+        shard_dim,
+        num_shards,
+        ((shard_size, 1),),
+        is_storage_transposed,
+        pad_shard=pad_shard,
+    )
+    return SafetensorsWeightLoader(transform=transform, spec=spec)
 
 
 def sharding_weight_loader_with_padding(
@@ -346,6 +452,9 @@ def fused_qkv_weight_loader(
 
     This loader expects 3 checkpoint tensors (Q, K, V) specified via mappings,
     shards each according to rank, and concatenates them into a single fused tensor.
+    It also accepts 1 checkpoint tensor that the checkpoint fuses (the Phi-3
+    ``qkv_proj``: the rows of Q, K and V in order). It then shards each of the
+    3 parts of that tensor.
 
     Args:
         q_size: Size of Q projection per shard.
@@ -384,10 +493,43 @@ def fused_qkv_weight_loader(
         storage_shard_dim = 1 - shard_dim
     else:
         storage_shard_dim = shard_dim
+    pad_hidden = bool(
+        padded_hidden_size
+        and unpadded_hidden_size
+        and padded_hidden_size != unpadded_hidden_size
+    )
+
+    # The rows of Q and of K (or V) in all the shards, for one fused tensor.
+    full_q = q_size * num_shards * attention_dp_size
+    if attention_dp_size > 1 and kv_sharded_across_attention_dp:
+        full_kv = kv_size * num_shards * attention_dp_size
+    else:
+        full_kv = kv_size * (num_shards // num_kv_replicas)
 
     def transform(slices: list["PySafeSlice"], rank: int) -> torch.Tensor:
+        if len(slices) == 1:
+            # One checkpoint tensor with the Q, K and V parts in order. Another
+            # number of rows is a wrong mapping, for example Q only.
+            rows = slices[0].get_shape()[storage_shard_dim]
+            if rows != full_q + 2 * full_kv:
+                raise ValueError(
+                    f"fused_qkv_weight_loader got one tensor with {rows} rows, but "
+                    f"Q, K and V have {full_q + 2 * full_kv} rows. Give [Q, K, V] "
+                    "slices in order, or one tensor with all the rows of Q, K and V."
+                )
+            index = [slice(None)] * len(slices[0].get_shape())
+            views = []
+            for start, size in (
+                (0, full_q),
+                (full_q, full_kv),
+                (full_q + full_kv, full_kv),
+            ):
+                index[storage_shard_dim] = slice(start, start + size)
+                views.append(SliceView(slices[0], index=tuple(index)))
+            slices = views
         assert len(slices) == 3, (
-            "fused_qkv_weight_loader expects [Q, K, V] slices in order"
+            "fused_qkv_weight_loader expects [Q, K, V] slices in order, or one "
+            "tensor with the rows of Q, K and V"
         )
         assert len(slices[0].get_shape()) == 2, "Q slice must be 2 dimensional"
         assert len(slices[0].get_shape()) == 2, "K slice must be 2 dimensional"
@@ -425,18 +567,26 @@ def fused_qkv_weight_loader(
         result = torch.cat(qkv_tensors, dim=shard_dim)
 
         # Apply padding if needed (pad the hidden dimension, which is dim 0 after transpose)
-        if (
-            padded_hidden_size
-            and unpadded_hidden_size
-            and padded_hidden_size != unpadded_hidden_size
-        ):
+        if pad_hidden:
             pad_amount = padded_hidden_size - unpadded_hidden_size
             # After transpose, result is [hidden, qkv_size], pad first dim
             result = torch.nn.functional.pad(result, (0, 0, 0, pad_amount))
 
         return result
 
-    return SafetensorsWeightLoader(transform=transform)
+    # Padding changes the input size, and attention DP shards Q on other ranks.
+    # The spec cannot give these, so such a loader has no spec.
+    spec = (
+        None
+        if pad_hidden or attention_dp_size > 1
+        else TensorParallelSpec(
+            shard_dim,
+            num_shards,
+            ((q_size, 1), (kv_size, num_kv_replicas), (kv_size, num_kv_replicas)),
+            is_storage_transposed,
+        )
+    )
+    return SafetensorsWeightLoader(transform=transform, spec=spec)
 
 
 def scaled_bias_loader(
@@ -640,6 +790,33 @@ class SliceView:
 # ---------------------------------------------------------------------------
 
 
+def _with_experts(
+    loader: SafetensorsWeightLoader, lo: int, hi: int
+) -> TensorParallelSpec | None:
+    """Return the spec of ``loader`` with the local experts ``[lo, hi]``, or None.
+
+    Only an inner spec that describes one expert, with ``experts=(0, n)`` for
+    the ``n`` local experts, gives a spec. Another inner spec describes the
+    stacked tensor in its own dimensions, so the expert axis is not known, and
+    the result is None.
+
+    Raises:
+        ValueError: If the inner spec describes one expert, but it has another
+            number of experts or another first expert than ``(0, n)``.
+    """
+    spec = loader.spec
+    if spec is None or spec.experts is None:
+        return None
+    count = hi - lo + 1
+    if spec.experts != (0, count):
+        raise ValueError(
+            f"The inner loader of an expert-parallel loader gives the experts "
+            f"{spec.experts}, but the expert-parallel loader gives {count} local "
+            f"experts. Give the inner spec experts=(0, {count})."
+        )
+    return replace(spec, experts=(lo, count))
+
+
 def expert_parallel_tensor_dim_loader(
     local_expert_indices: list,
     original_loader: SafetensorsWeightLoader,
@@ -664,7 +841,9 @@ def expert_parallel_tensor_dim_loader(
             local_slices.append(SliceView(s, index=index))
         return original_loader.transform(local_slices, rank)
 
-    return SafetensorsWeightLoader(transform=transform)
+    return SafetensorsWeightLoader(
+        transform=transform, spec=_with_experts(original_loader, lo, hi)
+    )
 
 
 def _items_per_expert(slices: list, total_num_experts: int, kind: str) -> int:
@@ -713,7 +892,9 @@ def expert_parallel_grouped_loader(
             local_slices.extend(slices[base + lo : base + hi + 1])
         return original_loader.transform(local_slices, rank)
 
-    return SafetensorsWeightLoader(transform=transform)
+    return SafetensorsWeightLoader(
+        transform=transform, spec=_with_experts(original_loader, lo, hi)
+    )
 
 
 def expert_parallel_interleaved_loader(
@@ -736,7 +917,9 @@ def expert_parallel_interleaved_loader(
         local_slices = slices[lo * items_per_expert : (hi + 1) * items_per_expert]
         return original_loader.transform(local_slices, rank)
 
-    return SafetensorsWeightLoader(transform=transform)
+    return SafetensorsWeightLoader(
+        transform=transform, spec=_with_experts(original_loader, lo, hi)
+    )
 
 
 ######################################

@@ -20,6 +20,8 @@ import torch
 import numpy as np
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import LNC2_ACTION, use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -95,7 +97,7 @@ def rmsnorm_router_topk_tkg(
         hidden_states, router_weights, router_mm_dtype, quantization_type
     ):
         wrapped = wrap_nki(_rmsnorm_router_topk_tkg_nki)
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             hidden_states=hidden_states,
             gamma=gamma,
             router_weights=router_weights,
@@ -108,6 +110,7 @@ def rmsnorm_router_topk_tkg(
             router_act_fn=router_act_fn,
         )
 
+    _check_mx_fallback_runs_on_cpu(hidden_states, quantization_type)
     return _torch_impl(
         hidden_states,
         gamma,
@@ -171,6 +174,30 @@ def _validate_inputs(
         )
 
 
+def _check_mx_fallback_runs_on_cpu(
+    hidden_states: torch.Tensor, quantization_type: QuantizationType
+) -> None:
+    """Raise when the MX torch fallback must run on a Neuron device at LNC 1.
+
+    At LNC 1 the kernel gate rejects T > 1, so the call takes the torch path. The
+    MX quantization of that path is a NumPy reference, which runs on the CPU only.
+
+    Example:
+        >>> _check_mx_fallback_runs_on_cpu(torch.zeros(1, 4, 1024), QuantizationType.MX)
+    """
+    if (
+        quantization_type == QuantizationType.MX
+        and str(hidden_states.device) != "cpu"
+        and get_logical_nc_config() == 1
+    ):
+        raise NotImplementedError(
+            "rmsnorm_router_topk_tkg with MX quantization cannot run at "
+            "NEURON_LOGICAL_NC_CONFIG=1 for T > 1 on a Neuron device. The NKI kernel "
+            "shards the tokens across 2 cores, and the MX quantization of the torch "
+            f"path runs on the CPU only. {LNC2_ACTION}"
+        )
+
+
 def _can_use_kernel(
     hidden_states: torch.Tensor,
     router_weights: torch.Tensor,
@@ -190,6 +217,7 @@ def _can_use_kernel(
           norm path tiles T as T//2 across the two PE partitions and requires
           T//2 % 128 == 0 (NCC_INKI016). MX quantization tiles differently and
           is not subject to this.
+        - LNC 2 when T > 1: router_topk shards the tokens across the 2 cores
     """
 
     if not can_run_kernel(hidden_states):
@@ -207,6 +235,13 @@ def _can_use_kernel(
         return False
 
     if quantization_type != QuantizationType.MX and T % 256 != 0:
+        return False
+
+    # For T > 1 the kernel shards the tokens across the cores, and router_topk
+    # asserts more than 1 core for that sharding.
+    if T > 1 and use_lnc1_fallback(
+        "rmsnorm_router_topk_tkg", "the kernel shards T > 1 tokens across 2 cores"
+    ):
         return False
 
     return True

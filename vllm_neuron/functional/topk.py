@@ -187,13 +187,7 @@ def topk(
     gather_dim = gather_dim % tensor.dim()
 
     if tp_degree == 1:
-        method = _select_topk_method(tensor, k, dim)
-        if method is not None:
-            # Use the selected NKI kernel on Neuron
-            return _topk_nki(tensor, k, dim, method)
-        else:
-            # torch fallback (CPU, kernels disabled, or out of envelope)
-            return _topk_torch(tensor, k, dim)
+        return _topk_dim(tensor, k, dim)
 
     # Top-k is a pure selection, so it runs in the input dtype: feeding native
     # bf16 lets the bf16-only GpSIMD kernel be selected (an fp32 upcast would
@@ -203,11 +197,7 @@ def topk(
 
     # Step 1: Local topk on each rank
     local_k = min(k, tensor.shape[gather_dim]) if gather_dim == dim else k
-    local_method = _select_topk_method(tensor, local_k, dim)
-    if local_method is not None:
-        local_value, local_index = _topk_nki(tensor, local_k, dim, local_method)
-    else:
-        local_value, local_index = _topk_torch(tensor, local_k, dim)
+    local_value, local_index = _topk_dim(tensor, local_k, dim)
 
     # Apply sharding offset locally before gather (when gather_dim == dim)
     if gather_dim == dim:
@@ -225,11 +215,7 @@ def topk(
     global_indices = all_gather_tensor(local_index, gather_dim, group=process_group)
 
     # Step 3: Global topk on gathered results
-    global_method = _select_topk_method(global_values, k, dim)
-    if global_method is not None:
-        values, global_max_local_index = _topk_nki(global_values, k, dim, global_method)
-    else:
-        values, global_max_local_index = _topk_torch(global_values, k, dim)
+    values, global_max_local_index = _topk_dim(global_values, k, dim)
 
     # Convert indices to match global_indices dtype for gather
     global_max_local_index = global_max_local_index.to(dtype=global_indices.dtype)
@@ -241,6 +227,131 @@ def topk(
     final_indices = torch.gather(global_indices, dim, global_max_local_index)
 
     return values, final_indices
+
+
+def chunked_topk(tensor: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    """Exact local top-k over full-vocab rows, in two stages sized for the NKI kernels.
+
+    A top-k over each vocab chunk gives ``chunks * k`` candidates, and a second
+    top-k over them gives the result. No collective runs.
+
+    Args:
+        tensor: Input [rows, vocab].
+        k: Number of top elements. Must be smaller than vocab.
+
+    Returns:
+        (values, indices), each [rows, k], sorted descending. The indices are
+        vocab indices (int64).
+
+    Example:
+        >>> import torch
+        >>> logits = torch.randn(2, 201088)
+        >>> values, indices = chunked_topk(logits, 256)
+        >>> values.shape, indices.shape
+        (torch.Size([2, 256]), torch.Size([2, 256]))
+    """
+    if tensor.ndim != 2:
+        raise ValueError(
+            f"chunked_topk expects [rows, vocab], got {tuple(tensor.shape)}"
+        )
+    rows, vocab_size = tensor.shape
+    if not 0 < k < vocab_size:
+        raise ValueError(
+            f"chunked_topk needs 0 < k < vocab, got k={k}, vocab={vocab_size}"
+        )
+    chunks = _num_topk_chunks(vocab_size, k, rows)
+    if chunks == 1:
+        return _topk_dim(tensor, k, -1)
+
+    chunk_size = vocab_size // chunks
+    flat = tensor.reshape(rows * chunks, chunk_size)
+    # Stage 2 selects from all candidates again, so stage 1 needs no sort.
+    values, local_index = _topk_dim(flat, k, -1, sort=False)
+    offsets = (
+        torch.arange(chunks, device=tensor.device, dtype=torch.int64) * chunk_size
+    ).reshape(1, chunks, 1)
+    candidates = values.reshape(rows, chunks * k)
+    candidate_index = (local_index.reshape(rows, chunks, k) + offsets).reshape(
+        rows, chunks * k
+    )
+
+    values, pick = _topk_dim(candidates, k, -1)
+    # Neuron needs an explicit bound for the runtime index.
+    pick = pick.clamp(min=0, max=chunks * k - 1)
+    return values, torch.gather(candidate_index, -1, pick)
+
+
+def _topk_dim(
+    tensor: Tensor, k: int, dim: int, sort: bool = True
+) -> tuple[Tensor, Tensor]:
+    """Top-k over ``dim`` with the kernel that ``_select_topk_method`` picks.
+
+    The NKI kernels reduce over the last dim only, so another dim uses torch.topk.
+    With ``sort`` False, the GpSIMD kernel can give the top k in any order. The
+    rotational kernel and torch.topk always sort.
+    """
+    method = _select_topk_method(tensor, k, dim)
+    if method is not None:
+        return _topk_nki(tensor, k, dim, method, sort=sort)
+    return _topk_torch(tensor, k, dim)
+
+
+# Partition count of a NeuronCore: a top-k kernel does up to 128 rows in one pass.
+_TOPK_PARTITIONS = 128
+
+
+def _num_topk_chunks(vocab_size: int, k: int, rows: int = 1) -> int:
+    """Return the number of equal vocab chunks for ``chunked_topk``.
+
+    The count starts at the smallest count that fits (see ``_topk_chunks_fit``).
+    It then doubles while rows * chunks stays at most 128 and the doubled count
+    fits, so that stage 1 does all chunk rows in one pass. Returns 1 when no count
+    fits.
+
+    Args:
+        vocab_size: Width of a row.
+        k: Number of top elements of each row.
+        rows: Number of rows.
+
+    Returns:
+        The number of chunks.
+
+    Examples:
+        >>> _num_topk_chunks(201088, 256)
+        128
+        >>> _num_topk_chunks(201088, 256, rows=16)
+        8
+        >>> _num_topk_chunks(32000, 256, rows=128)
+        1
+    """
+    # A smaller count gives a chunk that is wider than the GpSIMD kernel accepts.
+    chunks = -(-vocab_size // _GPSIMD_TOPK_MAX_VOCAB)
+    while chunks <= _TOPK_PARTITIONS and not _topk_chunks_fit(vocab_size, k, chunks):
+        chunks += 1
+    if chunks > _TOPK_PARTITIONS:
+        return 1
+    while rows * chunks * 2 <= _TOPK_PARTITIONS and _topk_chunks_fit(
+        vocab_size, k, chunks * 2
+    ):
+        chunks *= 2
+    return chunks
+
+
+def _topk_chunks_fit(vocab_size: int, k: int, chunks: int) -> bool:
+    """True if ``chunked_topk`` can split the vocab into this number of chunks.
+
+    Each chunk fits the GpSIMD kernel, and the chunks * k candidates of stage 2
+    stay at most 65520. A stage 2 narrower than 8, as in greedy at many rows, runs
+    torch.topk.
+    """
+    if chunks > _TOPK_PARTITIONS or vocab_size % chunks:
+        return False
+    width = vocab_size // chunks
+    return (
+        k < width
+        and _gpsimd_topk_width_fits(width)
+        and chunks * k <= _GPSIMD_TOPK_MAX_VOCAB
+    )
 
 
 def batch_sharded_topk(
@@ -311,11 +422,7 @@ def batch_sharded_topk(
     # precision is preserved explicitly at the sampler, not here.
 
     # Step 2: Local topk on larger vocab slice
-    local_method = _select_topk_method(tensor, k, dim)
-    if local_method is not None:
-        local_value, local_index = _topk_nki(tensor, k, dim, local_method)
-    else:
-        local_value, local_index = _topk_torch(tensor, k, dim)
+    local_value, local_index = _topk_dim(tensor, k, dim)
 
     # Step 3: Index correction (local → global vocab indices)
     # After all-to-all, this rank's vocab is concatenated from the ranks in its
@@ -355,11 +462,7 @@ def batch_sharded_topk(
     global_values = global_values.to(local_value.dtype)
 
     # Step 5: Final topk on gathered results
-    final_method = _select_topk_method(global_values, k, dim)
-    if final_method is not None:
-        values, final_local_idx = _topk_nki(global_values, k, dim, final_method)
-    else:
-        values, final_local_idx = _topk_torch(global_values, k, dim)
+    values, final_local_idx = _topk_dim(global_values, k, dim)
     # Bound the wide index before the int32 conversion. This prevents an
     # out-of-range value from wrapping before the bound.
     final_local_idx = final_local_idx.clamp(
@@ -376,13 +479,84 @@ def batch_sharded_topk(
 # rotational gate): the kernel's validity asserts live in the @nki.jit body, which
 # we cannot run off-graph, but every condition it checks is reproduced here.
 _GPSIMD_TOPK_MIN_VOCAB = 8
-_GPSIMD_TOPK_MAX_VOCAB = 65536  # exclusive: kernel requires vocab < 65536
+# The kernel pads a row to a multiple of its 16-partition snake, and the padded
+# width must be below 65536, so the widest row is 65520.
+_GPSIMD_TOPK_SNAKE_PARTITIONS = 16
+_GPSIMD_TOPK_MAX_VOCAB = 65536 - _GPSIMD_TOPK_SNAKE_PARTITIONS  # inclusive: 65520
 _GPSIMD_TOPK_MAX_K = 32768  # exclusive: kernel requires k < 32768
 # The nisa.topk ISA op is gen3-only; trn3 is the only gen3 platform-target family
 # (trn1/trn1n/trn2/inf2 are pre-gen3). get_platform_target() reports this
 # host-side (env override or NRT) without an active NKI backend. Matched by prefix
 # (startswith) so trn3 variants are all admitted.
 _GPSIMD_TOPK_PLATFORM_PREFIX = "trn3"
+
+# Set once per process before the first trace. See set_gpsimd_topk_allowed.
+_GPSIMD_TOPK_ALLOWED = True
+
+
+def gpsimd_topk_allowed_for(has_draft_model: bool, lnc: int) -> bool:
+    """Tell whether a process can sample with the GpSIMD top-k.
+
+    The GpSIMD top-k runs the ``nisa.topk`` op on the GpSIMD engine. On trn3 at
+    LNC=2, a draft model (EAGLE3) on the same NeuronCores makes the runtime write
+    GpSIMD library data into device memory after each draft execution that
+    follows a target execution with this op. That memory holds target weights,
+    so the server returns wrong tokens, or it computes NaN logits and stops.
+    With the rotational top-k in the target graph, no NEFF uses the op.
+
+    Args:
+        has_draft_model: True when a draft model shares the NeuronCores.
+        lnc: The logical NeuronCore config of the process.
+
+    Returns:
+        False for a draft model at LNC=2, else True.
+
+    Example:
+        >>> gpsimd_topk_allowed_for(has_draft_model=True, lnc=2)
+        False
+        >>> gpsimd_topk_allowed_for(has_draft_model=True, lnc=1)
+        True
+    """
+    return not (has_draft_model and lnc == 2)
+
+
+def set_gpsimd_topk_allowed(allowed: bool) -> None:
+    """Allow or refuse the GpSIMD top-k in the graphs that this process traces.
+
+    Call this function before the first trace: a compiled graph keeps the top-k
+    kernel of its trace. A refused GpSIMD top-k gives the rotational kernel, or
+    torch.
+
+    Args:
+        allowed: False to refuse the GpSIMD top-k.
+
+    Example:
+        >>> set_gpsimd_topk_allowed(False)
+        >>> _gpsimd_topk_allowed()
+        False
+        >>> set_gpsimd_topk_allowed(True)
+    """
+    global _GPSIMD_TOPK_ALLOWED
+    _GPSIMD_TOPK_ALLOWED = bool(allowed)
+
+
+# The switch is fixed before the first trace, so the trace folds it to a constant.
+@torch._dynamo.assume_constant_result
+def _gpsimd_topk_allowed() -> bool:
+    return _GPSIMD_TOPK_ALLOWED
+
+
+def _gpsimd_topk_width_fits(width: int) -> bool:
+    """True if a row of this width is in the width bound of the GpSIMD kernel.
+
+    The bound is ``8 <= width <= 65520``. The kernel validator applies it to the
+    padded width (see ``_GPSIMD_TOPK_MAX_VOCAB``).
+
+    Examples:
+        >>> _gpsimd_topk_width_fits(65520), _gpsimd_topk_width_fits(65521)
+        (True, False)
+    """
+    return _GPSIMD_TOPK_MIN_VOCAB <= width <= _GPSIMD_TOPK_MAX_VOCAB
 
 
 # assume_constant_result is REQUIRED here (same reason as _rotational_topk_config_
@@ -404,9 +578,10 @@ def _can_use_gpsimd_topk(tensor: Tensor, k: int, dim: int) -> bool:
     The GpSIMD kernel is the preferred NKI top-k path where it applies -- it maps
     each row onto the 16-partition ``nisa.topk`` snake -- but it is narrower than
     the rotational kernel: it is gen3-only (the ``nisa.topk`` ISA op does not exist
-    on gen2), bf16-only, and bounded to ``8 <= vocab < 65536`` / ``1 <= k < 32768``
-    / ``k < vocab``. Anything outside that falls through to the rotational gate,
-    then torch. Reduces over the LAST dimension only.
+    on gen2), bf16-only, and bounded to ``8 <= vocab <= 65520`` (see
+    ``_gpsimd_topk_width_fits``) / ``1 <= k < 32768`` / ``k < vocab``. Anything
+    outside that falls through to the rotational gate, then torch. Reduces over
+    the LAST dimension only.
 
     ``can_run_kernel`` is the first check (CLAUDE.md kernel-guard rule) so
     ``VLLM_NEURON_DISABLE_NKI_KERNELS`` disables this path too. The gen3 gate uses
@@ -421,7 +596,10 @@ def _can_use_gpsimd_topk(tensor: Tensor, k: int, dim: int) -> bool:
         >>> _can_use_gpsimd_topk(t, 256, -1)  # meta -> can_run_kernel False
         False
     """
-    if not can_run_kernel(tensor):
+    # The launch grid follows the process LNC degree, so the kernel runs at LNC=1.
+    if not can_run_kernel(tensor, is_lnc1_kernel=True):
+        return False
+    if not _gpsimd_topk_allowed():
         return False
     if tensor.ndim < 2 or dim not in (-1, tensor.ndim - 1):
         return False
@@ -437,7 +615,7 @@ def _can_use_gpsimd_topk(tensor: Tensor, k: int, dim: int) -> bool:
     if not _is_gpsimd_topk_platform():
         return False
     vocab_size = tensor.shape[-1]
-    if not (_GPSIMD_TOPK_MIN_VOCAB <= vocab_size < _GPSIMD_TOPK_MAX_VOCAB):
+    if not _gpsimd_topk_width_fits(vocab_size):
         return False
     if not (0 < k < _GPSIMD_TOPK_MAX_K):
         return False
@@ -448,6 +626,10 @@ def _can_use_gpsimd_topk(tensor: Tensor, k: int, dim: int) -> bool:
     if k >= vocab_size:
         return False
     return True
+
+
+# The rotational kernel reads each row with nisa.max8, which needs 8 elements.
+_ROTATIONAL_TOPK_MIN_VOCAB = 8
 
 
 def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
@@ -472,7 +654,8 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
     concatenated_free=16400 > 16384, while the real gpt-oss vocab=201088 was
     needlessly rejected by a 151936 "tested envelope" cap it actually handles.)
     """
-    if not can_run_kernel(tensor):
+    # The launch grid follows the process LNC degree, so the kernel runs at LNC=1.
+    if not can_run_kernel(tensor, is_lnc1_kernel=True):
         return False
     if tensor.ndim < 2 or dim not in (-1, tensor.ndim - 1):
         return False
@@ -490,6 +673,8 @@ def _can_use_nki_topk(tensor: Tensor, k: int, dim: int) -> bool:
     # NOT check k==vocab_size -- that assert lives in the kernel body) and would
     # otherwise admit k==vocab_size at small vocab. Do not relax to ``k <= vocab``.
     if not (0 < k < vocab_size):
+        return False
+    if vocab_size < _ROTATIONAL_TOPK_MIN_VOCAB:
         return False
     n_rows = 1
     for d in tensor.shape[:-1]:
@@ -595,12 +780,15 @@ def _get_rotational_topk_config(n_rows: int, vocab_size: int, k: int, nki_dtype)
 # a rotational-specific tuning value -- hence the shared constant. The kernel forces
 # n_prgs to 1 internally when BxS == 1.
 @torch._dynamo.assume_constant_result
-def _get_gpsimd_topk_config(n_rows: int, vocab_size: int, k: int, nki_dtype):
+def _get_gpsimd_topk_config(
+    n_rows: int, vocab_size: int, k: int, nki_dtype, sort: bool = True
+):
     # Uses the nkilib factory (module-level import from nkilib.experimental.topk).
     return create_gpsimd_topk_config(
         inp_shape=(n_rows, vocab_size),
         inp_dtype=nki_dtype,
         k=k,
+        sorted=sort,
         num_programs=_get_topk_num_programs(),
     )
 
@@ -615,7 +803,7 @@ _TOPK_CONFIG_BUILDERS = {
 
 
 def _topk_nki(
-    tensor: Tensor, k: int, dim: int, method: TopkMethod
+    tensor: Tensor, k: int, dim: int, method: TopkMethod, sort: bool = True
 ) -> tuple[Tensor, Tensor]:
     """Top-k via the selected NKI kernel; reduces over the last dim.
 
@@ -626,8 +814,8 @@ def _topk_nki(
     indices), so the dispatch is uniform. Logs the kernel actually used (grep
     ``[topk] kernel=``).
 
-    Returns sorted-descending (values, int64 indices) to match torch.topk
-    (the kernels emit uint32 indices; GpSIMD sorts descending by default).
+    Returns (values, int64 indices), sorted descending as torch.topk gives them,
+    except a GpSIMD result with ``sort`` False. The kernels give uint32 indices.
     """
     if dim < 0:
         dim += tensor.ndim
@@ -652,7 +840,10 @@ def _topk_nki(
     _log_topk_choice(kernel_label, n_rows, vocab_size, k)
 
     nki_dtype = getattr(nl, torch_to_nki_dtype(inp2d.dtype))
-    config = config_builder(n_rows, vocab_size, k, nki_dtype)
+    if method is TopkMethod.GPSIMD:
+        config = config_builder(n_rows, vocab_size, k, nki_dtype, sort)
+    else:
+        config = config_builder(n_rows, vocab_size, k, nki_dtype)
 
     topk_kernel = wrap_nki(kernel_fn)
     values, indices = topk_kernel[_get_topk_num_programs()](inp2d, config)

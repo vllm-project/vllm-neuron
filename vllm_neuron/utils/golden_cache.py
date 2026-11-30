@@ -252,14 +252,19 @@ def _save_metadata(key_config: dict, metadata: Optional[dict]):
 
 
 def _load_pt(path: str) -> Any:
-    """Load a .pt file. Returns None if missing or corrupted so the caller can recompute."""
+    """Load a .pt file. Returns None if missing or corrupted so the caller can recompute.
+
+    Goldens may come from shared storage (S3, FSx), so they are loaded with
+    weights_only=True: only tensors and plain containers deserialize, and a
+    pickle that references any other global is rejected without running it.
+    """
     if not os.path.exists(path):
         logger.warning("[GoldenCache] Cache file does not exist: %s", path)
         return None
     try:
-        return torch.load(path, weights_only=False)
+        return torch.load(path, weights_only=True)
     except Exception as e:
-        logger.warning("[GoldenCache] Possibly corrupted cache %s: %s", path, e)
+        logger.warning("[GoldenCache] Unloadable cache %s: %s", path, e)
         return None
 
 

@@ -161,8 +161,9 @@ def main():
                 },
             },
             "encoder_neuron_config": {
-                "num_encoder_input_buckets": [vision_bucket],
-                "encoder_attention_block_size": vision_bucket,
+                # One graph of 16 blocks: one block for each of the 16 vision
+                # DP ranks.
+                "encoder_graph_shapes": [[vision_bucket, 16]],
             },
         },
     )

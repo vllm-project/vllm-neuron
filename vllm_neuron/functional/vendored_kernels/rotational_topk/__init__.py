@@ -22,9 +22,19 @@ Stable leaf utils (kernel_assert, kernel_helpers, logging) are imported from
 nkilib directly rather than vendored: they are byte-identical between the
 image-baseline nkilib and the vendored source for the symbols used here.
 
-SYNC: when the on-device rotational kernel lands in the consumed nkilib image,
-this subpackage should be deleted and ``functional/topk.py`` reverted to import
-``rotational_topk`` from ``nkilib.core.topk.rotational_topk``.
+Local fixes on top of 88ffd98c:
+  - nkilib b781f0b9b: read only the valid partitions of a partial BxS tile, and
+    clamp the last stage-offset transpose (uninitialized SBUF reads).
+  - Fill the fold pads with -inf, not -9948. A finite pad wins against a masked
+    logit (finfo.min) and returns the pad value with an index >= vocab_size.
+  - Select only a stage count whose folds each hold local_top_k_per_stage real
+    elements, so a stage never selects a pad.
+  - Change -inf input to the lowest finite value of the dtype before the first
+    stage.
+
+SYNC: delete this subpackage when the consumed nkilib image has the on-device
+rotational kernel AND the local fixes above. Then revert ``functional/topk.py``
+to import ``rotational_topk`` from ``nkilib.core.topk.rotational_topk``.
 """
 
 from .rotational_topk import rotational_topk

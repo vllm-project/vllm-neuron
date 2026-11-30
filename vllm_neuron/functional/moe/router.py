@@ -11,6 +11,7 @@ from nkilib.core.router_topk.router_topk import router_topk
 from nkilib.core.utils.common_types import RouterActFnType
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 router_topk_jit = nki.jit(router_topk)
@@ -737,8 +738,11 @@ def _nki_router_impl(
     device = hidden_states.device
 
     # Set kernel args to reasonable defaults if not provided
+    lnc = get_logical_nc_config()
     if shard_on_tokens is None:
-        shard_on_tokens = T >= 128  # Enable LNC sharding when using a high token count
+        # Enable LNC sharding when using a high token count. The kernel asserts
+        # more than 1 core for this sharding, so LNC 1 keeps it off.
+        shard_on_tokens = T >= 128 and lnc > 1
     if x_sb_layout is None:
         x_sb_layout = 0
     if use_column_tiling is None:
@@ -773,7 +777,7 @@ def _nki_router_impl(
 
     router_topk_nki = wrap_nki(router_topk_jit)
 
-    router_logits, expert_index, expert_affinities = router_topk_nki[2](
+    router_logits, expert_index, expert_affinities = router_topk_nki[lnc](
         x=hidden_states,
         w=router_weights,
         w_bias=w_bias,

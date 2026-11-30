@@ -14,6 +14,8 @@ from nkilib.core.utils.kernel_helpers import (
 import torch
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import LNC2_ACTION, use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from .topk_reduce import _topk_reduce_nki as topk_reduce_kernel
 
@@ -61,7 +63,7 @@ def hierarchical_all2all_combine_reduce(
 
     if _can_use_kernel():
         wrapped = wrap_nki(_hierarchical_all2all_combine_reduce_nki)
-        return wrapped[2](
+        return wrapped[get_logical_nc_config()](
             input, T_max, token_base_index, token_group_stride, token_group_size
         )
     else:
@@ -71,6 +73,12 @@ def hierarchical_all2all_combine_reduce(
 
 
 def _validate_inputs(input, T_max):
+    if str(input.device) != "cpu" and get_logical_nc_config() == 1:
+        raise NotImplementedError(
+            "hierarchical_all2all_combine_reduce cannot run at "
+            "NEURON_LOGICAL_NC_CONFIG=1 on a Neuron device. The NKI kernel needs 2 "
+            f"cores, and the torch path runs on the CPU only. {LNC2_ACTION}"
+        )
     if not _can_use_kernel() and str(input.device) != "cpu":
         raise ValueError(
             "hierarchical_all2all_combine_reduce does not support execution on hardware without NKI kernel"
@@ -84,6 +92,12 @@ def _validate_inputs(input, T_max):
 
 def _can_use_kernel():
     if not can_run_kernel():
+        return False
+    # The kernel synchronizes cores 0 and 1, and it calls the topk_reduce kernel,
+    # which splits H across 2 cores.
+    if use_lnc1_fallback(
+        "hierarchical_all2all_combine_reduce", "the kernel needs 2 cores"
+    ):
         return False
 
     return True

@@ -46,6 +46,7 @@ vllm serve "$MODEL_ID" \
     --hf-overrides '{"quantization_config": {}}' \
     --kv-transfer-config '{"kv_connector": "NeuronNixlConnector", "kv_role": "kv_consumer", "kv_buffer_device": "cuda", "kv_connector_extra_config": {"backends": ["LIBFABRIC"]}}' \
     --additional-config '{
+        "logical_nc_config": 2,
         "neuron_config": {
             "quantization": "mxfp4",
             "embedding_dp_size": 8,

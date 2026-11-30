@@ -20,6 +20,7 @@ from typing import Any
 import torch
 import vllm.distributed.parallel_state as parallel_state
 from vllm.config import VllmConfig
+from vllm.lora.request import LoRARequest
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     has_kv_transfer_group,
@@ -39,15 +40,26 @@ from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.v1.core.sched.output import GrammarOutput
 
 from vllm_neuron import envs
-from vllm_neuron.metrics import STARTUP_TIME
+from vllm_neuron.metrics import COMPILATION_TIME, INIT_DURATION, STARTUP_TIME
 from vllm_neuron.model.interfaces import SupportsEncoderWarmup
 from vllm_neuron.utils.bucket_utils import segmented_prefill_supports_q_len
-from vllm_neuron.utils.neuron_utils import in_lane_grad_mode
+from vllm_neuron.utils.neuron_utils import (
+    in_lane_grad_mode,
+    lnc1_kernels_only_for,
+    set_lnc1_kernels_only,
+)
+from vllm_neuron.utils.lnc import (
+    apply_logical_nc_config,
+    check_runtime_logical_nc_config,
+    logical_nc_config_from,
+)
 from vllm_neuron.utils.hardware_config import (
     get_efa_interface,
     get_logical_cores_per_hbm_stack,
+    get_logical_nc_config,
     parse_range_list,
 )
+from vllm_neuron.utils.phase_timing import duration_excluding_intervals
 from vllm.utils.network_utils import get_open_port
 from vllm_neuron.parallel.neuron_parallel_state import tp_barrier
 from vllm_neuron.vllm.patches.shm_reader_spin_patch import (
@@ -60,6 +72,37 @@ from vllm_neuron.vllm.worker.neuron_profiler import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The neuronx-cc limit of a DMA offset (HWAPOffset, uint32, in bytes), and the margin that the
+# stacked GK KV cap keeps below it.
+_GK_DGE_MAX_HWAP_OFFSET = 2**32
+_GK_DGE_HWAP_SAFETY = 0.85
+
+
+def stacked_gk_kv_max_blocks(group_size: int, page_size_bytes: int) -> int:
+    """Return the largest blocks per buffer for the stacked GK KV layout.
+
+    The layout is one ``[2, group_size, nb, kv, block, d]`` allocation, which the kernel takes as
+    one K and one V tensor. The K (or V) of buffer ``i`` starts ``i * nb * page_size_bytes / 2``
+    bytes into its tensor, so the deepest buffer sets the largest DMA offset. Keep it below
+    0.85 * 2**32 (NCC_IBTN127).
+
+    Args:
+        group_size: The number of KV buffers.
+        page_size_bytes: The KV bytes of one block of one buffer, K and V together.
+
+    Returns:
+        int: The largest ``num_blocks`` for each buffer, at least 1.
+
+    Example:
+        >>> stacked_gk_kv_max_blocks(18, 2 * 128 * 1 * 64)  # kv 1, block 128, d 64, fp8
+        26214
+    """
+    deepest = max(group_size - 1, 1)
+    plane_bytes_per_block = max(page_size_bytes // 2, 1)
+    safe_offset = int(_GK_DGE_MAX_HWAP_OFFSET * _GK_DGE_HWAP_SAFETY)
+    return max(safe_offset // (deepest * plane_bytes_per_block), 1)
+
 
 # Largest GIL switch interval this accepts, in seconds. CPython's own default is 0.005 s, and the
 # point of the knob is to go shorter, so anything above a second is a typo rather than a setting.
@@ -106,6 +149,26 @@ def _apply_gil_switch_interval() -> None:
     )
 
 
+@contextlib.contextmanager
+def _trace_pool_local_world_size(parallel_config):
+    """Set ``LOCAL_WORLD_SIZE`` to the ranks of this node while the trace pool runs.
+
+    Lite divides the usable vCPUs by ``LOCAL_WORLD_SIZE`` to size the trace pool of
+    each rank. vLLM does not set it. A value that is already set wins.
+    """
+    if "LOCAL_WORLD_SIZE" in os.environ:
+        yield
+        return
+    ranks = max(1, int(parallel_config.local_world_size)) * max(
+        1, int(parallel_config.data_parallel_size_local)
+    )
+    os.environ["LOCAL_WORLD_SIZE"] = str(ranks)
+    try:
+        yield
+    finally:
+        os.environ.pop("LOCAL_WORLD_SIZE", None)
+
+
 _LOOPBACK_ADDRS = (None, "", "127.0.0.1", "localhost", "::1")
 _HEADROOM_ENV = "VLLM_NEURON_RESERVED_HEADROOM_GIB"
 _HBM_ALLOCATION_ERROR_SIGNATURES = (
@@ -116,6 +179,63 @@ _HBM_ALLOCATION_ERROR_SIGNATURES = (
     "allocation failure",
     "maximum peak hbm usage",
 )
+
+
+_ZERO_FREE_HBM_CAUSE = (
+    "Cause: the Neuron runtime reports zero free HBM, and the used HBM is "
+    "above zero. The allocations of this core reach or pass its HBM share, so "
+    "no HBM is left for the KV cache. A larger memory utilization value cannot "
+    "add HBM. Raise the tensor-parallel degree to make the device footprint "
+    "smaller."
+)
+
+
+def _platform_family() -> str:
+    """Return the platform family of the compile target, for example ``"trn2"``.
+
+    The HBM budget keys on this family. Use it in place of
+    ``get_instance_family``, which answers in the EFA BDF namespace.
+
+    Returns:
+        str: The normalized target family.
+
+    Raises:
+        RuntimeError: The platform target is unreadable, or it names no known
+            family.
+
+    Examples:
+        >>> _platform_family()
+        'trn2'
+    """
+    from libtorch_neuronx_lite.compile.platform import (
+        get_platform_target,
+        normalize_target_family,
+    )
+
+    return normalize_target_family(get_platform_target())
+
+
+def _hbm_log_context() -> str:
+    """Return ``"<family>, LNC <degree>"`` for a log line.
+
+    Both lookups can fail: the family reads the platform target, and the degree
+    rejects an unsupported value. A log line must not raise, so report what is
+    readable.
+
+    The family comes from the same namespace as the HBM budget. The device line
+    and the CPU-compile line then use one family namespace, so an operator can
+    compare them. A compile override makes both lines name the override family,
+    and not the host.
+    """
+    try:
+        family = _platform_family()
+    except Exception:
+        family = "unknown"
+    try:
+        degree = str(get_logical_nc_config())
+    except Exception:
+        degree = "unknown"
+    return f"{family}, LNC {degree}"
 
 
 def _exception_chain_text(exc: BaseException) -> str:
@@ -422,6 +542,9 @@ _NRT_INIT_RETRY_POLL_S = 2
 
 def _nrt_initialize() -> None:
     """Create and initialize the Neuron runtime binding."""
+    # The runtime reads the LNC degree one time, so a second runtime in this
+    # process cannot run at another degree.
+    check_runtime_logical_nc_config()
     runtime = torch.classes.neuron.Runtime()
     runtime.initialize()
 
@@ -671,11 +794,16 @@ class NeuronWorker(WorkerBase):
         # oversubscribe the host. Mirrors vllm_neuron/utils/executor.py.
         os.environ["OMP_NUM_THREADS"] = "1"
         torch.set_num_threads(1)
+        # The worker normally inherits the LNC degree from the process that built
+        # the config. Apply the config here too, before the first compile.
+        lnc = logical_nc_config_from(self.vllm_config.additional_config)
+        if lnc is not None:
+            apply_logical_nc_config(lnc)
         # init_device runs one time in each worker process, so set the interval here.
         _apply_gil_switch_interval()
-        # WorkerProc builds its MessageQueue reader AFTER init_device and after load_model,
-        # so this is a deterministic point at which the reader default still applies.
-        apply_shm_reader_spin_patch()
+        # WorkerProc builds its message queues (the reader and the response writer)
+        # after init_device and load_model, so the patch reaches both.
+        apply_shm_reader_spin_patch(self.vllm_config.additional_config)
 
         if envs.VLLM_NEURON_CPU_MODE:
             self.device = torch.device("cpu")
@@ -702,7 +830,12 @@ class NeuronWorker(WorkerBase):
 
         # Create model runner with vllm_config and device
         if self.vllm_config.use_v2_model_runner:
-            from .neuron_model_runner_v2 import NeuronModelRunnerV2
+            if self.vllm_config.is_mm_encoder_only:
+                from .neuron_mm_encoder_model_runner_v2 import (
+                    NeuronMMEncoderModelRunnerV2 as NeuronModelRunnerV2,
+                )
+            else:
+                from .neuron_model_runner_v2 import NeuronModelRunnerV2
 
             self.model_runner = NeuronModelRunnerV2(
                 vllm_config=self.vllm_config, device=self.device
@@ -1069,9 +1202,39 @@ class NeuronWorker(WorkerBase):
         if envs.is_native_backend() and not envs.VLLM_NEURON_CPU_MODE:
             self._configure_torchinductor_cache_dir()
         with set_current_vllm_config(self.vllm_config):
+            self._configure_trace_kernels()
             self.model_runner.load_model()
             self.model_runner.init_tensor_capture()
             self.model_runner.init_tensor_replacement()
+
+    def _configure_trace_kernels(self) -> None:
+        """Set the kernel rules of this process before the first trace.
+
+        A compiled graph keeps the kernels of its trace. So set the rules before
+        the model runner loads and compiles the model.
+        """
+        from vllm_neuron.functional.topk import (
+            gpsimd_topk_allowed_for,
+            set_gpsimd_topk_allowed,
+        )
+
+        lnc1_only = lnc1_kernels_only_for(self.vllm_config)
+        set_lnc1_kernels_only(lnc1_only)
+        if lnc1_only:
+            logger.info(
+                "GPT-OSS giga-kernel decode with a draft model at LNC=1: only LNC-1 "
+                "NKI kernels run in this process. Other stages use their torch path."
+            )
+        gpsimd_topk = gpsimd_topk_allowed_for(
+            has_draft_model=self.vllm_config.speculative_config is not None,
+            lnc=get_logical_nc_config(),
+        )
+        set_gpsimd_topk_allowed(gpsimd_topk)
+        if not gpsimd_topk:
+            logger.info(
+                "GpSIMD top-k off: a draft model shares the NeuronCores at LNC=2. "
+                "Sampling uses the rotational top-k."
+            )
 
     def _configure_torchinductor_cache_dir(self) -> None:
         """Isolate this worker's TorchInductor cache by configuration and rank.
@@ -1149,25 +1312,58 @@ class NeuronWorker(WorkerBase):
     def _query_runtime_memory_stats(self) -> tuple[int, int]:
         """Query Neuron runtime for used/free HBM bytes.
 
-        The runtime reports the full HBM stack, and it counts only the memory that
-        this process holds. At LNC 1 two logical cores share one stack, so both
-        siblings get the same total and neither sees the memory of the other. A
-        caller that sizes a per-core budget must scale the total, which
-        ``_compute_kv_budget`` does.
+        libtorch-neuronx-lite scales the limit behind these to the active LNC
+        degree. Each worker makes one logical core visible. So ``used + free``
+        is that core's HBM share, and no caller scales it again.
+
+        That sum holds only while the free bytes are above zero. The library
+        clamps the free bytes to zero when the used bytes reach the limit. A
+        zero free value with used bytes above zero means this core is at or
+        over its share. The sum then equals the used bytes, and it grows with
+        the overflow.
+
+        The used bytes count only what this process holds. A sibling core on
+        the same HBM stack is invisible here.
+
+        A zero free value with used bytes above zero is a real state, not a
+        fault. Let it through, so the KV budget path reports the cause and the
+        guidance. See ``_determine_available_memory_neuron``, which sizes the
+        budget at zero for it.
+
+        Zero used bytes with zero free bytes is a different shape. The library
+        sums over the visible logical cores, so both figures stay at zero when
+        it sees no core. The figures then describe no core, and this method
+        raises for them.
+
+        Raises:
+            RuntimeError: A figure is negative, or both figures are zero.
         """
         runtime = torch.classes.neuron.Runtime()
         bytes_used, bytes_free = runtime.get_vnc_memory_stats()
 
-        if bytes_used < 0 or bytes_free <= 0:
+        if bytes_used < 0 or bytes_free < 0:
             raise RuntimeError(
                 f"Neuron runtime reported unusable memory stats: "
                 f"used={bytes_used}, free={bytes_free}"
             )
 
+        if bytes_used == 0 and bytes_free == 0:
+            raise RuntimeError(
+                "The Neuron memory stats are unusable: the runtime reports "
+                "zero used HBM and zero free HBM. These figures describe no "
+                "logical core, because a visible core always holds an HBM "
+                "limit above zero. Check that this process sees one Neuron "
+                "logical core. Then check the state of the Neuron driver."
+            )
+
+        # Name the platform and the degree. The HBM figures depend on both.
+        # A separately versioned package applies the scaling. This line is the
+        # only record that ties a wrong budget to its cause.
         logger.info(
-            "Neuron HBM: %.2f GiB used, %.2f GiB free",
+            "Neuron HBM: %.2f GiB used, %.2f GiB free (%s)",
             bytes_used / (1024**3),
             bytes_free / (1024**3),
+            _hbm_log_context(),
         )
         return bytes_used, bytes_free
 
@@ -1265,8 +1461,22 @@ class NeuronWorker(WorkerBase):
         available_bytes: int,
         memory_before_headroom_bytes: int,
         budget_formula: str,
+        cause: str | None = None,
     ) -> None:
-        """Fail early when the computed KV budget is below the configured minimum."""
+        """Fail early when the computed KV budget is below the configured minimum.
+
+        Args:
+            available_bytes: The computed KV cache budget.
+            memory_before_headroom_bytes: The memory that the KV cache and the
+                headroom share. The guidance derives the headroom ceiling from
+                it, so give a figure that is correct in the current state.
+            budget_formula: The formula of the budget, for the error message.
+                Pass a formula only. The reason belongs in ``cause``.
+            cause: One more sentence group that states why the budget is small.
+                Give it when the figures alone do not show the cause. A cause
+                owns the corrective actions, so the message then holds no
+                generic advice.
+        """
         min_kv_gib = envs.VLLM_NEURON_MIN_KV_BUDGET_GIB
         if min_kv_gib <= 0:
             return
@@ -1275,99 +1485,123 @@ class NeuronWorker(WorkerBase):
         if available_bytes >= min_kv_bytes:
             return
 
-        if envs.get_kv_headroom_env() is None:
-            raise RuntimeError(
-                "Computed KV cache budget is below minimum threshold. "
-                f"effective={available_bytes / (1024**3):.2f} GiB, "
-                f"minimum={min_kv_gib:.2f} GiB.\n"
-                f"KV budget = {budget_formula}.\n"
-                "Increase --gpu-memory-utilization or "
-                "VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION, or lower "
-                "VLLM_NEURON_MIN_KV_BUDGET_GIB."
-            )
-
-        max_headroom_gib = max(
-            (memory_before_headroom_bytes - min_kv_bytes) / (1024**3),
-            0,
-        )
-        raise RuntimeError(
+        lines = [
             "Computed KV cache budget is below minimum threshold. "
             f"effective={available_bytes / (1024**3):.2f} GiB, "
-            f"minimum={min_kv_gib:.2f} GiB.\n"
-            f"KV budget = max({budget_formula}, 0).\n"
+            f"minimum={min_kv_gib:.2f} GiB."
+        ]
+        if cause:
+            lines.append(cause)
+
+        if envs.get_kv_headroom_env() is None:
+            lines.append(f"KV budget = {budget_formula}.")
+            if not cause:
+                # A cause states which actions can help. The generic advice can
+                # then name an action that this state refutes.
+                lines.append(
+                    "Increase --gpu-memory-utilization or "
+                    "VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION, or lower "
+                    "VLLM_NEURON_MIN_KV_BUDGET_GIB."
+                )
+            raise RuntimeError("\n".join(lines))
+
+        lines.append(f"KV budget = max({budget_formula}, 0).")
+        lines.append(
             f"Do not increase {self._active_headroom_env()}; increasing "
-            "headroom makes the KV cache budget smaller.\n"
-            f"Set {self._active_headroom_env()} to at most "
-            f"{max_headroom_gib:.2f}, or lower "
-            "VLLM_NEURON_MIN_KV_BUDGET_GIB."
+            "headroom makes the KV cache budget smaller."
         )
+        max_headroom_gib = (memory_before_headroom_bytes - min_kv_bytes) / (1024**3)
+        if max_headroom_gib >= 0:
+            lines.append(
+                f"Set {self._active_headroom_env()} to at most "
+                f"{max_headroom_gib:.2f}, or lower "
+                "VLLM_NEURON_MIN_KV_BUDGET_GIB."
+            )
+        else:
+            # Name no ceiling here. The memory before the headroom is already
+            # below the minimum, so a headroom of zero still leaves the budget
+            # too small.
+            lines.append(
+                "No headroom value can raise the KV cache budget to the minimum."
+            )
+            if not cause:
+                lines.append(
+                    "Lower VLLM_NEURON_MIN_KV_BUDGET_GIB, or make more memory "
+                    "available to this worker."
+                )
+        raise RuntimeError("\n".join(lines))
 
     def _compute_kv_budget(
         self,
-        total_hbm_bytes: int,
+        logical_core_hbm_bytes: int,
         model_weight_bytes: int,
+        encoder_cache_bytes: int = 0,
     ) -> int:
         """Compute the Neuron HBM KV budget.
 
-        Scale HBM to the logical-core share. Default sizing applies memory
-        utilization and the fractional cap. Explicit headroom selects reserve sizing.
+        Subtract the model weights and the on-device encoder cache. Default
+        sizing applies memory utilization and the fractional cap. Explicit
+        headroom selects reserve sizing.
 
-        Both callers report the memory of a full HBM stack. At LNC 2 one logical
-        core owns the stack. At LNC 1 two logical cores share it, so each must
-        plan against half of the stack. Without this scaling, both siblings size
-        a KV cache against the same HBM and can fail during model load.
+        ``logical_core_hbm_bytes`` is the HBM of one logical NeuronCore. Each
+        caller reduces its own figure to that share before calling here, and
+        this method applies no divisor. The two callers read different sources
+        and so need different work:
+
+        - The device path reads the runtime, which scales its own per-vNC
+          limit to the active LNC degree, and passes it through.
+        - The CPU-compile path reads the static table, which reports a whole
+          HBM stack, and divides by the cores that share the stack.
+
+        Both must arrive at the same figure for a given platform and degree. A
+        difference changes the KV block count, and the compile cache misses.
         """
-        cores_per_stack = get_logical_cores_per_hbm_stack()
-        if cores_per_stack > 1:
-            logger.info(
-                "LNC-1 HBM budget: %d logical cores share one HBM stack, so scale "
-                "the %.2f GiB stack total to %.2f GiB for this core.",
-                cores_per_stack,
-                total_hbm_bytes / (1024**3),
-                total_hbm_bytes / cores_per_stack / (1024**3),
-            )
-        total_hbm_bytes = total_hbm_bytes // cores_per_stack
-
         if envs.get_kv_headroom_env() is None:
             total_budget = int(
-                total_hbm_bytes * self.cache_config.gpu_memory_utilization
+                logical_core_hbm_bytes * self.cache_config.gpu_memory_utilization
             )
-            user_budget = max(total_budget - model_weight_bytes, 0)
+            user_budget = max(
+                total_budget - model_weight_bytes - encoder_cache_bytes, 0
+            )
             cap_fraction = self._get_kv_cap_fraction()
             heuristic_cap = int(total_budget * cap_fraction)
             available = max(min(user_budget, heuristic_cap), 0)
             logger.info(
                 "KV cache fractional budget: %.2f GiB logical-core HBM "
                 "with gpu_memory_utilization=%.2f, %.2f GiB model weights, "
-                "and cap_fraction=%.2f = %.2f GiB",
-                total_hbm_bytes / (1024**3),
+                "%.2f GiB encoder cache, and cap_fraction=%.2f = %.2f GiB",
+                logical_core_hbm_bytes / (1024**3),
                 self.cache_config.gpu_memory_utilization,
                 model_weight_bytes / (1024**3),
+                encoder_cache_bytes / (1024**3),
                 cap_fraction,
                 available / (1024**3),
             )
             self._validate_min_kv_budget(
                 available,
                 memory_before_headroom_bytes=max(
-                    total_hbm_bytes - model_weight_bytes, 0
+                    logical_core_hbm_bytes - model_weight_bytes - encoder_cache_bytes, 0
                 ),
                 budget_formula=(
                     "min(max(logical_core_hbm * gpu_memory_utilization "
-                    "- model_weight_bytes, 0), "
+                    "- model_weight_bytes - encoder_cache_bytes, 0), "
                     "logical_core_hbm * gpu_memory_utilization * cap_fraction)"
                 ),
             )
             return available
 
-        memory_before_headroom = max(total_hbm_bytes - model_weight_bytes, 0)
+        memory_before_headroom = max(
+            logical_core_hbm_bytes - model_weight_bytes - encoder_cache_bytes, 0
+        )
         headroom_bytes, headroom_source = self._get_reserved_headroom_bytes()
         available = max(memory_before_headroom - headroom_bytes, 0)
 
         logger.info(
             "KV cache budget: %.2f GiB logical-core HBM - %.2f GiB model weights "
-            "- %.2f GiB headroom (%s) = %.2f GiB",
-            total_hbm_bytes / (1024**3),
+            "- %.2f GiB encoder cache - %.2f GiB headroom (%s) = %.2f GiB",
+            logical_core_hbm_bytes / (1024**3),
             model_weight_bytes / (1024**3),
+            encoder_cache_bytes / (1024**3),
             headroom_bytes / (1024**3),
             headroom_source,
             available / (1024**3),
@@ -1376,7 +1610,10 @@ class NeuronWorker(WorkerBase):
         self._validate_min_kv_budget(
             available,
             memory_before_headroom_bytes=memory_before_headroom,
-            budget_formula=("logical_core_hbm - model_weight_bytes - headroom_bytes"),
+            budget_formula=(
+                "logical_core_hbm - model_weight_bytes - encoder_cache_bytes "
+                "- headroom_bytes"
+            ),
         )
         return available
 
@@ -1397,17 +1634,79 @@ class NeuronWorker(WorkerBase):
             )
         return bytes_used_params + bytes_used_buffers
 
+    def _get_encoder_cache_bytes(self) -> int:
+        """Return the HBM bytes of the on-device encoder cache, or 0.
+
+        The encoder cache is a standalone device tensor, not an nn.Module buffer,
+        so ``_get_byte_used_from_model`` does not see it. The model runner
+        allocates it in ``__init__``, before the KV budget is computed, and the
+        CPU-compile path allocates the same shapes, so both paths subtract the
+        same bytes and size the same KV cache.
+
+        Returns:
+            The bytes of the cache buffer plus its per-block content-tag region
+            (EPD receipt validation). 0 when the runner has no encoder cache,
+            for example a text-only model or a PD-only EPD pool.
+        """
+        cache = getattr(self.model_runner, "encoder_cache", None)
+        if cache is None:
+            return 0
+        total = 0
+        for tensor in (
+            getattr(cache, "buffer", None),
+            getattr(cache, "mm_hash_tags", None),
+        ):
+            if isinstance(tensor, torch.Tensor):
+                total += tensor.nbytes
+        return total
+
     def _estimate_available_memory_neuron(self) -> int:
         """
         Estimate KV budget from static HBM size and model parameter bytes.
         This is used during CPU Compilation flow and computes bytes used
         based on the model params and buffer sizes.
+
+        The static table of libtorch-neuronx-lite reports one whole HBM stack.
+        Divide that figure by the logical cores that share the stack. See
+        ``_compute_kv_budget`` for the figure that both paths must reach.
+
+        This path has no device, so the compile target names the platform.
         """
         from libtorch_neuronx_lite.compile.platform import get_total_available_memory
 
-        total_hbm_bytes = int(get_total_available_memory() * 1024 * 1024 * 1024)
+        # Read the HBM figure first. It rejects a platform target that is unset
+        # or unknown, which covers every case that the family lookup rejects.
+        stack_hbm_bytes = int(get_total_available_memory() * 1024 * 1024 * 1024)
+        family = _platform_family()
+        cores_per_stack = get_logical_cores_per_hbm_stack(family)
+        logical_core_hbm_bytes = stack_hbm_bytes // cores_per_stack
+        # Keep a record in both cases. The scaling lives in a separately
+        # versioned package, so this line ties a wrong budget to its cause.
+        if cores_per_stack > 1:
+            logger.info(
+                "CPU-compile HBM budget: the %s table reports %.2f GiB for one "
+                "HBM stack. At LNC %d, %d logical cores share the stack, so this "
+                "core plans against %.2f GiB.",
+                family,
+                stack_hbm_bytes / (1024**3),
+                get_logical_nc_config(),
+                cores_per_stack,
+                logical_core_hbm_bytes / (1024**3),
+            )
+        else:
+            logger.info(
+                "CPU-compile HBM budget: the %s table reports %.2f GiB for one "
+                "HBM stack. At LNC %d, one logical core owns the stack, so this "
+                "core plans against the full %.2f GiB.",
+                family,
+                stack_hbm_bytes / (1024**3),
+                get_logical_nc_config(),
+                logical_core_hbm_bytes / (1024**3),
+            )
         model_weight_bytes = self._get_byte_used_from_model()
-        return self._compute_kv_budget(total_hbm_bytes, model_weight_bytes)
+        return self._compute_kv_budget(
+            logical_core_hbm_bytes, model_weight_bytes, self._get_encoder_cache_bytes()
+        )
 
     def _determine_available_memory_neuron(self) -> int:
         """
@@ -1421,11 +1720,38 @@ class NeuronWorker(WorkerBase):
         Without this, mismatch happens because runtime.get_vnc_memory_stats()
         itself uses ~3MB of device memory which goes unaccounted in CPU compile.
         Ignoring this is safe as the total memory is in order of GBs.
+
+        Zero free bytes with used bytes above zero give a zero budget.
+        libtorch-neuronx-lite clamps the free bytes to zero when the used bytes
+        reach the limit. ``used + free`` is then the used bytes, and not a
+        capacity. ``_query_runtime_memory_stats`` raises when both figures are
+        zero, because that report describes no logical core.
         """
         runtime_bytes_used, bytes_free = self._query_runtime_memory_stats()
-        total_hbm_bytes = runtime_bytes_used + bytes_free
+        if bytes_free == 0:
+            logger.error(
+                "Neuron HBM: the runtime reports zero free HBM after %.2f GiB "
+                "of use (%s). The allocations of this core reach or pass its "
+                "HBM share, so the KV cache budget is zero.",
+                runtime_bytes_used / (1024**3),
+                _hbm_log_context(),
+            )
+            # Pass zero room, not the used bytes. The used bytes reach or pass
+            # the share of this core, so they overstate the room. The guidance
+            # would then name a headroom ceiling that cannot work.
+            self._validate_min_kv_budget(
+                0,
+                memory_before_headroom_bytes=0,
+                budget_formula="0",
+                cause=_ZERO_FREE_HBM_CAUSE,
+            )
+            return 0
+
+        logical_core_hbm_bytes = runtime_bytes_used + bytes_free
         model_weight_bytes = self._get_byte_used_from_model()
-        return self._compute_kv_budget(total_hbm_bytes, model_weight_bytes)
+        return self._compute_kv_budget(
+            logical_core_hbm_bytes, model_weight_bytes, self._get_encoder_cache_bytes()
+        )
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -1445,7 +1771,84 @@ class NeuronWorker(WorkerBase):
             available = self._determine_available_memory_cpu()
         else:
             available = self._determine_available_memory_neuron()
-        return available
+        available = self._cap_kv_budget_for_stacked_gk(available)
+        return self._reserve_dense_attention_pages(available)
+
+    def _cap_kv_budget_for_stacked_gk(self, available_bytes: int) -> int:
+        """Cap the KV budget for the stacked GK KV layout (``gk_kv_layout == "stacked"``).
+
+        See ``stacked_gk_kv_max_blocks``. The per-buffer layout starts every buffer at offset 0,
+        so it keeps the budget. The stack holds the buffers of the target layers. Each draft
+        layer of EAGLE3 has its own buffer outside the stack. A draft buffer adds to the budget,
+        but it does not make the stack deeper.
+
+        Args:
+            available_bytes: The KV budget before the cap.
+
+        Returns:
+            int: The KV budget after the cap.
+        """
+        model = getattr(self.model_runner, "model", None)
+        if getattr(model, "gk_kv_layout", "per_buffer") != "stacked":
+            return available_bytes
+        specs = self.model_runner.get_kv_cache_spec()
+        pages = {int(spec.page_size_bytes) for spec in specs.values()}
+        if len(pages) != 1:
+            raise ValueError(
+                f"The stacked GK KV layout needs one page size, got {sorted(pages)}."
+            )
+        page_bytes = pages.pop()
+        # Even (sliding-window) layer 2j and odd (full-attention) layer 2j + 1 of the target
+        # share buffer j of the stack. A layer that the target does not name is a draft layer.
+        target_layers = {layer.name for layer in model.get_kv_spec().layers}
+        num_draft_layers = len(specs.keys() - target_layers)
+        group_size = max((len(specs) - num_draft_layers) // 2, 1)
+        max_blocks = stacked_gk_kv_max_blocks(group_size, page_bytes)
+        # vLLM divides the budget by the bytes of one block in all buffers.
+        max_bytes = max_blocks * page_bytes * (group_size + num_draft_layers)
+        if available_bytes <= max_bytes:
+            return available_bytes
+        logger.info(
+            "[GK] stacked KV cap: %d blocks per buffer (%.2f GiB in place of %.2f GiB), so "
+            "that the block-KV DMA offset stays below 2**32.",
+            max_blocks,
+            max_bytes / (1024**3),
+            available_bytes / (1024**3),
+        )
+        return max_bytes
+
+    def _reserve_dense_attention_pages(self, available: int) -> int:
+        """Reduce the KV budget so the pool and dense attention pages fit."""
+        runner = getattr(self, "model_runner", None)
+        get_dense_bytes = getattr(runner, "get_dense_attention_bytes_per_block", None)
+        if get_dense_bytes is None or available <= 0:
+            return available
+        needs_dense_pages = getattr(runner, "needs_dense_attention_pages", None)
+        if needs_dense_pages is not None and not needs_dense_pages(
+            self.get_kv_cache_spec()
+        ):
+            return available
+
+        from vllm.v1.core.kv_cache_utils import (
+            _pool_bytes_per_block,
+            get_kv_cache_groups,
+        )
+
+        # get_kv_cache_groups can change the mapping in place.
+        groups = get_kv_cache_groups(self.vllm_config, dict(self.get_kv_cache_spec()))
+        dense_bytes = get_dense_bytes(groups)
+        if dense_bytes == 0:
+            return available
+
+        pool_bytes = _pool_bytes_per_block(self.vllm_config, groups)
+        reduced = available * pool_bytes // (pool_bytes + dense_bytes)
+        logger.info(
+            "Reduce the KV budget from %.2f GiB to %.2f GiB for the dense attention "
+            "pages.",
+            available / (1024**3),
+            reduced / (1024**3),
+        )
+        return reduced
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         """
@@ -1490,6 +1893,23 @@ class NeuronWorker(WorkerBase):
     # warmup and compilation: this is what compiles, so it sets the mode the lane compiled in
     @in_lane_grad_mode
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        """Compile and warm up the model (``_compile_or_warm_up_model``), then make
+        the CPU KV offloading host tier resident.
+
+        The tier takes no host memory until then, in both copy modes. So the
+        compile's peak host memory and the tier are never needed at once. A host
+        that cannot back the tier fails here, before the engine serves.
+        """
+        compilation_times = self._compile_or_warm_up_model()
+        if has_kv_transfer_group():
+            from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
+                populate_host_tiers,
+            )
+
+            populate_host_tiers(get_kv_transfer_group())
+        return compilation_times
+
+    def _compile_or_warm_up_model(self) -> CompilationTimes:
         """
         Compile or warm up the model for optimal performance.
 
@@ -1537,7 +1957,7 @@ class NeuronWorker(WorkerBase):
         # kv_producer = prefill server → only prefill warmup
         # kv_consumer = decode server  → only decode warmup
         # kv_both / no DI             → both
-        warmup_start = time.perf_counter()
+        compilation_start = time.perf_counter()
         kv_cfg = getattr(self.vllm_config, "kv_transfer_config", None)
         # Construction-axis flags. A vision-only (VE)
         # server has no language model at all, so skip both LM warmup phases.
@@ -1644,6 +2064,12 @@ class NeuronWorker(WorkerBase):
             self.model_runner.redecorate_compiled_model()
             logger.info("Re-decorated the compiled model after the package flush.")
 
+        page_copy_warmup = getattr(
+            type(self.model_runner), "warmup_kv_cache_page_copy", None
+        )
+        if page_copy_warmup is not None and not envs.VLLM_NEURON_CPU_COMPILE:
+            self.model_runner.warmup_kv_cache_page_copy()
+
         # === Prefill warmup ===
         if skip_prefill_warmup:
             logger.info(
@@ -1691,6 +2117,17 @@ class NeuronWorker(WorkerBase):
         elif not envs.VLLM_NEURON_CPU_COMPILE:
             self._warmup_encoder()
 
+        # Measure the whole worker phase once.
+        compile_end = time.perf_counter()
+        compilation_elapsed = compile_end - compilation_start
+        COMPILATION_TIME.labels(
+            model_name=self.vllm_config.model_config.model,
+        ).set(compilation_elapsed)
+        logger.info(
+            "Graph extraction, compilation, and warmup completed in %.3f seconds.",
+            compilation_elapsed,
+        )
+
         # Enable tensor capture after warmup (skip warmup captures)
         if self.model_runner.neuron_config.tensor_capture:
             self.model_runner.enable_capture()
@@ -1713,9 +2150,11 @@ class NeuronWorker(WorkerBase):
         )
         logger.info("=" * 80)
 
+        startup_end = time.perf_counter()
         STARTUP_TIME.labels(
             model_name=self.vllm_config.model_config.model,
-        ).set(time.perf_counter() - self._startup_start_time)
+        ).set(startup_end - self._startup_start_time)
+        self._record_initialization(startup_end, compilation_start, compile_end)
 
         # EPD EC: register the encoder-cache device buffer with NIXL and (producer)
         # start the handshake server. Done post-warmup, when the buffer is a
@@ -1727,8 +2166,47 @@ class NeuronWorker(WorkerBase):
         if getattr(self, "_manifest_writer", None) is not None and self.local_rank == 0:
             self._manifest_writer.emit_and_cleanup(vllm_config=self.vllm_config)
 
-        return CompilationTimes(
-            language_model=time.perf_counter() - warmup_start, encoder=0.0
+        return CompilationTimes(language_model=compilation_elapsed, encoder=0.0)
+
+    def _record_initialization(
+        self, end: float, compile_start: float, compile_end: float
+    ) -> None:
+        """Export the worker initialization duration and log its intervals."""
+        loads = getattr(self.model_runner, "_weight_load_intervals", None)
+        # An unsupported runner must not report weight loading as initialization.
+        if not isinstance(loads, list):
+            return
+        intervals = [*loads, (compile_start, compile_end)]
+        try:
+            init = duration_excluding_intervals(
+                self._startup_start_time, end, intervals
+            )
+        except (ValueError, TypeError):
+            logger.warning(
+                "Worker phase timings are invalid. Check the worker intervals. "
+                "Initialization remains unavailable."
+            )
+            return
+        model_name = self.vllm_config.model_config.model
+        # The multiprocess "max" mode exports the largest value over the workers.
+        INIT_DURATION.labels(model_name=model_name).set(init)
+        # The server log keeps the per-worker values for debugging.
+        logger.info(
+            "Startup intervals for worker: %s",
+            {
+                "model_name": model_name,
+                "worker_rank": self.rank,
+                "worker_pid": os.getpid(),
+                "data_parallel_rank": (
+                    self.vllm_config.parallel_config.data_parallel_index
+                ),
+                "clock": "perf_counter",
+                "start": self._startup_start_time,
+                "end": end,
+                "weight_load": loads,
+                "compile": (compile_start, compile_end),
+                "init_duration_seconds": init,
+            },
         )
 
     def _prefill_buckets(self) -> tuple[list[int], list[int]]:
@@ -1765,7 +2243,29 @@ class NeuronWorker(WorkerBase):
             The trace callable and its keyword arguments, plus (XLA capture
             path only) the resolved compiler arguments as a third element.
         """
-        if self.vllm_config.use_v2_model_runner:
+        stateless_decode = (
+            self.vllm_config.use_v2_model_runner
+            and getattr(self.model_runner, "_stateless_decode", False) is True
+            and self.model_runner._runs_stateless_decode(model_input)
+        )
+        if stateless_decode:
+            # GK decode on the V2 runner runs the stateless decode graph, the
+            # model compiled on its own, so trace that callable with its decode
+            # arguments.
+            target_model = (
+                self.model_runner._stateless_decode_model
+                if native_compile_only
+                else self.model_runner._stateless_decode_capture_model
+            )
+            if target_model is None:
+                raise RuntimeError(
+                    "MRv2 stateless decode compile target is unavailable "
+                    f"(native_compile_only={native_compile_only})."
+                )
+            kwargs = self.model_runner._build_stateless_decode_kwargs(
+                model_input, stage=False
+            )
+        elif self.vllm_config.use_v2_model_runner:
             # MRv2 pairs the adapter ABI with a compiled adapter callable: the
             # NATIVE precompile job drives the serving adapter (_forward_adapter,
             # compiled with the native Lite backend), and the XLA capture job
@@ -1807,6 +2307,29 @@ class NeuronWorker(WorkerBase):
         # third element, so the lane compiles the graph with the arguments the
         # in-process warmup scopes. A re-decorated wrapper serves the lane's NEFF,
         # so the two must agree.
+        #
+        # Restore LoRA warmup adapter_ids: ensures the LoRA-active qkv/mlp shapes
+        # get traced; the kernel subscripts adapter_ids when LoRA buffers are
+        # present, so a None here crashes the trace. Guarded to LoRA-enabled
+        # deployments only: non-LoRA models (e.g. Qwen3-MoE, Qwen3-VL)
+        # delegate forward(**kwargs) to an inner model that does not declare
+        # adapter_ids, so injecting it there would raise an unexpected-kwarg
+        # TypeError. Use lora_enabled, the condition that the model runner uses
+        # to apply LoRA. The runner sets it at init.
+        if (
+            self.model_runner.lora_enabled
+            and isinstance(kwargs, dict)
+            and "input_ids" in kwargs
+            and "adapter_ids" not in kwargs
+        ):
+            _iid = kwargs["input_ids"]
+            kwargs["adapter_ids"] = (
+                torch.arange(_iid.shape[0], dtype=torch.int64, device=_iid.device) % 2
+            )
+        # Both the native and XLA-capture paths carry the per-graph compiler
+        # arguments on the job's third element: the parallel-trace lane
+        # re-decorates the wrapper and must compile the graph with the same
+        # arguments the in-process warmup scopes.
         compiler_args = self.model_runner.resolve_graph_compiler_args(graph_type)
         return target_model, kwargs, compiler_args
 
@@ -1878,18 +2401,17 @@ class NeuronWorker(WorkerBase):
 
         if self.vllm_config.use_v2_model_runner:
             jobs: list[tuple] = []
-            for batch_size, _ctx_bucket in sorted(targets, reverse=True):
-                model_input = self.model_runner._build_decode_synthetic_inputs(
-                    batch_size,
-                    device=device,
-                )
-                jobs.append(
-                    self._build_trace_job(
-                        model_input,
-                        native_compile_only=native_compile_only,
-                        graph_type="decode",
+            for batch_size, ctx_bucket in sorted(targets, reverse=True):
+                for model_input in self.model_runner._decode_graph_inputs(
+                    batch_size, ctx_bucket=ctx_bucket, device=device
+                ):
+                    jobs.append(
+                        self._build_trace_job(
+                            model_input,
+                            native_compile_only=native_compile_only,
+                            graph_type="decode",
+                        )
                     )
-                )
             return jobs
 
         spec_decode_enabled = (
@@ -1991,8 +2513,8 @@ class NeuronWorker(WorkerBase):
 
         Native jobs invoke the separately compiled encoder tower that parent
         warmup uses, resolved through ``get_encoder()``; XLA-capture jobs use
-        ``encoder_capture_backend``. Buckets are sorted largest-first (LPT
-        scheduling).
+        ``encoder_capture_backend``. The jobs go in LPT order, the largest first:
+        by input tokens (blocks x block size), then by bucket.
         """
         if (
             not native_compile_only
@@ -2029,20 +2551,16 @@ class NeuronWorker(WorkerBase):
         )
         cache = self.model_runner.encoder_cache
         jobs: list[tuple] = []
-        for bucket in sorted(
-            encoder_neuron_config.num_encoder_input_buckets, reverse=True
-        ):
+        encoder_neuron_config.check_graph_shapes_dp()
+        shapes = sorted(
+            encoder_neuron_config.get_encoder_graph_shapes(),
+            key=lambda shape: (shape.num_blocks * shape.block_size, shape.bucket),
+            reverse=True,
+        )
+        for block_size, bucket, _ in shapes:
+            shape_config = encoder_neuron_config.for_block_size(block_size)
             kwargs = unwrapped.build_encoder_synthetic_inputs(
-                bucket, encoder_neuron_config, device
-            )
-            num_blocks = (
-                math.ceil(
-                    math.ceil(
-                        bucket / encoder_neuron_config.encoder_attention_block_size
-                    )
-                    / encoder_neuron_config.dp_size
-                )
-                * encoder_neuron_config.dp_size
+                bucket, shape_config, device
             )
             kwargs["encoder_cache_buffer"] = (
                 cache.buffer
@@ -2055,21 +2573,15 @@ class NeuronWorker(WorkerBase):
                     device=device,
                 )
             )
-            kwargs["write_block_ids"] = torch.zeros(
-                num_blocks, dtype=torch.int64, device=device
-            )
             if native_compile_only:
                 # VISIONGRAD: the grad mode a tensor is created in decides its
                 # dispatch key set, and the guard checks that set, so build the
                 # inputs in the mode the call uses. The XLA branch is untouched.
                 with self._encoder_grad_context():
                     kwargs = unwrapped.build_encoder_synthetic_inputs(
-                        bucket, encoder_neuron_config, device
+                        bucket, shape_config, device
                     )
                     kwargs["encoder_cache_buffer"] = cache.buffer
-                    kwargs["write_block_ids"] = torch.zeros(
-                        num_blocks, dtype=torch.int64, device=device
-                    )
                 jobs.append(
                     (
                         self._encoder_job_callable(target_model),
@@ -2082,52 +2594,57 @@ class NeuronWorker(WorkerBase):
         return jobs
 
     def _run_parallel_trace_jobs(
-        self, jobs: list[tuple], *, native_compile_only: bool = False
+        self,
+        jobs: list[tuple],
+        *,
+        native_compile_only: bool = False,
     ) -> bool:
         """Send target-model trace jobs to the parallel-trace fork pool.
 
-        Returns True if the pool ran, False if it was bypassed via
-        ``VLLM_NEURON_DISABLE_PARALLEL_TRACE`` (caller falls back to
-        the in-process sequential path).
+        Returns True if the pool ran. Returns False when parallel trace is
+        disabled and the caller must use the in-process sequential path.
         """
+        if envs.VLLM_NEURON_DISABLE_PARALLEL_TRACE:
+            return False
+
         from libtorch_neuronx_lite.compile.parallel_trace import parallel_trace
 
         from vllm_neuron.parallel.neuron_parallel_state import (
             spmd_rank_tensors_on_meta,
         )
 
-        if envs.VLLM_NEURON_DISABLE_PARALLEL_TRACE:
-            return False
-        # native_compile_only exists only in the native lite wheel's
-        # parallel_trace(). The XLA route runs on the base image's default lite,
-        # whose older signature would raise TypeError on the kwarg, so only pass
-        # it on the native path. The native path traces on the real device
-        # (see build_prefill/build_decode_trace_jobs), so it doesn't hit the
-        # meta/real-device rank-tensor collision the meta-trace path does.
-        if native_compile_only:
-            # The file-store rendezvous provides no port usable as a socket
-            # namespace, so give the native parallel-trace pool a stable
-            # per-engine compile-service socket (keyed by the executor parent
-            # pid, shared by all of this engine's workers).
-            os.environ.setdefault(
-                "NEURON_COMPILE_SERVICE_SOCKET",
-                f"/tmp/neuron_compile_service_{os.getuid()}_{os.getppid()}.sock",
-            )
-            parallel_trace(
-                jobs=jobs,
-                parent_rank=self.rank,
-                native_compile_only=True,
-            )
-        else:
-            # The fork-children meta-swap the model's params/buffers, but the SPMD
-            # rank tensors live on the vLLM group objects (not the model), so they
-            # stay on the real device and collide with the meta-traced graph. Swap
-            # them to meta for the duration of the (synchronous) trace pool — forked
-            # children inherit the meta tensors via copy-on-write; the parent's
-            # originals are restored on exit so the real per-rank value is bound at
-            # runtime.
-            with spmd_rank_tensors_on_meta():
-                parallel_trace(jobs=jobs, parent_rank=self.rank)
+        with _trace_pool_local_world_size(self.vllm_config.parallel_config):
+            # native_compile_only exists only in the native lite wheel's
+            # parallel_trace(). The XLA route runs on the base image's default
+            # lite, whose older signature would raise TypeError on the kwarg, so
+            # only pass it on the native path. The native path traces on the real
+            # device (see build_prefill/build_decode_trace_jobs), so it doesn't
+            # hit the meta/real-device rank-tensor collision the meta-trace path
+            # does.
+            if native_compile_only:
+                # The file-store rendezvous provides no port usable as a socket
+                # namespace, so give the native parallel-trace pool a stable
+                # per-engine compile-service socket (keyed by the executor parent
+                # pid, shared by all of this engine's workers).
+                os.environ.setdefault(
+                    "NEURON_COMPILE_SERVICE_SOCKET",
+                    f"/tmp/neuron_compile_service_{os.getuid()}_{os.getppid()}.sock",
+                )
+                parallel_trace(
+                    jobs=jobs,
+                    parent_rank=self.rank,
+                    native_compile_only=True,
+                )
+            else:
+                # The fork-children meta-swap the model's params/buffers, but the
+                # SPMD rank tensors live on the vLLM group objects (not the model),
+                # so they stay on the real device and collide with the
+                # meta-traced graph. Swap them to meta for the duration of the
+                # (synchronous) trace pool — forked children inherit the meta
+                # tensors via copy-on-write; the parent's originals are restored
+                # on exit so the real per-rank value is bound at runtime.
+                with spmd_rank_tensors_on_meta():
+                    parallel_trace(jobs=jobs, parent_rank=self.rank)
         return True
 
     def _prefill_compile_targets(self) -> list[tuple[int, int]]:
@@ -2210,7 +2727,7 @@ class NeuronWorker(WorkerBase):
 
         if encoder_jobs:
             logger.info(
-                "Extracting graphs for %d encoder buckets",
+                "Encoder graph capture: %d graphs",
                 len(encoder_jobs),
             )
 
@@ -2230,8 +2747,60 @@ class NeuronWorker(WorkerBase):
             target_jobs += self._build_drafter_trace_jobs(
                 prefill_buckets, decode_targets
             )
+        elif (
+            native_compile_only
+            and self.vllm_config.use_v2_model_runner
+            and self.model_runner._draft_adapter is not None
+        ):
+            target_jobs += self._build_v2_draft_trace_jobs(
+                prefill_buckets, decode_targets
+            )
 
-        if self._run_parallel_trace_jobs(
+        # TODO: Temporary, like v2/trace_jobs.py. Remove the hybrid grouping and
+        # the caching-precompile check below when hybrid models compile as one
+        # graph.
+        has_hybrid_trace_jobs = self._has_hybrid_trace_jobs(native_compile_only)
+        if has_hybrid_trace_jobs:
+            from vllm_neuron.vllm.worker.v2.trace_jobs import group_native_trace_jobs
+
+            bucket_count = len(target_jobs)
+            target_jobs = group_native_trace_jobs(target_jobs)
+            logger.info(
+                "Keep %d hybrid trace buckets in %d compiled callable groups.",
+                bucket_count,
+                len(target_jobs),
+            )
+
+        page_copy_jobs = []
+        page_copy_builder = getattr(
+            type(self.model_runner), "build_kv_cache_page_copy_trace_jobs", None
+        )
+        if native_compile_only and page_copy_builder is not None:
+            from vllm_neuron.vllm.worker.v2.trace_jobs import group_native_trace_jobs
+
+            page_copy_jobs = self.model_runner.build_kv_cache_page_copy_trace_jobs()
+            page_copy_groups = group_native_trace_jobs(page_copy_jobs)
+            target_jobs += page_copy_groups
+            logger.info(
+                "Add %d cache page-copy buckets in %d compiled callable groups.",
+                len(page_copy_jobs),
+                len(page_copy_groups),
+            )
+
+        run_parallel_trace = bool(target_jobs)
+        if run_parallel_trace and has_hybrid_trace_jobs:
+            from vllm_neuron.vllm.inductor_cache import caching_precompile_enabled
+
+            if caching_precompile_enabled():
+                # Forked trace workers inherit one TorchInductor directory and
+                # can write the same Dynamo package concurrently. Use the
+                # in-process warmup path below so package writes are serial.
+                logger.info(
+                    "Parallel recurrent warmup cannot use caching precompile. "
+                    "Use sequential native warmup to serialize package writes."
+                )
+                run_parallel_trace = False
+        if run_parallel_trace and self._run_parallel_trace_jobs(
             target_jobs, native_compile_only=native_compile_only
         ):
             # The native pool already compiled the drafter graphs. The XLA route
@@ -2258,6 +2827,31 @@ class NeuronWorker(WorkerBase):
             self._extract_decode_graphs_sequential(decode_targets)
         if not skip_encoder:
             self._extract_encoder_graphs()
+
+    def _has_hybrid_trace_jobs(self, native_compile_only: bool) -> bool:
+        """Return whether native V2 trace jobs belong to a hybrid model.
+
+        Their buckets must stay in one trace lane per compiled callable.
+        """
+        from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+
+        if not native_compile_only or not self.vllm_config.use_v2_model_runner:
+            return False
+        # The target's recurrent compile regions need grouping whatever the
+        # drafter is. The runner rejects drafters that cannot keep the state.
+        cache = getattr(self.model_runner, "_kv_cache_config", None)
+        if cache is None:
+            return False
+        for group in cache.kv_cache_groups:
+            spec = group.kv_cache_spec
+            specs = (
+                spec.kv_cache_specs.values()
+                if isinstance(spec, UniformTypeKVCacheSpecs)
+                else (spec,)
+            )
+            if any(isinstance(item, MambaSpec) for item in specs):
+                return True
+        return False
 
     def _extract_prefill_graphs_sequential(
         self, buckets: list[tuple[int, int]]
@@ -2327,6 +2921,43 @@ class NeuronWorker(WorkerBase):
             for n, r, m in args
         ]
 
+    def _build_v2_draft_trace_jobs(
+        self,
+        prefill_buckets: list[tuple[int, int]],
+        decode_targets: list[tuple[int, int]],
+    ) -> list[tuple]:
+        """Build one MRv2 draft-graph job per target graph that warmup runs.
+
+        The MRv2 warmup runs the draft graph after every prefill bucket and
+        every decode graph. Each job carries one of those inputs and the
+        compiler arguments its warmup uses, largest first.
+        """
+        runner = self.model_runner
+        device = runner.device
+        jobs = [
+            (
+                runner._trace_draft_graph,
+                {
+                    "model_input": runner._build_prefill_synthetic_inputs(
+                        bucket_size, kv_seg_size, device=device
+                    )
+                },
+                None,
+            )
+            for bucket_size, kv_seg_size in sorted(prefill_buckets, reverse=True)
+        ]
+        decode_args = runner.resolve_graph_compiler_args("decode")
+        # The MRv2 decode graph inputs depend only on the batch size.
+        batch_sizes = {batch_size for batch_size, _ in decode_targets}
+        for batch_size in sorted(batch_sizes, reverse=True):
+            jobs.extend(
+                (runner._trace_draft_graph, {"model_input": model_input}, decode_args)
+                for model_input in runner._decode_graph_inputs(
+                    batch_size, device=device
+                )
+            )
+        return jobs
+
     def _extract_prefill_drafter_graphs(self, buckets: list[tuple[int, int]]) -> None:
         """Sequentially extract the eagle drafter prefill graphs.
 
@@ -2355,7 +2986,8 @@ class NeuronWorker(WorkerBase):
     def _extract_encoder_graphs(self) -> None:
         """Extract encoder HLO graphs.
 
-        Drives the capture backend directly with synthetic per-bucket inputs.
+        Drives the capture backend directly with synthetic inputs for each graph
+        (block size, block count).
         """
         from libtorch_neuronx_lite.compile.capture_backend import CaptureComplete
         from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
@@ -2365,33 +2997,26 @@ class NeuronWorker(WorkerBase):
         if unwrapped is None:
             return
 
-        sorted_buckets = sorted(encoder_neuron_config.num_encoder_input_buckets)
+        encoder_neuron_config.check_graph_shapes_dp()
+        shapes = encoder_neuron_config.get_encoder_graph_shapes()
         logger.info(
-            "Extracting encoder graphs for %d buckets: %s",
-            len(sorted_buckets),
-            sorted_buckets,
+            "Encoder graph capture: %d graphs (block_size, bucket): %s",
+            len(shapes),
+            [(shape.block_size, shape.bucket) for shape in shapes],
         )
 
         capture_backend = self.model_runner.encoder_capture_backend
         meta = torch.device("meta")
-        for i, bucket in enumerate(sorted_buckets, 1):
+        for i, (block_size, bucket, _) in enumerate(shapes, 1):
             logger.info(
-                "  [%s/%s] Extracting encoder graph: bucket=%s",
+                "  [%s/%s] Capture of the encoder graph: bucket=%s, block_size=%s",
                 i,
-                len(sorted_buckets),
+                len(shapes),
                 bucket,
+                block_size,
             )
             encoder_inputs = unwrapped.build_encoder_synthetic_inputs(
-                bucket, encoder_neuron_config, meta
-            )
-            num_blocks = (
-                math.ceil(
-                    math.ceil(
-                        bucket / encoder_neuron_config.encoder_attention_block_size
-                    )
-                    / encoder_neuron_config.dp_size
-                )
-                * encoder_neuron_config.dp_size
+                bucket, encoder_neuron_config.for_block_size(block_size), meta
             )
             cache = self.model_runner.encoder_cache
             encoder_inputs["encoder_cache_buffer"] = torch.empty(
@@ -2400,9 +3025,6 @@ class NeuronWorker(WorkerBase):
                 cache.fat_dim,
                 dtype=cache.dtype,
                 device=meta,
-            )
-            encoder_inputs["write_block_ids"] = torch.zeros(
-                num_blocks, dtype=torch.int64, device=meta
             )
             try:
                 # Scope the "encoder" compiler args, so the capture records -O3.
@@ -2413,8 +3035,9 @@ class NeuronWorker(WorkerBase):
             except CaptureComplete:
                 pass
             logger.info(
-                "  Successfully extracted encoder graph for bucket %s",
+                "  Successfully extracted encoder graph for bucket %s, block_size %s",
                 bucket,
+                block_size,
             )
 
     def _warmup_prefill(self) -> None:
@@ -2602,9 +3225,10 @@ class NeuronWorker(WorkerBase):
     # VISIONGRAD: the grad mode comes from _encoder_grad_context, which the trace
     # path uses too, so the two cannot drift apart.
     def _warmup_encoder(self) -> None:
-        """Warm up the encoder by loading NEFFs for each bucket.
+        """Load the NEFF of each encoder graph, and warm up the encoder.
 
-        Drives the compiled encoder directly with synthetic per-bucket inputs.
+        Drives the compiled encoder directly with synthetic inputs for each graph
+        (block size, block count).
         """
         from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
 
@@ -2615,11 +3239,12 @@ class NeuronWorker(WorkerBase):
         if encoder_neuron_config.num_encoder_input_buckets is None:
             if has_encoder_warmup:
                 raise ValueError(
-                    "Model supports an encoder but num_encoder_input_buckets is not "
-                    "configured. The encoder requires bucket configuration "
-                    "for Neuron compilation."
+                    "Model supports an encoder but encoder_graph_shapes is not "
+                    "configured. The encoder needs its graphs for Neuron "
+                    "compilation. Set encoder_graph_shapes in "
+                    "encoder_neuron_config."
                 )
-            logger.info("No encoder token buckets configured, skipping encoder warmup")
+            logger.info("No encoder graphs configured, skipping encoder warmup")
             return
 
         if not has_encoder_warmup:
@@ -2633,42 +3258,31 @@ class NeuronWorker(WorkerBase):
             logger.info("Model builds no encoder tower, skipping encoder warmup")
             return
 
-        sorted_buckets = sorted(encoder_neuron_config.num_encoder_input_buckets)
+        shapes = encoder_neuron_config.get_encoder_graph_shapes()
         logger.info(
-            "Warming up the encoder for %d buckets: %s",
-            len(sorted_buckets),
-            sorted_buckets,
+            "Encoder warmup: %d graphs (block_size, bucket): %s",
+            len(shapes),
+            [(shape.block_size, shape.bucket) for shape in shapes],
         )
 
         device = next(unwrapped.get_encoder().parameters()).device
-        for i, bucket in enumerate(sorted_buckets):
-            num_blocks = math.ceil(
-                bucket / encoder_neuron_config.encoder_attention_block_size
-            )
-            # Pad num_blocks to be divisible by dp_size for even DP scatter
-            if encoder_neuron_config.dp_size > 1:
-                num_blocks = (
-                    math.ceil(num_blocks / encoder_neuron_config.dp_size)
-                    * encoder_neuron_config.dp_size
-                )
+        # Audio buckets count blocks, not tokens, so the log has no block count.
+        for i, (block_size, bucket, _) in enumerate(shapes):
             logger.info(
-                "  Encoder warmup [%d/%d]: bucket=%d, num_blocks=%d",
+                "  Encoder warmup [%d/%d]: bucket=%d, block_size=%d",
                 i + 1,
-                len(sorted_buckets),
+                len(shapes),
                 bucket,
-                num_blocks,
+                block_size,
             )
 
             with self._encoder_grad_context():
                 encoder_inputs = unwrapped.build_encoder_synthetic_inputs(
-                    bucket, encoder_neuron_config, device
+                    bucket, encoder_neuron_config.for_block_size(block_size), device
                 )
             try:
                 encoder_inputs["encoder_cache_buffer"] = (
                     self.model_runner.encoder_cache.buffer
-                )
-                encoder_inputs["write_block_ids"] = torch.zeros(
-                    num_blocks, dtype=torch.int64, device=device
                 )
                 # Scope the "encoder" compiler args, so warmup loads the -O3 NEFF.
                 with (
@@ -2678,19 +3292,29 @@ class NeuronWorker(WorkerBase):
                     ),
                 ):
                     _ = unwrapped.get_encoder()(**encoder_inputs)
-                logger.info("  Successfully warmed up encoder bucket %d", bucket)
+                logger.info(
+                    "  Successfully warmed up encoder bucket %d, block_size %d",
+                    bucket,
+                    block_size,
+                )
             except Exception as e:
                 logger.error(
-                    "  Failed to warmup encoder bucket %d: %s",
+                    "  Failed to warmup encoder bucket %d, block_size %d: %s",
                     bucket,
+                    block_size,
                     e,
                     exc_info=True,
                 )
                 raise RuntimeError(
-                    f"Encoder warmup failed for bucket {bucket}. Error: {e}"
+                    f"Encoder warmup failed for bucket {bucket} "
+                    f"(block_size {block_size}). Error: {e}"
                 ) from e
 
         logger.info("Encoder warmup complete")
+
+    def get_model(self):
+        """Return the underlying model for framework inspection."""
+        return self.model_runner.get_model()
 
     # serving: must match what warmup compiled
     @in_lane_grad_mode
@@ -2797,6 +3421,20 @@ class NeuronWorker(WorkerBase):
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
+
+    def synchronize_device(self) -> None:
+        """Wait until the device work of this worker is complete.
+
+        The engine calls this when a scheduler pause completes. The base method uses
+        ``torch.accelerator``, which the native backend does not implement.
+
+        Example:
+            >>> worker.synchronize_device()  # doctest: +SKIP
+        """
+        if envs.is_native_backend() and not envs.VLLM_NEURON_CPU_MODE:
+            torch.neuron.synchronize()
+            return
+        super().synchronize_device()
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
@@ -2939,6 +3577,22 @@ class NeuronWorker(WorkerBase):
         """
         return self.model_runner.get_encoder_cache()
 
+    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
+        """Return the per-request vision encoder timing from the model runner.
+
+        The mm-processor benchmark calls this through a collective RPC. The call
+        reads and clears the timing registry. It returns an empty dict when the
+        model runner does not collect encoder timing.
+
+        Example:
+            >>> worker.get_encoder_timing_stats()
+            {'req-0': {'encoder_forward_secs': 0.21, 'num_encoder_calls': 1}}
+        """
+        get_stats = getattr(self.model_runner, "get_encoder_timing_stats", None)
+        if get_stats is None:
+            return {}
+        return get_stats()
+
     def enable_encoder_cache_snapshot(self) -> None:
         """Enable encoder cache snapshotting (lightweight, no serialization).
 
@@ -2958,8 +3612,8 @@ class NeuronWorker(WorkerBase):
     def get_async_scheduling_stats(self) -> dict:
         """Return async scheduling step counters from the model runner.
 
-        Returns a dict with ``async_steps`` and ``sync_fallback_steps``.
-        Returns zeros when async scheduling is not enabled.
+        Returns a dict with ``async_steps``, ``sync_fallback_steps`` and
+        ``admission_drain_steps``. Returns zeros when async scheduling is not enabled.
 
         Example:
             >>> stats = worker.get_async_scheduling_stats()
@@ -2967,10 +3621,17 @@ class NeuronWorker(WorkerBase):
             42
         """
         if not getattr(self.model_runner, "use_async_scheduling", False):
-            return {"async_steps": 0, "sync_fallback_steps": 0}
+            return {
+                "async_steps": 0,
+                "sync_fallback_steps": 0,
+                "admission_drain_steps": 0,
+            }
         return {
             "async_steps": self.model_runner._async_steps,
             "sync_fallback_steps": self.model_runner._sync_fallback_steps,
+            "admission_drain_steps": getattr(
+                self.model_runner, "_admission_drain_steps", 0
+            ),
         }
 
     def _use_neuron_device(self) -> bool:
@@ -2981,3 +3642,20 @@ class NeuronWorker(WorkerBase):
         This check returns if neuron is the device type being used with vLLM.
         """
         return not envs.VLLM_NEURON_CPU_MODE and not envs.VLLM_NEURON_CPU_COMPILE
+
+    # ── LoRA API ─────────────────────────────────────────────────────────────
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        """Load a LoRA adapter into an adapter slot. See ``NeuronModelRunner.add_lora``."""
+        return self.model_runner.add_lora(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        """Remove a LoRA adapter from its slot. See ``NeuronModelRunner.remove_lora``."""
+        return self.model_runner.remove_lora(lora_id)
+
+    def pin_lora(self, lora_id: int) -> bool:
+        """Return False. Neuron does not support pinned LoRA adapters."""
+        return False
+
+    def list_loras(self) -> set[int]:
+        """Return the ``lora_int_id`` of each resident adapter."""
+        return self.model_runner.list_loras()

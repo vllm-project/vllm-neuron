@@ -43,6 +43,7 @@ from nkilib.core.rmsnorm.rmsnorm_mx_prefill import (
 from nkilib.core.utils.common_types import RouterActFnType
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 
@@ -318,7 +319,7 @@ def rmsnorm_mx_prefill(
         wrapped = wrap_nki(_rmsnorm_mx_prefill_kernel)
         if pack_affinities:
             # Affinities folded into out_packed -> kernel returns [out_packed, expert_index].
-            outs = wrapped[2](
+            outs = wrapped[get_logical_nc_config()](
                 hidden_states=hidden_3d,
                 gamma=gamma,
                 router_weights=router_weights,
@@ -340,7 +341,7 @@ def rmsnorm_mx_prefill(
             return out_packed, expert_index
         # Option A: kernel returns [out_packed, expert_index, expert_affinities]; drop
         # expert_index (build_blockwise_mapping derives blocks from dense affinities).
-        outs = wrapped[2](
+        outs = wrapped[get_logical_nc_config()](
             hidden_states=hidden_3d,
             gamma=gamma,
             router_weights=router_weights,

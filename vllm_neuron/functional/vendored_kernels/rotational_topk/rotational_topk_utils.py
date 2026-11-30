@@ -33,6 +33,13 @@ FLOAT32_MIN = np.finfo(np.float32).min.item()
 BFLOAT16_MIN = -9948.0
 
 
+def _get_dtype_lowest(dtype) -> float:
+    """Return the lowest finite value of a bf16 or fp32 input."""
+    if dtype == nl.bfloat16:
+        return -3.3895313892515355e38
+    return FLOAT32_MIN
+
+
 def _get_dtype_min(dtype):
     """Get minimum value for padding based on dtype."""
     if dtype == nl.bfloat16:
@@ -403,6 +410,37 @@ class RotationalTopkConfig(nl.NKIObject):
 _SMALL_K_THRESHOLD = 64
 
 
+def _folds_hold_local_k(vocab_size: int, n_stages: int, local_k: int) -> bool:
+    """Return True if each fold of a row has at least ``local_k`` real elements.
+
+    The folded load splits a row into ``n_stages`` folds of
+    ``div_ceil(vocab_size, n_stages)`` elements. The last fold can be shorter, and
+    -inf pad slots fill its end. Each stage selects ``local_k`` elements from each
+    fold. If a fold has fewer real elements, the stage must select a pad: the pad
+    index is not a real index, and the rotation matmul changes -inf to NaN
+    (0 * -inf). One stage (the scanning path) has no folds and no pads.
+    """
+    if n_stages == 1:
+        return True
+    return vocab_size - (n_stages - 1) * div_ceil(vocab_size, n_stages) >= local_k
+
+
+def _largest_n_stages_with_full_folds(
+    orig_k: int, vocab_size: int, n_stages: int
+) -> int:
+    """Return the largest stage count <= ``n_stages`` whose folds hold the local k.
+
+    One stage always qualifies, so the loop stops.
+    """
+    while not _folds_hold_local_k(
+        vocab_size,
+        n_stages,
+        get_ceil_aligned_size(div_ceil(orig_k, n_stages), HW_PARAMS.topk_per_stage),
+    ):
+        n_stages -= 1
+    return n_stages
+
+
 def _calculate_rotational_constants_baseline(
     orig_k: int, vocab_size: int, pmax: int, BxS_tile: int
 ) -> Tuple[int, int, int, int, int]:
@@ -419,6 +457,7 @@ def _calculate_rotational_constants_baseline(
 
     n_stages = min(max_n_stages, ideal_n_stages)
     n_stages = max(n_stages, min_n_stages_for_hw)
+    n_stages = _largest_n_stages_with_full_folds(orig_k, vocab_size, n_stages)
 
     kernel_assert(
         n_stages <= max_n_stages,
@@ -459,6 +498,8 @@ def _estimate_rotational_cost(
     sf = div_ceil(vocab_size, ns)
     cf = sf + ns * lk
     if sf > MAX_FREE_DIM or cf > MAX_FREE_DIM:
+        return float("inf")
+    if not _folds_hold_local_k(vocab_size, ns, lk):
         return float("inf")
 
     topk_cost = 0
@@ -612,6 +653,7 @@ def _find_optimal_tile_size_baseline(
         ideal_n_stages = div_ceil(min(orig_k, vocab_size), HW_PARAMS.topk_per_stage)
         n_stages = min(max_n_stages, ideal_n_stages)
         n_stages = max(n_stages, min_n_stages_for_hw)
+        n_stages = _largest_n_stages_with_full_folds(orig_k, vocab_size, n_stages)
 
         if n_stages > max_n_stages:
             continue
@@ -737,6 +779,11 @@ def create_rotational_topk_config(
     n_stages = const_info[2]
     stage_free_size = const_info[3]
     padded_vocab_size = const_info[4]
+    kernel_assert(
+        _folds_hold_local_k(vocab_size, n_stages, local_top_k_per_stage),
+        f"A fold of {n_stages} stages has fewer than {local_top_k_per_stage} real "
+        f"elements at vocab_size {vocab_size}. Use another k or vocab_size.",
+    )
 
     if orig_k != padded_k:
         sorted_flag = True
@@ -855,10 +902,16 @@ def build_stage_offsets(n_stages: int, bxs_size: int, stage_free_size: int):
         pattern=[[0, bxs_size], [stage_free_size, n_stages]],
     )
     offsets = nl.ndarray((padded, 1), dtype=nl.float32, buffer=nl.sbuf)
-    for i in nl.affine_range(padded // 32):
+    # Transpose in <=32-wide chunks, clamping the last chunk to total_partition_dim
+    # so it never reads the alignment padding that iota does not fill.
+    # (Upstream nkilib b781f0b9b.)
+    n_chunks = (total_partition_dim + 31) // 32
+    for i in nl.affine_range(n_chunks):
+        chunk = min(32, total_partition_dim - i * 32)
+        chunk_slice = nl.ds(i * 32, chunk)
         nisa.nc_transpose(
-            dst=offsets[nl.ds(i * 32, 32), 0:1],
-            data=lhs[0:1, nl.ds(i * 32, 32)],
+            dst=offsets[chunk_slice, 0:1],
+            data=lhs[0:1, chunk_slice],
             engine=nisa.vector_engine,
         )
     return offsets[0:total_partition_dim, 0:1]
@@ -990,6 +1043,14 @@ def naive_scanning_topk(
         hbm_slice = nl.ds(tile_batch_start, tile_bxs)
         sbuf_slice = nl.ds(0, tile_bxs)
         nisa.dma_copy(dst=inp_sbuf[sbuf_slice, :], src=inp[hbm_slice, :])
+        # A -inf input aliases the -inf that nc_match_replace8 writes into a used
+        # slot. Change it to the lowest finite value.
+        nisa.tensor_scalar(
+            dst=inp_sbuf[sbuf_slice, :],
+            data=inp_sbuf[sbuf_slice, :],
+            op0=nl.maximum,
+            operand0=_get_dtype_lowest(inp.dtype),
+        )
 
         sbuf_topk_values, sbuf_topk_indices = topk_core(data=inp_sbuf, k=k)
         nisa.dma_copy(

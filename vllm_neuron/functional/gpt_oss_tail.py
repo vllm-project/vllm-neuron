@@ -59,6 +59,7 @@ logger = logging.getLogger(__name__)
 # model construction.
 try:
     from vllm_neuron.functional.vendored_kernels.gpt_oss_tail_chunked import (
+        TAIL_TOPK_CHUNKS as _SPEC_VERIFY_TOPK_CHUNKS,
         _HW_SORT_AVAILABLE as _CHUNKED_HW_SORT_AVAILABLE,
         compose_hops as _chunked_compose_hops,
         gpt_oss_tail_chunked_megakernel as _chunked_megakernel,
@@ -67,6 +68,7 @@ try:
 
     _CHUNKED_AVAILABLE = True
 except ImportError:  # pragma: no cover - depends on nki and the installed nkilib
+    _SPEC_VERIFY_TOPK_CHUNKS = None
     _chunked_compose_hops = None
     _chunked_megakernel = None
     _chunked_owned_row_block = None
@@ -93,13 +95,23 @@ _SUPPORTED_K = 256
 # nkilib validates width, p, and k. This gate does not repeat that check because v_s and k are fixed.
 # If either changes, validate snake_padded_n(v_s), not v_s.
 
-# Rows equal local batch times lm_head_dp_size. The supported deployment has 128 rows.
-# Larger validated kernel batches are different serving configurations, so the gate rejects them.
-_SUPPORTED_ROWS = 128
+# Rows equal the sampled positions times lm_head_dp_size. A plain decode step samples one
+# position for each sequence: 8 x 16 = 128 rows for the C128 GK decode, 32 x 16 = 512 for the C512
+# GK decode and 64 x 16 = 1024 for the C1024 GK decode. A speculative verify step samples
+# 1 + num_speculative_tokens positions for each sequence, so the C128 GK decode with 3 speculative
+# tokens gives 8 x 4 x 16 = 512 rows. The kernel gives each of the 128 ranks rows / 128 of them:
+# 1, 4 and 8. The gate admits a count only on the step kind that a device test measured it on,
+# because the kernel has faults that occur in one NEFF only. Other row counts are different
+# serving configurations, so the gate rejects them.
+# _SUPPORTED_ROWS holds the counts of a plain decode step. They include the count of a verify step.
+_SUPPORTED_ROWS = (128, 512, 1024)
+_SUPPORTED_SPEC_VERIFY_ROWS = 512
 
 # Draw widths measured on hardware. The caller uses only the first `rows` values.
-# Tests require that prefix to contain one distinct value per row.
-_MEASURED_DRAW_WIDTH = {8: 16, 128: 256}
+# Tests require that prefix to contain one distinct value per row. On Trn3, torch.rand(n) can
+# repeat a value: torch.rand(1024) has 1023 distinct values. Thus each row count draws twice its
+# rows, and a device test checks that the first `rows` values are distinct.
+_MEASURED_DRAW_WIDTH = {8: 16, 128: 256, 512: 1024, 1024: 2048}
 
 # This matches sampling.py::_multinomial when the fused tail is off.
 # The caller supplies a draw, so the kernel's three-column fallback is unused.
@@ -158,18 +170,19 @@ _SUPPORTED_HOPS = ((8, 16), (128,))
 _SUPPORTED_EMBEDDING_DP = (1, 16)
 _SUPPORTED_EP = 128
 
-# The all-to-all decomposition. (8, 16) is the DEFAULT because it is the only layout THIS GATE admits
-# and the one measured to run here: hop 0 stays inside one device and hop 1 takes one core from every
-# device. No evidence here establishes that as a universal runtime property, so do not say "every
-# runtime": shipped one-hop and (8, 4, 4) results contradict the universal form. ORDER MATTERS -- (16, 8) puts 16 contiguous ranks
-# in hop 0, which spans two devices, and is rejected like (128,).
-# One 128-rank hop is faster by 2.239 us (0.03415% of engine-active time) and makes the row map the
-# identity, but the gate REFUSES it on every runtime: it needs an all-to-all coalesced over a group
-# holding several cores on each of several devices, and a measured stack fails
-# at warm-up with no mesh subtype for the collective. So setting (128,) only costs the kernel: it
-# parses, the gate refuses it, and the tail falls back to torch. Reaching it needs the gate widened
-# together with a runtime that executes the collective, not a config change.
+# The all-to-all decomposition when neuron_config.gpt_oss_tail_hops is unset. (8, 16) runs on any
+# runtime build: hop 0 stays inside one device and hop 1 takes one core from every device. ORDER
+# MATTERS -- (16, 8) puts 16 contiguous ranks in hop 0, which spans two devices, and the gate rejects
+# it. The GK decode recipes set (128,), one 128-rank hop, which makes the row map the identity and
+# needs runtime build 42cf17c9a or later. See _SUPPORTED_HOPS.
 _DEFAULT_HOPS = (8, 16)
+
+# The meshes measured at each row count. The C512 and C1024 GK decodes ran only with one 128-rank
+# hop, so 512 or 1024 rows with another mesh keep the torch tail.
+_SUPPORTED_HOPS_FOR_ROWS = {128: _SUPPORTED_HOPS, 512: ((128,),), 1024: ((128,),)}
+# The meshes measured on a verify step. The C128 GK decode with EAGLE3 drafts ran only with the
+# default mesh, so a verify step with another mesh keeps the torch tail.
+_SUPPORTED_SPEC_VERIFY_HOPS = (_DEFAULT_HOPS,)
 
 # ONE program, always: the kernel asserts ``n_prgs == 1``. Every stage after the collective is
 # unsharded and carries no core_barrier, so two programs would race on the same buffers.
@@ -550,6 +563,7 @@ def gpt_oss_tail_reject_reason(
     ep: int,
     hops: Tuple[int, ...],
     lm_head_tp_ranks: Tuple[int, ...],
+    is_spec_verify: bool,
     mode: TailMode = TailMode.CHUNKED,
 ) -> Optional[str]:
     """Return None if the fused tail can run at this shape, else a reason why it cannot.
@@ -584,11 +598,15 @@ def gpt_oss_tail_reject_reason(
         hops: the all-to-all hop sizes. Their product must equal ``world``.
         lm_head_tp_ranks: the group's global ranks in group order. Must be 0..VTP-1 in
             order, because the kernel's mesh assumes exactly that.
+        is_spec_verify: True on a speculative verify step, which has more than one token for
+            each sequence. The gate admits 128, 512 and 1024 rows on a plain decode step, and 512
+            rows with the default mesh on a verify step.
         mode: the resolved mode. ``OFF`` reports the switch.
 
     The four degrees are keyword-only and have NO default, on purpose. A default equal to the
     supported value would admit every caller that forgot to pass one, which is the
-    over-admission this argument exists to close.
+    over-admission this argument exists to close. ``is_spec_verify`` has no default for the
+    same reason: each default admits a row count and mesh on a step kind that no test measured.
 
     Example:
         >>> import torch
@@ -600,7 +618,7 @@ def gpt_oss_tail_reject_reason(
         >>> reason = gpt_oss_tail_reject_reason(
         ...     probe, 128, 3072, 1571, 256, 128, 2880,
         ...     tp=8, lm_head_dp=16, embedding_dp=16, ep=128,
-        ...     hops=(8, 16), lm_head_tp_ranks=tuple(range(128)),
+        ...     hops=(8, 16), lm_head_tp_ranks=tuple(range(128)), is_spec_verify=False,
         ... )
     """
     reason = _reject_reason(
@@ -617,6 +635,7 @@ def gpt_oss_tail_reject_reason(
         ep=ep,
         hops=hops,
         lm_head_tp_ranks=lm_head_tp_ranks,
+        is_spec_verify=is_spec_verify,
         mode=mode,
     )
     _log_tail_choice(
@@ -640,6 +659,7 @@ def _reject_reason(
     ep: int,
     hops: Tuple[int, ...],
     lm_head_tp_ranks: Tuple[int, ...],
+    is_spec_verify: bool,
     mode: TailMode = TailMode.CHUNKED,
 ) -> Optional[str]:
     """The checks themselves; the public wrapper adds the one log line.
@@ -648,7 +668,8 @@ def _reject_reason(
     ``_size_reject_reason``, which holds the only ``return None`` in the trio. So the order
     decides which reason an operator sees first, never whether a shape is admitted.
     """
-    if not can_run_kernel(probe):
+    # The chunked tail runs at LNC=1 by design. Both of its stages use one program.
+    if not can_run_kernel(probe, is_lnc1_kernel=True):
         return "kernels-unavailable"
     if not _CHUNKED_AVAILABLE:
         # The vendored kernel failed to import, so nki or nkilib.core.utils is missing.
@@ -675,9 +696,19 @@ def _reject_reason(
         # rows_per_rank = gbs // vtp. A non-multiple asserts inside the traced kernel, so refuse
         # here and name the divisor. At the supported world this also makes gbs a multiple of 8.
         return f"rows-{n_rows}-not-multiple-of-vtp-{world}"
-    if n_rows != _SUPPORTED_ROWS:
-        # One concurrency is the target, so one row count is correct. See _SUPPORTED_ROWS.
-        return f"rows-{n_rows}-unsupported-expected-{_SUPPORTED_ROWS}"
+    if is_spec_verify:
+        if n_rows != _SUPPORTED_SPEC_VERIFY_ROWS:
+            # A verify step has one row count, see _SUPPORTED_ROWS.
+            return (
+                f"rows-{n_rows}-unsupported-on-spec-verify-expected-"
+                f"{_SUPPORTED_SPEC_VERIFY_ROWS}"
+            )
+    elif n_rows not in _SUPPORTED_ROWS:
+        # Each GK decode variant has one concurrency, so each has one row count. See _SUPPORTED_ROWS.
+        return (
+            f"rows-{n_rows}-unsupported-expected-one-of-"
+            f"{'-or-'.join(str(v) for v in _SUPPORTED_ROWS)}"
+        )
     degree_reason = _degree_reject_reason(
         world=world,
         tp=tp,
@@ -689,6 +720,17 @@ def _reject_reason(
     )
     if degree_reason is not None:
         return degree_reason
+    if is_spec_verify:
+        if tuple(hops) not in _SUPPORTED_SPEC_VERIFY_HOPS:
+            return (
+                f"hops-{tuple(hops)}-unsupported-on-spec-verify-expected-one-of-"
+                f"{_SUPPORTED_SPEC_VERIFY_HOPS}"
+            )
+    elif tuple(hops) not in _SUPPORTED_HOPS_FOR_ROWS[n_rows]:
+        return (
+            f"hops-{tuple(hops)}-unsupported-at-rows-{n_rows}-expected-one-of-"
+            f"{_SUPPORTED_HOPS_FOR_ROWS[n_rows]}"
+        )
     return _size_reject_reason(hidden=hidden, v_s=v_s, k=k, hidden_actual=hidden_actual)
 
 
@@ -886,6 +928,7 @@ def _gpt_oss_chunked_tail_nki(
     hidden_actual: Optional[int] = None,
     zero_interleaved_pad: bool = True,
     k: int = 256,
+    topk_chunks: int = 0,
 ):
     """Thin @nki.jit wrapper for the VENDORED chunked tail.
 
@@ -907,6 +950,7 @@ def _gpt_oss_chunked_tail_nki(
         emit_logits=False,
         deferred_rms=True,
         skip_nan_fold=True,
+        topk_chunks=topk_chunks,
     )
 
 
@@ -924,6 +968,8 @@ def gpt_oss_chunked_tail(
     hidden_actual: Optional[int] = None,
     zero_interleaved_pad: bool = True,
     local_rows_rank: Optional[Tensor] = None,
+    *,
+    is_spec_verify: bool,
 ) -> Tensor:
     """Run the VENDORED chunked tail, which shards batch ROWS instead of gathering candidates.
 
@@ -965,15 +1011,16 @@ def gpt_oss_chunked_tail(
         lm_head_tp_ranks: the global ranks of that group, in group order. Only its LENGTH is read,
             and that length is VTP. The shard order itself is a contract of the process group.
         hops: the all-to-all decomposition, whose sizes must multiply to VTP. Defaults to
-            ``(8, 16)``, the ONLY tuple this gate admits and the one the kernel's own acceptance
-            tests use at VTP=128. ``(128,)`` is one hop and would be slightly faster, but this gate
-            REFUSES it, and a measured stack failed it at warm-up. No evidence here fixes a runtime
-            version boundary for it, so treat the refusal as this gate's policy plus that one
-            measurement, not as a version rule.
+            ``(8, 16)``, which runs on any runtime build. The GK decode recipes use ``(128,)``,
+            one hop, which needs runtime build 42cf17c9a or later.
         k: candidates kept per rank (``max_top_k``, 256 in production).
         eps: RMSNorm epsilon (1e-5 for GPT-OSS).
         hidden_actual: unpadded hidden dim (2880 for GPT-OSS; H is padded to 3072).
         zero_interleaved_pad: True for the mxfp4 checkpoint, False for bf16.
+        is_spec_verify: True on a speculative verify step. The stage-5 top-k then uses
+            ``TAIL_TOPK_CHUNKS`` chunks, and a plain decode step keeps the kernel's own
+            choice. Each step kind was measured only with its own chunk count. No default,
+            for the same reason as in ``gpt_oss_tail_reject_reason``.
 
     Returns:
         The ``[gbs/VTP]`` int32 token ids for the row block this rank owns. The kernel gives a
@@ -986,7 +1033,7 @@ def gpt_oss_chunked_tail(
         >>> tokens = gpt_oss_chunked_tail(  # doctest: +SKIP
         ...     hidden_states=h, gamma=g, lm_head_weight_hv=w_hv, sampling_params=p,
         ...     rank=rank, lm_head_tp_ranks=tuple(range(128)), k=256, hidden_actual=2880,
-        ...     deterministic=True,
+        ...     deterministic=True, is_spec_verify=False,
         ... )
     """
     assert _CHUNKED_AVAILABLE, (
@@ -1132,6 +1179,8 @@ def gpt_oss_chunked_tail(
         hidden_actual=hidden_actual,
         zero_interleaved_pad=zero_interleaved_pad,
         k=k,
+        # 0 is the kernel's pick_chunks choice.
+        topk_chunks=_SPEC_VERIFY_TOPK_CHUNKS if is_spec_verify else 0,
     )
     # emit_logits=False, so the token column is the last output at every arity the kernel returns.
     tokens = outputs[-1] if isinstance(outputs, tuple) else outputs

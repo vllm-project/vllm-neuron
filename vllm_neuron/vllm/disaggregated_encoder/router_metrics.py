@@ -18,11 +18,25 @@ Serial terms; they sum to router_total_ms minus residual_ms::
     router_total_ms    Router entry until the first content frame is yielded.
     residual_ms        router_total_ms minus the serial terms. Small, positive.
 
+The 3-way shape (VE + P + D) has two serial terms in place of
+pd_first_token_ms (SPLIT_SERIAL_PHASE_KEYS). Its build_pd_ms holds the build of
+the P body and the P pick, and its residual_ms holds the D body build and the D
+pick::
+
+    p_ms               The P POST round trip (prefill, max_tokens=1).
+    d_first_token_ms   D dispatch until the first content frame.
+
 Subsets; inside a serial term, so never add them to it::
 
-    hrw_pick_ms        The hrw_pick calls only, summed over the distinct items.
-                       A subset of route_ms, which also holds the dedup and the
-                       grouping per VE.
+    place_encode_ms    The placement policy's place_encode call only. A subset
+                       of route_ms, which also holds the dedup, the validation
+                       and the grouping per VE.
+    decode_wait_ms     The wait for a free decode slot (--decode-slots, 2-way
+                       shape only), before the PD call. A subset of
+                       pd_first_token_ms when the request streams. The
+                       non-streaming path has no pd_first_token_ms, so there
+                       it is a subset of router_total_ms only. None when the
+                       Router does not gate decode calls.
 
 Both TTFT terms stop at the first frame carrying content, matching where the
 bench measures TTFT; a role-only frame does not stop them. A request that emits
@@ -56,8 +70,15 @@ SERIAL_PHASE_KEYS: tuple[str, ...] = (
     "pd_first_token_ms",
 )
 
+# The serial terms of the 3-way shape: p_ms and d_first_token_ms take the place
+# of pd_first_token_ms.
+SPLIT_SERIAL_PHASE_KEYS: tuple[str, ...] = SERIAL_PHASE_KEYS[:-1] + (
+    "p_ms",
+    "d_first_token_ms",
+)
+
 # Inside a serial term, so excluded from the sum that residual_ms checks.
-SUBSET_KEYS: tuple[str, ...] = ("hrw_pick_ms",)
+SUBSET_KEYS: tuple[str, ...] = ("place_encode_ms", "decode_wait_ms")
 
 # The base of the subtraction; an ordinary phase key.
 TOTAL_KEY = "router_total_ms"
@@ -75,6 +96,8 @@ class RouterPhaseRecorder:
 
     Starts the total at construction; stop(TOTAL_KEY) at the first content
     frame; emit() once from a finally block so a failed request still records.
+    serial_keys names the serial terms of the shape: SERIAL_PHASE_KEYS, or
+    SPLIT_SERIAL_PHASE_KEYS for the 3-way shape.
 
     Example:
         >>> rec = RouterPhaseRecorder("req-1", stream=True)
@@ -84,11 +107,24 @@ class RouterPhaseRecorder:
         >>> rec.emit()
     """
 
-    __slots__ = ("_request_id", "_stream", "_values", "_starts", "_writer")
+    __slots__ = (
+        "_request_id",
+        "_stream",
+        "_values",
+        "_starts",
+        "_writer",
+        "_serial_keys",
+    )
 
     def __init__(
-        self, request_id: str, *, stream: bool, writer: "RecordWriter | None" = None
+        self,
+        request_id: str,
+        *,
+        stream: bool,
+        writer: "RecordWriter | None" = None,
+        serial_keys: tuple[str, ...] = SERIAL_PHASE_KEYS,
     ) -> None:
+        self._serial_keys = serial_keys
         self._request_id = request_id
         self._stream = stream
         self._writer = writer
@@ -121,7 +157,9 @@ class RouterPhaseRecorder:
         self._values[key] = value
 
     def record(self) -> dict[str, Any]:
-        """Build the record: every key of :data:`RECORD_KEYS`.
+        """Build the record: request_id, stream, the serial terms of the shape,
+        the total, residual_ms and the subsets. A 2-way record has the keys of
+        :data:`RECORD_KEYS`.
 
         residual_ms is None unless the total and every serial term are
         measured, because a remainder over partial data has no meaning.
@@ -132,7 +170,7 @@ class RouterPhaseRecorder:
         }
         serial_total = 0.0
         serial_measured = True
-        for key in SERIAL_PHASE_KEYS:
+        for key in self._serial_keys:
             value = self._values.get(key)
             out[key] = value
             if value is None:

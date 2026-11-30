@@ -79,7 +79,6 @@ from .model_common import (
     Qwen3VLGenerationMixin,
     Qwen3VLTextBackboneForwardMixin,
 )
-from .utils.decode_kv import build_per_head_block_table, scatter_new_kv
 from ..kv_cache import paged_slot_indices
 from .weight_loaders_mxfp8 import (
     _FP8_DTYPE,
@@ -474,11 +473,14 @@ class Qwen3VLTextAttentionMX(nn.Module):
         K_cache: torch.Tensor,
         V_cache: torch.Tensor,
         pos_ids_kernel: torch.Tensor,
+        kv_cache_update_idx: torch.Tensor,
         **quant_kwargs,
     ):
         """Invoke the fused decode mega-kernel (QKV+QK-norm+RoPE+attn+O-proj).
 
-        Returns ``(output, K_new, V_new)``; the caller does the KV-cache scatter.
+        The kernel writes the new K/V into ``K_cache``/``V_cache`` in place at
+        ``kv_cache_update_idx`` (``update_cache=True``), so it returns ``output``
+        only and the caller does no scatter.
         """
         W_q_norm = self.q_layernorm.weight.view(self.head_dim, 1)
         W_k_norm = self.k_layernorm.weight.view(self.head_dim, 1)
@@ -499,7 +501,8 @@ class Qwen3VLTextAttentionMX(nn.Module):
             pos_ids=pos_ids_kernel,
             swa_start_pos_ids=None,
             softmax_scale=self.scaling,
-            update_cache=False,
+            update_cache=True,
+            kv_cache_update_idx=kv_cache_update_idx,
             W_out=self._decode_o_proj_weight,
             transposed_out=False,
             out_in_sb=False,
@@ -530,7 +533,6 @@ class Qwen3VLTextAttentionMX(nn.Module):
         assert tokens == B * S_decode
 
         hidden_states = hidden_states.to(self.dtype)
-        nkh = self.num_key_value_heads_per_rank
 
         assert hidden % 512 == 0, (
             f"pre_shuffle_h (is_h_transposed_by_4) needs hidden_size % 512 == 0 "
@@ -547,12 +549,14 @@ class Qwen3VLTextAttentionMX(nn.Module):
 
         pos_ids_kernel = positions.view(B, S_decode).to(torch.float32)
 
-        # Per-head 3D block table (shared builder — same GQA global-index convention
-        # as the CPU reference, so the two cannot drift). The 4D KV cache is kept as-is
-        # (the GQA kernel consumes the per-head layout).
-        active_blocks_table = build_per_head_block_table(block_table, nkh)
+        # Pass vLLM's shared KV mapping as is: the 2D block table and the slots
+        # [B, S]. attention_decode builds the kernel's per-head mapping from them.
+        # Pass the bound 4D cache itself and not a view of it, because the kernel
+        # writes the new K/V into it in place (update_cache=True).
+        active_blocks_table = block_table
+        kv_cache_update_idx = slot_mapping.view(B, S_decode).to(torch.uint32)
 
-        output, K_new, V_new = self._run_decode_megakernel(
+        output = self._run_decode_megakernel(
             X,
             cos_kernel,
             sin_kernel,
@@ -560,6 +564,7 @@ class Qwen3VLTextAttentionMX(nn.Module):
             self.k_cache,
             self.v_cache,
             pos_ids_kernel,
+            kv_cache_update_idx,
             quantization_type_qkv=QuantizationType.MX,
             weight_dequant_scale_qkv=self.qkv_weight_scale,
             input_dequant_scale_qkv=None,
@@ -567,26 +572,6 @@ class Qwen3VLTextAttentionMX(nn.Module):
             weight_dequant_scale_out=self.o_proj_weight_scale,
             input_dequant_scale_out=None,
             is_h_transposed_by_4=True,
-        )
-
-        # Normalize the kernel's new-K/V tokens to 4D per-head layout. The fused
-        # kernel drops the kv_heads axis on K when kv_heads == 1 (TP >= num_kv_heads,
-        # e.g. TP8): K_new is 3D [d_head, B, S] instead of 4D [d_head, B, kv, S] (V is
-        # always 4D [B, kv, S, d_head]). Re-insert the singleton head axis so
-        # scatter_new_kv sees the uniform 4D contract for all kv_heads.
-        if nkh == 1 and K_new.dim() == 3:
-            K_new = K_new.unsqueeze(2)  # [d_head, B, S] -> [d_head, B, 1, S]
-
-        # KV cache update (per-head permute + paged scatter; see scatter_new_kv).
-        scatter_new_kv(
-            self.k_cache,
-            self.v_cache,
-            K_new,
-            V_new,
-            slot_mapping,
-            block_size,
-            nkh,
-            self.head_dim,
         )
 
         # >>> PARALLELISM: TP all-reduce after megakernel <<<
@@ -1328,9 +1313,11 @@ class Qwen3VLForConditionalGeneration(
         # quantized weight+scale keys AND the bf16 text params (norms, q/k norms,
         # embed_tokens, norm, lm_head); vision params are not in `mappings` (they
         # load via self.visual.load_weights) so they are correctly not checked.
-        for fqn, keys in mappings.items():
-            for key in [keys] if isinstance(keys, str) else keys:
-                assert key in available, f"missing MXFP8 key {key!r} for {fqn}"
+        # A dummy checkpoint has no tensors, so skip the check.
+        if not checkpoint.is_dummy:
+            for fqn, keys in mappings.items():
+                for key in [keys] if isinstance(keys, str) else keys:
+                    assert key in available, f"missing MXFP8 key {key!r} for {fqn}"
 
         result = checkpoint.load_sharded_pipelined(
             tp_rank, tp_size, self, mappings, device, strict=False

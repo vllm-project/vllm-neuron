@@ -13,8 +13,91 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def can_run_kernel(device: torch.Tensor | str = "") -> bool:
-    """Check if NKI kernels can run on the given device."""
+# Set once per process before the first trace. See set_lnc1_kernels_only.
+_LNC1_KERNELS_ONLY = False
+
+
+def set_lnc1_kernels_only(enabled: bool) -> None:
+    """Allow only LNC-1 kernels in the graphs that this process traces.
+
+    The LNC degree applies to the whole NEFF. A kernel that declares LNC=2 in an
+    LNC-1 compile fails with ``[NCC_EVRF066]``. With the rule on,
+    :func:`can_run_kernel` refuses each kernel that does not run at LNC=1, and
+    that stage takes its torch path. Call this function before the first trace:
+    a compiled graph keeps the kernels of its trace.
+
+    Args:
+        enabled: True to refuse the kernels that do not run at LNC=1.
+
+    Example:
+        >>> set_lnc1_kernels_only(True)
+        >>> can_run_kernel("neuron:0")
+        False
+        >>> set_lnc1_kernels_only(False)
+    """
+    global _LNC1_KERNELS_ONLY
+    _LNC1_KERNELS_ONLY = bool(enabled)
+
+
+def lnc1_kernels_only_for(vllm_config: VllmConfig) -> bool:
+    """Tell whether a server must trace its graphs with LNC-1 kernels only.
+
+    This is true for the GPT-OSS decode giga-kernel at LNC=1 with a draft model.
+    The verify graph and the draft graph of this server then contain only
+    kernels that run at LNC=1. The non-speculative giga-kernel graphs contain
+    only such kernels already, so the rule does not change them.
+
+    Args:
+        vllm_config: The server configuration.
+
+    Returns:
+        True when the server must use LNC-1 kernels only.
+
+    Example:
+        >>> lnc1_kernels_only_for(vllm_config)  # GK decode, LNC=1, EAGLE3
+        True
+    """
+    from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+    additional = getattr(vllm_config, "additional_config", None) or {}
+    neuron_config = additional.get("neuron_config") or {}
+    return (
+        bool(neuron_config.get("gk_decode"))
+        and vllm_config.speculative_config is not None
+        and get_logical_nc_config() == 1
+    )
+
+
+# The rule is fixed before the first trace, so the trace folds it to a constant.
+@torch._dynamo.assume_constant_result
+def _lnc1_kernels_only() -> bool:
+    return _LNC1_KERNELS_ONLY
+
+
+def can_run_kernel(
+    device: torch.Tensor | str = "", *, is_lnc1_kernel: bool = False
+) -> bool:
+    """Check if NKI kernels can run on the given device.
+
+    Args:
+        device: The device, or a tensor on the device. A CPU device refuses the
+            kernel unless the NKI simulator is on.
+        is_lnc1_kernel: True for a kernel that runs at LNC=1. Such a kernel
+            declares LNC=1, or it takes its launch grid from the process LNC
+            degree. Only such a kernel can run under
+            :func:`set_lnc1_kernels_only`.
+
+    Returns:
+        True when the kernel can run.
+
+    Example:
+        >>> can_run_kernel(hidden_states)
+        True
+        >>> can_run_kernel(hidden_states, is_lnc1_kernel=True)
+        True
+    """
+    if _lnc1_kernels_only() and not is_lnc1_kernel:
+        return False
     if envs.VLLM_NEURON_DISABLE_NKI_KERNELS:
         return False
     if envs.VLLM_NEURON_CPU_MODE:

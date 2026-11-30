@@ -4,6 +4,7 @@
 import contextlib
 import logging
 import multiprocessing
+import socket
 from collections import Counter
 from typing import Any
 
@@ -11,13 +12,10 @@ logger = logging.getLogger(__name__)
 
 _SHARED_INFLIGHT_ARG = "_vllm_neuron_dp_lb_shared_inflight"
 _SHARED_INFLIGHT_CONFIG = "dp_lb_shared_inflight"
-_ROUTING_ENABLED_ATTR = "_vllm_neuron_dp_lb_routing_enabled"
 
 _applied = False
 _original_engine_core_run_busy_loop: Any = None
 _original_dplb_client_init: Any = None
-_original_dplb_get_core_engine_for_request: Any = None
-_original_dplb_process_engine_outputs: Any = None
 _original_api_server_manager_init: Any = None
 
 
@@ -58,21 +56,15 @@ def _dplb_client_init(
     client_addresses: dict[str, Any] | None = None,
     client_count: int = 1,
     client_index: int = 0,
+    **kwargs: Any,
 ) -> None:
-    routing_enabled = not vllm_config.model_config.is_moe
-    setattr(self, _ROUTING_ENABLED_ATTR, routing_enabled)
-    if not routing_enabled:
-        _original_dplb_client_init(
-            self,
-            vllm_config,
-            executor_class,
-            log_stats,
-            client_addresses,
-            client_count,
-            client_index,
-        )
-        return
-
+    # vLLM 0.30 (#54557) passes ``renderer=`` so the client can start the
+    # frontend multimodal warmup after the engine-core fork; forward any extra
+    # keyword unchanged.
+    #
+    # Every model routes through the shared in-flight vector. Only the engine choice
+    # of the client changes. The engines keep the busy loop and the stats of
+    # DPEngineCoreProc.
     self.shared_engine_inflight = (
         client_addresses.get(_SHARED_INFLIGHT_CONFIG)
         if client_addresses is not None
@@ -88,6 +80,7 @@ def _dplb_client_init(
         client_addresses,
         client_count,
         client_index,
+        **kwargs,
     )
 
     if self.shared_engine_inflight is not None:
@@ -108,9 +101,6 @@ def _observed_engine_load(counts: list[int | float]) -> float:
 
 
 def _get_core_engine_for_request(self, request):
-    if not getattr(self, _ROUTING_ENABLED_ATTR):
-        return _original_dplb_get_core_engine_for_request(self, request)
-
     from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 
     eng_index = request.data_parallel_rank
@@ -164,10 +154,6 @@ def _get_core_engine_for_request(self, request):
 
 
 async def _process_engine_outputs(self, outputs) -> None:
-    if not getattr(self, _ROUTING_ENABLED_ATTR):
-        await _original_dplb_process_engine_outputs(self, outputs)
-        return
-
     # vLLM reports aborted requests in finished_requests after scheduler cleanup.
     # Release here so an abort stays reserved until the engine acknowledges it.
     if not outputs.finished_requests or not self.reqs_in_flight:
@@ -191,8 +177,8 @@ def _api_server_manager_init(
     sock: Any,
     args,
     num_servers: int,
-    input_addresses: list[str],
-    output_addresses: list[str],
+    input_listeners: list[Any],
+    output_listeners: list[Any],
     target_server_fn=None,
     stats_update_address: str | None = None,
     tensor_queue=None,
@@ -207,15 +193,15 @@ def _api_server_manager_init(
     if external_dp or managed_engine_count <= 1:
         _original_api_server_manager_init(
             self,
-            listen_address,
-            sock,
-            args,
-            num_servers,
-            input_addresses,
-            output_addresses,
-            target_server_fn,
-            stats_update_address,
-            tensor_queue,
+            listen_address=listen_address,
+            sock=sock,
+            args=args,
+            num_servers=num_servers,
+            input_listeners=input_listeners,
+            output_listeners=output_listeners,
+            target_server_fn=target_server_fn,
+            stats_update_address=stats_update_address,
+            tensor_queue=tensor_queue,
         )
         return
 
@@ -232,16 +218,58 @@ def _api_server_manager_init(
 
     _original_api_server_manager_init(
         self,
-        listen_address,
-        sock,
-        args,
-        num_servers,
-        input_addresses,
-        output_addresses,
-        target_server_fn,
-        stats_update_address,
-        tensor_queue,
+        listen_address=listen_address,
+        sock=sock,
+        args=args,
+        num_servers=num_servers,
+        input_listeners=input_listeners,
+        output_listeners=output_listeners,
+        target_server_fn=target_server_fn,
+        stats_update_address=stats_update_address,
+        tensor_queue=tensor_queue,
     )
+
+
+def _own_listen_socket(sock, args):
+    """Give this API worker its own SO_REUSEPORT listener on the shared address.
+
+    vLLM hands every API worker the same listening socket, so the workers drain one
+    accept queue and whichever wakes first takes a burst of connections: one of 16
+    workers held ~43% of a 1024-connection decode benchmark and starved the engines
+    of new requests. Separate SO_REUSEPORT listeners let the kernel hash
+    connections evenly across the workers.
+    """
+    from vllm_neuron import envs
+
+    if not envs.VLLM_NEURON_API_SERVER_REUSEPORT:
+        return sock
+    if int(getattr(args, "api_server_count", None) or 1) <= 1:
+        return sock
+    if not isinstance(sock, socket.socket) or sock.family not in (
+        socket.AF_INET,
+        socket.AF_INET6,
+    ):
+        return sock
+
+    # vLLM set SO_REUSEPORT on the parent socket for api_server_count > 1, and the
+    # parent never listens on it, so only the per-worker listeners take connections.
+    # Bind the full getsockname() tuple: for IPv6 it carries flowinfo and scope_id, and
+    # a link-local address does not bind without its scope.
+    own = socket.socket(sock.family, socket.SOCK_STREAM)
+    try:
+        own.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        own.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        own.bind(sock.getsockname())
+    except OSError as error:
+        own.close()
+        logger.warning(
+            "API worker keeps the shared listening socket: binding its own "
+            "SO_REUSEPORT listener failed (%s).",
+            error,
+        )
+        return sock
+    sock.close()
+    return own
 
 
 def _run_api_server_worker_proc(
@@ -251,6 +279,13 @@ def _run_api_server_worker_proc(
     from vllm_neuron.vllm.patches import apply_patches
 
     apply_patches()
+    shared_sock = sock
+    sock = _own_listen_socket(sock, args)
+    if sock is not shared_sock and client_config:
+        # vLLM's least-loaded accept moves connections between workers that share one
+        # accept queue. A worker with its own listener has a private queue, so the
+        # accept deferral cannot move a connection; it only delays it.
+        client_config.pop("api_server_loads", None)
 
     shared_inflight = getattr(args, _SHARED_INFLIGHT_ARG, None)
     if shared_inflight is not None:
@@ -281,8 +316,6 @@ def apply_dp_load_balancer_patch() -> None:
     global _applied
     global _original_api_server_manager_init
     global _original_dplb_client_init
-    global _original_dplb_get_core_engine_for_request
-    global _original_dplb_process_engine_outputs
     global _original_engine_core_run_busy_loop
 
     if _applied:
@@ -294,10 +327,6 @@ def apply_dp_load_balancer_patch() -> None:
 
     _original_engine_core_run_busy_loop = EngineCoreProc.run_busy_loop
     _original_dplb_client_init = DPLBAsyncMPClient.__init__
-    _original_dplb_get_core_engine_for_request = (
-        DPLBAsyncMPClient.get_core_engine_for_request
-    )
-    _original_dplb_process_engine_outputs = DPLBAsyncMPClient.process_engine_outputs
     _original_api_server_manager_init = vllm_utils.APIServerProcessManager.__init__
 
     EngineCoreProc._maybe_publish_request_counts = _maybe_publish_request_counts

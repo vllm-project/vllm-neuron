@@ -13,6 +13,7 @@ from nkilib.core.utils.common_types import (
 
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
 P_MAX = 128
 MAX_VALIDATED_H_SIZE = 16384 + 4321
@@ -32,10 +33,11 @@ def _can_use_kernel(
     Returns False when any NKI kernel constraint is violated or the tensors
     live on the CPU.
     """
-    lnc_size = 2
-
     if not can_run_kernel(active):
         return False
+
+    # The kernel splits H across the cores of the launch grid.
+    lnc_size = get_logical_nc_config()
 
     if active.dim() != 4:
         return False
@@ -257,7 +259,7 @@ def o_proj(
     if _can_use_kernel(active, weight, quantization_type, attention_layout):
         wrapped_output_projection = wrap_nki(output_projection)
 
-        return wrapped_output_projection[2](
+        return wrapped_output_projection[get_logical_nc_config()](
             attention=active,
             weight=weight,
             bias=bias,

@@ -29,6 +29,42 @@ _PAGE_CACHE_READ_MAX_ATTEMPTS = 4
 _PAGE_CACHE_READ_BASE_BACKOFF_S = 1.0
 _PAGE_CACHE_READ_MAX_BACKOFF_S = 8.0
 
+# Value range and seed of the random weights for --load-format dummy. The
+# values are the same as the defaults of the vLLM dummy loader.
+_DUMMY_WEIGHT_LOW = -1e-3
+_DUMMY_WEIGHT_HIGH = 1e-3
+_DUMMY_WEIGHT_SEED = 1234
+
+
+def _dummy_load_format_selected() -> bool:
+    """Return True if the current vLLM config selects ``--load-format dummy``."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config is not None and vllm_config.load_config.load_format == "dummy"
+
+
+def _dummy_tensor(shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
+    """Make a CPU tensor with dummy weight values.
+
+    A floating-point tensor gets uniform random values in the range of the vLLM
+    dummy loader. An integer tensor, for example packed MXFP4 blocks or E8M0
+    scales, gets zeros. Zeros keep the dequantized values finite.
+
+    Each call starts the generator at the same seed, as the vLLM dummy loader
+    does for each parameter. Thus two tensors with the same dtype start with the
+    same values, also when their shapes are different.
+    """
+    if not dtype.is_floating_point:
+        return torch.zeros(shape, dtype=dtype)
+    generator = torch.Generator(device="cpu").manual_seed(_DUMMY_WEIGHT_SEED)
+    # uniform_ does not support a dtype with less than 16 bits, for example FP8.
+    work_dtype = dtype if torch.finfo(dtype).bits >= 16 else torch.float16
+    values = torch.empty(shape, dtype=work_dtype).uniform_(
+        _DUMMY_WEIGHT_LOW, _DUMMY_WEIGHT_HIGH, generator=generator
+    )
+    return values.to(dtype)
+
 
 class CheckpointLoadResult(NamedTuple):
     """Result of loading a sharded checkpoint, modeled after torch's load_state_dict.
@@ -158,6 +194,10 @@ class SafetensorsCheckpoint:
         2. Apply weight transformations (sharding, fusion, etc.) via SafetensorsWeightLoader
         3. Transfer processed tensors from CPU to device
 
+    With ``--load-format dummy``, the class does not read or download the
+    checkpoint. The load methods give each model parameter random values, and
+    the checkpoint has no tensor names.
+
     Args:
         model_name_or_path: HuggingFace model name or directory path containing .safetensors files
         cache_dir: Cache directory for HF downloads (only used if model_name_or_path is an HF model)
@@ -174,6 +214,21 @@ class SafetensorsCheckpoint:
     """
 
     def __init__(self, model_name_or_path: str, cache_dir: str | None = None):
+        # Populated lazily as files from checkpoint are loaded into OS page cache
+        self._tensor_name_to_file = {}
+        self._open_safetensor_files = {}
+
+        self.is_dummy = _dummy_load_format_selected()
+        if self.is_dummy:
+            logger.info(
+                "Load format is dummy. Skip the checkpoint %s and give the "
+                "weights random values.",
+                model_name_or_path,
+            )
+            self._source = None
+            self._safetensor_file_names = []
+            return
+
         self._source = _get_checkpoint_source(
             model_name_or_path, ".safetensors", cache_dir
         )
@@ -181,10 +236,6 @@ class SafetensorsCheckpoint:
         assert len(self._safetensor_file_names) > 0, (
             f"No .safetensors files found for {model_name_or_path}"
         )
-
-        # Populated lazily as files from checkpoint are loaded into OS page cache
-        self._tensor_name_to_file = {}
-        self._open_safetensor_files = {}
 
     def load_sharded(
         self,
@@ -218,6 +269,9 @@ class SafetensorsCheckpoint:
         Returns:
             CheckpointLoadResult with state_dict, missing_keys, and unexpected_keys.
         """
+        if self.is_dummy:
+            return self._load_dummy(model, device)
+
         state_dict: dict[str, torch.Tensor] = {}
         missing_keys: list[str] = []
 
@@ -332,6 +386,8 @@ class SafetensorsCheckpoint:
             ... )
             >>> model.load_state_dict(result.state_dict, strict=False, assign=True)
         """
+        if self.is_dummy:
+            return self._load_dummy(model, device, dtype_override)
 
         # Distributed key-value store for communicating which files have been loaded to OS page cache
         cached_files_store: torch.distributed.Store = (
@@ -487,6 +543,48 @@ class SafetensorsCheckpoint:
         ]
 
         return CheckpointLoadResult(state_dict, missing_keys, unexpected_keys)
+
+    def _load_dummy(
+        self,
+        model: torch.nn.Module,
+        device: torch.device,
+        dtype_override: dict[str, torch.dtype] | None = None,
+    ) -> CheckpointLoadResult:
+        """Give each model parameter dummy weight values on the device.
+
+        The method does not read the checkpoint and does not use the mappings.
+        Each parameter gets a tensor with its own shape and dtype, or the dtype
+        in ``dtype_override``. Parameters with the same shape and dtype get the
+        same values, as in the vLLM dummy loader. The method makes the CPU values
+        one time for each shape and dtype, and copies them to the device for
+        each parameter.
+
+        Args:
+            model: Model whose parameters define the tensors to make.
+            device: Target device for the tensors.
+            dtype_override: Optional dict that maps parameter names to the
+                target dtypes.
+
+        Returns:
+            CheckpointLoadResult with a tensor for each parameter, and no
+            missing keys or unexpected keys.
+        """
+        start_time = time.perf_counter()
+        state_dict: dict[str, torch.Tensor] = {}
+        cpu_values: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        for name, param in model.named_parameters():
+            dtype = (dtype_override or {}).get(name, param.dtype)
+            key = (tuple(param.shape), dtype)
+            if key not in cpu_values:
+                cpu_values[key] = _dummy_tensor(param.shape, dtype)
+            # copy=True gives each parameter its own storage, also on the CPU.
+            state_dict[name] = cpu_values[key].to(device, copy=True)
+        logger.info(
+            "Gave %d parameters dummy weight values in %.2f seconds.",
+            len(state_dict),
+            time.perf_counter() - start_time,
+        )
+        return CheckpointLoadResult(state_dict, [], [])
 
     def _load_to_page_cache(
         self,

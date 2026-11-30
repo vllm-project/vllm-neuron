@@ -3,7 +3,10 @@ from .argsort_unstable import argsort_unstable
 from .spec_decode_correction import (
     correct_spec_decode_positions_and_slot_mapping as correct_spec_decode_positions_and_slot_mapping,
 )  # noqa: F401
-from .attention.attention_decode_mask import gen_attention_decode_mask
+from .attention.attention_decode_mask import (
+    cache_kv_heads,
+    gen_attention_decode_mask,
+)
 from .attention.attention_decode import attention_decode
 from .attention.qkv import qkv_proj
 from .attention.o_proj import o_proj
@@ -17,6 +20,11 @@ from .collectives.all_gather_v import all_gather_v
 from .collectives.all_to_all import all_to_all
 from .collectives.all_to_all_v import all_to_all_v
 from .collectives.reduce_scatter_v import reduce_scatter_v
+from .eagle3_draft_giga import (
+    eagle3_draft_decode,
+    eagle3_draft_decode_reject_reason,
+    require_eagle3_draft_kernel,
+)
 from .embedding import embedding
 from .expert_parallel import (
     calculate_local_expert_indices,
@@ -26,6 +34,8 @@ from .expert_parallel import (
 from .gpt_oss_mega_decode import (
     can_use_gpt_oss_mega_decode,
     gpt_oss_mega_decode,
+    gpt_oss_spec_mega_decode,
+    require_gpt_oss_spec_mega_decode,
 )
 from .mlp import mlp
 from .moe.build_all2all_combine_metadata import build_all2all_combine_metadata
@@ -68,13 +78,17 @@ __all__ = [
     "build_all2all_dispatch_metadata",
     "build_all_gatherv_metadata",
     "build_blockwise_mapping",
+    "cache_kv_heads",
     "calculate_local_expert_indices",
     "can_use_gpt_oss_mega_decode",
     "create_row_col_groups",
     "cumsum",
+    "eagle3_draft_decode",
+    "eagle3_draft_decode_reject_reason",
     "embedding",
     "flash_attention",
     "gpt_oss_mega_decode",
+    "gpt_oss_spec_mega_decode",
     "gen_attention_decode_mask",
     "get_group_slice_indices",
     "get_local_expert_affinities",
@@ -91,6 +105,8 @@ __all__ = [
     "permute_routed_tokens",
     "qkv_proj",
     "reduce_scatter_v",
+    "require_eagle3_draft_kernel",
+    "require_gpt_oss_spec_mega_decode",
     "rmsnorm_mx_prefill",
     "rmsnorm_quant",
     "rmsnorm_residual_prefill",

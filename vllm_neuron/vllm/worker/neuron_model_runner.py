@@ -10,7 +10,6 @@ state management.
 import functools
 import json
 import logging
-import math
 import os
 import threading
 import time
@@ -25,6 +24,7 @@ from vllm import ModelRegistry
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.lora.request import LoRARequest
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.interfaces import (
     supports_eagle3,
@@ -37,7 +37,6 @@ from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm_neuron.utils.dtype_utils import kv_cache_dtype_str_to_dtype
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
-from vllm_neuron.utils.lnc import get_explicit_compiler_lnc_arg
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -69,13 +68,14 @@ from vllm_neuron import envs
 from vllm_neuron.snapshot.runner_hook import SnapshotRunnerHook
 from vllm_neuron.utils.neuron_utils import model_forward_context
 from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
+from vllm_neuron.vllm.kv_connector import neuron_offloading_connector
+from vllm_neuron.vllm.worker.neuron_slot_mapping import compute_slot_mapping_cpu
 from vllm_neuron.vllm.worker.neuron_ec_connector_model_runner_mixin import (
     ECLoadFailure,
     EncoderCacheReadError,
     NeuronECConnectorModelRunnerMixin,
 )
 from vllm_neuron.metrics import (
-    COMPILATION_TIME,
     DEVICE_ENCODER_CACHE_ACTIVE_BLOCKS,
     DEVICE_ENCODER_CACHE_ACTIVE_REAL_TOKENS,
     DEVICE_ENCODER_CACHE_EVICTIONS,
@@ -113,6 +113,12 @@ from vllm_neuron.accuracy.tensor_replacement import (
     set_active_context,
 )
 from vllm_neuron.parallel.neuron_parallel_state import stamp_spmd_rank_tensors
+from vllm_neuron.vllm.lora.manager import NeuronLoRAManager
+from vllm_neuron.vllm.lora.model import apply_lora_to_model, check_lora_sharding
+from vllm_neuron.vllm.lora.validation import (
+    build_lora_model_config,
+    validate_lora_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +126,23 @@ logger = logging.getLogger(__name__)
 NULL_BLOCK_ID = 0
 # Read-side sentinel for block tables; write-side padding uses NULL_BLOCK_ID.
 PAD_SLOT_ID = -1
+
+
+@dataclass
+class EncoderTimingStats:
+    """Per-request timing results for the vision encoder forward pass."""
+
+    encoder_forward_secs: float = 0.0
+    """Time in the vision encoder forward pass (seconds)."""
+
+    num_encoder_calls: int = 0
+    """Number of encoder calls for this request."""
+
+    def to_dict(self) -> dict[str, float | int]:
+        return {
+            "encoder_forward_secs": self.encoder_forward_secs,
+            "num_encoder_calls": self.num_encoder_calls,
+        }
 
 
 def _segmented_prefill_required_msg(
@@ -395,6 +418,9 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
         # the bonus token will be re-emitted by the transition step itself,
         # to avoid duplicate emission to the client.
         self._skip_emit: bool = False
+        # Orders nrta KV offload copies after this output's readback.
+        self._readback_gate = neuron_offloading_connector.READBACK_GATE
+        self._readback_seq = self._readback_gate.note_created()
 
     def _discard_partial_prefill_samples(
         self, sampled_token_ids: list[list[int]]
@@ -447,6 +473,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                         [] for _ in range(len(self.model_runner_output.req_ids))
                     ]
                     self.model_runner_output.sampled_token_ids = sampled_token_ids
+                    self._note_readback()
                     return self.model_runner_output
 
                 # First call: materialize device future to CPU.
@@ -507,9 +534,14 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                     "sampled_token_ids has already been actualized. "
                     "Skip updating batch state."
                 )
+            self._note_readback()
 
         # Logprobs are computed in _sample() when on-device logits are available
         return self.model_runner_output
+
+    def _note_readback(self) -> None:
+        self._readback_gate.note_readback(self._readback_seq)
+        self._readback_seq = None
 
 
 class VeEncoderProducerAsyncOutput(AsyncModelRunnerOutput):
@@ -576,84 +608,8 @@ def _reinterpret_uint32_as_int32(
     return tensor
 
 
-def _compute_slot_mapping_cpu(
-    block_table_cpu: np.ndarray,
-    slot_mapping_np: np.ndarray,
-    positions: np.ndarray,
-    req_indices: np.ndarray,
-    block_size: int,
-    cp_world_size: int = 1,
-    cp_rank: int = 0,
-    cp_kv_cache_interleave_size: int = 1,
-) -> None:
-    """Compute slot mapping on CPU using vectorized numpy.
-
-    This was originally how vllm computed slot mappings (vectorized numpy on
-    CPU). In vllm 0.19.0 (commit fafe76b), this was replaced with a Triton
-    GPU kernel. Since Triton is not available on Neuron, we keep the original
-    numpy approach here.
-
-    Supports context parallelism (CP): when cp_world_size > 1, only local
-    tokens get valid slot IDs; remote-token writes target the null block.
-    """
-    max_blocks_per_req = block_table_cpu.shape[1]
-    virtual_block_size = block_size * cp_world_size
-
-    block_indices = positions // virtual_block_size
-    flat_indices = req_indices * max_blocks_per_req + block_indices
-
-    # Guard the gather: a (request, block) coordinate outside the allocated
-    # block table would raise IndexError and kill the worker. Redirect such
-    # writes to the reserved null block (the discard target used for padding
-    # tokens) and warn. Bounds are checked per axis; block_table_cpu may be a
-    # numpy array or a torch tensor, so only shape is used.
-    num_table_rows = block_table_cpu.shape[0]
-    oob_mask = (block_indices >= max_blocks_per_req) | (req_indices >= num_table_rows)
-    has_oob = bool(oob_mask.any())
-    if has_oob:
-        oob_sample = np.flatnonzero(oob_mask)[:8]
-        logger.warning(
-            "slot mapping OOB: %d/%d positions map outside the block table "
-            "(max_blocks_per_req=%d, num_table_rows=%d, block_size=%d); "
-            "first offenders as (req_index, position): %s; "
-            "redirecting their KV writes to the null block.",
-            int(oob_mask.sum()),
-            len(positions),
-            max_blocks_per_req,
-            num_table_rows,
-            block_size,
-            [(int(req_indices[i]), int(positions[i])) for i in oob_sample],
-        )
-        flat_indices = np.where(oob_mask, 0, flat_indices)
-    block_numbers = block_table_cpu.ravel()[flat_indices]
-
-    if cp_world_size > 1:
-        virtual_block_offsets = positions % virtual_block_size
-        is_local = (
-            virtual_block_offsets // cp_kv_cache_interleave_size % cp_world_size
-            == cp_rank
-        )
-        block_offsets = (
-            virtual_block_offsets
-            // (cp_world_size * cp_kv_cache_interleave_size)
-            * cp_kv_cache_interleave_size
-            + virtual_block_offsets % cp_kv_cache_interleave_size
-        )
-        slot_mapping = block_numbers * block_size + block_offsets
-        if has_oob:
-            slot_mapping = np.where(oob_mask, NULL_BLOCK_ID, slot_mapping)
-        slot_mapping_np[: len(positions)] = np.where(
-            is_local, slot_mapping, NULL_BLOCK_ID
-        )
-    else:
-        block_offsets = positions % block_size
-        np.add(
-            block_numbers * block_size,
-            block_offsets,
-            out=slot_mapping_np[: len(positions)],
-        )
-        if has_oob:
-            slot_mapping_np[: len(positions)][oob_mask] = NULL_BLOCK_ID
+# The slot mapping is shared with the V2 runner; keep the V1 name for its callers.
+_compute_slot_mapping_cpu = compute_slot_mapping_cpu
 
 
 # Cache size for the default sampling tensors.
@@ -742,6 +698,35 @@ def build_sampling_params_tensor(
     return result
 
 
+def encoder_cache_item_rows(
+    block_ids: list[int], tokens_per_block: list[int], block_size: int
+) -> torch.Tensor:
+    """Return the flat cache-buffer rows of one cached item, in embedding order.
+
+    Row ``k`` of the result holds the item's ``k``-th embedding. A block holds
+    ``tokens_per_block[i]`` real rows, so the pad tail of a partial block (for
+    example the last 13-token block of an audio clip) is skipped.
+
+    Args:
+        block_ids: The item's cache block ids, in order.
+        tokens_per_block: Real (non-pad) rows in each block.
+        block_size: Rows per cache block.
+
+    Returns:
+        int64 tensor of length ``sum(tokens_per_block)`` with
+        ``block_id * block_size + offset`` per embedding.
+
+    Example:
+        >>> encoder_cache_item_rows([3, 7], [4, 2], block_size=4).tolist()
+        [12, 13, 14, 15, 28, 29]
+    """
+    blocks = torch.as_tensor(block_ids, dtype=torch.int64)
+    real = torch.as_tensor(tokens_per_block, dtype=torch.int64)
+    offsets = torch.arange(block_size, dtype=torch.int64)
+    rows = blocks[:, None] * block_size + offsets
+    return rows[offsets < real[:, None]]
+
+
 # TODO: Inherit from LoRAModelRunnerMixin to support LoRA
 def _kv_tensor_layer_names(kv_cache_tensor) -> list[str]:
     """Return the layer names a ``KVCacheTensor`` covers, from ``layers`` or ``shared_by``.
@@ -814,6 +799,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self.vllm_config = vllm_config
         self.speculative_config = vllm_config.speculative_config
 
+        # The worker does not run the platform config hook, so make the
+        # long-video sharding settings current here, before the encoder cache
+        # sizes itself from the processor's per-item token limit.
+        from vllm_neuron.utils.video_sharding import configure_video_sharding
+
+        configure_video_sharding(vllm_config)
+
         # Pure kv_producer engine (prefill-only; decode is remote): every output
         # is a do_remote_decode prefill that finishes and hands off, so no later
         # step re-reads its sampled token. That lets _materialize_pending_async_output
@@ -835,23 +827,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and not _kv_cfg.is_kv_producer
         )
 
-        # TODO: Initialize LORA configuration and manager
-        # Why required: Required before LORA adapters can be used
-        # Current: No LORA config or manager initialization
-        # Target: self.lora_config = vllm_config.lora_config if vllm_config else None; self.lora_manager = None
+        # LoRA configuration
+        self.lora_config = getattr(vllm_config, "lora_config", None)
+        self.lora_manager = None
 
         self.model: Any | None = None
         self._is_synthetic_model: bool = False
         self._target_tensor_capture = None
         self._draft_tensor_capture = None
         self._encoder_tensor_capture = None
+        # Per-request vision encoder timing for the mm-processor benchmark. The
+        # benchmark reads and clears it through get_encoder_timing_stats().
+        self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
+        self._encoder_timing_lock = threading.Lock()
         model_config = vllm_config.model_config
         # Pooling/embedding models run forward -> hidden states -> pooler ->
         # embedding. Derive the mode from the resolved runner_type.
         self.is_pooling_model = model_config.runner_type == "pooling"
         self._pooling_num_scheduled_tokens_per_seq: np.ndarray | None = None
         self.uses_mrope = model_config.uses_mrope
-        self.uses_xdrope_dim = model_config.uses_xdrope_dim
 
         # Extract config from vllm_config.
         # A multimodal model nests vocab_size in a text_config (Qwen3-VL), or
@@ -884,6 +878,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             "max_logprobs", getattr(vllm_config.model_config, "max_logprobs", 0)
         )
         self.neuron_config = NeuronConfig.from_dict(neuron_config_dict)
+        # GK decode with a draft needs the stacked KV cache with the draft
+        # buffers and the verify graph of the GK spec-decode kernel. Only the
+        # V2 runner has them. The GK requirements already refuse this
+        # combination, so this check is a backstop.
+        if self.neuron_config.gk_decode and self.speculative_config is not None:
+            raise ValueError(
+                "Giga-kernel (GK) decode with speculative decoding runs only on "
+                "Neuron Model Runner V2. Set VLLM_USE_V2_MODEL_RUNNER=1, or set "
+                "neuron_config.gk_decode to false."
+            )
+        self.lora_enabled = self.lora_config is not None
 
         # Disable JF decoding for M-RoPE models
         if self.neuron_config.max_jump_forward_tokens > 0 and self.uses_mrope:
@@ -905,16 +910,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         else:
             self.encoder_neuron_config = None
 
-        # Multimodal detection via registry (consistent with GPU model runner)
+        # Multimodal detection (consistent with GPU model runner)
         self.mm_registry = MULTIMODAL_REGISTRY
-        self.supports_mm_inputs = self.mm_registry.supports_multimodal_inputs(
-            model_config
-        )
+        self.supports_mm_inputs = model_config.supports_multimodal_inputs
         if self.supports_mm_inputs:
             logger.info(
                 "Multimodal on-device encoder cache path enabled. "
                 "Encoder embeddings injected during prefill via "
-                "encoder_embedding_buffer + encoder_block_ids."
+                "encoder_embedding_buffer + encoder_slot_mapping."
             )
         elif self.enable_prompt_embeds:
             logger.info("Prompt embeds path enabled for text model.")
@@ -1060,6 +1063,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         #     segmented prefill here, so auto-enabling it into a hard warmup
         #     failure is our bug, not the user's (this was the #1904
         #     regression).
+        #
+        # bucket_utils.segmented_prefill_enabled makes the same decision for
+        # request validation in the frontend. Keep the two in step.
         if user_set_kv_segment_size_buckets:
             self.neuron_config.kv_segment_size_buckets = (
                 validate_kv_segment_size_buckets(
@@ -1422,114 +1428,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         """Initialize the on-device encoder cache for multimodal models.
 
         Derives cache sizing from the scheduler's encoder budget to stay in
-        sync with EncoderCacheManager. Sets self.encoder_cache and
-        self.max_encoder_blocks_per_request.
+        sync with EncoderCacheManager. Sets self.encoder_cache. The V2 runner
+        sizes its cache with the same function (create_encoder_cache_blocks).
         """
-        from vllm.multimodal.encoder_budget import MultiModalBudget
-        from vllm_neuron.utils.mm_utils import (
-            get_encoder_cache_block_size,
-            get_max_encoder_blocks_per_request,
-        )
-        from vllm_neuron.vllm.worker.encoder_cache_blocks import EncoderCacheBlocks
-
-        encoder_neuron_config = self.encoder_neuron_config
-        model_config = vllm_config.model_config
-
-        # fat_dim = encoder_dim * (1 + num_deepstack_levels)
-        # This is the embedding width stored per token in the cache buffer.
-        hf_config = model_config.hf_config
-        vis_config = getattr(hf_config, "vision_config", None)
-        if vis_config is not None:
-            encoder_dim = getattr(
-                vis_config, "out_hidden_size", model_config.get_hidden_size()
-            )
-            deepstack_indexes = (
-                getattr(vis_config, "deepstack_visual_indexes", None) or []
-            )
-            num_deepstack = len(deepstack_indexes)
-        else:
-            encoder_dim = model_config.get_hidden_size()
-            num_deepstack = 0
-        fat_dim = encoder_dim * (1 + num_deepstack)
-        cache_block_size = get_encoder_cache_block_size(
-            hf_config, encoder_neuron_config.encoder_attention_block_size
+        from vllm_neuron.vllm.worker.encoder_cache_blocks import (
+            create_encoder_cache_blocks,
         )
 
-        # Max encoder-cache blocks one request can use, from the largest bucket.
-        # The model converts the bucket to a block count per modality. Audio
-        # buckets are block counts. Vision buckets are raw pre-merge tokens. This
-        # shares one unit conversion with get_max_encoder_embed_budget.
-        max_bucket = max(encoder_neuron_config.num_encoder_input_buckets)
-        self.max_encoder_blocks_per_request = get_max_encoder_blocks_per_request(
-            hf_config, encoder_neuron_config
-        )
-
-        # Derive min_blocks_needed from scheduler's encoder_cache_size:
-        #   encoder_cache_size = max(max_num_batched_tokens, max_single_mm_item_tokens)
-        # This is the max merged encoder tokens the scheduler can have cached
-        # simultaneously (set in vllm.v1.core.encoder_cache_manager).
-        # We auto-derive from this value to stay in sync with the scheduler's
-        # EncoderCacheManager — both use the same budget so the worker never
-        # runs out of blocks for items the scheduler considers cacheable.
-        # We divide by cache_block_size to get blocks, plus one scratch block
-        # that absorbs encoder padding writes and is never allocated to real items.
-        #
-        # TODO: The scheduler's EncoderCacheManager sizes and evicts based on
-        # token counts, unaware of block-level padding waste. This mismatch
-        # means the scheduler may cache more items than the block allocator
-        # can hold (each item uses a full block regardless of token count).
-        # A proper fix requires integrating block layout awareness into the
-        # scheduler's EncoderCacheManager. Until then, set encoder_neuron_config.encoder_cache_num_blocks
-        # explicitly for workloads with many small images.
-        num_blocks = encoder_neuron_config.encoder_cache_num_blocks
-        mm_budget = MultiModalBudget(vllm_config, self.mm_registry)
-        min_blocks_needed = (
-            math.ceil(mm_budget.encoder_cache_size / cache_block_size) + 1
-        )
-        # Use min_blocks_needed to init encoder cache blocks if user did not specify
-        # or specify smaller value
-        if num_blocks is None or num_blocks < min_blocks_needed:
-            logger.info(
-                "encoder_cache_num_blocks: %s → %d "
-                "(derived from scheduler encoder_cache_size=%d "
-                "merged tokens = %d blocks + 1 scratch)",
-                num_blocks,
-                min_blocks_needed,
-                mm_budget.encoder_cache_size,
-                min_blocks_needed - 1,
-            )
-            num_blocks = min_blocks_needed
-
-        if self.max_encoder_blocks_per_request > num_blocks - 1:
-            raise ValueError(
-                f"encoder_cache_num_blocks={num_blocks} is too small: "
-                f"a single request needs up to {self.max_encoder_blocks_per_request} "
-                f"blocks (largest encoder bucket={max_bucket}, "
-                f"cache_block_size={cache_block_size}), but only "
-                f"{num_blocks - 1} allocatable blocks available. "
-                f"Increase encoder_cache_num_blocks or reduce "
-                f"num_encoder_input_buckets."
-            )
-
-        min_hold_time_ms = encoder_neuron_config.encoder_cache_min_hold_time_ms or 0.0
-
-        self.encoder_cache = EncoderCacheBlocks(
-            num_blocks=num_blocks,
-            block_size=cache_block_size,
-            fat_dim=fat_dim,
-            dtype=torch.bfloat16,
-            device=self.device,
-            min_hold_time_ms=min_hold_time_ms,
-            model_id=model_config.model,
-        )
-        logger.info(
-            "On-device encoder cache: num_blocks=%d, block_size=%d, "
-            "fat_dim=%d, max_encoder_blocks_per_request=%d, buffer_size_mb=%.1f",
-            num_blocks,
-            cache_block_size,
-            fat_dim,
-            self.max_encoder_blocks_per_request,
-            num_blocks * cache_block_size * fat_dim * 2 / (1024 * 1024),
+        self.encoder_cache = create_encoder_cache_blocks(
+            vllm_config, self.encoder_neuron_config, self.mm_registry, self.device
         )
 
     @property
@@ -1825,6 +1732,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
     def load_model(self) -> None:
         """Load the NeuronModel."""
+        self._weight_load_intervals = []
         logger.info("Starting NeuronModel loading process")
 
         model_cls, _ = ModelRegistry.resolve_model_cls(
@@ -1903,10 +1811,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             self.uses_mrope = False
 
-        # TODO: Load LORA model wrapper if LORA config exists
-        # Why required: Required to actually load LORA adapters onto the model
-        # Current: Base model loaded without LORA support
-        # Target: if self.lora_config: self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
+        # The LoRA parameters are added after the base checkpoint load, because
+        # the base loader has no mapping for them. On the cpu_compile path they
+        # are added before the meta cast, so the compiled graphs include them.
+        self._validate_lora_config()
+        lora_model_config = None
+        if self.lora_enabled:
+            # The built model declares its LoRA modules. The registry class can
+            # be a factory without the declarations.
+            lora_model_config = build_lora_model_config(
+                self.lora_config, unwrapped_model
+            )
+            tp_group = get_tp_group()
+            check_lora_sharding(
+                unwrapped_model, tp_group.rank_in_group, tp_group.world_size
+            )
 
         # Load weights - let the model handle checkpoint loading
         if not cpu_compile:
@@ -1922,13 +1841,43 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 time.perf_counter() - weight_load_start_time,
             )
 
+            # Add the LoRA parameters before the move to the device, so that
+            # they move with the model.
+            if self.lora_enabled:
+                self.model = apply_lora_to_model(self.model, lora_model_config)
+
             # Move model to Neuron device
             logger.info("Moving model to device: %s", self.device)
             self.model = self.model.to(self.device)
 
+            # Create the LoRA slot manager (the model is on the device now).
+            # Adapters load into slots on first use, keyed by the lora_int_id
+            # that vLLM assigns.
+            if self.lora_enabled:
+                tp_group = get_tp_group()
+                self.lora_manager = NeuronLoRAManager(
+                    model=self.model,
+                    max_loras=lora_model_config.max_loras,
+                    max_lora_rank=lora_model_config.max_lora_rank,
+                    tp_rank=tp_group.rank_in_group,
+                    world_size=tp_group.world_size,
+                )
+                logger.info(
+                    "Multi-LoRA enabled: slots=%d, max_lora_rank=%d, target_modules=%s, dtype=%s.",
+                    self.lora_manager.capacity,
+                    lora_model_config.max_lora_rank,
+                    lora_model_config.target_modules,
+                    lora_model_config.dtype,
+                )
+
+            weight_load_end_time = time.perf_counter()
+            self._weight_load_intervals.append(
+                (weight_load_start_time, weight_load_end_time)
+            )
+
             model_name = self.vllm_config.model_config.model
             MODEL_LOAD_TIME.labels(model_name=model_name).set(
-                time.perf_counter() - weight_load_start_time,
+                weight_load_end_time - weight_load_start_time,
             )
             MODEL_LOAD_SIZE.labels(model_name=model_name).set(
                 sum(p.nbytes for p in self.model.parameters()),
@@ -1936,7 +1885,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             # EPD per-model footprint: log the per-tower bytes on every load
             # (confirms the gate worked), then fail loud if the loaded towers
-            # don't match the construction role — a wrong flag (e.g. a VE pool
+            # don't match the construction role -- a wrong flag (e.g. a VE pool
             # that still loaded the language model) silently wastes HBM.
             inner = getattr(self.model, "_model", self.model)
             if hasattr(inner, "mm_encoder_only"):
@@ -1970,6 +1919,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         f"(language_model={lm_bytes} bytes)."
                     )
         else:
+            weight_load_start_time = time.perf_counter()
             if hasattr(self.model, "load_weights_lite"):
                 self.model.load_weights_lite(
                     self.vllm_config.model_config.model,
@@ -1978,8 +1928,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 )
                 logger.info("Light weight loading complete for CPU compilation.")
             logger.info("CPU Compilation is enabled. Skipping full weight loading.")
+            # Add the LoRA parameters, so that the CPU-compiled graphs include
+            # them. They move to meta with the other parameters below.
+            if self.lora_enabled:
+                self.model = apply_lora_to_model(self.model, lora_model_config)
             # Explicit call to force all buffers to use meta.
             self.model = self.model.to("meta")
+            self._weight_load_intervals.append(
+                (weight_load_start_time, time.perf_counter())
+            )
 
         if self.is_spec_decode:
             if _supports_aux_hidden_states(self.model):
@@ -2017,6 +1974,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Disable dynamo cache limit — recompilations are caught at runtime
         # by FailOnRecompileLimitHit, so a static limit adds no value.
         torch._dynamo.config.cache_size_limit = 2**62
+        # Trace one static graph for each bucket. An NKI kernel cannot trace a
+        # symbolic dim. Do not rely on the torch_xla import to set this.
+        torch._dynamo.config.automatic_dynamic_shapes = False
 
         # Build compile options
         self.compile_options = {"alias_meta_to_neuron": True}
@@ -2073,10 +2033,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # dynamic loops (scf.for inside scf.for). After inline_nki_kernel
             # inlines kernel BIR into the parent graph, birverifier rejects the
             # resulting multiple back-edges without this flag.
-            "--internal-backend-options=--enable-verifier=false --enable-nested-dynamic-loop",
+            "--internal-backend-options=--enable-nested-dynamic-loop",
         ]
         if native_gk_decode:
             self.compile_options["compiler_args"].append("--model-type=generic")
+        # The compiler arguments that the GK kernel variant needs (see gk_compiler_args).
+        self.compile_options["compiler_args"] += list(
+            getattr(self.model, "gk_compiler_args", ())
+        )
         # An explicit caller level wins over the model default. Enable the model
         # policy only when the caller did not set the level. The runner then
         # resolves compiler_args_for eagerly, one time per graph, before the
@@ -2146,14 +2110,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 f"GPT-OSS giga-kernel decode requires lnc=1, but "
                 f"NEURON_LOGICAL_NC_CONFIG is {lnc}. Set it to 1."
             )
-        # neuronx-cc defaults the flag to 2 while NRT reads NEURON_LOGICAL_NC_CONFIG,
-        # so an implicit flag makes a non-default degree fail at load, not at compile.
-        # The helper returns None at the default degree: the compile cache key covers
-        # the compiler args, so an unconditional flag would change the key of every
-        # LNC-2 graph and invalidate each cached NEFF. V2 calls the same helper.
-        lnc_arg = get_explicit_compiler_lnc_arg(lnc)
-        if lnc_arg is not None:
-            self.compile_options["compiler_args"].append(lnc_arg)
 
         # Check for debug mode environment variable
         # Set VLLM_NEURON_DEBUG_MODE=1 to disable fullgraph for debugging (allows print statements)
@@ -2244,6 +2200,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 target_hidden_pad_groups=target_hidden_pad_groups,
                 compile_options=self.compile_options,
             )
+            self._weight_load_intervals.extend(self.drafter._weight_load_intervals)
             logger.info("Draft model loading complete (moved to device and compiled)")
 
     def resolve_graph_compiler_args(self, graph_type):
@@ -2694,13 +2651,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         return torch.from_numpy(mrope_pos).to(dtype=torch.long)
 
-    def _init_xdrope_positions(self, req_state: CachedRequestState) -> None:
-        """Initialize XD-RoPE positions for models like HunYuan-VL.
-
-        This is a placeholder for future XD-RoPE support.
-        """
-        pass
-
     def _update_streaming_request(
         self, req_id: str, new_req_data: Any
     ) -> CachedRequestState:
@@ -2754,7 +2704,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     # implementation and replace entirely. Neuron-specific behavior goes
     # in the helper stubs above (get_model, _may_reorder_batch,
     # _get_valid_sampled_token_count, _init_mrope_positions,
-    # _init_xdrope_positions, _update_streaming_request).
+    # _update_streaming_request).
     def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -2880,10 +2830,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Skip when running vision tower in isolation as it does not consume M-Rope positions
             if self.uses_mrope and not self.mm_encoder_only:
                 self._init_mrope_positions(req_state)
-
-            # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
-            if self.uses_xdrope_dim > 0:
-                self._init_xdrope_positions(req_state)
 
             reqs_to_add.append(req_state)
 
@@ -3294,6 +3240,60 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             source = slot_mapping.cpu[: max(num_tokens, 0)]
             slot_mapping.gpu = source.to(self.device)
 
+    def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
+        """Return the per-request encoder timing, then clear the registry.
+
+        Returns:
+            A dict that maps each request_id to its timing dict
+            (encoder_forward_secs, num_encoder_calls). The mm-processor
+            benchmark reads this through a collective RPC.
+
+        Example:
+            >>> runner.get_encoder_timing_stats()
+            {'req-0': {'encoder_forward_secs': 0.21, 'num_encoder_calls': 1}}
+        """
+        with self._encoder_timing_lock:
+            stats = {
+                req_id: stats_obj.to_dict()
+                for req_id, stats_obj in self.encoder_timing_registry.items()
+            }
+            self.encoder_timing_registry.clear()
+            return stats
+
+    @contextmanager
+    def timed_encoder_operation(self, should_time: bool, req_ids: list[str]):
+        """Time one vision encoder forward call and record it per request.
+
+        The elapsed time is divided equally across the distinct request ids in
+        the group. This matches the GPU model runner behavior.
+
+        Args:
+            should_time: Time the operation only when this is True.
+            req_ids: The request ids of the items in this encoder group.
+
+        Example:
+            >>> with runner.timed_encoder_operation(True, ["req-0"]):
+            ...     runner.model.embed_multimodal(...)
+        """
+        if not should_time:
+            yield
+            return
+
+        group_request_ids = set(req_ids)
+        start_time = time.perf_counter()
+        try:
+            yield
+        finally:
+            elapsed = time.perf_counter() - start_time
+            per_request_time = elapsed / max(len(group_request_ids), 1)
+            with self._encoder_timing_lock:
+                for req_id in group_request_ids:
+                    stats = self.encoder_timing_registry.setdefault(
+                        req_id, EncoderTimingStats()
+                    )
+                    stats.encoder_forward_secs += per_request_time
+                    stats.num_encoder_calls += 1
+
     # Must match the grad mode encoder warmup compiles in.
     @torch.no_grad()
     def _execute_mm_encoder(self, scheduler_output: "SchedulerOutput") -> None:
@@ -3303,16 +3303,28 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         embed_multimodal() which has the encoder NEFF scatter-write directly
         into the cache buffer. No device→host round-trip.
 
-        Bucket overflow is handled by the scheduler's encoder_compute_budget
-        — it won't schedule more encoder inputs than the budget allows.
+        The scheduler's encoder_compute_budget limits the embed tokens of one
+        step: one bucket, or with long-video sharding the shards of one step.
+        The model runs the encoder more than one time when the items of one
+        step need more than one bucket (Qwen3-VL ``split_items_for_bucket``).
         """
         if not scheduler_output.scheduled_encoder_inputs:
             return
 
         from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
+        # Time the encoder forward only when the mm-processor benchmark asks for
+        # it. The benchmark sets enable_mm_processor_stats on the observability
+        # config. Track req_ids per item, so the timing maps back to a request.
+        observability_config = self.vllm_config.observability_config
+        should_time = bool(
+            observability_config is not None
+            and getattr(observability_config, "enable_mm_processor_stats", False)
+        )
+
         mm_hashes: list[str] = []
         mm_kwargs: list[tuple] = []
+        mm_req_ids: list[str] = []
 
         for (
             req_id,
@@ -3325,6 +3337,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     continue
                 mm_hashes.append(mm_feature.identifier)
                 mm_kwargs.append((mm_feature.modality, mm_feature.data))
+                mm_req_ids.append(req_id)
 
         if not mm_kwargs:
             return
@@ -3344,6 +3357,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if pe_indices:
             mm_hashes = [h for i, h in enumerate(mm_hashes) if i not in pe_indices]
             mm_kwargs = [k for i, k in enumerate(mm_kwargs) if i not in pe_indices]
+            mm_req_ids = [r for i, r in enumerate(mm_req_ids) if i not in pe_indices]
 
         if not mm_kwargs:
             return
@@ -3356,8 +3370,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Filter already-cached items
         uncached = [
-            (mm_hash, modality, data)
-            for mm_hash, (modality, data) in zip(mm_hashes, mm_kwargs)
+            (mm_hash, modality, data, req_id)
+            for mm_hash, (modality, data), req_id in zip(
+                mm_hashes, mm_kwargs, mm_req_ids
+            )
             if not self.encoder_cache.contains(mm_hash)
         ]
         if not uncached:
@@ -3366,8 +3382,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Group by modality and batch, then delegate to model.
         # The model handles allocation internally (model-specific token counting).
-        uncached_kwargs = [(modality, data) for _, modality, data in uncached]
-        uncached_hashes = [mm_hash for mm_hash, _, _ in uncached]
+        uncached_kwargs = [(modality, data) for _, modality, data, _ in uncached]
+        uncached_hashes = [mm_hash for mm_hash, _, _, _ in uncached]
+        uncached_req_ids = [req_id for _, _, _, req_id in uncached]
 
         t0 = time.perf_counter()
         item_cursor = 0
@@ -3377,13 +3394,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             uncached_kwargs
         ):
             batch_hashes = uncached_hashes[item_cursor : item_cursor + num_items]
+            batch_req_ids = uncached_req_ids[item_cursor : item_cursor + num_items]
             item_cursor += num_items
 
-            self.model.embed_multimodal(
-                encoder_cache=self.encoder_cache,
-                mm_hashes=batch_hashes,
-                **mm_kwargs_batch,
-            )
+            with self.timed_encoder_operation(should_time, batch_req_ids):
+                self.model.embed_multimodal(
+                    encoder_cache=self.encoder_cache,
+                    mm_hashes=batch_hashes,
+                    **mm_kwargs_batch,
+                )
             for mm_hash in batch_hashes:
                 self.encoder_cache.mark_written(mm_hash)
         t_encode = time.perf_counter()
@@ -3434,10 +3453,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         Unlike upstream (which returns variable-length tensor slices for
         CPU-side scatter into inputs_embeds), this returns the on-device cache
-        buffer + the block indices to gather + a position map. The prefill
-        graph uses index_select + index_put_ to merge them into hidden_states.
-        Passing the buffer + an index tensor lets the graph do a single
-        coalesced gather instead of one strided DMA copy per block.
+        buffer + the flat buffer rows to gather + the batch position of each
+        row. The prefill graph uses index_select + index_put_ to merge them
+        into hidden_states. Gathering per row keeps the graph size independent
+        of the cache block size.
 
         Args:
             num_tokens: Total padded token count for this step.
@@ -3446,20 +3465,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             padding_map: Per-request padding counts.
 
         Returns:
-            (encoder_embedding_buffer, encoder_block_ids, encoder_positions) where:
+            (encoder_embedding_buffer, encoder_slot_mapping) where:
             - encoder_embedding_buffer: the on-device cache buffer,
               [num_blocks, block_size, fat_dim] (the whole buffer is passed).
-            - encoder_block_ids: [max_num_encoder_blocks] int32 block indices to
-              gather from the buffer (padded with the scratch block id).
-            - encoder_positions: [max_num_encoder_blocks, block_size] int32 —
-              encoder_positions[i, j] = batch position for token j in block i.
-              Sentinel value = num_tokens for don't-care positions.
+            - encoder_slot_mapping: [num_tokens] int32 flat cache slot
+              (block_id * block_size + offset) per batch position, like the KV
+              cache slot_mapping. A text position holds num_blocks * block_size.
         """
         assert len(req_ids) == 1, (
             f"_gather_mm_embeddings expects single-request prefill but got "
-            f"{len(req_ids)} requests. The prefill NEFF input is sized for "
-            f"max_encoder_blocks_per_request={self.max_encoder_blocks_per_request} "
-            f"which assumes one request per step."
+            f"{len(req_ids)} requests. The prefill read path assumes one request "
+            f"per step."
         )
         # EPD EC consumer: the NIXL READs for this step's vision items were issued
         # asynchronously (in _run_ec_consumer_lifecycle), so block until they land
@@ -3475,19 +3491,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if ec_failed_mm_hashes:
                 raise ECLoadFailure(ec_failed_mm_hashes)
 
-        max_num_encoder_blocks = self.max_encoder_blocks_per_request
-
-        # int32 (not int64): both the NKI kernel's indirect-DMA address pattern
-        # and the torch reference's index_select/index_put_ accept int32, so
-        # building it narrow here avoids an on-device dtype cast in the graph.
-        encoder_positions = torch.full(
-            (max_num_encoder_blocks, self.encoder_cache.block_size),
-            num_tokens,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        block_ids_list: list[int] = []
-        block_cursor = 0
+        block_size = self.encoder_cache.block_size
+        # Per-item (rows, positions) chunks, concatenated after the loop.
+        row_chunks: list[torch.Tensor] = []
+        position_chunks: list[torch.Tensor] = []
 
         # Fail-loud bookkeeping: any scheduled in-window multimodal item that is
         # not resident or fails validation is recorded here (not silently
@@ -3516,15 +3523,39 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     ):
                         continue
 
+                    overlap_start = max(mm_start, num_computed)
+                    overlap_end = min(mm_end, num_computed + num_scheduled)
+                    tensor_start = overlap_start - mm_start
+                    tensor_end = overlap_end - mm_start
+                    batch_start = req_batch_offset + (overlap_start - num_computed)
+
+                    # Video (is_embed set): the placeholder span is non-contiguous
+                    # -- timestamp / vision-marker tokens interleave the embedding
+                    # runs, so the contiguous cache rows map to scattered sequence
+                    # positions. seq_pos[k] = batch position of the k-th cached
+                    # embedding row. Image (is_embed None) keeps the contiguous map.
+                    is_embed = mm_feature.mm_position.is_embed
+                    if is_embed is not None:
+                        embeds_start, embeds_end = (
+                            mm_feature.mm_position.get_embeds_indices_in_range(
+                                tensor_start, tensor_end
+                            )
+                        )
+                        if embeds_start == embeds_end:
+                            # Only marker tokens are scheduled this step. The
+                            # scheduler does not encode the item for such a
+                            # step, so the item can be absent from the cache.
+                            continue
+
                     mm_hash = mm_feature.identifier
                     block_ids = self.encoder_cache.get_block_ids(mm_hash)
                     tokens_per_block = self.encoder_cache.get_tokens_per_block(mm_hash)
                     if block_ids is None or tokens_per_block is None:
-                        # Fail loud: this item is scheduled and overlaps the current
-                        # window, so a missing slot is a real fault (evicted before
-                        # read / empty transfer / stale hint), not a legitimate skip.
-                        # Never leave its placeholder tokens unfilled and feed the
-                        # model as if no image were present.
+                        # Fail loud: this step needs embeddings of this item, so a
+                        # missing slot is a real fault (evicted before read / empty
+                        # transfer / stale hint), not a legitimate skip. Never
+                        # leave its placeholder tokens unfilled and feed the model
+                        # as if no image were present.
                         missed.append(
                             (
                                 mm_hash,
@@ -3551,27 +3582,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         missed.append((mm_hash, num_tokens_err))
                         continue
 
-                    overlap_start = max(mm_start, num_computed)
-                    overlap_end = min(mm_end, num_computed + num_scheduled)
-                    tensor_start = overlap_start - mm_start
-                    tensor_end = overlap_end - mm_start
-                    batch_start = req_batch_offset + (overlap_start - num_computed)
-
-                    # Video (is_embed set): the placeholder span is non-contiguous
-                    # -- timestamp / vision-marker tokens interleave the embedding
-                    # runs, so the contiguous cache rows map to scattered sequence
-                    # positions. seq_pos[k] = batch position of the k-th cached
-                    # embedding row. Image (is_embed None) keeps the contiguous map.
-                    is_embed = mm_feature.mm_position.is_embed
                     seq_pos = None
                     if is_embed is not None:
-                        embeds_start, embeds_end = (
-                            mm_feature.mm_position.get_embeds_indices_in_range(
-                                tensor_start, tensor_end
-                            )
-                        )
-                        if embeds_start == embeds_end:
-                            continue  # only marker tokens scheduled this step
                         window_mask = is_embed[tensor_start:tensor_end]
                         seq_pos = torch.arange(
                             batch_start, batch_start + (overlap_end - overlap_start)
@@ -3586,68 +3598,47 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     else:
                         expected_embed_positions += overlap_end - overlap_start
 
-                    item_token_offset = 0
-                    for block_idx, block_id in enumerate(block_ids):
-                        if block_cursor >= max_num_encoder_blocks:
-                            raise RuntimeError(
-                                f"Encoder block truncation: request has more "
-                                f"cached blocks than "
-                                f"max_encoder_blocks_per_request="
-                                f"{max_num_encoder_blocks}. This indicates a "
-                                f"configuration mismatch between encoder bucket "
-                                f"size and encoder cache sizing."
+                    # Row k of item_rows holds the item's k-th cached
+                    # embedding. Slice the rows this step's window needs: for a
+                    # video the in-window is_embed rows (mapped to seq_pos), for
+                    # an image the contiguous overlap span.
+                    item_rows = encoder_cache_item_rows(
+                        block_ids, tokens_per_block, block_size
+                    )
+                    if seq_pos is not None:
+                        row_chunks.append(item_rows[embeds_start:embeds_end])
+                        position_chunks.append(seq_pos)
+                    else:
+                        row_chunks.append(item_rows[tensor_start:tensor_end])
+                        position_chunks.append(
+                            torch.arange(
+                                batch_start, batch_start + (tensor_end - tensor_start)
                             )
-                        block_ids_list.append(block_id)
-
-                        # Real merged tokens for this block: for images the dense
-                        # expansion [block_size, ..., remainder]; for videos, the
-                        # per-block list whose non-tiling blocks carry a pad tail
-                        # that this count lets the reader skip.
-                        chunk = tokens_per_block[block_idx]
-                        if seq_pos is not None:
-                            # Video: row j -> its is_embed sequence position; rows
-                            # outside this step's window keep the sentinel from
-                            # the initial fill.
-                            rel = item_token_offset - embeds_start
-                            lo = max(0, -rel)
-                            hi = min(chunk, seq_pos.shape[0] - rel)
-                            if hi > lo:
-                                encoder_positions[block_cursor, lo:hi] = seq_pos[
-                                    rel + lo : rel + hi
-                                ]
-                        else:
-                            # Image: contiguous span, unchanged.
-                            item_toks = torch.arange(
-                                item_token_offset,
-                                item_token_offset + self.encoder_cache.block_size,
-                            )
-                            in_range = (
-                                (item_toks >= tensor_start)
-                                & (item_toks < tensor_end)
-                                & (item_toks < item_token_offset + chunk)
-                            )
-                            batch_positions = batch_start + (item_toks - tensor_start)
-                            encoder_positions[block_cursor] = torch.where(
-                                in_range, batch_positions, num_tokens
-                            )
-
-                        block_cursor += 1
-                        item_token_offset += chunk
+                        )
 
             req_batch_offset += num_scheduled + padding
 
+        rows = (
+            torch.cat(row_chunks) if row_chunks else torch.empty(0, dtype=torch.int64)
+        )
+        gathered_positions = (
+            torch.cat(position_chunks)
+            if position_chunks
+            else torch.empty(0, dtype=torch.int64)
+        )
         # Mandatory post-gather correctness guard (defense-in-depth): every
-        # scheduled in-window embedding position must have been written with a
+        # scheduled in-window embedding position must have been gathered with a
         # real batch position. A shortfall means some placeholder would reach the
         # compiled model unfilled -> record it as a fault. This-step scoped, so
         # chunked-prefill partial windows and marker-only video steps contribute 0.
-        filled = int((encoder_positions != num_tokens).sum())
-        if filled != expected_embed_positions:
+        filled = int(rows.numel())
+        if filled != expected_embed_positions or gathered_positions.numel() != filled:
             missed.append(
                 (
                     "<post-gather>",
-                    f"unfilled scheduled multimodal tokens: wrote {filled} != "
-                    f"expected {expected_embed_positions}",
+                    f"unfilled scheduled multimodal tokens: wrote {filled} rows "
+                    f"({gathered_positions.numel()} positions) != expected "
+                    f"{expected_embed_positions}",
                 )
             )
 
@@ -3669,22 +3660,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             raise EncoderCacheReadError(missed, context)
 
-        # Pad with scratch block for unused slots.
-        while len(block_ids_list) < max_num_encoder_blocks:
-            block_ids_list.append(self.encoder_cache.scratch_block_id)
-
-        # Pass the whole buffer + block indices; the graph gathers with a single
-        # index_select instead of a per-block stack (one strided DMA per block).
-        # int32 (see encoder_positions above): avoids an on-device cast in the
-        # NKI kernel's indirect-DMA address pattern.
-        encoder_block_ids = torch.tensor(
-            block_ids_list, dtype=torch.int32, device=self.device
-        )
-        return (
-            self.encoder_cache.buffer,
-            encoder_block_ids,
-            encoder_positions.to(self.device),
-        )
+        # One slot per batch position, like the KV cache slot_mapping. A text
+        # position holds num_slots, which the merge skips. int32: the NKI
+        # kernel's indirect-DMA address pattern needs int32, so the graph has no
+        # on-device cast.
+        num_slots = self.encoder_cache.num_blocks * block_size
+        encoder_slot_mapping = torch.full((num_tokens,), num_slots, dtype=torch.int32)
+        encoder_slot_mapping[gathered_positions] = rows.to(torch.int32)
+        return self.encoder_cache.buffer, encoder_slot_mapping.to(self.device)
 
     def _prepare_model_input(
         self, scheduler_output: Any, reuse_dp_padding: bool = False
@@ -3968,9 +3951,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 and self.vllm_config.kv_transfer_config.is_kv_consumer
                 and self._local_step_forces_nonspec(scheduler_output)
             )
+            # Read only the live rows. The padding rows still hold the lengths of
+            # finished requests, which would pick a larger ctx bucket than needed.
             local_max_decode_ctx_len = (
-                int(self.input_batch.num_computed_tokens_cpu[:padded_num_reqs].max())
-                if padded_num_reqs > 0
+                int(self.input_batch.num_computed_tokens_cpu[:num_reqs].max())
+                if num_reqs > 0
                 and self.neuron_config.decode_context_length_buckets is not None
                 else 0
             )
@@ -4345,14 +4330,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and is_prefill_step
         ):
             num_tokens = input_ids.shape[0]
-            encoder_embedding_buffer, encoder_block_ids, encoder_positions = (
-                self._gather_mm_embeddings(
-                    num_tokens, req_ids, scheduler_output, padding_map
-                )
+            encoder_embedding_buffer, encoder_slot_mapping = self._gather_mm_embeddings(
+                num_tokens, req_ids, scheduler_output, padding_map
             )
             mm_kwargs["encoder_embedding_buffer"] = encoder_embedding_buffer
-            mm_kwargs["encoder_block_ids"] = encoder_block_ids
-            mm_kwargs["encoder_positions"] = encoder_positions
+            mm_kwargs["encoder_slot_mapping"] = encoder_slot_mapping
 
         # Standard prompt_embeds path (for non-multimodal text embedding injection).
         # Uses state vars for backward compatibility with existing prompt_embeds
@@ -5376,12 +5358,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # compares numpy arrays, so a torch build would add nine host dispatches for each
         # step and then convert the result back.
         ctx_lens = self.input_batch.num_computed_tokens_cpu[:padded_num_reqs]
-        start_blocks = np.clip(ctx_lens // block_size - num_swa_blocks + 1, 0, None)
+        # Decode attention writes the active K/V over the last `s_active` slots of the
+        # frame. Round the context up past those slots, so that they hold no prior token.
+        # The term is 0 without speculative or jump-forward decoding.
+        active_tail = self._decode_token_threshold() - 1
+        start_blocks = np.clip(
+            (ctx_lens + active_tail) // block_size - num_swa_blocks + 1, 0, None
+        )
         gather_index = start_blocks[:, None] + np.arange(
             num_swa_blocks, dtype=start_blocks.dtype
         )
 
         rows = self._raw_block_table(blk_table.block_table)[:padded_num_reqs]
+        overflow = int(gather_index.max(initial=0)) + 1 - rows.shape[1]
+        if overflow > 0:
+            # Near the end of the table, the tail can go past it. Pad with the null block,
+            # which the gather changes to the DMA-skip sentinel.
+            rows = np.pad(rows, ((0, 0), (0, overflow)), constant_values=NULL_BLOCK_ID)
         if self._swa_groups is None:
             self._swa_groups = {}
         state = self._swa_groups.setdefault(kv_cache_group_id, _SwaGroupState())
@@ -5592,6 +5585,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     kv_segment_size_buckets=(
                         self.neuron_config.kv_segment_size_buckets
                     ),
+                )
+            if (
+                kv_segment_size
+                and not is_decode
+                and cached_seq_len % block_size != 0
+                and not getattr(self, "_warned_misaligned_prefill", False)
+            ):
+                # The segmented kernel rounds the prior token count down to a KV
+                # block, so a misaligned chunk start gives wrong attention without
+                # an error. NeuronScheduler ends a cut chunk on a block boundary.
+                self._warned_misaligned_prefill = True
+                logger.warning(
+                    "Segmented prefill starts at token %d, which is not a multiple "
+                    "of the KV block size (%d). The attention output of this chunk "
+                    "can be wrong. Find the scheduler path that cut the chunk there.",
+                    cached_seq_len,
+                    block_size,
                 )
 
             swa_kv_pos_offset = None
@@ -5961,15 +5971,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # present (see _init_encoder_cache). A text-only run of a
             # multimodal model (for example a Qwen3-ASR text decode) has no
             # cache, so it skips the encoder warmup inputs.
-            max_num_encoder_blocks = self.max_encoder_blocks_per_request
             cache_buffer = self.encoder_cache.buffer
             # parallel_trace forks a pool that traces on ``device=meta`` and
             # validates that EVERY job kwarg is on meta. Aliasing the real
             # on-device cache buffer (or pinning the index tensors to its
             # device) trips that check. On the meta trace path build a
             # shape/dtype-matched synthetic buffer and keep the index tensors on
-            # ``device`` too -- the trace is symbolic (no real gather; block_ids
-            # are all scratch and positions all sentinel), so co-location on the
+            # ``device`` too -- the trace is symbolic (no real gather; every
+            # slot is a text position), so co-location on the
             # real device is neither possible nor needed. On the native
             # (non-meta) path reuse the real buffer and pin the index tensors to
             # its device so the gather stays co-located.
@@ -5982,15 +5991,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 encoder_buffer = cache_buffer
                 index_device = cache_buffer.device
             warmup_kwargs["encoder_embedding_buffer"] = encoder_buffer
-            warmup_kwargs["encoder_block_ids"] = torch.full(
-                (max_num_encoder_blocks,),
-                self.encoder_cache.scratch_block_id,
-                dtype=torch.int32,
-                device=index_device,
-            )
-            warmup_kwargs["encoder_positions"] = torch.full(
-                (max_num_encoder_blocks, self.encoder_cache.block_size),
-                num_tokens,
+            warmup_kwargs["encoder_slot_mapping"] = torch.full(
+                (num_tokens,),
+                self.encoder_cache.num_blocks * self.encoder_cache.block_size,
                 dtype=torch.int32,
                 device=index_device,
             )
@@ -6036,6 +6039,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         kwargs = self._build_prefill_synthetic_inputs(
             bucket_size, kv_segment_size, device=device
         )
+        if self.lora_enabled:
+            kwargs["adapter_ids"] = (
+                torch.arange(
+                    kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
+                )
+                % 2
+            )
         try:
             _ = self.capture_backend_model(**kwargs)
         except CaptureComplete:
@@ -6126,24 +6136,24 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         warmup_kwargs = self._build_prefill_synthetic_inputs(
             bucket_size, kv_segment_size
         )
-        compile_start = time.perf_counter()
         if self._tensor_replacer is not None:
             set_active_context(
                 self._tensor_replacer.warmup_context(bucket_size, self.device)
+            )
+        if self.lora_enabled:
+            warmup_kwargs["adapter_ids"] = (
+                torch.arange(
+                    warmup_kwargs["input_ids"].shape[0],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                % 2
             )
         model_output = self.model(**warmup_kwargs)
         if self.use_async_scheduling:
             self._materialize_warmup_output(model_output)
         if self._tensor_replacer is not None:
             set_active_context(None)
-        compile_elapsed = time.perf_counter() - compile_start
-        bucket_name = f"prefill_s{bucket_size}"
-        if kv_segment_size > 0:
-            bucket_name += f"_kv{kv_segment_size}"
-        COMPILATION_TIME.labels(
-            model_name=self.vllm_config.model_config.model,
-            bucket_name=bucket_name,
-        ).set(compile_elapsed)
         logger.debug(
             "Prefill warmup completed: bucket_size=%s, kv_segment_size=%s",
             bucket_size,
@@ -6235,6 +6245,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         ctx_bucket: int | None = None,
         device: torch.device | None = None,
         compiled_graph_input: bool = False,
+        null_kv: bool = False,
     ) -> dict:
         """Build synthetic inputs for decode warmup.
 
@@ -6245,6 +6256,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 length instead of max_model_len (enables per-seq-bucket NEFFs).
             device: Override device for synthetic tensors. Defaults to
                 ``self.device``.
+            null_kv: Point every KV write and block at the null block. A dummy
+                batch of a serving rank must not write real blocks.
 
         Returns:
             dict: Keyword arguments for self.model() forward call
@@ -6305,6 +6318,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             decode_token_threshold=decode_token_threshold,
             ctx_bucket=ctx_bucket,
             device=device,
+            null_kv=null_kv,
         )
 
         # Create dummy sampling params for warmup
@@ -6388,12 +6402,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         batch_size: int,
         ctx_bucket: int | None = None,
         context_len: int = 256,
+        null_kv: bool = False,
     ) -> dict:
         """Build JF-NEFF synthetic inputs for an idle DP rank's dummy batch.
         Mirrors JF warmup. Used by ``execute_dummy_batch`` when the group runs the
         JF NEFF this step, so an idle rank dispatches the JF NEFF
         — running the plain decode NEFF instead would mismatch the
-        cross-DP collectives.
+        cross-DP collectives. ``null_kv`` points every KV write and block at the
+        null block.
         """
         device = self.device
         jf_max = self.neuron_config.max_jump_forward_tokens
@@ -6420,6 +6436,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             decode_token_threshold=tokens_per_req,
             ctx_bucket=ctx_bucket,
             device=device,
+            null_kv=null_kv,
         )
         # Match the JF warmup mask shape (one row per sampling position).
         logit_mask = self._build_noop_logit_mask(
@@ -6500,6 +6517,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # jump-forward graph. So no JF guard is needed here. When spec is
         # enabled it is the draft-length target graph and must use the shared
         # capture backend. The plain decode graph is captured separately below.
+        if self.lora_enabled:
+            kwargs["adapter_ids"] = (
+                torch.arange(
+                    kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
+                )
+                % 2
+            )
         try:
             if not spec_decode_enabled:
                 with self._plain_decode_capture() as plain_decode_capture:
@@ -6532,6 +6556,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 compiled_graph_input=True,
             )
             # Plain single-token target decode graph (spec off) -> decode variant.
+            if self.lora_enabled:
+                kwargs["adapter_ids"] = (
+                    torch.arange(
+                        kwargs["input_ids"].shape[0],
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
+                    % 2
+                )
             try:
                 with self._plain_decode_capture() as plain_decode_capture:
                     _ = plain_decode_capture(**kwargs)
@@ -6605,7 +6638,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             ctx_bucket=ctx_bucket,
             compiled_graph_input=True,
         )
-        compile_start = time.perf_counter()
         if self._tensor_replacer is not None:
             set_active_context(
                 self._tensor_replacer.warmup_context(
@@ -6617,6 +6649,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # below that always uses self.model. So no JF guard is needed here. This
         # matches the execute-time route (max_query_len == 1). With spec on this
         # is the draft-length graph, so use the shared self.model.
+        if self.lora_enabled:
+            kwargs["adapter_ids"] = (
+                torch.arange(
+                    kwargs["input_ids"].shape[0], dtype=torch.int64, device=self.device
+                )
+                % 2
+            )
         if not spec_decode_enabled:
             with self._plain_decode_forward() as plain_decode_forward:
                 model_output = plain_decode_forward(**kwargs)
@@ -6630,18 +6669,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._materialize_warmup_output(model_output)
         if self._tensor_replacer is not None:
             set_active_context(None)
-        compile_elapsed = time.perf_counter() - compile_start
-        bucket_name = f"decode_b{batch_size}"
-        if kwargs["spec_decode_metadata"] is not None:
-            bucket_name += f"_s{1 + self.speculative_config.num_speculative_tokens}"
-        # Include ctx_bucket in the label so per-pair compile time
-        # is observable in the COMPILATION_TIME metric.
-        if ctx_bucket is not None:
-            bucket_name += f"_ctx{ctx_bucket}"
-        COMPILATION_TIME.labels(
-            model_name=self.vllm_config.model_config.model,
-            bucket_name=bucket_name,
-        ).set(compile_elapsed)
         logger.debug(
             "Target model decode warmup completed: %d tokens",
             kwargs["input_ids"].shape[0],
@@ -6662,7 +6689,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 ctx_bucket=ctx_bucket,
                 compiled_graph_input=True,
             )
-            compile_start = time.perf_counter()
             if self._tensor_replacer is not None:
                 set_active_context(
                     self._tensor_replacer.warmup_context(
@@ -6670,20 +6696,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     )
                 )
             # Plain single-token target decode graph (spec off) -> decode variant.
+            if self.lora_enabled:
+                kwargs["adapter_ids"] = (
+                    torch.arange(
+                        kwargs["input_ids"].shape[0],
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
+                    % 2
+                )
             with self._plain_decode_forward() as plain_decode_forward:
                 model_output = plain_decode_forward(**kwargs)
             if self.use_async_scheduling:
                 self._materialize_warmup_output(model_output)
             if self._tensor_replacer is not None:
                 set_active_context(None)
-            compile_elapsed = time.perf_counter() - compile_start
-            no_spec_bucket_name = f"decode_b{batch_size}_s1"
-            if ctx_bucket is not None:
-                no_spec_bucket_name += f"_ctx{ctx_bucket}"
-            COMPILATION_TIME.labels(
-                model_name=self.vllm_config.model_config.model,
-                bucket_name=no_spec_bucket_name,
-            ).set(compile_elapsed)
             logger.debug(
                 "Target model decode warmup WITHOUT spec decode completed: %d tokens",
                 kwargs["input_ids"].shape[0],
@@ -6813,10 +6840,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             jf_bucket_name = f"jf_decode_b{batch_size}_s{tokens_per_req}"
             if ctx_bucket is not None:
                 jf_bucket_name += f"_ctx{ctx_bucket}"
-            COMPILATION_TIME.labels(
-                model_name=self.vllm_config.model_config.model,
-                bucket_name=jf_bucket_name,
-            ).set(compile_elapsed)
             logger.info(
                 "JF decode NEFF warmup completed: %s (%.1fs)",
                 jf_bucket_name,
@@ -6854,6 +6877,32 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     # ------------------------------------------------------------------------
     # MODEL EXECUTION
     # ------------------------------------------------------------------------
+    def _drain_async_output_before_kv_copy(self) -> None:
+        """Read the newest async output back on this (the submit) thread.
+
+        Registered with the CPU offloading connector, which calls it on any
+        step that will copy KV. libtorchneuron supports one waiter per in-flight
+        execution, and the executor's output thread is already waiting on this
+        output's future; a KV copy on this thread would wait on the same
+        execution and one of the two threads would never wake. Materializing
+        here goes through the output's lock, so the output thread afterwards
+        reuses the host result instead of waiting.
+
+        Unlike ``_materialize_pending_async_output`` this does not skip an
+        intermediate segmented-prefill chunk: the copy must not overlap that
+        chunk's execution either.
+        """
+        if not self.use_async_scheduling:
+            return
+        async_output = self.async_execution_buffer.get("async_output")
+        if async_output is not None:
+            async_output.get_output()
+
+    def _register_kv_connector_hooks(self) -> None:
+        neuron_offloading_connector.register_async_output_drain(
+            get_kv_transfer_group(), self._drain_async_output_before_kv_copy
+        )
+
     def _materialize_pending_async_output(self, reason: str) -> bool:
         """Materialize the previous async step if it has not been consumed.
 
@@ -7183,6 +7232,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         self._drop_transition_spec_decode_if_cache_incomplete(scheduler_output)
 
+        # Flush KV stores whose device blocks this step may overwrite, before
+        # anything reuses them. Connectors that save asynchronously (e.g. the
+        # offloading connector, which defers a store to the next step) rely on
+        # this hook for that fence; upstream's GPU runner calls it in the same
+        # position and the base implementation is a no-op for other connectors.
+        if has_kv_transfer_group():
+            kv_connector_metadata = scheduler_output.kv_connector_metadata
+            assert kv_connector_metadata is not None
+            get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+
         # Update cached states (includes sequence ID management).
         # _update_states is a verbatim copy of upstream, so the lock goes here. It keeps the
         # async-output thread out of the InputBatch for the whole update. See
@@ -7477,6 +7536,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
             self._kv_cache_dump_context(),
         ):
+            # nrta KV copies queued from here on wait for this graph too.
+            neuron_offloading_connector.READBACK_GATE.note_graph_submit()
             # Execute model with padded inputs.
             (
                 model_output_tensor,
@@ -8997,7 +9058,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
             model_kwargs.update(async_spec_kwargs)
 
-        # Multimodal kwargs (encoder_embedding_buffer + encoder_block_ids + encoder_positions)
+        # Multimodal kwargs (encoder_embedding_buffer + encoder_slot_mapping)
         if mm_kwargs:
             model_kwargs.update(mm_kwargs)
 
@@ -9063,6 +9124,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and _first_am["max_query_len"] == 1
             and spec_decode_metadata is None
         )
+        # Add LoRA adapter IDs as model input kwarg
+        if self.lora_manager is not None:
+            model_kwargs["adapter_ids"] = self._build_adapter_ids(
+                num_tokens=model_kwargs["input_ids"].shape[0],
+                # The model picks the prefill graph with the same test.
+                is_prefill=_first_am is not None
+                and _first_am["max_query_len"] > _first_am["decode_token_threshold"],
+            )
+
         with self._snapshot_capture_context(positions, spec_decode_metadata):
             with model_forward_context(self.vllm_config):
                 if is_plain_decode:
@@ -9995,14 +10065,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Make idle rank run JF NEFF if we're running JF NEFF on the DP group.
+        # null_kv: this rank's KV cache still holds real blocks (cached prefixes,
+        # a request waiting on a KV load), so the dummy writes only the null
+        # block. The graph is the same: only the values of the operands change.
         if any_rank_jf:
-            decode_kwargs = self._build_jf_dummy_inputs(batch_size, ctx_bucket)
+            decode_kwargs = self._build_jf_dummy_inputs(
+                batch_size, ctx_bucket, null_kv=True
+            )
         else:
             decode_kwargs = self._build_decode_synthetic_inputs(
                 batch_size,
                 spec_decode_enabled=spec_decode_enabled,
                 decode_token_threshold=1 if not spec_decode_enabled else None,
                 ctx_bucket=ctx_bucket,
+                null_kv=True,
             )
         if self.on_device_sampling and decode_kwargs.get("logit_mask") is not None:
             # Pair the busy ranks' runner-side lm_head_dp mask exchange. Idle
@@ -10017,6 +10093,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # plain single-token decode dummy (no JF, no spec) to the decode compile
         # variant so it hits the same NEFF the busy ranks run.
         with model_forward_context(self.vllm_config):
+            if self.lora_manager is not None:
+                # The input batch of an idle rank's dummy step can hold requests
+                # that this rank does not run, so do not read it: every dummy token
+                # uses slot 0, the base model.
+                decode_kwargs["adapter_ids"] = torch.zeros(
+                    decode_kwargs["input_ids"].shape[0],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
             if not any_rank_jf and not spec_decode_enabled:
                 with self._plain_decode_forward() as plain_decode_forward:
                     model_output = plain_decode_forward(**decode_kwargs)
@@ -10715,8 +10800,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
     def _initialize_stacked_kv_cache(
         self, kv_cache_config: KVCacheConfig
     ) -> dict[str, torch.Tensor]:
-        """Allocate the GK per-buffer KV cache, one base-0 buffer for each HMA cache group.
-        The buffer count is the number of distinct buffer identities, not ``len(tensors)``."""
+        """Allocate the GK KV cache, one buffer for each HMA cache group.
+        The buffer count is the number of distinct buffer identities, not ``len(tensors)``.
+
+        ``model.gk_kv_layout`` selects the layout. "per_buffer" (c128) makes one base-0
+        ``[2, nb, kv, block, d]`` allocation for each buffer. "stacked" (c512, c1024) makes one
+        ``[2, group_size, nb, kv, block, d]`` allocation, and buffer i is its slice ``[:, i]``."""
         tensors = kv_cache_config.kv_cache_tensors
         assert len(tensors) > 0, "The GK KV path needs at least one KV cache tensor"
 
@@ -10777,14 +10866,34 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             d,
         )
 
-        # One [2, nb, kv, block, d] tensor per HMA group, each its own base-0
-        # allocation. Per-layer shape lets DI/NIXL register each group's storage.
-        group_bufs = [
-            torch.zeros(
-                2, num_blocks, kv, block, d, dtype=spec.dtype, device=self.device
+        stacked = getattr(self.model, "gk_kv_layout", "per_buffer") == "stacked"
+        if stacked:
+            # The c512 and c1024 kernels take ONE K and ONE V tensor for all buffers, so make one
+            # allocation: the K half, then the V half. Buffer i is the slice [:, i], in the same
+            # layer order, so DI/NIXL registers its K and V slabs as for the per-buffer layout.
+            kv_stack = torch.zeros(
+                2,
+                group_size,
+                num_blocks,
+                kv,
+                block,
+                d,
+                dtype=spec.dtype,
+                device=self.device,
             )
-            for _ in range(group_size)
-        ]
+            group_bufs = [kv_stack[:, i] for i in range(group_size)]
+            logger.info(
+                "[GK] KV layout=stacked: one %s allocation", tuple(kv_stack.shape)
+            )
+        else:
+            # One [2, nb, kv, block, d] tensor per HMA group, each its own base-0
+            # allocation. Per-layer shape lets DI/NIXL register each group's storage.
+            group_bufs = [
+                torch.zeros(
+                    2, num_blocks, kv, block, d, dtype=spec.dtype, device=self.device
+                )
+                for _ in range(group_size)
+            ]
         total_bytes = sum(gb.numel() * gb.element_size() for gb in group_bufs)
         assert total_bytes == budget, (
             f"GK per-buffer KV bytes {total_bytes} != planner budget {budget}"
@@ -10802,12 +10911,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self._kv_cache_full_tensors[layer_name] = group_bufs[i]
         self.model.bind_kv_cache(kv_caches)
         self.model.set_kv_cache_buffers(K_list, V_list)
+        if stacked:
+            K_stack = kv_stack[0]
+            if packed:
+                K_stack = K_stack.view(group_size, num_blocks, kv, block // 2, d, 2)
+            self.model.set_kv_cache_stack(K_stack, kv_stack[1])
 
         if has_kv_transfer_group():
             kv_caches_view = self.get_kv_cache_view_for_connector_registration(
                 kv_caches
             )
             get_kv_transfer_group().register_kv_caches(kv_caches_view)
+            self._register_kv_connector_hooks()
 
         return kv_caches
 
@@ -10931,7 +11046,6 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             device=self.device,
             vocab_size=self.vocab_size,
             block_sizes=block_sizes,
-            kernel_block_sizes=block_sizes,
             max_num_blocks_per_req=max_num_blocks_per_req,
             logitsprocs=None,
             logitsprocs_need_output_token_ids=False,
@@ -11166,6 +11280,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 kv_caches
             )
             get_kv_transfer_group().register_kv_caches(kv_caches_view)
+            self._register_kv_connector_hooks()
 
         return kv_caches
 
@@ -11671,6 +11786,141 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             tasks.append("transcription")
 
         return tuple(tasks)
+
+    def _validate_lora_config(self) -> None:
+        """Reject a LoRA configuration that the Neuron LoRA path does not support.
+
+        Do nothing when LoRA is not enabled in vLLM. See
+        :func:`vllm_neuron.vllm.lora.validation.validate_lora_config`.
+
+        Raises:
+            ValueError: If the LoRA configuration is not supported.
+        """
+        if self.lora_config is None:
+            return
+        validate_lora_config(
+            self.vllm_config,
+            self.neuron_config,
+            self.lora_config,
+            dcp_size=self._dcp_size,
+        )
+
+    def _build_adapter_ids(
+        self, num_tokens: int | None = None, is_prefill: bool = False
+    ) -> torch.Tensor | None:
+        """Build the per-token adapter slot ids for the current batch.
+
+        Load each adapter that the batch uses into an HBM slot. When no slot is
+        free, evict the least recently used adapter that the batch does not use.
+        Map each token to the slot of the adapter of its request. Slot 0 is the
+        base model.
+
+        A prefill step has one request, so all its tokens get the same slot. A
+        decode step has one token for each request. LoRA is rejected together
+        with spec decode and jump-forward decoding, so no other layout occurs.
+
+        Args:
+            num_tokens: Number of tokens in the model input, padding included.
+                Padding tokens get slot 0. Defaults to the number of requests.
+            is_prefill: Whether the step runs the prefill graph, whose LoRA
+                kernels give every token the adapter of the first token.
+
+        Returns:
+            A ``[num_tokens]`` int64 tensor on the device, or None when LoRA is
+            not enabled.
+
+        Raises:
+            ValueError: If a prefill step holds more than one request (a chunked
+                prefill must not share its step), or a decode step has fewer
+                input tokens than requests.
+
+        Example:
+            For a decode batch of requests (adapter 7, base, adapter 3) padded
+            to 4 tokens, the result is ``[slot(7), 0, slot(3), 0]``.
+        """
+        if self.lora_manager is None:
+            return None
+
+        num_reqs = self.input_batch.num_reqs
+        lora_requests = []
+        for req_id in list(self.input_batch.req_ids)[:num_reqs]:
+            req_state = self.requests.get(req_id)
+            lora_requests.append(req_state.lora_request if req_state else None)
+        if is_prefill and len(lora_requests) > 1:
+            raise ValueError(
+                "A LoRA prefill step must hold one request, got "
+                f"{len(lora_requests)}. The prefill LoRA kernels give every "
+                "token one adapter."
+            )
+        # Also protect the adapters of live requests that this step does not
+        # schedule (the decodes that a prefill step hides), so that loading the
+        # adapter of this step does not evict them.
+        protected_ids = {
+            req.lora_request.lora_int_id
+            for req in self.requests.values()
+            if req.lora_request is not None
+        }
+        self.lora_manager.set_active_adapters(
+            [r for r in lora_requests if r is not None],
+            protected_ids=protected_ids,
+        )
+
+        lora_ids = [r.lora_int_id if r is not None else 0 for r in lora_requests]
+        if num_tokens is None:
+            num_tokens = len(lora_ids)
+        if len(lora_ids) == 1:
+            lora_ids = lora_ids * num_tokens
+        elif num_tokens < len(lora_ids):
+            raise ValueError(
+                f"The batch has {len(lora_ids)} requests but only {num_tokens} "
+                "input tokens. A LoRA decode step must have one token for each request."
+            )
+        else:
+            lora_ids = lora_ids + [0] * (num_tokens - len(lora_ids))
+        return self.lora_manager.build_adapter_ids(lora_ids, self.device)
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        """Load a LoRA adapter into an adapter slot.
+
+        Args:
+            lora_request: The adapter to load. Its ``lora_path`` is the adapter
+                directory or a Hugging Face Hub repo ID.
+
+        Returns:
+            True if the manager loaded the adapter, False if it was already
+            resident. With ``load_inplace=True``, the manager loads a resident
+            adapter again into its slot, and the result is True.
+
+        Raises:
+            RuntimeError: If LoRA is not enabled for this model.
+            ValueError: If the ``lora_int_id`` belongs to another adapter (see
+                ``NeuronLoRAManager.add_adapter``). Also if vLLM cannot resolve
+                the ``lora_path``, if the resolved directory has no
+                ``adapter_config.json``, or if the loader rejects the adapter.
+        """
+        if self.lora_manager is None:
+            raise RuntimeError("LoRA is not enabled. Start vLLM with --enable-lora.")
+        return self.lora_manager.add_adapter(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        """Remove a LoRA adapter from its slot.
+
+        Args:
+            lora_id: The ``lora_int_id`` of the adapter.
+
+        Returns:
+            True if the manager knew the adapter, also an evicted adapter.
+            False if it did not know the id, or if LoRA is not enabled.
+        """
+        if self.lora_manager is None:
+            return False
+        return self.lora_manager.remove_adapter(lora_id)
+
+    def list_loras(self) -> set[int]:
+        """Return the ``lora_int_id`` of each resident adapter."""
+        if self.lora_manager is None:
+            return set()
+        return self.lora_manager.list_adapters()
 
     def ensure_kv_transfer_shutdown(self) -> None:
         pass

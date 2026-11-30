@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-neuron"
-version = "0.29.0.1.2.0"
+version = "0.32.0.1.3.0"
 description = "vLLM Neuron backend plugin"
 license = "Apache-2.0"
 authors = [
@@ -92,7 +92,11 @@ known-first-party = ["vllm_neuron"]
 
 [tool.ruff.lint]
 # G004: Prevent f-strings in logging statements
-extend-select = ["G004"]
+# TID251: Ban the APIs in [tool.ruff.lint.flake8-tidy-imports.banned-api]
+extend-select = ["G004", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"test.utils.fsx_utils.model_path._fsx_checkpoint_dir".msg = "Use get_model_checkpoint from test.utils.storage. It reads FSx, then the S3 cache."
 
 [tool.ruff.lint.per-file-ignores]
 # Only enforce G004 (no f-strings in logging) in vllm_neuron folder
@@ -110,6 +114,9 @@ extend-select = ["G004"]
 "vllm_neuron/*" = ["E741", "F841", "E402", "E701", "E711", "E712", "E721", "E722", "G004"]
 "test/vllm_neuron/*" = ["E741", "F841", "E402", "E701"]
 "examples/vllm_neuron/*" = ["F841"]
+# The FSx step of get_model_checkpoint, and its tests
+"test/utils/storage/checkpoints.py" = ["TID251"]
+"test/utils/fsx_utils/test_model_path.py" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.11"

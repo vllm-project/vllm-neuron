@@ -13,6 +13,8 @@ from nkilib.core.subkernels.indexed_flatten import indexed_flatten
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.lnc import use_lnc1_fallback
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 find_nonzero_indices_jit = nki.jit()(find_nonzero_indices)
@@ -91,10 +93,12 @@ def build_blockwise_mapping(
     total_tokens = expert_affinities.shape[0]
     device = expert_affinities.device
 
-    expert_mask = (expert_affinities != 0).to(torch.float32)
-    expert_affinities_masked = _apply_padding_mask(
-        expert_affinities, padding_mask
-    ).view(-1, 1)  # [T*E_local, 1]
+    # Build the expert mask from the padding-masked affinities, so padding
+    # tokens get no expert block slots and cannot change the block layout of
+    # the real tokens.
+    expert_affinities_masked = _apply_padding_mask(expert_affinities, padding_mask)
+    expert_mask = (expert_affinities_masked != 0).to(torch.float32)
+    expert_affinities_masked = expert_affinities_masked.view(-1, 1)  # [T*E_local, 1]
 
     # Kernel configs
     max_chunk_size = 16384
@@ -190,6 +194,7 @@ def _build_blockwise_mapping_kernel(
         num_blocks: total number of blocks (N)
     """
     device = expert_mask.device
+    lnc = get_logical_nc_config()
     find_nonzero_indices_nki = wrap_nki(find_nonzero_indices_jit)
     indexed_flatten_nki = wrap_nki(indexed_flatten_jit)
 
@@ -225,7 +230,7 @@ def _build_blockwise_mapping_kernel(
         col_start_id = (rank_tensor.to(torch.int32) * E_kernel).to(torch.int32)
 
         # Step 1: Get token indices per expert using kernel (local shard)
-        indices, tokens_per_expert_local = find_nonzero_indices_nki[2](
+        indices, tokens_per_expert_local = find_nonzero_indices_nki[lnc](
             input_tensor=expert_mask.to(torch.float32),
             col_start_id=col_start_id,
             n_cols=E_kernel,
@@ -246,7 +251,7 @@ def _build_blockwise_mapping_kernel(
         col_start_id = torch.zeros(1, dtype=torch.int32, device=device)
 
         # Step 1: Get token indices per expert using kernel (all local experts)
-        indices, tokens_per_expert = find_nonzero_indices_nki[2](
+        indices, tokens_per_expert = find_nonzero_indices_nki[lnc](
             input_tensor=expert_mask.to(torch.float32),
             col_start_id=col_start_id,
             n_cols=E_kernel,
@@ -279,7 +284,7 @@ def _build_blockwise_mapping_kernel(
 
     if sharded:
         # [E_local/TP, T] --> [N * block_size,]
-        token_position_to_id_padded = indexed_flatten_nki[2](
+        token_position_to_id_padded = indexed_flatten_nki[lnc](
             input_tensor=indices,
             f_len=f_len,
             output_len=num_blocks * block_size + total_tokens,
@@ -300,7 +305,7 @@ def _build_blockwise_mapping_kernel(
         )
     else:
         # [E_local, T] --> [N * block_size,]
-        token_position_to_id_padded = indexed_flatten_nki[2](
+        token_position_to_id_padded = indexed_flatten_nki[lnc](
             input_tensor=indices,
             f_len=f_len,
             output_len=num_blocks * block_size + total_tokens,
@@ -508,12 +513,18 @@ def _can_use_find_nonzero_indices_kernel(
     if not can_run_kernel(tensor):
         return False
 
-    # E must be divisible by logical_nc_config (2)
-    if E % 2 != 0:
+    # E must be divisible by the LNC degree: each core takes E / LNC experts.
+    if E % get_logical_nc_config() != 0:
         return False
 
     # T must be divisible by chunk_size
     if T % chunk_size != 0:
+        return False
+
+    # The multi-chunk path reshapes its output for 2 cores (P_MAX * 2).
+    if T // chunk_size > 1 and use_lnc1_fallback(
+        "find_nonzero_indices", "the multi-chunk path needs 2 cores"
+    ):
         return False
 
     # chunk size must be divisible by 128 (partition size)

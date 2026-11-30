@@ -66,6 +66,7 @@ from vllm_neuron.accuracy.encoder_cache_analysis import (
     cleanup_encoder_cache_snapshot,
     print_encoder_cache_report,
 )
+from vllm_neuron.model.neuron_config import compiled_block_count
 
 logger = logging.getLogger(__name__)
 
@@ -297,8 +298,14 @@ def create_vllm(model_id, tp_size, max_model_len, neuron_config=None):
         additional_config={
             "neuron_config": nc,
             "encoder_neuron_config": {
-                "num_encoder_input_buckets": [2048, 4096],
-                "encoder_attention_block_size": 2048,
+                # The graphs of the 2048 and 4096 token buckets, padded to the
+                # vision DP (the TP). At TP > 1 the two give one graph.
+                "encoder_graph_shapes": [
+                    [2048, n]
+                    for n in sorted(
+                        {compiled_block_count(b, 2048, tp_size) for b in (2048, 4096)}
+                    )
+                ],
             },
         },
     )

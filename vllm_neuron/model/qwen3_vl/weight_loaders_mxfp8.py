@@ -36,14 +36,6 @@ import torch
 from vllm_neuron.functional.mlp import _PMAX, _Q_WIDTH, _TILE_SIZE
 from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader, pad_to_shape
 
-# ``build_per_head_block_table`` is the shared GQA decode helper; it now lives in
-# ``utils.decode_kv`` (used by both the bf16 and native-MX decode paths). Re-exported
-# here so this module's existing consumers + the MX attention tests keep importing it
-# from ``weight_loaders_mxfp8`` unchanged.
-from vllm_neuron.model.qwen3_vl.utils.decode_kv import (  # noqa: F401
-    build_per_head_block_table,
-)
-
 __all__ = [
     "e8m0_to_scale",
     "mx_dequant",
@@ -61,7 +53,6 @@ __all__ = [
     "o_proj_weight_pack_3d",
     "o_proj_weight_loader",
     "o_proj_scale_loader",
-    "build_per_head_block_table",
     "build_mx_attention_mappings",
     # Native-MX MLP CTE path (gate/up + down, H_X4_INNERMOST swizzle).
     "mlp_gate_up_weight_loader",

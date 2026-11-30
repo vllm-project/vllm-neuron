@@ -29,6 +29,7 @@ from vllm_neuron.model.llama3.eagle3_model import (
     Eagle3LlamaDecoderLayer,
     compute_slot_mapping,
     extract_accepted_tokens,
+    fused_rmsnorm_padding_weight_loader,
 )
 from vllm_neuron.model.llama3.model import (
     LlamaConfig,
@@ -461,6 +462,12 @@ class PEagleLlamaForCausalLM(nn.Module):
             attn.k_scale_float = attn.k_scale.item()
             attn.v_scale_float = attn.v_scale.item()
 
+    def load_weights_lite(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None
+    ) -> None:
+        """Initialize the KV cache scales for CPU compile."""
+        self._init_kv_cache_scales(device)
+
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None = None
     ) -> None:
@@ -530,6 +537,9 @@ class PEagleLlamaForCausalLM(nn.Module):
                 mappings[f"model.layers.{layer_id}.hidden_norm.weight"] = (
                     f"{ckpt_prefix}.hidden_norm.weight"
                 )
+                mappings[
+                    f"model.layers.{layer_id}.post_attention_fused_norm_weight"
+                ] = f"{ckpt_prefix}.post_attention_layernorm.weight"
 
         checkpoint = SafetensorsCheckpoint(checkpoint_path)
         rank_sharded_checkpoint = checkpoint.load_sharded_pipelined(
@@ -646,6 +656,14 @@ class PEagleLlamaModel(nn.Module):
                 self.layers.append(Eagle3LlamaDecoderLayer(config, layer_idx=layer_idx))
             else:
                 self.layers.append(LlamaDecoderLayer(config, layer_idx=layer_idx))
+
+        # Correct the fused RMSNorm weight for the padded hidden size.
+        set_weight_loader(
+            self.layers[0].post_attention_fused_norm_weight,
+            fused_rmsnorm_padding_weight_loader(
+                config.unpadded_hidden_size, config.hidden_size
+            ),
+        )
 
         # Setup padding-aware weight loaders when hidden is padded
         if config.hidden_size != config.unpadded_hidden_size:

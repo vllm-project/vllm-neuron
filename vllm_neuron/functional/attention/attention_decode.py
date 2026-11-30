@@ -7,10 +7,10 @@ from nkilib.experimental.transformer.attention_block_tkg_sharding import (
 )
 
 # GQA (kv_heads > 1): the kernel infers kv_heads from the K/V-cache shape (no
-# kv_heads argument) — see _infer_kv_heads for the cache-layout convention. The
-# caller's only GQA obligation is a 4D cache + a per-head 3D block table
-# [B, kv_heads, num_blocks]; a 2D-table GQA request routes to the torch fallback
-# (see _can_use_attention_block_kernel).
+# kv_heads argument). See _infer_kv_heads for the cache layout. The caller gives a
+# 4D cache and a block table. A 2D shared table also reaches the kernel, because
+# attention_decode converts it to the per-head mapping (_to_kernel_kv_mapping).
+# GQA with flat KV (no table) uses the torch fallback.
 
 from typing import Optional, Tuple
 
@@ -29,6 +29,11 @@ from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron import envs
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.model.kv_cache import (
+    build_per_head_block_table,
+    build_per_head_slot_mapping,
+)
+from vllm_neuron.utils.lnc import use_lnc1_fallback
 
 
 def _pv_swapped_layout_admit_d128(atp, cfg, sbm, fa_ctx, TC):
@@ -72,7 +77,9 @@ _maybe_enable_pv_swap_mm2()
 
 from vllm_neuron.functional.attention.attention_decode_mask import (
     _resize_block_len as _mask_resize_block_len,
+    warn_if_kernel_block_len_resized,
     P_MAX as _MASK_P_MAX,
+    cache_kv_heads,
     maybe_transpose_mask_for_qk_swap,
 )
 
@@ -118,6 +125,7 @@ def _maybe_transpose_mask_for_qk_swap(
         d_head=int(V_cache.shape[-1]),
         is_fp8_kv=k_scale is not None,
         fp8_packed=fp8_packed,
+        kv_heads=_infer_kv_heads(V_cache),
     )
 
 
@@ -234,6 +242,14 @@ def _torch_compatible_attention_block_tkg_kernel(
     sbm_upper_bound: int = None,
     sbm_use_auto_alloc: bool = True,
     sbm_default_stack_alloc: bool = True,
+    # -- LoRA (Multi-LoRA serving)
+    lora_qkv_A: Tensor = None,
+    lora_k_A: Tensor = None,
+    lora_v_A: Tensor = None,
+    lora_qkv_B: Tensor = None,
+    lora_o_A: Tensor = None,
+    lora_o_B: Tensor = None,
+    adapter_ids: Tensor = None,
 ):
     """
     Torch-friendly @nki.jit wrapper that reconstructs NKI-specific objects
@@ -245,6 +261,25 @@ def _torch_compatible_attention_block_tkg_kernel(
         sbm_lower_bound, sbm_upper_bound, sbm_use_auto_alloc, sbm_default_stack_alloc
     )
 
+    # Pass the LoRA arguments only when LoRA is in use, so that the base model
+    # also runs with an nkilib build whose kernel has no LoRA parameters.
+    _lora_active = any(
+        _t is not None
+        for _t in (lora_qkv_A, lora_k_A, lora_v_A, lora_qkv_B, lora_o_A, lora_o_B)
+    )
+    _lora_kwargs = (
+        dict(
+            lora_qkv_A=lora_qkv_A,
+            lora_k_A=lora_k_A,
+            lora_v_A=lora_v_A,
+            lora_qkv_B=lora_qkv_B,
+            lora_o_A=lora_o_A,
+            lora_o_B=lora_o_B,
+            adapter_ids=adapter_ids,
+        )
+        if _lora_active
+        else {}
+    )
     # Forward to the library kernel (no kv_heads argument — see the module header).
     return _nki_attention_block_tkg(
         X=X,
@@ -295,6 +330,7 @@ def _torch_compatible_attention_block_tkg_kernel(
         pos_ids=pos_ids,
         swa_start_pos_ids=swa_start_pos_ids,
         S_ctx=None,
+        **_lora_kwargs,
     )
 
 
@@ -712,7 +748,12 @@ def scatter_packed_k(
 
 
 def packed_fp8_viable_for_bucket(
-    block_len: int, bs: int, q_head: int, s_active: int, s_prior: int
+    block_len: int,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    s_prior: int,
+    kv_heads: int = 1,
 ) -> bool:
     """Whether the packed FP8 decode kernel is usable for this bucket geometry.
 
@@ -726,7 +767,12 @@ def packed_fp8_viable_for_bucket(
     """
     if block_len <= 0 or s_prior <= 0:
         return False
-    return _mask_resize_block_len(block_len, bs, q_head, s_active, s_prior) >= 2
+    return (
+        _mask_resize_block_len(
+            block_len, bs, q_head, s_active, s_prior, kv_heads=kv_heads
+        )
+        >= 2
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1102,7 +1148,11 @@ def _torch_attention_decode_impl(
 
     # 7e. Apply attention mask
     # attention_mask: [S_ctx, B, q_heads, S_tkg] → [B, q_heads, S_tkg, S_ctx]
-    resized_bl = _mask_resize_block_len(block_len, B, q_heads, S_tkg, S_ctx)
+    # The mask uses the decode kernel's folded GQA layout, which folds the KV
+    # heads of the cache (gen_attention_decode_mask(kv_heads=...)).
+    resized_bl = _mask_resize_block_len(
+        block_len, B, q_heads, S_tkg, S_ctx, kv_heads=kv_heads_cache
+    )
     if resized_bl > 0:
         # gen_mask_tkg stores block-KV masks in its partition-major HBM layout.
         # Convert that layout back to the block/offset order used by K_gathered.
@@ -1296,24 +1346,95 @@ def _torch_attention_decode_impl(
 
 
 def _infer_kv_heads(V_cache: Tensor) -> int:
-    """Derive kv_heads from the KV-cache layout — the single source of truth.
+    """Derive kv_heads from the KV-cache layout (``cache_kv_heads``).
 
-    Model convention (V_cache is never packed, so geometry is read from it):
-      4D ``[num_blocks, kv_heads, block_len, d_head]`` → ``kv_heads`` at dim 1,
-      3D ``[num_blocks, block_len, d_head]``            → ``kv_heads == 1``.
-    The NKI kernel infers kv_heads from the cache shape the same way; the kernel
-    router and the torch fallback both call this so the cache-layout convention
-    lives in exactly one place.
+    The kernel router, the torch fallback and the decode mask all read kv_heads
+    through ``cache_kv_heads``, so the cache-layout convention lives in one place.
     """
-    assert V_cache is not None, (
-        "attention_decode requires a 3D/4D V_cache to infer kv_heads; got None."
+    return cache_kv_heads(V_cache)
+
+
+def _to_kernel_kv_mapping(
+    active_blocks_table: Optional[Tensor],
+    kv_cache_update_idx: Optional[Tensor],
+    V_cache: Tensor,
+    update_cache: bool,
+) -> tuple[Optional[Tensor], Optional[Tensor]]:
+    """Convert the shared vLLM KV mapping to the per-head mapping of the kernel.
+
+    The kernel folds a 4D cache ``[num_blocks, kv_heads, block_len, d_head]`` into a
+    ``[num_blocks * kv_heads]`` pool. At ``kv_heads > 1`` it reads the cache through a
+    per-head block table and writes it through per-head slots, both in the pool
+    numbering ``base_block * kv_heads + h``. vLLM gives one block number for all
+    heads. This function builds the table and the slots together, so they always
+    agree.
+
+    The function changes nothing at ``kv_heads == 1``, where the two mappings are
+    the same. It also accepts a per-head 3D table from a caller that builds the
+    mapping itself. Such a caller must give per-head slots ``[B, kv_heads, S_tkg]``
+    too, because a per-head table with shared slots writes each head to the wrong
+    cache row.
+
+    Args:
+        active_blocks_table: ``[B, num_blocks]`` shared table, or a
+            ``[B, kv_heads, num_blocks]`` per-head table. None for flat KV.
+        kv_cache_update_idx: ``[B, S_tkg]`` shared slots, or ``[B, kv_heads, S_tkg]``
+            per-head slots. Used only when ``update_cache`` is True.
+        V_cache: The value cache. Gives ``kv_heads`` and ``block_len``.
+        update_cache: True when the kernel writes the cache.
+
+    Returns:
+        ``(active_blocks_table, kv_cache_update_idx)`` in the kernel mapping.
+
+    Example:
+        >>> import torch
+        >>> v_cache = torch.zeros(8, 2, 4, 2)  # 8 blocks, 2 KV heads, block_len 4
+        >>> table = torch.tensor([[2, 5]])  # one request on base blocks 2 and 5
+        >>> slots = torch.tensor([[2 * 4 + 3]], dtype=torch.uint32)
+        >>> t, s = _to_kernel_kv_mapping(table, slots, v_cache, update_cache=True)
+        >>> t.tolist(), s.tolist()
+        ([[[4, 10], [5, 11]]], [[[19], [23]]])
+    """
+    if active_blocks_table is None:
+        return active_blocks_table, kv_cache_update_idx
+    kv_heads = _infer_kv_heads(V_cache)
+    if kv_heads == 1:
+        return active_blocks_table, kv_cache_update_idx
+
+    if active_blocks_table.dim() == 3:
+        if update_cache:
+            assert kv_cache_update_idx is not None and kv_cache_update_idx.dim() == 3, (
+                "A per-head block table needs per-head KV write slots "
+                f"[B, kv_heads, S_tkg], got {tuple(kv_cache_update_idx.shape)}. "
+                "Pass the shared 2D block table and slots instead, and "
+                "attention_decode builds both per-head forms."
+                if kv_cache_update_idx is not None
+                else "update_cache=True needs kv_cache_update_idx."
+            )
+        return active_blocks_table, kv_cache_update_idx
+
+    assert active_blocks_table.dim() == 2, (
+        f"active_blocks_table must be 2D [B, num_blocks] or 3D "
+        f"[B, kv_heads, num_blocks], got {tuple(active_blocks_table.shape)}."
     )
-    assert V_cache.dim() in (3, 4), (
-        f"V_cache must be 3D [num_blocks, block_len, d_head] or 4D "
-        f"[num_blocks, kv_heads, block_len, d_head]; got {V_cache.dim()}D "
-        f"{tuple(V_cache.shape)}."
+    per_head_table = build_per_head_block_table(active_blocks_table, kv_heads)
+    if not update_cache:
+        return per_head_table, kv_cache_update_idx
+
+    assert kv_cache_update_idx is not None and kv_cache_update_idx.dim() == 2, (
+        "A shared 2D block table needs shared KV write slots [B, S_tkg], got "
+        + (
+            f"{tuple(kv_cache_update_idx.shape)}."
+            if kv_cache_update_idx is not None
+            else "None."
+        )
     )
-    return 1 if V_cache.dim() == 3 else V_cache.shape[1]
+    batch = kv_cache_update_idx.shape[0]
+    block_len = V_cache.shape[-2]
+    per_head_slots = build_per_head_slot_mapping(
+        kv_cache_update_idx, block_len, kv_heads, batch
+    )
+    return per_head_table, per_head_slots
 
 
 def _can_use_attention_block_kernel(
@@ -1322,6 +1443,7 @@ def _can_use_attention_block_kernel(
     active_blocks_table: Optional[Tensor] = None,
     *,
     attention_dp: int = 1,
+    dcp_size: int = 1,
 ) -> bool:
     """
     Check whether the NKI attention_block_tkg kernel can be used.
@@ -1337,26 +1459,29 @@ def _can_use_attention_block_kernel(
     if attention_dp > 1:
         return False
 
+    # The CP path of attention_block_tkg sizes its softmax-stats buffer for a
+    # batch split across 2 cores, and it does not read the launch grid. At LNC 1
+    # the buffer is then too small. The torch fallback supports DCP.
+    if dcp_size > 1 and use_lnc1_fallback(
+        "attention_block_tkg (DCP)",
+        "the CP softmax-stats buffer is sized for 2 cores",
+    ):
+        return False
+
     _B, _S_tkg, H = X.shape
 
     # H must be a multiple of 128
     if H % _PMAX != 0:
         return False
 
-    # GQA (kv_heads > 1) routes to the kernel only when the caller passes a per-head
-    # (3D [B, kv_heads, num_blocks]) block table. The kernel infers kv_heads from the
-    # 4D cache but still folds kv_heads into the batch dim and reshapes the table to
-    # [B*kv_heads, num_blocks] (attention_block_tkg.py), which a 2D [B, num_blocks]
-    # pool table cannot satisfy.
-    #   - The BF16 GQA decoders (qwen3_vl model_bf16) pass a 2D table +
-    #     4D cache, so they stay on the torch fallback (its 4D-cache gather handles it).
-    #   - The native-MX decoder (Qwen3VLTextAttentionMX) builds a per-head 3D table
-    #     (build_per_head_block_table) and DOES reach the kernel — the only production
-    #     GQA caller that does.
+    # GQA (kv_heads > 1) with block KV can use the kernel with either table form.
+    # A 2D [B, num_blocks] table is the shared vLLM mapping, and attention_decode
+    # converts it to the kernel's per-head mapping (_to_kernel_kv_mapping). A 3D
+    # [B, kv_heads, num_blocks] table is a per-head mapping from the caller. GQA
+    # with flat KV (no table) stays on the torch fallback.
     kv_heads = _infer_kv_heads(V_cache)
-    if kv_heads > 1:
-        if active_blocks_table is None or active_blocks_table.dim() < 3:
-            return False
+    if kv_heads > 1 and active_blocks_table is None:
+        return False
 
     d_head = V_cache.shape[-1]
 
@@ -1453,6 +1578,14 @@ def attention_decode(
     dcp_active_owner: Optional[Tensor] = None,
     # -- explicit FP8 fused-mask selection
     fp8_fused_mask_allowed: bool = False,
+    # -- LoRA (Multi-LoRA serving)
+    lora_qkv_A: Optional[Tensor] = None,
+    lora_k_A: Optional[Tensor] = None,
+    lora_v_A: Optional[Tensor] = None,
+    lora_qkv_B: Optional[Tensor] = None,
+    lora_o_A: Optional[Tensor] = None,
+    lora_o_B: Optional[Tensor] = None,
+    adapter_ids: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """
     Fused Attention Block for Token Generation (TKG).
@@ -1478,8 +1611,8 @@ def attention_decode(
         q_heads: Number of query heads
         kv_heads: Number of key/value heads (≥1). Not a parameter — the NKI kernel
                  infers it from the K/V-cache shape (4D cache → dim 1; 3D → 1). GQA
-                 (kv_heads > 1) reaches the kernel only with a per-head 3D block
-                 table; otherwise it routes to the torch fallback.
+                 (kv_heads > 1) with block KV reaches the kernel with a 2D or a 3D
+                 block table. GQA with flat KV uses the torch fallback.
 
     Args:
         X:                  [B, S_tkg, H]  Input hidden states.
@@ -1504,10 +1637,12 @@ def attention_decode(
         rmsnorm_QK_post_rope_W_Q:     [1, d_head]  Q gamma.
         rmsnorm_QK_post_rope_W_K:     [1, d_head]  K gamma.
         K_cache_transposed: K-cache layout flag (NKI kernel only).
-        active_blocks_table: int32 block indices (block KV). [B, num_blocks] for
-                            a single shared KV-head table; the GQA per-head
-                            variant [B, kv_heads, num_blocks] is also accepted
-                            (required to route GQA to the NKI kernel).
+        active_blocks_table: int32 block indices (block KV). [B, num_blocks] is
+                            the shared vLLM table. At kv_heads > 1 the kernel
+                            path converts it to the per-head table. A per-head
+                            table [B, kv_heads, num_blocks] is also accepted. It
+                            needs per-head slots [B, kv_heads, S_tkg] when
+                            update_cache=True.
         K_cache:            Key cache in HBM.
             - 3D: [num_blocks, block_len, d_head]
             - 4D: [num_blocks, kv_heads, block_len, d_head]
@@ -1584,6 +1719,16 @@ def attention_decode(
                             the fused ``pos_ids`` path.
         fp8_fused_mask_allowed: Keep ``pos_ids`` on the FP8 fused-mask path
                             instead of rerouting to the external mask.
+        lora_qkv_A, lora_k_A, lora_v_A: Optional per-slot LoRA A weights of
+                            Q, K and V, [num_slots, H, max_lora_rank]. Slot 0
+                            is the base model and holds zeros.
+        lora_qkv_B:         Optional fused per-slot LoRA B weight of QKV,
+                            [num_slots, max_lora_rank, fused_qkv_dim].
+        lora_o_A, lora_o_B: Optional per-slot LoRA weights of the output
+                            projection.
+        adapter_ids:        Slot index of each token, int32 [B * S_tkg, 1].
+                            Required when a LoRA weight is given. LoRA needs the
+                            NKI kernel; the torch fallback raises.
 
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
@@ -1673,6 +1818,7 @@ def attention_decode(
                 if swa_start_pos_ids is not None
                 else None,
                 block_len=block_len_local,
+                kv_heads=kv_heads,
             )
             pos_ids = None
             swa_start_pos_ids = None
@@ -1702,12 +1848,21 @@ def attention_decode(
         V_cache=V_cache,
         active_blocks_table=active_blocks_table,
         attention_dp=attention_dp,
+        dcp_size=dcp_size,
     )
 
-    # 2D-table GQA is already routed to the torch fallback by
-    # _can_use_attention_block_kernel.
-
     if can_use_kernel:
+        # Only the kernel reduces the KV block length, so check it here and not
+        # on the torch fallback.
+        if active_blocks_table is not None and not kv_needs_a2a:
+            warn_if_kernel_block_len_resized(
+                X.shape[0], X.shape[1], W_qkv, V_cache, active_blocks_table, kv_heads
+            )
+        # Build the kernel's per-head KV mapping from the shared one. The torch
+        # fallback below keeps the shared mapping, which is the form it supports.
+        active_blocks_table, kv_cache_update_idx = _to_kernel_kv_mapping(
+            active_blocks_table, kv_cache_update_idx, V_cache, update_cache
+        )
         # Bumped nkilib may select the QK-swap path for this shape and then
         # expect the transposed mask layout. Only the full pre-generated mask
         # (pos_ids is None) is transposed; the fused mask-gen mask is not.
@@ -1835,6 +1990,14 @@ def attention_decode(
                 KVDP=attention_dp,
                 pos_ids=pos_ids,
                 swa_start_pos_ids=swa_start_pos_ids,
+                # LoRA params
+                lora_qkv_A=lora_qkv_A,
+                lora_k_A=lora_k_A,
+                lora_v_A=lora_v_A,
+                lora_qkv_B=lora_qkv_B,
+                lora_o_A=lora_o_A,
+                lora_o_B=lora_o_B,
+                adapter_ids=adapter_ids,
             )
         # The NKI kernel always returns (output, K, V). When update_cache=True
         # the K/V outputs are the in-place-written caches (kept live so the FX
@@ -1847,6 +2010,14 @@ def attention_decode(
         return kernel_out
     else:
         # Validate torch-unsupported features
+        if any(
+            w is not None
+            for w in (lora_qkv_A, lora_k_A, lora_v_A, lora_qkv_B, lora_o_A, lora_o_B)
+        ):
+            raise NotImplementedError(
+                "LoRA needs the NKI attention block kernel. The PyTorch fallback "
+                "does not apply LoRA weights."
+            )
         if quantization_type_qkv != QuantizationType.NONE:
             raise NotImplementedError(
                 "Attention block torch fallback does not support QKV quantization"
@@ -1884,6 +2055,7 @@ def attention_decode(
                 if swa_start_pos_ids is not None
                 else None,
                 block_len=block_len_local,
+                kv_heads=kv_heads,
             )
 
         _torch_result = _torch_attention_decode_impl(
