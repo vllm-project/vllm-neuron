@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end tests for StarCoder2 in CPU mode.
 
 The tests run the full vLLM pipeline on CPU with a random-weight tiny

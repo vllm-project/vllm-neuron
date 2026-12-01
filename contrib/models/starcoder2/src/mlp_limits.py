@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """The intermediate-size bound of the prefill MLP kernel that ``NF.mlp`` runs.
 
 ``vllm_neuron/functional/mlp.py`` checks this bound in ``_cte_i_tiles_fit`` but

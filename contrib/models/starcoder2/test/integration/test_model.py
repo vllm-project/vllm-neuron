@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the StarCoder2 contrib model, served through vLLM on Neuron.
 
 The test serves ``bigcode/starcoder2-3b`` with the implementation in

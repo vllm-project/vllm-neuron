@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared constants and helpers for the StarCoder2 (bigcode/starcoder2-3b) tests.
 
 It sits at the ``test/`` root because ``test/unit`` and ``test/integration``
