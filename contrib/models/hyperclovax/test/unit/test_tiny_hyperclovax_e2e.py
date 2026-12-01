@@ -19,11 +19,13 @@ The test covers these HyperCLOVAX items:
   in two steps, and the second step attends to the K/V that the first step
   wrote to the paged cache.
 
-Each case compares the logits of the first generated token with the logits of
-the HuggingFace model (float32, on the same checkpoint) for the same prompt.
-The segmented-prefill case also checks that its logits are much closer to that
-reference than the logits of a pass over the second step's tokens alone, which
-is what a prefill step that ignored the cached tokens would compute.
+Each inference case compares the logits of the first generated token with the
+logits of the HuggingFace model (float32, on the same checkpoint) for the same
+prompt. The segmented-prefill case also checks that its logits are much closer
+to that reference than the logits of a pass over the second step's tokens
+alone, which is what a prefill step that ignored the cached tokens would
+compute. One more case checks that the factory refuses a step budget below
+the model length when segmented prefill is off.
 
 The tiny config keeps the NKI constraints: hidden_size % 256 == 0,
 head_dim == 128 (512 / 4) and 2 KV heads (TP=2 gives 1 KV head on each rank).
