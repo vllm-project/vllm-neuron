@@ -42,6 +42,7 @@ from vllm_neuron.functional.recurrent_state import (
     write_mamba_state_pages,
 )
 from vllm_neuron.model.kv_cache import RECURRENT_STATE_CHECKPOINT_EACH_TOKEN
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -474,7 +475,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         mixed = self._conv(qkv.unsqueeze(-1), conv_prev)[..., 0]  # [B, C]
         q, k, v = self._split_heads(mixed, (rows, 1))
-        if gdn_decode_reject_reason(q, v, self.rms_norm_eps) is None:
+        # The decode kernel spreads its ``rows * heads`` rows over the logical
+        # cores; with fewer rows than cores it would compile as an LNC 1 kernel
+        # in an LNC 2 graph, which the compiler rejects (NCC_EVRF066). That is
+        # batch 1 with one value head per rank (397B-A17B at TP 64).
+        if (
+            rows * self.num_v_heads >= get_logical_nc_config()
+            and gdn_decode_reject_reason(q, v, self.rms_norm_eps) is None
+        ):
             core, new_state = gdn_decode(
                 q, k, v,
                 a.reshape(rows, 1, -1), b.reshape(rows, 1, -1),

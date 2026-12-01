@@ -22,7 +22,8 @@ Running
         -v -s --timeout=3600 > /tmp/test_output.txt 2>&1
 
 Override the checkpoint or the tensor-parallel size with
-``QWEN35_MODEL_PATH`` and ``QWEN35_TP``.
+``QWEN35_MODEL_PATH`` and ``QWEN35_TP``, and the HBM share with
+``QWEN35_GPU_MEMORY_UTILIZATION``.
 """
 
 import importlib.util
@@ -36,6 +37,8 @@ import torch
 # A local path or a Hugging Face Hub model id. See the README for checkpoints.
 MODEL_PATH = os.environ.get("QWEN35_MODEL_PATH", "Qwen/Qwen3.5-2B")
 TENSOR_PARALLEL_SIZE = int(os.environ.get("QWEN35_TP", "4"))
+# 27B at TP=4 needs 0.65 to leave HBM for the compiled graphs.
+GPU_MEMORY_UTILIZATION = os.environ.get("QWEN35_GPU_MEMORY_UTILIZATION")
 
 PROMPTS = [
     "The color of the sky is",
@@ -145,7 +148,11 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     not supported.
     #   * no optimization_level: an explicit level disables the model's
     #     compiler_args_for, which the dense decode graph needs.
+    extra = {}
+    if GPU_MEMORY_UTILIZATION:
+        extra["gpu_memory_utilization"] = float(GPU_MEMORY_UTILIZATION)
     llm = LLM(
+        **extra,
         model=MODEL_PATH,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         max_model_len=seq_len,

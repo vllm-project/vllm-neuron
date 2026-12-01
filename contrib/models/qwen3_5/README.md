@@ -36,7 +36,7 @@ vllm serve Qwen/Qwen3.5-2B \
     --max-num-batched-tokens 2048 \
     --no-enable-prefix-caching \
     --limit-mm-per-prompt '{"image": 0, "video": 0}' \
-    --additional-config '{"neuron_config": {
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {
         "num_seqs_buckets": [1, 4],
         "kv_segment_size_buckets": [2048],
         "num_batched_tokens_buckets": [2048]}}'
@@ -59,7 +59,7 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     --max-model-len 8192 --max-num-seqs 4 --max-num-batched-tokens 2048 \
     --no-enable-prefix-caching \
     --limit-mm-per-prompt '{"image": 0, "video": 0}' \
-    --additional-config '{"neuron_config": {"ep_degree": 4,
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {"ep_degree": 4,
         "num_seqs_buckets": [1, 4],
         "kv_segment_size_buckets": [2048],
         "num_batched_tokens_buckets": [2048]}}'
@@ -78,7 +78,7 @@ llm = LLM(
     max_num_batched_tokens=2048,
     enable_prefix_caching=False,
     limit_mm_per_prompt={"image": 0, "video": 0},
-    additional_config={"neuron_config": {
+    additional_config={"logical_nc_config": 2, "neuron_config": {
         "num_seqs_buckets": [1, 4],
         "kv_segment_size_buckets": [2048],
         "num_batched_tokens_buckets": [2048],
@@ -90,27 +90,41 @@ print(llm.generate(["The capital of France is"],
 
 ## Compatibility Matrix
 
-| Instance | vLLM Neuron | Neuron SDK | Checkpoint | TP | Status |
-|----------|-------------|------------|------------|----|--------|
-| trn2.48xlarge | 0.32.0.1.3.0 | 2.34 | Qwen3.5-2B | 4 (LNC 1) | Working |
-| trn2.48xlarge | 0.32.0.1.3.0 | 2.34 | Qwen3.5-35B-A3B | 16, EP 4 (LNC 1) | Working |
-| trn2.48xlarge | 0.32.0.1.3.0 | 2.34 | Qwen3.5-397B-A17B | 64, EP 8 (LNC 2) | Not tested with this version |
+All rows: trn2.48xlarge, vLLM Neuron 0.32.0.1.3.0, Neuron SDK 2.34, BF16.
+LNC 2 is the recommended setting (`NEURON_LOGICAL_NC_CONFIG=2` or
+`--additional-config '{"logical_nc_config": 2}'`).
 
-Greedy outputs were compared with the HuggingFace FP32 reference on CPU:
+| Checkpoint | TP / EP | LNC | Status |
+|------------|---------|-----|--------|
+| Qwen3.5-2B | TP 4 | 2 (recommended) | Working |
+| Qwen3.5-2B | TP 4 | 1 | Working |
+| Qwen3.5-27B | TP 4, `gpu_memory_utilization` 0.65 | 2 | Working |
+| Qwen3.5-35B-A3B | TP 16, EP 4 | 2 (recommended) | Working |
+| Qwen3.5-35B-A3B | TP 16, EP 4 | 1 | Working; the MoE kernels need 2 cores, so they fall back to torch (`[lnc1-fallback]`) |
+| Qwen3.5-397B-A17B | TP 64, EP 8 | 2 | Working (whole instance) |
 
-- Qwen3.5-2B: 6/6 short prompts match all tokens. A 6993-token prompt (4
-  prefill chunks of 2048) answers its needle.
-- Qwen3.5-35B-A3B: 3/6 short prompts match all tokens. The other 3 diverge at
-  tokens 17, 4 and 19, each at a near-tie of the reference (log-prob margin
-  0.21, 0.03 and 0.09). The 6993-token needle prompt matches all 16 tokens.
+`test/integration/test_model.py` (logit validation against HuggingFace, batch
+1 and 4) passes for Qwen3.5-2B and Qwen3.5-27B at LNC 2.
 
-Other dense checkpoints (for example Qwen3.5-27B) use the same code but were
-not tested with this version. Qwen3.5-397B-A17B needs the whole instance: 725
-GiB of BF16 weights, so `NEURON_LOGICAL_NC_CONFIG=2` with TP 64, and EP 8 for
-the decode kernel (`moe_intermediate_size` 1024). Its 32 query heads do not
-divide TP 64; `src/plugin.py` lets the TP size be a whole multiple of the head
-count, and the modules replicate the heads. It routes top-10, so decode uses
-`moe_tkg` with the router in torch.
+Greedy outputs were compared with the HuggingFace FP32 reference on CPU. Every
+divergence below is at a near-tie of the reference (the Neuron token is the
+reference's 2nd or 3rd choice, log-prob margin 0.004 to 0.21).
+
+- Qwen3.5-2B (LNC 1 and LNC 2 give the same tokens): 6/6 short prompts match
+  all tokens. A 6993-token prompt (4 prefill chunks of 2048) answers its needle.
+- Qwen3.5-27B: 4/6 short prompts match all tokens, the other 2 diverge at tokens
+  4 and 23. The 6993-token needle prompt matches all 16 tokens.
+- Qwen3.5-35B-A3B: 5/6 short prompts match all tokens at LNC 2 (3/6 at LNC 1).
+  The 6993-token needle prompt matches all 16 tokens at both.
+- Qwen3.5-397B-A17B (no FP32 reference fits the host): greedy answers to
+  factual prompts are correct, and the 6993-token needle prompt answers its
+  needle.
+
+Qwen3.5-397B-A17B needs the whole instance: 725 GiB of BF16 weights, so LNC 2
+with TP 64, and EP 8 for the decode kernel (`moe_intermediate_size` 1024). Its
+32 query heads do not divide TP 64; `src/plugin.py` lets the TP size be a whole
+multiple of the head count, and the modules replicate the heads. It routes
+top-10, so decode uses `moe_tkg` with the router in torch.
 
 ## Testing
 
@@ -120,7 +134,8 @@ pytest contrib/models/qwen3_5/test/integration/test_model.py -v -s
 
 The test serves the model through vLLM and compares the logits against a
 HuggingFace reference. `QWEN35_MODEL_PATH` and `QWEN35_TP` override the
-checkpoint and the tensor-parallel size.
+checkpoint and the tensor-parallel size, and `QWEN35_GPU_MEMORY_UTILIZATION`
+the HBM share (27B at TP 4 needs 0.65).
 
 ## Limits
 
