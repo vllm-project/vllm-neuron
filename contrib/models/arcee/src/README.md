@@ -41,7 +41,10 @@ covers the BF16 checkpoint.
 - YaRN RoPE. The cos/sin tables follow `_compute_yarn_parameters` of the HF
   `modeling_rope_utils` and include the YaRN attention factor
   (`0.1 * ln(20) + 1`), the same as the HF rotary embedding. The prefill QKV
-  kernel and the decode attention kernel apply the tables.
+  kernel and the decode attention kernel apply the tables. The config sets
+  the factor to 20, while `max_position_embeddings /
+  original_max_position_embeddings` is 16. transformers 5.17.0 warns about the
+  difference and uses 20, and so does this implementation.
 - The vocabulary (128005) is not a multiple of the TP size. Each rank holds
   `ceil(128005 / TP)` rows of the embedding and of the LM head. The padding
   logits are masked before sampling and cut from the returned logits.
@@ -70,13 +73,13 @@ covers the BF16 checkpoint.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 20 Q heads, the 4 KV heads and the 18432 MLP columns: TP 1, 2 and 4. The integration test runs TP 4 at LNC 1. TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Runs in the integration test at TP 4. |
-| Context length | The integration test runs 8000- to 8192-token prompts at a 9216-token model length, so it reaches positions past the 4096 original YaRN positions. Longer contexts, up to the 65536 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 65535. |
-| Chunked prefill with segmented prefill | Runs in the integration test: each prompt prefills in two 4096-token chunks, and the second chunk reads the first from the KV cache. |
+| Tensor parallelism | The code supports TP sizes that divide the 20 Q heads, the 4 KV heads and the 18432 MLP columns: TP 1, 2 and 4. The integration test and the serve smokes ran TP 4 at LNC 1 on vLLM Neuron 0.32.0.1.3.0. TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
+| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after, in every prefill step at TP > 1. Ran in the integration test and the serve smokes at TP 4. |
+| Context length | At a 9216-token model length, the integration test ran 8000- to 8192-token prompts, and the long-prompt serve smoke an 8114-token prompt with 1024 generated tokens (9138 positions). Both reach positions past the 4096 original YaRN positions. Longer contexts, up to the 65536 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 65535. |
+| Chunked prefill with segmented prefill | Ran in the integration test, where each prompt prefills in two 4096-token chunks and the second chunk reads the first from the KV cache, and in the long-prompt serve smoke. |
 | Single-step prefill (segmented prefill off) | Runs in the CPU unit tests only. The factory refuses segmented prefill off with `max_num_batched_tokens < max_model_len`. |
-| On-device sampling | The integration test runs greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4. |
+| On-device sampling | The integration test and the serve smokes ran greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
+| Batch size | The integration test ran batch 1 and batch 4. Other batch sizes are untested in the logit test. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16. |
 | Tied embeddings | Present in the code (`lm_head.weight` loads from the embedding), untested. AFM-4.5B has an untied LM head. |
