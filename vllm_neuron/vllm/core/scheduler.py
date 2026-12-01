@@ -1507,8 +1507,11 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
         decode graph, the same transition a single request takes near
         ``max_model_len``. ``_update_after_schedule`` gives placeholders back
         to the other requests once no disabled request is running.
+
+        Model Runner V2 runs a real draft count per row in one verify step, so
+        it serves such a step as it is and nothing is dropped there.
         """
-        if self.num_spec_tokens <= 0:
+        if self.num_spec_tokens <= 0 or self.use_v2_model_runner:
             return
         if not any(getattr(r, "_async_spec_disabled", False) for r in self.running):
             return

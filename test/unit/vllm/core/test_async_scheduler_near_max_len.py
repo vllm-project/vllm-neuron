@@ -61,9 +61,12 @@ def _fake_vllm_scheduler():
         yield
 
 
-def _scheduler(num_spec_tokens: int) -> NeuronAsyncScheduler:
+def _scheduler(
+    num_spec_tokens: int, use_v2_model_runner: bool = False
+) -> NeuronAsyncScheduler:
     sched = object.__new__(NeuronAsyncScheduler)
     sched.num_spec_tokens = num_spec_tokens
+    sched.use_v2_model_runner = use_v2_model_runner
     sched.max_model_len = MAX_MODEL_LEN
     sched._spec_token_placeholders = [-1] * num_spec_tokens
     sched.requests = {}
@@ -116,6 +119,21 @@ def test_decode_step_never_mixes_draft_counts(k):
         )
     # The shared placeholder list must never be cleared in place.
     assert sched._spec_token_placeholders == [-1] * k
+
+
+def test_v2_runner_keeps_per_request_draft_counts():
+    # Model Runner V2 verifies a real draft count per row, so the drafts of
+    # the far request are kept.
+    k = 3
+    sched = _scheduler(k, use_v2_model_runner=True)
+    a = _add_request(sched, "a", _safe_num_computed(k) + 1)
+    a._async_spec_disabled = True
+    a.spec_token_ids = []
+    _add_request(sched, "b", 10)
+
+    output = sched._call_base_schedule()
+
+    assert _draft_counts(output) == {"a": 0, "b": k}
 
 
 def test_request_joining_during_pause_gets_no_drafts():
