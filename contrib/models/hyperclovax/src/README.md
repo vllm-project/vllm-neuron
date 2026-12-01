@@ -114,8 +114,8 @@ See the folder's top-level `README.md` for the commands.
 | BF16 (from the fp32 checkpoint) | Supported. Covered by `test_model_accuracy[1-2048]`, `[4-2048]` and `[4-9216]` (device results pending) |
 | One-step prefill | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending), and by the tiny CPU test |
 | Segmented prefill | Supported. Covered by `test_model_accuracy[4-9216]` (device results pending), and by the tiny CPU test at 600 tokens |
-| Context up to 9,216 tokens | Covered by `test_model_accuracy[4-9216]` (device results pending) |
-| Context above 9,216 tokens | Not tested |
+| Prompts of 8,000 to 8,192 tokens (model length 9,216) | Covered by `test_model_accuracy[4-9216]`, which validates 16 generated tokens with up to 8,207 tokens of context (device results pending) |
+| Model length above 9,216 tokens | Not tested |
 | Batched decode (4 sequences) | Covered by `test_model_accuracy[4-2048]` and `[4-9216]` (device results pending) |
 | Prefix caching | Not tested (needs segmented prefill; refused without it) |
 | Quantization | Not supported |

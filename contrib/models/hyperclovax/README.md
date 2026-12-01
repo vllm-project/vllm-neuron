@@ -300,8 +300,9 @@ Device results pending.
 - TP sizes other than 8 on Neuron (TP 1 and TP 2 ran on CPU only), more than
   one node, Trn3 and vLLM Neuron versions other than 0.32.0.1.3.0 are not
   tested.
-- Model lengths above 9,216 tokens (the checkpoint allows 131,072) are not
-  tested.
+- The logit test validates contexts of up to 8,207 tokens (prompts of at
+  most 8,192 tokens, then 16 generated tokens). Model lengths above 9,216
+  tokens (the checkpoint allows 131,072) are not tested.
 - Prefix caching, the FP8 KV cache, quantization, LoRA, speculative decoding,
   non-greedy on-device sampling and dataset evaluation are not tested.
 - Other HyperCLOVAX checkpoints are not tested.
