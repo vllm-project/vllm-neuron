@@ -147,9 +147,9 @@ Configuration notes:
 - **LNC and cores.** The commands set `"logical_nc_config": 1`, the default of
   vLLM Neuron 0.32.0.1.3.0, explicitly. At LNC 1 a trn2.48xlarge has 128
   logical NeuronCores; TP 4 uses 4 of them (4 physical NeuronCores), with
-  12 GiB of HBM per rank. The BF16 weights of one rank are about 1.6 GB. On
-  Kubernetes, read "LNC on Kubernetes" in `docs/guides/features-guide.md`
-  before you set the degree.
+  12 GiB of HBM per rank. In the validation run each rank reports 1.50 GiB
+  of model weights. On Kubernetes, read "LNC on Kubernetes" in
+  `docs/guides/features-guide.md` before you set the degree.
 - **Startup time.** The first start compiles the Neuron graphs. vLLM waits
   `VLLM_ENGINE_READY_TIMEOUT_S` seconds (600 by default) for the engine core
   to start, and the Neuron backend gives one graph compile
@@ -178,7 +178,7 @@ BF16, and the `c_proj` sum in FP32.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3                   | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`) | Device results pending (TP 4, LNC 1), see [Validation report](#validation-report) | Not tested |
+| Trn2 (`trn2.48xlarge`) | Working (TP 4, LNC 1), see [Validation report](#validation-report) | Not tested |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -231,10 +231,10 @@ batch 4, model length 4,096). Each case validates the raw logits of two
 prompts, 16 decode tokens each, against a HuggingFace golden reference
 (three-way: Neuron, CPU BF16 and CPU FP32). The two prompts are built in the
 test from fixed text (a maintenance log and a Python source file) and cut to
-4,064 tokens, so with the generated tokens the sequences reach position 4,079
-of the 4,096-token window. The tolerance map has the strict `1e-5` argmax
-bound and top-K logit bounds of 0.03 (K=5), 0.05 (K=50), 0.08 (K=1000) and
-0.09 (all). The test asserts `result.passed`, and then that both
+4,064 tokens, so with the 16 generated tokens each sequence is 4,080 tokens
+long, inside the 4,096-token window. The tolerance map has the strict `1e-5`
+argmax bound and top-K logit bounds of 0.03 (K=5), 0.05 (K=50), 0.08 (K=1000)
+and 0.09 (all). The test asserts `result.passed`, and then that both
 `pp_max_linf_1.5x` and `pp_max_l2_1.5x` hold for every prompt. It needs 4
 NeuronCores. Without `STARCODER2_CHECKPOINT_PATH` it downloads the pinned
 revision. The HF references of the two prompts run on the host CPU first.
@@ -271,8 +271,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 pytest contrib/models/starcoder2/test/unit/ -v --timeout=1800
 ```
 
-Without `STARCODER2_CHECKPOINT_PATH`: 21 passed, 1 skipped
-(`test_full_checkpoint_load[4]`).
+With `STARCODER2_CHECKPOINT_PATH` set, all 22 tests run (22 passed in the
+validation report). Without it, `test_full_checkpoint_load[4]` skips.
 
 ### Optional: module tests
 
@@ -282,26 +282,85 @@ assembled model on device.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-01)
 
-Device results pending. This report is filled in from a run of the shipped
-tests at this revision on one `trn2.48xlarge`, at TP 4 and LNC 1.
+Every result in this section comes from one run at this revision on one
+`trn2.48xlarge`, at TP 4 and LNC 1: the tests in this folder, then the serve
+command under Usage with the requests described below.
 
 #### Environment
 
-Device results pending.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1` and `NEURON_LOGICAL_NC_CONFIG=1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [bigcode/starcoder2-3b](https://huggingface.co/bigcode/starcoder2-3b)
+at revision `733247c55e3f73af49ce8e9c7949bf14af205928`, the revision that the
+tests pin. The workers log LNC 1, 12.00 GiB of HBM per logical NeuronCore and
+1.50 GiB of model weights per rank. TP 4 uses 4 of the 128 logical
+NeuronCores of the instance.
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU, `STARCODER2_CHECKPOINT_PATH` set (so `test_full_checkpoint_load[4]` ran) | 22 passed, 0 failed, 0 skipped (29.92 s) |
+| `test_model_accuracy[1-4096]` | TP 4, LNC 1, BF16, batch 1, model length 4,096, one 4,096-token prefill bucket, 2 prompts of 4,064 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (176.155 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. Asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2. Aggregate σ-ratio 0.9812 ≤ 1.0 |
+| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (180.283 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. Asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2. Aggregate σ-ratio 1.0565 > 1.0 |
+| `vllm serve` smoke | The serve command under Usage, with the environment variables of the integration test command, after `pip install --no-deps -e contrib/models/starcoder2` (the plugin entry point registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 3,771-token prompt (a synthetic ledger of 103 trade records and a question), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 3,771 prompt tokens, 256 completion tokens, `finish_reason` `length`, 3.7 s |
+
+The long-prompt smoke checks the prompt length, the completion length and the
+finish reason only; the logit test is the accuracy check. Its greedy
+completion repeats one question line, and its first 60 characters are
+`'\n\nQuestion: Write a detailed report that summarizes the ledg'`.
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/2, maintenance log | PASSED | 0.0079 at token 5 | 0.0103 at token 5 | 0.0136 at token 13 | 0.0169 at token 10 | 0.0000 (none) |
+| `[1-4096]` | 2/2, Python source | PASSED | 0.0069 at token 12 | 0.0124 at token 13 | 0.0155 at token 13 | 0.0155 at token 13 | 0.0000 (none) |
+| `[4-4096]` | 1/2, maintenance log | PASSED | 0.0073 at token 9 | 0.0096 at token 12 | 0.0098 at token 10 | 0.0157 at token 10 | 0.0000 (none) |
+| `[4-4096]` | 2/2, Python source | PASSED | 0.0084 at token 3 | 0.0084 at token 3 | 0.0084 at token 3 | 0.0119 at token 13 | 0.0000 (none) |
+
+Neuron against the CPU BF16 reference; token = generated token (0 is the
+first). Every generated token of every prompt passed: 16 per prompt in
+`[1-4096]` and 64 per prompt (16 in each of 4 batch rows) in `[4-4096]`. In
+`[4-4096]` the per-row maxima above are the same in all 4 rows.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 2/2 prompts), and the asserted per-prompt FP32 checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both. The aggregate
+σ-ratio is 0.9812 (≤ 1.0) in `[1-4096]` and 1.0565 (> 1.0) in `[4-4096]`, and
+`agg_bc` is FAIL in both, so neither aggregate criterion is needed for the
+pass.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens; ratio of the two printed maxima). The log prints these metrics for
+batch row 0 only, so the `[4-4096]` rows are row 0:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/2 | 0.0200 | 0.0137 | 0.69x | 0.0444 | 0.0439 | 0.99x |
+| `[1-4096]` | 2/2 | 0.0233 | 0.0147 | 0.63x | 0.1010 | 0.1005 | 1.00x |
+| `[4-4096]` | 1/2 | 0.0200 | 0.0146 | 0.73x | 0.0444 | 0.0460 | 1.04x |
+| `[4-4096]` | 2/2 | 0.0233 | 0.0183 | 0.79x | 0.1010 | 0.1038 | 1.03x |
+
+`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
+CPU BF16 maximum, both taken over every batch row and generated token. It is
+2/2 for L-inf and for L2 in both cases. The largest ratio above is 1.04x.
 
 #### Serve smoke
 
-Device results pending.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+first 60 characters of each output as a Python string literal.
+
+| Prompt | Output |
+|---|---|
+| `The capital of France is` | `` ' Paris.\n\n```\n\nI want to get the value of the attribute `valu' `` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
 
 ### Exceptions
 
@@ -309,9 +368,17 @@ Device results pending.
   8 are built and checked on CPU (head split, MLP chunks, per-rank weight
   shapes at TP 2), but no device run covers them.
 - **Context.** Model lengths above 4,096 tokens are refused, because the
-  sliding window is not applied.
+  sliding window is not applied. On device, the longest sequences are the
+  4,080 tokens of the logit test and the 3,771 + 256 tokens of the
+  long-prompt smoke.
 - **Prefill.** Chunked prefill with segmented prefill runs only in the CPU
   tiny end-to-end test. No device run covers it.
+- **Offline example.** The offline `LLM(...)` example under Usage was not run
+  as written. The integration test builds `LLM(...)` with the same
+  parallelism, length and prefill-bucket arguments, but from a local copy of
+  the pinned revision, with its own registration, the logit arguments
+  (`max_logprobs=-1`, `logprobs_mode="raw_logits"`) and one decode batch
+  bucket per case.
 - **Untested or not supported.** Trn3; other plugin and SDK versions;
   quantized checkpoints and the FP8 KV cache (the factory refuses both);
   prefix caching; LoRA (not implemented); speculative decoding

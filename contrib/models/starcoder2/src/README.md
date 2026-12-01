@@ -61,21 +61,23 @@ than it.
 
 ## Feature status
 
-"Device" means the integration test on Trn2 runs it. "CPU" means a unit test
-in `../test/unit/` runs it without Neuron hardware. "Not run" means the code
-path exists, but no test runs it.
+"Device" means that a run on Trn2 with vLLM Neuron 0.32.0.1.3.0 covers it:
+the integration test, or the `vllm serve` smokes of the validation report in
+`../README.md`. "CPU" means a unit test in `../test/unit/` runs it without
+Neuron hardware. "Not run" means the code path exists, but no test runs it.
 
 | Feature | Status |
 | --- | --- |
-| BF16 compute of the FP32 checkpoint | Device: `test_model_accuracy[1-4096]` and `[4-4096]` (device results pending). CPU: the tiny end-to-end tests and the checkpoint mapping and shape tests. |
-| Tensor parallelism | Device: TP 4 at LNC 1 (device results pending). CPU: TP 4 end to end; TP 1, 2, 4 and 8 constructed; per-rank weight shapes at TP 4 and TP 2. |
-| Context up to 4,096 tokens | Device: two 4,064-token prompts plus 16 decode tokens, in both cases (device results pending). |
-| Single-step prefill (`NF.flash_attention`) | Device: both cases (device results pending). CPU: `test_tp4_logits_match_hf[single_step]`. |
+| BF16 compute of the FP32 checkpoint | Device: `test_model_accuracy[1-4096]` and `[4-4096]`. CPU: the tiny end-to-end tests, the checkpoint mapping and shape tests, and the 4-rank CPU load of the checkpoint (`test_full_checkpoint_load[4]`). |
+| Tensor parallelism | Device: TP 4 at LNC 1 (both integration cases and the `vllm serve` smokes). CPU: TP 4 end to end; TP 1, 2, 4 and 8 constructed; per-rank weight shapes at TP 4 and TP 2. |
+| Context up to 4,096 tokens | Device: two 4,064-token prompts plus 16 decode tokens in both integration cases, and a 3,771-token prompt plus 256 decode tokens in the `vllm serve` long-prompt smoke. |
+| Single-step prefill (`NF.flash_attention`) | Device: both integration cases and the `vllm serve` smokes (one 4,096-token prefill bucket). CPU: `test_tp4_logits_match_hf[single_step]`. |
 | Chunked prefill with segmented prefill (`NF.segmented_attention`) | CPU only: `test_tp4_logits_match_hf[segmented]` (a 700-token prompt in two 512-token steps). |
-| Decode batch 1 and 4 | Device: `[1-4096]` and `[4-4096]` (device results pending). |
+| Decode batch 1 and 4 | Device: `[1-4096]` (batch 1) and `[4-4096]` (batch 4). |
 | Padding slots in the prefill KV write | CPU: `test_prefill_kv_write_padding_slot`; both tiny end-to-end cases pad a prefill bucket. |
 | MLP intermediate chunks (TP 1 and TP 2) | CPU only: `test_torch_mlp_matches_hf`, `test_kernel_mlp_chunks` (with a stand-in for the kernel), and the TP 2 `c_fc` loader in `test_weight_loader_transforms`. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device: the integration test uses both (device results pending). |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device: the integration test uses both. |
+| Registration through the plugin entry point | Device: the `vllm serve` smokes, after `pip install -e`. CPU: `test_registration_contract` calls `register()` from `plugin.py`. |
 | Prefix caching | Not run. Every test and command disables it. |
 | Speculative decoding | Not run. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`. |
 | Sliding-window attention beyond 4,096 tokens | Not implemented; the factory refuses the model length. |
