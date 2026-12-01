@@ -36,6 +36,9 @@ def _fake_base_schedule(self, throttle_prefills=False):
     output = SimpleNamespace(
         num_scheduled_tokens=num_scheduled_tokens,
         scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=list(num_scheduled_tokens), resumed_req_ids=set()
+        ),
         pending_structured_output_tokens=False,
     )
     self._update_after_schedule(output)
