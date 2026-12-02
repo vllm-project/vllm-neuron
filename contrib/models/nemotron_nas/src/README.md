@@ -93,24 +93,24 @@ vocabulary.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+The rows below say which runs cover each path. "Passed" means the run passed
+on vLLM Neuron 0.32.0.1.3.0 on one `trn2.48xlarge` at TP 8 and LNC 2; the
+validation report in the folder's `README.md` has the numbers.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Integration test (TP 8, LNC 2) |
-| TP 8 | Integration test (single node, LNC 2) |
+| BF16 checkpoint and compute | Passed the integration test (`[1-2048]`, `[4-2048]`) and the serve smoke at TP 8, LNC 2 |
+| TP 8 | Passed the integration test and the serve smoke (single node, LNC 2). The workers log 11.61 GiB of weights per rank in 24 GiB of HBM per logical NeuronCore. |
 | Other TP sizes (16, 32, 64) | Implemented, not run on device. CPU mode builds them on the meta device and runs a tiny random-weight model at TP 2 and TP 4. |
-| No-op attention layers, per-layer MLP width | Integration test (the checkpoint has both) |
-| Flash-attention prefill in one step, 2048-token bucket | Integration test |
-| Short prompts at a 2048-token model length | Integration test (two short prompts plus 16 generated tokens) |
-| Llama-3 RoPE scaling | Integration test (the scaled frequencies apply at every position) |
-| Longer prompts, model lengths above 2048 (up to 131072) | Implemented, untested |
+| No-op attention layers, per-layer MLP width | Passed the integration test and the serve smoke (the checkpoint has both) |
+| Flash-attention prefill in one step, 2048-token bucket | Passed the integration test (prompts of 7 and 12 tokens). The serve smoke prefilled its prompts of 5 to 15 tokens and one 1,454-token prompt in one step, with no logit check. |
+| Short prompts at a 2048-token model length | Passed the integration test (two short prompts plus 16 generated tokens each) |
+| Llama-3 RoPE scaling | Passed the integration test (the scaled frequencies apply at every position; the logit test covers prompts of 7 and 12 tokens plus 16 generated tokens). The CPU RoPE test checks the scaled tables against the reference formula. |
+| Longer prompts, model lengths above 2048 (up to 131072) | Logit accuracy untested. The serve smoke ran one 1,454-token prompt with 512 generated tokens (to position 1,966 of 2,048) and checked only the token counts and the finish reason. Model lengths above 2048 are untested. |
 | Segmented (chunked) prefill | Implemented, not run on device. CPU mode runs it on a tiny random-weight model at TP 2. |
-| Fused decode attention kernel | Integration test |
-| On-device greedy sampling | Integration test |
-| Batch 4 decode | Integration test (`[4-2048]`) |
+| Fused decode attention kernel | Passed the integration test at batch 1 and batch 4; ran in the serve smoke |
+| On-device greedy sampling | Passed the integration test (`all_greedy`). The serve smoke sent `temperature` 0 requests. Other sampling settings are untested. |
+| Batch 4 decode | Passed the integration test (`[4-2048]`, the same prompt in all 4 rows). The serve smoke sent one request with 3 different prompts, with no reference check. Batches of different prompts are untested for accuracy. |
 | Prefix caching | Not tested (every test disables it) |
 | `inputs_embeds` | Not supported, pass `input_ids` |
 | `rope_type` other than `default` and `llama3` | Rejected by the factory |
