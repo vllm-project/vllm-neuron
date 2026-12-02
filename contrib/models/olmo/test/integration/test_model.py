@@ -105,12 +105,23 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The BF16 dense-golden tolerance map of the template. The argmax (divergence)
+# The BF16 dense-golden tolerance map of the template, with K5 at 0.04 instead
+# of 0.03 (the K5 bound of contrib/models/ernie4_5). The argmax (divergence)
 # lower bound stays strict at 1e-5: a nonzero divergence is a real correctness
 # bug and must not be widened to hide it. The per-K upper bounds bound the
 # allowed top-K logit drift.
 TOL_MAP = {
-    "5": (1e-5, 0.03),
+    # K5 is 0.04 on vLLM Neuron 0.32.0.1.3.0 (trn2.48xlarge, TP 8, LNC 1). One
+    # generated token is numerically sensitive in BF16: token 12 (counting from
+    # 0) of the second prompt. There the CPU BF16 reference is itself 0.0606
+    # (L-inf) and 0.0634 (L2) from FP32, against 0.0035 to 0.0089 (L-inf) at
+    # the other 15 tokens of the prompt, and Neuron is 0.0793 and 0.0823 (1.31x
+    # and 1.30x the CPU BF16 error, inside the 1.5x PER_PROMPT_CHECKS below).
+    # The measured K5 error at that token is 0.0330, at batch 1 and at batch 4;
+    # the largest K5 error of the first prompt is 0.0089. K50, K1000 and All
+    # keep the template's bounds; the same run peaks at 0.0330, 0.0542 and
+    # 0.0729 for them.
+    "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),

@@ -131,4 +131,6 @@ The tests that ship with this model are in the folder above this one:
   at TP 2 in CPU mode, compared with HF.
 - `test/integration/test_model.py`: serves `allenai/OLMo-1B-hf` through vLLM
   at TP 8 and compares the raw logits of two short prompts with a HuggingFace
-  golden reference.
+  golden reference, against the template's BF16 tolerance map with K5 at 0.04
+  instead of 0.03 (the Testing section of the model README gives the measured
+  reason).
