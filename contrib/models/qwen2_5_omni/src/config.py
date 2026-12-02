@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Config of the Qwen2.5-Omni thinker text decoder.
 
 The HF checkpoint nests the text decoder config under

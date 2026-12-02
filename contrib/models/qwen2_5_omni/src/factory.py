@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Factory for the Qwen2.5-Omni thinker text decoder.
 
 The registered class for the checkpoint architecture ``Qwen2_5OmniModel``. It

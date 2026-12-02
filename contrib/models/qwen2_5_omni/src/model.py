@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Qwen2.5-Omni thinker text decoder (BF16) for vLLM Neuron.
 
 This module implements the text generation path of Qwen2.5-Omni: the thinker

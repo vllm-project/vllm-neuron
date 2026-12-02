@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Weight mapping of the Qwen2.5-Omni thinker against the real checkpoint. CPU only.
 
 The test reads ``model.safetensors.index.json`` of the pinned revision (from

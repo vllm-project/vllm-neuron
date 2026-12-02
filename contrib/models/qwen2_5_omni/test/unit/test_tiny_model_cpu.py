@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end thinker model on 4 CPU ranks (TP 4). CPU only.
 
 The test saves a tiny random checkpoint with the Qwen2.5-Omni key layout: the

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Registration contract of the Qwen2.5-Omni contrib model. CPU only.
 
 These tests check:

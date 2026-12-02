@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers of the Qwen2.5-Omni thinker tests.
 
 - The pinned checkpoint and its local resolution.

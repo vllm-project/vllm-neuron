@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Pytest configuration for the Qwen2.5-Omni contrib tests."""
 
 import os
