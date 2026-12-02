@@ -58,8 +58,9 @@ default tables, and the factory refuses a `max_model_len` above 32768, so the
 tables are exact for every position the engine can reach. The CPU unit tests
 check the tables against the remote rotary embedding of the checkpoint at
 every position up to 32767, and check that the remote tables change past
-32768 positions. On Neuron, only the positions of the integration test (a
-2048-token model length) have run.
+32768 positions. On Neuron, only a 2048-token model length has run: the
+integration test (short prompts) and the serve smoke (up to 1,966 positions,
+with no logit check).
 
 ## KV cache
 
@@ -87,13 +88,13 @@ every position up to 32767, and check that the remote tables change past
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 32 Q heads, are a divisor or a multiple of the 2 KV heads, and divide the 10240 MLP columns and the 128512-entry vocabulary (TP 1, 2, 4, 8, 16 and 32). The integration test runs TP 4 at LNC 1: 8 Q heads and 1 KV head per rank, each KV head on 2 ranks. TP 2 and TP 4 run in the CPU unit tests; TP 8 is only built there (on the meta device). |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Runs in the integration test at TP 4. |
-| Context length | The integration test runs two short prompts at a 2048-token model length. Longer prompts, and model lengths other than 2048 up to 32768, are untested on Neuron. The factory refuses a model length above 32768. |
-| Single-step prefill (segmented prefill off) | Runs in the integration test: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
+| Tensor parallelism | The code supports TP sizes that divide the 32 Q heads, are a divisor or a multiple of the 2 KV heads, and divide the 10240 MLP columns and the 128512-entry vocabulary (TP 1, 2, 4, 8, 16 and 32). TP 4 at LNC 1 passed the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0 (one `trn2.48xlarge`): 8 Q heads and 1 KV head per rank, each KV head on 2 ranks. TP 2 and TP 4 run in the CPU unit tests; TP 8 is only built there (on the meta device). |
+| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Ran in the integration test and the serve smoke at TP 4. |
+| Context length | The integration test validates the logits of two short prompts (7 and 13 tokens, 16 generated tokens each) at a 2048-token model length. The serve smoke ran one 1,454-token prompt with 512 generated tokens at the same model length, with no logit or text check. The accuracy of longer prompts, and model lengths other than 2048 up to 32768, are untested on Neuron. The factory refuses a model length above 32768. |
+| Single-step prefill (segmented prefill off) | Ran in the integration test and the serve smoke: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | Runs in the CPU unit tests only (attention layer, NKI kernels in the simulator and torch fallbacks), not on Neuron. |
-| On-device sampling | The integration test runs greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4. |
+| On-device sampling | The integration test and the serve smoke ran greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
+| Batch size | The integration test ran batch 1 and batch 4, with the same prompt in every row of a batch. The serve smoke ran one request with 3 different prompts, with no reference check. Other batch sizes, and the logits of batches of different prompts, are untested. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16 and `fp8_packed_kv`. |
 | Bias, tied embeddings | Not supported. The factory refuses `qkv_bias: true`, `bias: true` and `tie_word_embeddings: true`. |
