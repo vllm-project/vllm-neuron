@@ -90,18 +90,20 @@ load; `ChatGLMRotaryEmbedding` computes the RoPE tables.
 "CPU unit tests" means a test in `test/unit/` that ran in CPU mode
 (`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the torch
 fallbacks of the kernels. The NKI kernels, including `linear_fp32_acc_tkg`,
-do not run in CPU mode. The device run is pending, so no row claims device
-coverage yet.
+do not run in CPU mode. "Device" means the vLLM Neuron 0.32.0.1.3.0 run on one
+`trn2.48xlarge` at TP 8 and LNC 1 that the validation report in
+[../README.md](../README.md) describes: the integration test
+(`test/integration/test_model.py`) and the serve smoke.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16 compute, FP16 checkpoint | Implemented | CPU unit tests (`test_tiny_model.py`, `test_vllm_engine.py`), device run pending |
+| BF16 compute, FP16 checkpoint | Implemented | Device integration test and serve smoke; CPU unit tests (`test_tiny_model.py`, `test_vllm_engine.py`) |
 | QKV row selection and RoPE permutation | Implemented | CPU unit tests (`test_layers.py`, `test_tiny_model.py`) |
-| TP 8 | Implemented | CPU unit tests (row selection only), device integration test pending |
+| TP 8 | Implemented | Device integration test and serve smoke, at LNC 1; CPU unit tests (row selection only) |
 | TP 1, TP 2, TP 4 | Implemented | CPU unit tests only (TP 4 replicates each KV group on 2 ranks) |
 | Other TP degrees | Implemented where the factory accepts them | Not tested |
-| Short prompts (8 and 13 tokens) with 16 generated tokens, model length 2,048 | Implemented | Device integration test pending |
-| Prompts up to 1,728 tokens | Implemented | Device serve smoke pending (no logit validation) |
+| Short prompts (8 and 13 tokens) with 16 generated tokens, model length 2,048 | Implemented | Device integration test, batch 1 and batch 4 |
+| One prompt of 1,706 tokens with 256 generated tokens (1,962 positions) | Implemented | Device long-prompt serve smoke (no logit validation) |
 | Context above 2,048 tokens | Accepted up to 8,192 (`seq_length`) | Not tested |
 | Pad slots (-1) in prefill and decode | Implemented | CPU unit tests (`test_pad_slots_keep_live_kv`) |
 | Split prefill without segmented prefill | Rejected at construction | CPU unit tests (`test_config.py`) |
