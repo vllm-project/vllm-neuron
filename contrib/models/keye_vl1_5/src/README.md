@@ -128,9 +128,9 @@ sampling stay in torch. The decode graph and the encoder graph compile at
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 8 on device (results pending); TP 2 in the CPU tests | TP 8 gives each rank 4 Q heads and 1 KV head. The TP degree must divide the 32 Q heads, the intermediate size and the 151936 vocabulary rows, and divide or be a multiple of the 8 KV heads. |
+| Text TP | TP 8 at LNC 1 on device (vLLM Neuron 0.32.0.1.3.0); TP 2 in the CPU tests | TP 8 gives each rank 4 Q heads and 1 KV head. The TP degree must divide the 32 Q heads, the intermediate size and the 151936 vocabulary rows, and divide or be a multiple of the 8 KV heads. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision encoder TP | Encoder TP 8 on device (results pending); encoder TP 2 in the CPU tests | Set `"tp_size"` in `encoder_neuron_config`. The 16 heads and the 4304 intermediate columns must divide by it. |
+| Vision encoder TP | Encoder TP 8 on device (vLLM Neuron 0.32.0.1.3.0); encoder TP 2 in the CPU tests | Set `"tp_size"` in `encoder_neuron_config`. The 16 heads and the 4304 intermediate columns must divide by it. |
 | Vision encoder DP | Untested | Without `"tp_size"` the encoder runs at TP 1 and scatters the attention blocks over the encoder DP group. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
 
@@ -156,13 +156,15 @@ sampling stay in torch. The decode graph and the encoder graph compile at
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 image per prompt | Device results pending | `test/integration/test_model.py` (TP 8, LNC 1; batch 1 and 4) |
-| Image merge, M-RoPE positions, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
-| Several images in one encoder call, images of different sizes | CPU only | `test/unit/test_tiny_model_cpu.py` |
-| Images other than 448 x 448 | CPU only (tiny encoder); untested on device | `test/unit/test_tiny_model_cpu.py`, `test/unit/test_vision_inputs.py` |
-| More than one image in one prompt | CPU only (tiny checkpoint); untested on device | `test/unit/test_tiny_model_cpu.py` |
-| Context up to 2048 tokens | Device results pending: the logit test prompts have fewer than 300 tokens; the long-prompt serve check sends one text prompt of up to 1,472 tokens with 512 generated tokens | `test/integration/test_model.py`, README validation report |
-| Context above 2048 tokens | Untested | - |
+| Text and image prompts, one 448 x 448 image per prompt | Tested on device: PASSED at batch 1 and batch 4 on vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (TP 8, LNC 1; batch 1 and 4) |
+| Image merge, M-RoPE positions, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` (tiny checkpoint, TP 2) |
+| Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py::test_images_of_one_step_split_into_bucket_runs` |
+| Image tokens of images of different sizes against the reference | CPU only: passes on a host CPU without Neuron devices (BC 0.9907), fails on the host CPU of the `trn2.48xlarge` (BC 0.9898, below 0.99); see the README validation report | `test/unit/test_tiny_model_cpu.py::test_image_encoder_matches_reference` |
+| Images other than 448 x 448 | CPU only (tiny encoder; see the row above); untested on device | `test/unit/test_tiny_model_cpu.py`, `test/unit/test_vision_inputs.py` |
+| More than one image in one prompt | CPU only (tiny checkpoint); untested on device | `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` |
+| Logit accuracy for prompts of fewer than 300 tokens with 16 generated tokens, at `--max-model-len 2048` | Tested on device | `test/integration/test_model.py` |
+| Context up to 1,959 positions (a 1,447-token text prompt and 512 generated tokens) | Serve smoke on device: lengths and finish reason only, no reference comparison | README validation report (long-prompt serve smoke) |
+| Positions above 1,959, up to 2,048 and beyond | Untested | - |
 | Video | Not supported | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
