@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Factory for GLM model selection based on platform and configuration."""
 
 import torch

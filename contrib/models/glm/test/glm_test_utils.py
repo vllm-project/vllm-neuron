@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the GLM (zai-org/glm-4-9b-chat-hf) contrib tests.
 
 This file holds the checkpoint helpers that the tests in this folder share.
