@@ -100,7 +100,7 @@ TENSOR_PARALLEL_SIZE = 2
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
 # plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
 # At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and lm_head weights take about 0.9 GB per rank at TP 2.
+# text decoder and lm_head weights take about 0.7 GB per rank at TP 2.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these

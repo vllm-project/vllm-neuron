@@ -532,8 +532,9 @@ class InternVLTextAttention(nn.Module):
         (``update_cache=True``) and builds the causal mask from ``pos_ids``.
         It takes vLLM's shared block table and write slots, and converts them
         to the per-head form of the kernel when a rank has more than one KV
-        head. A padding slot (-1) becomes out of range after the uint32 cast,
-        and the KV write skips it.
+        head. A padding slot (-1) becomes out of range after the uint32 cast:
+        the kernel skips it, and the torch fallback writes it to the last
+        cache slot, which holds no token.
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         meta = attn_metadata[layer_name]
