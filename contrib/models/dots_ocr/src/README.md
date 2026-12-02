@@ -88,4 +88,5 @@ the three interfaces, with the values of this model.
 | Sliding window | Rejected by the factory (`use_sliding_window=True`) |
 | RoPE scaling | Rejected by the factory |
 | Quantization, FP8 KV cache | Not implemented |
-| Prefix caching, speculative decoding, LoRA | Untested |
+| Prefix caching, speculative decoding | Untested |
+| LoRA, pipeline parallelism | Not implemented |
