@@ -229,7 +229,9 @@ Device results pending.
 
 #### Serve smoke
 
-Device results pending.
+Device results pending: three short `/v1/completions` prompts with
+`max_tokens` 32 and `temperature` 0, and one long prompt of 1,280 to 1,472
+tokens with `max_tokens` 512, against the serve command in Usage.
 
 ### Model configuration
 
@@ -249,9 +251,10 @@ Device results pending.
   degrees (the model also accepts TP 1 and TP 2) and LNC 2 are untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
 - The logit test covers only the two short prompts (29 and 24 tokens, plus
-  16 generated tokens). Longer contexts are untested, and so are model
-  lengths above 2048 tokens. The checkpoint's `max_position_embeddings` is
-  32768.
+  16 generated tokens). Longer contexts are untested by the logit test: the
+  long-prompt serve smoke checks only the generated text of one prompt of
+  1,280 to 1,472 tokens. Model lengths above 2048 tokens are untested. The
+  checkpoint's `max_position_embeddings` is 32768.
 - Image, video and audio input and speech output are not implemented.
 - Only `/v1/completions` is exercised. The chat template of the checkpoint and
   `/v1/chat/completions` are untested.
