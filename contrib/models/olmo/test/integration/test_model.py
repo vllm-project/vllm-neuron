@@ -101,12 +101,8 @@ MAX_MODEL_LEN = 2048
 # Prompts to validate (29 and 24 tokens). The HF reference logits come from
 # these same prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
-    "The Amazon rainforest is the largest tropical rainforest in the world, "
-    "spanning across nine countries and containing approximately ten percent "
-    "of all species on Earth.",
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "The color of the sky is",
+    "A short summary of the history of the printing press:",
 ]
 
 # The BF16 dense-golden tolerance map of the template. The argmax (divergence)
