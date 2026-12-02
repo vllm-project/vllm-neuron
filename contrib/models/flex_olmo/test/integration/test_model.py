@@ -15,7 +15,7 @@ Scope
 * A 4,096-token model length (``max_position_embeddings`` of the checkpoint),
   at batch 1 and batch 4. ``max_num_batched_tokens`` equals the model length,
   so each prompt prefills in one step.
-* Two short prompts, of 29 and 24 tokens with the pinned tokenizer. FlexOlmo
+* Two short prompts. FlexOlmo
   has full causal attention with RoPE, and no sliding window, ALiBi or chunked
   attention, so the test has no long-prompt case. Logit accuracy at longer
   prompts is untested.
