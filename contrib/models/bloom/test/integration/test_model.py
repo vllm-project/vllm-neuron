@@ -19,9 +19,9 @@ inheritance: the offline ``LLM(...)`` path starts those processes with the
 populated ``ModelRegistry``. vLLM ships its own ``BloomForCausalLM``, so a
 process that misses the registration does not report an unknown architecture:
 it resolves vLLM's class and then fails on ``from_configs``. The test therefore
-skips under ``VLLM_WORKER_MULTIPROC_METHOD=spawn`` unless this folder is
-installed with ``pip install -e contrib/models/bloom``, whose entry point
-registers the model in every process.
+fails early, with an explanation, under ``VLLM_WORKER_MULTIPROC_METHOD=spawn``
+unless this folder is installed with ``pip install -e contrib/models/bloom``,
+whose entry point registers the model in every process.
 
 Running
 -------
@@ -164,7 +164,7 @@ def _register_model() -> None:
 
 
 def _require_registration_reaches_engine() -> None:
-    """Skip unless vLLM's child processes see this folder's registration."""
+    """Fail unless vLLM's child processes see this folder's registration."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method == "fork":
         return
@@ -172,7 +172,7 @@ def _require_registration_reaches_engine() -> None:
         ep.name == "bloom_neuron" for ep in entry_points(group="vllm.general_plugins")
     )
     if not installed:
-        pytest.skip(
+        pytest.fail(
             f"VLLM_WORKER_MULTIPROC_METHOD={method!r}: a spawned child does not "
             "inherit the in-process registration and would resolve vLLM's own "
             "BloomForCausalLM. Use the fork start method, or install this "
