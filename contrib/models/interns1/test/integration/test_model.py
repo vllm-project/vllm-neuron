@@ -55,8 +55,8 @@ The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge:
 Set ``INTERNS1_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, vLLM and the reference download the checkpoint (about 17 GB) from
 the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+compiles the graphs. The test raises the vLLM and compiler default timeouts
+for that (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -129,9 +129,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 36-layer graphs and computes the HF references,
-# and vLLM's defaults (600 s for the engine start, 600 s for the compile of one
-# graph, 300 s for one model execution) are too short for that.
+# The first start compiles the 36-layer graphs and computes the HF references.
+# These values raise vLLM's defaults (600 s for the engine start, 600 s for the
+# compile of one graph, 300 s for one model execution) as a margin for that.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",

@@ -87,13 +87,14 @@ step, so the factory rejects `max_num_batched_tokens` smaller than
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1) |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Supported; the integration test passed on Trn2 at TP 8 and LNC 1 with vLLM Neuron 0.32.0.1.3.0 |
+| One-step prefill (segmented prefill off) | Supported; used by the integration test and the serve smoke (one 2,048-token prefill bucket); CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 65536) | Untested |
-| On-device greedy sampling | Used by the integration test |
+| Batch decode | Supported; covered by the batch-4 integration case (decode bucket of 4 sequences); the server compiled the same bucket; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts (6 and 11 tokens) with 16 generated tokens, model length 2048 | Covered by the integration test (logit validation) |
+| One 1,447-token prompt with 512 generated tokens | Serve smoke only: checks the prompt length, the completion length and the finish reason, not the logits |
+| Logit accuracy for longer contexts; model length beyond 2048 tokens (up to 65536) | Untested |
+| On-device greedy sampling | Used by the integration test (`all_greedy`) |
 | Non-greedy on-device sampling | Untested |
 | Image and video input | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
