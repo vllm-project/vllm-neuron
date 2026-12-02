@@ -75,8 +75,9 @@ optimization level, the model asks for `-O3` on the decode graph
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 8 at LNC 1 | Implemented; device results pending (`test/integration/test_model.py`, batch 1 and batch 4, 2048-token model length, prompts of 7 and 12 tokens) |
-| Contexts above the 28 tokens of the logit test | Untested by the logit test; model lengths above 2048 tokens are untested |
+| Text generation, BF16, TP 8 at LNC 1 | Covered by `test/integration/test_model.py`, which passed on vLLM Neuron 0.32.0.1.3.0 on a `trn2.48xlarge` at batch 1 and batch 4 (2048-token model length, prompts of 7 and 12 tokens, 16 generated tokens each) |
+| Contexts above the 28 tokens of the logit test | Untested by the logit test. The long-prompt serve smoke on vLLM Neuron 0.32.0.1.3.0 ran one 1,444-token prompt with 512 generated tokens and checks only the token counts, not the logits. Model lengths above 2048 tokens are untested |
+| `vllm serve` through the `vllm.general_plugins` entry point | Serve smoke on vLLM Neuron 0.32.0.1.3.0 (TP 8, LNC 1): three short `/v1/completions` prompts and the long prompt returned their tokens; the text is not compared with a reference |
 | Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
 | Weight mappings and TP 8 shards | Covered by `test/unit/test_loading.py` |
 | Audio input | Not implemented |
