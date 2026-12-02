@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``phi_neuron`` package and registers
+# PhiForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/phi
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-phi"
+version = "0.1.0"
+description = "Phi (PhiForCausalLM, microsoft/phi-2) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry-point name must be unique: vLLM keys plugins by this name.
+[project.entry-points."vllm.general_plugins"]
+phi_neuron = "phi_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"phi_neuron" = "src"}
+packages = ["phi_neuron"]
