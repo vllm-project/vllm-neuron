@@ -4,8 +4,9 @@
 
 Load this module with ``_local_src.load_test_utils()``. It holds the published
 ``config.json`` of the checkpoint, the device geometry (TP 16 with EP 16), a
-stand-in for the vLLM TP and EP groups, a meta-device model builder and an
-independent float64 reference of the ShortConv core.
+stand-in for the vLLM TP and EP groups, a meta-device model builder, an
+independent float64 reference of the ShortConv core, and one decode step of an
+attention layer with its float64 reference.
 """
 
 import contextlib
@@ -221,3 +222,127 @@ def causal_short_conv_reference(
     w = conv_weight.double().unsqueeze(1)  # [C, 1, K]
     conv = torch.nn.functional.conv1d(ext, w, groups=channels)[0].t()  # [S, C]
     return c * conv, bx
+
+
+#: Attention layer index of the decode-step helpers (a ``full_attention`` layer).
+DECODE_ATTENTION_LAYER = 2
+
+
+def decode_attention_step(
+    batch_size: int, block_size: int = 32, blocks_per_seq: int = 8
+):
+    """Build one decode step of an attention layer at the TP 16 rank 0 geometry.
+
+    The layer has random BF16 weights (2 Q heads and 1 KV head of size 64 on
+    the rank) and a random paged KV cache. Sequence ``b`` decodes position
+    ``37 + 50 * b`` through its own ``blocks_per_seq`` blocks. Block 0 is not
+    in any block table.
+
+    Args:
+        batch_size: Number of sequences, one decode token each.
+        block_size: Tokens in each cache block.
+        blocks_per_seq: Blocks in each block-table row.
+
+    Returns:
+        ``(attn, args)``: the ``Lfm2MoeAttention`` layer and the
+        ``(hidden_states, positions, position_embeddings, attn_metadata)``
+        arguments of its ``forward``.
+    """
+    model_module = _local_src.load("model")
+    config = lfm2_config()
+    bf16 = torch.bfloat16
+    with lfm2_parallel_context(DEVICE_TP, 0):
+        attn = model_module.Lfm2MoeAttention(config, DECODE_ATTENTION_LAYER)
+    hidden = config.hidden_size
+    d = attn.head_dim
+    gen = torch.Generator().manual_seed(42)
+
+    def rand(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen) * scale).to(bf16)
+
+    with torch.no_grad():
+        attn.qkv_proj_weight.copy_(rand(hidden, attn.qkv_size, scale=hidden**-0.5))
+        attn.o_proj_weight.copy_(rand(attn.q_size, hidden, scale=attn.q_size**-0.5))
+        attn.q_layernorm.weight.copy_(1 + rand(d, scale=0.1).float())
+        attn.k_layernorm.weight.copy_(1 + rand(d, scale=0.1).float())
+    num_blocks = batch_size * blocks_per_seq + 1
+    attn.k_cache = rand(num_blocks, 1, block_size, d)
+    attn.v_cache = rand(num_blocks, 1, block_size, d)
+
+    block_table = torch.arange(1, num_blocks, dtype=torch.int32).view(
+        batch_size, blocks_per_seq
+    )
+    positions = torch.tensor([37 + 50 * b for b in range(batch_size)])
+    assert int(positions.max()) < blocks_per_seq * block_size
+    slot_mapping = (
+        block_table[torch.arange(batch_size), positions // block_size].long()
+        * block_size
+        + positions % block_size
+    )
+    hidden_states = rand(batch_size, hidden)
+    position_embeddings = model_module.Lfm2MoeRotaryEmbedding(config)(
+        positions, device=hidden_states.device, dtype=bf16
+    )
+    attn_metadata = {
+        attn.layer_name: {
+            "slot_mapping": slot_mapping,
+            "block_size": block_size,
+            "block_table_tensor": block_table,
+            "max_query_len": 1,
+            "decode_token_threshold": 1,
+        }
+    }
+    return attn, (hidden_states, positions, position_embeddings, attn_metadata)
+
+
+def decode_attention_reference(attn, args, k_cache, v_cache):
+    """Float64 HF-order reference of one decode step of ``attn`` on one rank.
+
+    Per-head RMSNorm of Q and K, RoPE (``rotate_half``) with float64 angles,
+    attention over the cached positions and the new token, then the rank's
+    slice of the output projection (no all-reduce).
+
+    Args:
+        attn: The layer from :func:`decode_attention_step`.
+        args: The ``forward`` arguments from :func:`decode_attention_step`.
+        k_cache: The K cache before the step, ``[num_blocks, 1, block, d]``.
+        v_cache: The V cache before the step, same shape.
+
+    Returns:
+        ``(output, k_new, v_new)``: ``[B, hidden]``, ``[B, d]`` and ``[B, d]``.
+    """
+    hidden_states, positions, _, attn_metadata = args
+    md = attn_metadata[attn.layer_name]
+    block_size, block_table = md["block_size"], md["block_table_tensor"]
+    d, nh = attn.head_dim, attn.num_attention_heads_per_rank
+    eps = attn.q_layernorm.variance_epsilon
+    qkv = hidden_states.double() @ attn.qkv_proj_weight.double()
+    q, k, v = torch.tensor_split(qkv, attn.qkv_split_indices, dim=-1)
+    q, k = q.reshape(-1, nh, d), k.reshape(-1, 1, d)
+
+    def rms_norm(x, w):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w.double()
+
+    q = rms_norm(q, attn.q_layernorm.weight)
+    k = rms_norm(k, attn.k_layernorm.weight)
+    rope_theta = float(LFM2_MOE_CONFIG["rope_theta"])
+    inv_freq = 1.0 / rope_theta ** (torch.arange(0, d, 2, dtype=torch.float64) / d)
+    angles = positions.double()[:, None] * inv_freq[None]
+    emb = torch.cat([angles, angles], dim=-1)[:, None]  # [B, 1, d]
+
+    def rope(x):
+        rotated = torch.cat([-x[..., d // 2 :], x[..., : d // 2]], dim=-1)
+        return x * emb.cos() + rotated * emb.sin()
+
+    q, k = rope(q), rope(k)
+    outs = []
+    for b, pos in enumerate(positions.tolist()):
+        prior = torch.arange(pos)
+        blocks = block_table[b, prior // block_size].long()
+        keys = torch.cat([k_cache[blocks, 0, prior % block_size].double(), k[b]])
+        values = torch.cat(
+            [v_cache[blocks, 0, prior % block_size].double(), v[b : b + 1]]
+        )
+        probs = torch.softmax(q[b] @ keys.t() * attn.scaling, dim=-1)
+        outs.append((probs @ values).reshape(-1) @ attn.o_proj_weight.double())
+    return torch.stack(outs), k[:, 0], v

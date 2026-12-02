@@ -17,7 +17,11 @@ These tests need no Neuron device and no LFM2-MoE weights. They check:
    expert tensor on exactly one EP rank.
 4. Weight loaders. The ShortConv, attention, dense MLP and expert shards of
    the TP 16 ranks give the HF math on random weights (float64 reference).
-5. The decode block table padding for the LNC 2 decode kernels.
+5. Decode attention. Building the model does not modify nkilib, and one
+   attention decode step at the TP 16 rank 0 geometry gives the float64
+   HF-order math (QK-norm, RoPE, paged attention, output projection) and
+   writes only the decode slots of the cache.
+6. The decode block table padding for the LNC 2 decode kernels.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native pytest \\
@@ -348,22 +352,6 @@ def test_no_ep_build_shards_expert_intermediate():
     assert moe.intermediate_size_per_rank == MOE_I // TP
 
 
-def test_attention_layer_installs_small_head_qk_rmsnorm():
-    """Building a 64-wide attention layer installs the Q/K RMSNorm helper."""
-    import importlib
-
-    qk = _local_src.load("qk_rmsnorm_kernel")
-    U.build_meta_model(TP, 0)
-    module = importlib.import_module(qk.ATTENTION_BLOCK_TKG_MODULE)
-    assert module._rms_norm_inplace is qk.rms_norm_inplace_small_d
-    # A second installation keeps the original nkilib function as the
-    # fallback for the shapes that nkilib accepts.
-    original = qk._nkilib_rms_norm_inplace
-    qk.enable_small_head_qk_rmsnorm()
-    assert qk._nkilib_rms_norm_inplace is original
-    assert original is not qk.rms_norm_inplace_small_d
-
-
 # =============================================================================
 # 4. Weight loaders against the HF math (float64, random weights)
 # =============================================================================
@@ -535,7 +523,68 @@ def test_expert_shards_match_hf(rank):
 
 
 # =============================================================================
-# 5. Decode block table padding
+# 5. Decode attention
+# =============================================================================
+
+
+def test_model_build_does_not_modify_nkilib():
+    """Building the model leaves the nkilib attention and QKV modules as they are."""
+    import importlib
+
+    # Import the model module (and the plugin APIs it imports) first, so that
+    # the snapshot below sees the modules as the plugin leaves them.
+    _local_src.load("model")
+    names = (
+        "nkilib.experimental.transformer.attention_block_tkg",
+        "nkilib.core.attention.attention_tkg",
+        "nkilib.core.qkv.qkv",
+    )
+    modules = [importlib.import_module(name) for name in names]
+    before = [dict(vars(module)) for module in modules]
+    U.build_meta_model(TP, 0)
+    for name, module, attrs in zip(names, modules, before):
+        changed = sorted(
+            key for key, value in vars(module).items() if attrs.get(key) is not value
+        )
+        assert not changed, f"{name}: {changed}"
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_decode_attention_matches_float64_reference(batch_size):
+    """One attention decode step at the TP 16 rank 0 geometry, against float64 math.
+
+    The decode path normalizes Q and K per head and applies RoPE in
+    ``NF.qkv_proj``, then runs the decode megakernel with a 0/1 selection
+    ``W_qkv``. In CPU mode both take their torch fallback. The step writes the
+    new K and V to the decode slots and to no other cache entry.
+    """
+    attn, args = U.decode_attention_step(batch_size)
+    k_before, v_before = attn.k_cache.clone(), attn.v_cache.clone()
+    output = attn(*args)
+    ref_out, ref_k, ref_v = U.decode_attention_reference(attn, args, k_before, v_before)
+    md = args[3][attn.layer_name]
+    blocks = md["slot_mapping"] // md["block_size"]
+    offsets = md["slot_mapping"] % md["block_size"]
+    k_written = attn.k_cache[blocks, 0, offsets]
+    v_written = attn.v_cache[blocks, 0, offsets]
+    assert output.shape == ref_out.shape == (batch_size, H)
+    for name, got, want in (
+        ("output", output, ref_out),
+        ("K", k_written, ref_k),
+        ("V", v_written, ref_v),
+    ):
+        err = (got.double() - want).abs().max().item()
+        scale = want.abs().max().item()
+        # BF16 rounding of q, k, v and of the output: a few BF16 ULPs.
+        assert err <= 2**-6 * scale, f"{name}: max error {err} for scale {scale}"
+    k_before[blocks, 0, offsets] = k_written
+    v_before[blocks, 0, offsets] = v_written
+    torch.testing.assert_close(attn.k_cache, k_before, rtol=0, atol=0)
+    torch.testing.assert_close(attn.v_cache, v_before, rtol=0, atol=0)
+
+
+# =============================================================================
+# 6. Decode block table padding
 # =============================================================================
 
 

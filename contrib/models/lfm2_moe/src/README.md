@@ -73,7 +73,7 @@ PyTorch fallback.
 
 | Phase | Operation | API |
 |---|---|---|
-| Prefill | Attention QKV projection with QK RMSNorm and RoPE | `NF.qkv_proj` |
+| Prefill and decode | Attention QKV projection with QK RMSNorm and RoPE | `NF.qkv_proj` |
 | Prefill | Causal attention (one prefill step) | `NF.flash_attention` |
 | Prefill | Attention over the cached context (segmented prefill) | `NF.segmented_attention` |
 | Prefill | Attention output projection | `NF.o_proj` |
@@ -81,7 +81,7 @@ PyTorch fallback.
 | Prefill | ShortConv core | `short_conv_prefill` (`src/short_conv.py`) |
 | Decode | ShortConv core | `short_conv_decode` (`src/short_conv.py`) |
 | Prefill and decode | ShortConv `out_proj` | `NF.o_proj` |
-| Decode | Attention (QKV, QK RMSNorm, RoPE, paged attention, output projection) | `NF.attention_decode` |
+| Decode | Attention (paged attention and output projection; the QKV input comes from `NF.qkv_proj`) | `NF.attention_decode` |
 | Prefill and decode | Dense SwiGLU MLP (layers 0 and 1) | `NF.mlp` |
 | Prefill | Routed experts (blockwise) | `NF.build_blockwise_mapping`, `NF.moe_cte` (shard_on_block) |
 | Decode | Routed experts (all-expert mode with the EP rank) | `NF.moe_tkg` |
@@ -98,15 +98,19 @@ own:
 - `src/short_conv.py`: the torch entry points of those kernels, with the
   eligibility check and the torch fallback.
 
-`src/qk_rmsnorm_kernel.py` is adapted from `_rms_norm_inplace` in
-`nkilib.experimental.transformer.attention_block_tkg` (Neuron SDK 2.34). The
-decode attention block normalizes Q and K before RoPE with that function,
-which asserts a partition dimension of 128. With a head size of 64 the kernel
-build stops with `partition dim must be 128, got 64`
+No other code is copied.
+
+## Decode attention
+
+The decode attention calls the plugin APIs directly and changes no plugin or
+nkilib code at run time. The pre-RoPE Q/K RMSNorm of the `NF.attention_decode`
+megakernel asserts a partition dimension of 128, so at a head size of 64 the
+kernel build stops with `partition dim must be 128, got 64`
 (`test/unit/test_kernels_simulator.py` shows it in the NKI simulator). The
-helper normalizes a tile with fewer than 128 partitions and calls the nkilib
-function for every other shape. When the model builds an attention layer with
-a head size below 128, it installs the helper as the `_rms_norm_inplace` of
-that nkilib module, for every model in the process. The only shapes that take
-a different code path after that are the ones for which the nkilib function
-raises.
+decode path therefore calls `NF.qkv_proj` with the per-head QK RMSNorm and
+RoPE, the same call as the prefill path, and passes `[q, k, v]` to the
+megakernel as its input, with a 0/1 selection matrix as its QKV weight and its
+own QK RMSNorm and RoPE off. The selection matrix returns `[q, k, v]`
+unchanged, and the megakernel runs the paged attention and the output
+projection. Prefill and decode thus write K values from the same computation
+to the cache.

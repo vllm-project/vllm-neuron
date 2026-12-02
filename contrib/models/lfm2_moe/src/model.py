@@ -74,7 +74,6 @@ from vllm_neuron.utils.weight_loader import (
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import Lfm2MoeConfig
-from .qk_rmsnorm_kernel import enable_small_head_qk_rmsnorm
 from .short_conv import short_conv_decode, short_conv_prefill
 
 logger = logging.getLogger(__name__)
@@ -157,7 +156,8 @@ class Lfm2MoeRotaryEmbedding(nn.Module):
 # Section 3: Attention
 # Same structure as Qwen3Attention: per-head QK-norm before RoPE, no bias.
 # Prefill: NF.qkv_proj -> NF.flash_attention / NF.segmented_attention ->
-#          NF.o_proj. Decode: NF.attention_decode megakernel (nkh == 1).
+#          NF.o_proj. Decode: NF.qkv_proj -> NF.attention_decode megakernel
+#          with a 0/1 selection W_qkv (nkh == 1).
 # =============================================================================
 
 _DECODE_P_MAX = 128
@@ -256,7 +256,11 @@ class Lfm2MoeAttention(nn.Module):
         kv_size = self.num_key_value_heads_per_rank * self.head_dim
         self.q_size = q_size
         self.kv_size = kv_size
+        self.qkv_size = q_size + 2 * kv_size
         self.qkv_split_indices = [q_size, q_size + kv_size]
+        # The decode megakernel takes ``[q, k, v]`` as its input X, and X
+        # needs a width that is a multiple of 128 (forward_decode).
+        self.decode_kernel_width = -(-self.qkv_size // _DECODE_P_MAX) * _DECODE_P_MAX
 
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, q_size + 2 * kv_size, dtype=self.dtype)
@@ -268,11 +272,6 @@ class Lfm2MoeAttention(nn.Module):
         # <-- MODEL-SPECIFIC: per-head QK-norm (HF names q_layernorm/k_layernorm)
         self.q_layernorm = Lfm2MoeRMSNorm(self.head_dim, config.norm_eps, self.dtype)
         self.k_layernorm = Lfm2MoeRMSNorm(self.head_dim, config.norm_eps, self.dtype)
-        # The decode attention kernel normalizes Q and K with an nkilib helper
-        # that needs 128 partitions. Install the version for a smaller head
-        # size (qk_rmsnorm_kernel.py).
-        if self.head_dim < 128:
-            enable_small_head_qk_rmsnorm()
 
         self.k_cache = None
         self.v_cache = None
@@ -314,19 +313,27 @@ class Lfm2MoeAttention(nn.Module):
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
         return self.forward_prefill(hidden_states, position_embeddings, attn_metadata)
 
-    def forward_prefill(
+    def qkv_norm_rope(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attn_metadata: dict,
     ) -> torch.Tensor:
-        hidden_states = hidden_states.to(self.dtype)
-        tokens = hidden_states.shape[0]
+        """Project Q, K and V, normalize Q and K per head, then apply RoPE.
 
+        Prefill and decode both call this, so the K that decode writes to the
+        cache comes from the same computation as the K that prefill writes.
+
+        Args:
+            hidden_states: ``[T, hidden]`` in the model dtype.
+            position_embeddings: ``(cos, sin)``, each ``[T, head_dim]``.
+
+        Returns:
+            ``[T, qkv_size]``: the ``q`` heads, the ``k`` head, then the ``v``
+            head of this rank.
+        """
         cos, sin = position_embeddings
-        hidden3d = hidden_states.unsqueeze(0)
-        qkv = NF.qkv_proj(
-            hidden=hidden3d,
+        return NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
             qkv_weights=self.qkv_proj_weight,
             bias=None,
             d_head=self.head_dim,
@@ -340,6 +347,17 @@ class Lfm2MoeAttention(nn.Module):
             qk_norm_pre_rope_q_gamma=self.q_layernorm.weight.view(1, -1),
             qk_norm_pre_rope_k_gamma=self.k_layernorm.weight.view(1, -1),
         ).squeeze(0)
+
+    def forward_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: dict,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states.to(self.dtype)
+        tokens = hidden_states.shape[0]
+
+        qkv = self.qkv_norm_rope(hidden_states, position_embeddings)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
         q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim).transpose(
@@ -417,13 +435,26 @@ class Lfm2MoeAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: dict,
     ) -> torch.Tensor:
+        """Decode: QKV with QK-norm and RoPE, then the decode megakernel.
+
+        <-- MODEL-SPECIFIC: The pre-RoPE Q/K RMSNorm of the megakernel needs a
+        head size of 128, and LFM2-MoE has a head size of 64. This path calls
+        :meth:`qkv_norm_rope`, the QKV projection with the per-head QK-norm and
+        RoPE that prefill uses. It puts ``[q, k, v]`` into the megakernel input
+        X. The megakernel W_qkv is a 0/1 selection matrix, so its projection
+        gives ``[q, k, v]`` again without a numerical change, and the
+        megakernel runs with its QK-norm and RoPE off. The megakernel does the
+        paged attention and the output projection.
+
+        >>> PARALLELISM: TP all-reduce after the megakernel. <<<
+        """
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
         block_size = md["block_size"]
         block_table = md["block_table_tensor"]
 
         B = block_table.shape[0]
-        tokens, hidden = hidden_states.shape
+        tokens, _ = hidden_states.shape
         S_decode = tokens // B
         assert tokens == B * S_decode, (
             f"Decode token count {tokens} is not a multiple of the batch size {B}."
@@ -436,24 +467,23 @@ class Lfm2MoeAttention(nn.Module):
         nkh = self.num_key_value_heads_per_rank
 
         hidden_states = hidden_states.to(self.dtype)
-        X = hidden_states.view(B, S_decode, hidden)
+        qkv = self.qkv_norm_rope(hidden_states, position_embeddings)
+        width = self.decode_kernel_width
+        if width > self.qkv_size:
+            pad = torch.zeros(
+                tokens,
+                width - self.qkv_size,
+                dtype=qkv.dtype,
+                device=qkv.device,
+            )
+            qkv = torch.cat([qkv, pad], dim=-1)
+        X = qkv.view(B, S_decode, width)
+        # Row i of the selection matrix selects column i of X. The rows for
+        # the zero padding are zero.
+        W_select = torch.eye(
+            width, self.qkv_size, dtype=self.dtype, device=hidden_states.device
+        )
 
-        cos, sin = position_embeddings
-        half_d = self.head_dim // 2
-        cos_kernel = (
-            cos[:, :half_d]
-            .view(B, S_decode, half_d)
-            .permute(2, 0, 1)
-            .contiguous()
-            .to(self.dtype)
-        )
-        sin_kernel = (
-            sin[:, :half_d]
-            .view(B, S_decode, half_d)
-            .permute(2, 0, 1)
-            .contiguous()
-            .to(self.dtype)
-        )
         attention_mask = NF.gen_attention_decode_mask(
             pos_ids=positions.view(1, B * S_decode).to(torch.float32),
             bs=B,
@@ -469,17 +499,14 @@ class Lfm2MoeAttention(nn.Module):
 
         output, K_new, V_new = NF.attention_decode(
             X=X,
-            X_hidden_dim_actual=self.hidden_size,
+            X_hidden_dim_actual=width,
             rmsnorm_X_enabled=False,
-            W_qkv=self.qkv_proj_weight,
+            W_qkv=W_select,
             bias_qkv=None,
-            rmsnorm_QK_pre_rope_enabled=True,
-            rmsnorm_QK_pre_rope_eps=self.q_layernorm.variance_epsilon,
-            rmsnorm_QK_pre_rope_W_Q=self.q_layernorm.weight.view(1, -1),
-            rmsnorm_QK_pre_rope_W_K=self.k_layernorm.weight.view(1, -1),
+            rmsnorm_QK_pre_rope_enabled=False,
             rmsnorm_QK_post_rope_enabled=False,
-            cos=cos_kernel,
-            sin=sin_kernel,
+            cos=None,
+            sin=None,
             rope_contiguous_layout=True,
             K_cache_transposed=False,
             active_blocks_table=active_blocks_table,

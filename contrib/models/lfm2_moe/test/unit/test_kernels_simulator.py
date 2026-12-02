@@ -9,11 +9,13 @@ device configuration, and check:
 
 - The ShortConv kernels of ``src/short_conv_kernel.py`` (prefill and decode)
   at the TP 16 channel shard (C = 128) against their torch reference.
-- The decode attention block of ``vllm_neuron.functional.attention_decode`` at
-  the LFM2-MoE decode geometry (head size 64, pre-RoPE QK-norm, 2 Q heads and
-  1 KV head for each rank). The nkilib Q/K RMSNorm rejects a 64-partition tile,
-  and the helper of ``src/qk_rmsnorm_kernel.py`` makes the kernel match the
-  torch fallback of the same function.
+- The attention decode step of the model at the TP 16 rank 0 geometry (head
+  size 64, pre-RoPE QK-norm, 2 Q heads and 1 KV head for each rank). The step
+  runs the ``NF.qkv_proj`` kernel (QKV, QK-norm and RoPE) and the
+  ``NF.attention_decode`` megakernel with a 0/1 selection ``W_qkv``, and it
+  matches the torch path of the same step and the float64 math.
+- The reason for that split: the megakernel's own pre-RoPE QK-norm rejects
+  the 64-partition tile of a head size of 64.
 
 The simulator checks the kernel code and its numerics. It does not check
 the compiled Neuron program or its performance.
@@ -23,7 +25,6 @@ Run with:
         contrib/models/lfm2_moe/test/unit/test_kernels_simulator.py -v
 """
 
-import importlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -165,30 +166,71 @@ def _decode_attention_inputs():
     )
 
 
-def test_decode_attention_kernel_with_64_wide_qk_norm(monkeypatch):
-    """The decode attention kernel needs the helper at head size 64 with QK-norm."""
+def test_megakernel_qk_norm_rejects_head_size_64(monkeypatch):
+    """The megakernel's pre-RoPE QK-norm stops the kernel build at head size 64."""
     import vllm_neuron.functional as NF
 
-    qk = _local_src.load("qk_rmsnorm_kernel")
-    qk.enable_small_head_qk_rmsnorm()
-    nkilib_module = importlib.import_module(qk.ATTENTION_BLOCK_TKG_MODULE)
     inputs = _decode_attention_inputs()
-
-    _use_kernel(monkeypatch, False)
-    ref = NF.attention_decode(**inputs)
-
     _use_kernel(monkeypatch, True)
-    # Without the helper, the nkilib Q/K RMSNorm rejects the 64-partition tile.
-    with monkeypatch.context() as m:
-        m.setattr(nkilib_module, "_rms_norm_inplace", qk._nkilib_rms_norm_inplace)
-        with pytest.raises(Exception, match="partition dim must be 128, got 64"):
-            NF.attention_decode(**inputs)
+    with pytest.raises(Exception, match="partition dim must be 128, got 64"):
+        NF.attention_decode(**inputs)
 
-    assert nkilib_module._rms_norm_inplace is qk.rms_norm_inplace_small_d
-    out = NF.attention_decode(**inputs)
-    for name, got, want in zip(("output", "K_new", "V_new"), out, ref):
-        assert got.shape == want.shape, name
-        scale = want.float().abs().max().item()
-        err = (got.float() - want.float()).abs().max().item()
-        # Within a few BF16 ULPs of the largest value.
-        assert err <= 2**-6 * scale, f"{name}: max error {err} for scale {scale}"
+
+def _spy_torch_fallbacks(monkeypatch) -> list[str]:
+    """Record each call of the torch fallbacks of the two decode attention APIs."""
+    import vllm_neuron.functional.attention.attention_decode as decode_module
+    import vllm_neuron.functional.attention.qkv as qkv_module
+
+    calls = []
+
+    def spy(module, name):
+        original = getattr(module, name)
+
+        def wrapper(*args, **kwargs):
+            calls.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, wrapper)
+
+    spy(qkv_module, "_torch_qkv_impl")
+    spy(decode_module, "_torch_attention_decode_impl")
+    return calls
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_decode_attention_kernels_match_torch_path(monkeypatch, batch_size):
+    """The attention decode step on the kernels matches its torch path."""
+    calls = _spy_torch_fallbacks(monkeypatch)
+    results = {}
+    for enabled in (False, True):
+        _use_kernel(monkeypatch, enabled)
+        calls.clear()
+        attn, args = U.decode_attention_step(batch_size)
+        k_before, v_before = attn.k_cache.clone(), attn.v_cache.clone()
+        output = attn(*args)
+        md = args[3][attn.layer_name]
+        blocks = md["slot_mapping"] // md["block_size"]
+        offsets = md["slot_mapping"] % md["block_size"]
+        results[enabled] = (
+            output,
+            attn.k_cache[blocks, 0, offsets],
+            attn.v_cache[blocks, 0, offsets],
+        )
+        if enabled:
+            assert calls == [], f"torch fallbacks ran: {calls}"
+            reference = U.decode_attention_reference(attn, args, k_before, v_before)
+        else:
+            assert calls == ["_torch_qkv_impl", "_torch_attention_decode_impl"]
+
+    for name, got, torch_path, want in zip(
+        ("output", "K", "V"), results[True], results[False], reference
+    ):
+        assert got.shape == torch_path.shape, name
+        scale = want.abs().max().item()
+        for other in (torch_path.double(), want):
+            err = (got.double() - other).abs().max().item()
+            # Within a few BF16 ULPs of the largest value.
+            assert err <= 2**-6 * scale, f"{name}: max error {err} for scale {scale}"
+    # The kernel path writes the same K and V to the cache as the torch path.
+    torch.testing.assert_close(results[True][1], results[False][1], rtol=0, atol=0)
+    torch.testing.assert_close(results[True][2], results[False][2], rtol=0, atol=0)
