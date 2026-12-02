@@ -90,23 +90,24 @@ the vocabulary.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+The rows below say which test covers each path. "Passed" means that the test
+passed on vLLM Neuron 0.32.0.1.3.0 on one trn2.48xlarge at TP 8 and LNC 1, in
+the run of the validation report in the folder's `README.md`.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Integration test (TP 8, LNC 1) |
-| TP 8 | Integration test (single node, LNC 1) |
+| BF16 checkpoint and compute | Passed: integration test (TP 8, LNC 1) and serve smokes |
+| TP 8 | Passed: integration test and serve smokes (single node, LNC 1) |
 | TP 16, TP 32 | Implemented, not run on device. CPU mode builds the model at these sizes and runs a tiny random-weight model at TP 4 with 2 copies of each KV head. |
-| Short prompts at a 2048-token model length | Integration test (prompts of 6 and 11 tokens plus 16 generated tokens) |
-| Longer prompts, model lengths above 2048 (up to 32768) | Implemented, untested |
-| Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Integration test |
+| Short prompts at a 2048-token model length | Passed: integration test (prompts of 6 and 11 tokens plus 16 generated tokens, logits against HF) |
+| Longer prompts | Logit accuracy untested. One 1,447-token prompt with 512 generated tokens (1,959 positions) completes in the serve long-prompt smoke, which checks the token counts and the finish reason only |
+| Model lengths above 2048 (up to 32768) | Implemented, untested |
+| Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Passed: integration test and serve smokes |
 | Segmented (chunked) prefill | Implemented, not run on device. CPU unit tests only (NKI simulator and torch fallbacks) |
-| Fused decode attention kernel with QKV bias | Integration test |
-| On-device greedy sampling | Integration test |
-| Batch 4 decode | Integration test (`[4-2048]`) |
-| Prefix caching | Not tested (every test disables it) |
+| Fused decode attention kernel with QKV bias | Passed: integration test |
+| On-device greedy sampling | Passed: integration test (`all_greedy`) |
+| Batch 4 decode | Passed: integration test (`[4-2048]`). The serve smoke also sent one request with 3 prompts |
+| Prefix caching | Not tested (every run disables it) |
 | MTP layers, speculative decoding | Not implemented (the MTP tensors are not loaded) |
 | `inputs_embeds` | Not supported, pass `input_ids` |
 | `rope_scaling` other than default, sliding window | Rejected by the factory |
