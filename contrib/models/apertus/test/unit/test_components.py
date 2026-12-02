@@ -21,11 +21,11 @@
    ``ApertusMLP``: a 256-token prefill (SP all-gather and reduce-scatter) and
    a 4-token decode (all-reduce), through the NKI kernel in the simulator and
    through the torch fallback.
-6. ``test_attention_prefill_decode``: the layer-0 attention at TP 2 (4 query
-   heads and 1 KV head per rank) and TP 4 (each KV head on 2 ranks) on the
-   tiny checkpoint: a 256-token single-step prefill and 4 decode steps on the
-   same paged KV cache, through the NKI kernels in the simulator and through
-   the torch fallbacks.
+6. ``test_attention_prefill_decode``: the layer-0 attention at TP 1 (2 KV
+   heads per rank), TP 2 (4 query heads and 1 KV head per rank) and TP 4
+   (each KV head on 2 ranks) on the tiny checkpoint: a 256-token single-step
+   prefill and 4 decode steps on the same paged KV cache, through the NKI
+   kernels in the simulator and through the torch fallbacks.
 7. ``test_attention_segmented_prefill``: a 1224-token prefill in chunks of
    512 (the last chunk padded, the padding written to the null block), each
    chunk reading the earlier chunks from the KV cache, then 2 decode steps,
@@ -310,7 +310,7 @@ def _check_attention(prefill_out, decode_out, goldens, prefill_len, label):
 
 @pytest.mark.usefixtures("dist_cleanup")
 @pytest.mark.parametrize("use_simulator", [True, False], ids=["nki", "torch"])
-@pytest.mark.parametrize("world_size", [2, 4], ids=["tp2", "tp4"])
+@pytest.mark.parametrize("world_size", [1, 2, 4], ids=["tp1", "tp2", "tp4"])
 def test_attention_prefill_decode(tiny_checkpoint, world_size, use_simulator):
     prefill_out, decode_out = run_attention(
         tiny_checkpoint,

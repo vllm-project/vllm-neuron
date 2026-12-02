@@ -260,7 +260,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/apertus/test/unit/ -v --timeout=1800
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 (host CPU, CPU mode): 69 passed, 0 failed, 0
+On vLLM Neuron 0.32.0.1.3.0 (host CPU, CPU mode): 71 passed, 0 failed, 0
 skipped.
 
 - `test_loading.py` (47 tests): the plugin entry point and vLLM's model
@@ -276,14 +276,14 @@ skipped.
   scalar loader and the light load of the compile step; and a TP 2 and a TP
   4 load of a tiny random-weight checkpoint through `load_weights`, checked
   against slices read from the safetensors files.
-- `test_components.py` (20 tests): the RoPE tables against the transformers
+- `test_components.py` (22 tests): the RoPE tables against the transformers
   rotary embedding at positions 0 to 65535; the xIELU math against the
   transformers `XIELUActivation`; the two NKI kernels of `src/kernels/` in
   the NKI simulator (`NKI_SIMULATOR=1`) against their torch references at
   the per-rank shapes of Apertus-8B at TP 8; the prefill KV write of padding
   slots (-1) to the null block; and, against the transformers modules of
   layer 0 of the tiny checkpoint, the MLP at TP 2 (a 256-token prefill and a
-  4-token decode), the attention at TP 2 and TP 4 (a 256-token single-step
+  4-token decode), the attention at TP 1, 2 and 4 (a 256-token single-step
   prefill and 4 decode steps on the same paged KV cache) and a segmented
   prefill at TP 2 (1224 tokens in chunks of 512, the last chunk padded with
   padding slots, each chunk reading the earlier chunks from the KV cache,
@@ -339,7 +339,7 @@ tokens, which checks only that the request completes with 512 tokens.
 
 Not tested or not supported:
 
-- TP sizes other than 8 on Neuron (TP 2 and TP 4 run in the CPU unit tests),
+- TP sizes other than 8 on Neuron (TP 1, 2 and 4 run in the CPU unit tests),
   LNC 2, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
 - Long prompts. The logit validation covers only the two short prompts at a
   2048-token model length, and the serve check sends one prompt of at most
