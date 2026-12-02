@@ -126,7 +126,7 @@ TENSOR_PARALLEL_SIZE = 4
 
 # Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32.0.1.3.0,
 # where a rank has 12 GiB of HBM. The BF16 weights are about 17.6 GB, about
-# 4.4 GB per rank at TP 4. The test sets the degree explicitly, because a
+# 4.5 GB per rank at TP 4. The test sets the degree explicitly, because a
 # Kubernetes Neuron device plugin can set NEURON_LOGICAL_NC_CONFIG=2. The
 # serve example in README.md sets the same degree.
 LOGICAL_NC_CONFIG = 1
