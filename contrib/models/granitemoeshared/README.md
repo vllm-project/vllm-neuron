@@ -64,6 +64,7 @@ Four settings are specific to this model:
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2
 export VLLM_ENGINE_READY_TIMEOUT_S=7200
+export NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400
 vllm serve ibm-research/moe-7b-1b-active-shared-experts \
     --revision 6194d7218c3e792b939b535f5640f9c32be9b442 \
     --host 127.0.0.1 \
@@ -86,9 +87,11 @@ and up to 4 sequences in a decode step.
   LNC 2. At LNC 2, TP 4 uses 4 of the 64 logical NeuronCores of a
   `trn2.48xlarge` (8 physical cores), with 24 GiB of HBM per rank; the BF16
   weights take about 3.2 GB per rank.
-- **Start timeout.** The first start compiles the 40 MoE layers, which can
-  take longer than vLLM's default engine start timeout of 600 seconds, so
-  `VLLM_ENGINE_READY_TIMEOUT_S` raises it.
+- **Timeouts.** The first start compiles the 40 MoE layers, which can take
+  longer than vLLM's default engine start timeout of 600 seconds and the
+  default graph compile timeout of 600 seconds, so
+  `VLLM_ENGINE_READY_TIMEOUT_S` and `NEURON_LIBTORCH_COMPILATION_TIMEOUT`
+  raise them.
 - **Prefill.** `--max-num-batched-tokens 2048` equals the model length, so
   every prompt prefills in one step, without segmented prefill.
 - **Buckets.** The two bucket lists compile one prefill graph and one decode
@@ -227,6 +230,7 @@ on the host CPU in FP32 and BF16:
 GRANITEMOESHARED_CHECKPOINT_DIR=/path/to/moe-7b-1b-active-shared-experts \
 NEURON_LOGICAL_NC_CONFIG=2 \
 VLLM_ENGINE_READY_TIMEOUT_S=7200 \
+NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
 VLLM_NEURON_BACKEND=neuron_native \
 pytest contrib/models/granitemoeshared/test/integration/test_model.py -v -s --timeout=14400
 ```

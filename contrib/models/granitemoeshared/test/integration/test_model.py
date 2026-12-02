@@ -31,9 +31,11 @@ Running
 -------
 The configuration below needs 4 logical NeuronCores at LNC 2 (8 physical
 cores) on one trn2.48xlarge node. The compile of the 40 MoE layers can take
-longer than vLLM's default engine start timeout of 600 seconds:
+longer than vLLM's default engine start timeout and the default graph compile
+timeout (600 seconds each):
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \\
+    NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \\
     GRANITEMOESHARED_CHECKPOINT_DIR=/path/to/moe-7b-1b-active-shared-experts \\
     pytest contrib/models/granitemoeshared/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
