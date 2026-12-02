@@ -61,8 +61,11 @@ weights (16.5 GB) take about 8.3 GB per rank, of the 24 GiB of HBM that a
 rank has at LNC 2 (12 GiB at LNC 1, the default of vLLM Neuron 0.32). The
 model length is 1024 tokens (the checkpoint's `max_position_embeddings` is
 32768), and each prompt prefills in one step. The integration test reaches a
-context of 139 tokens (a 123-token audio prompt and 16 generated tokens).
-Longer contexts are untested.
+context of 139 tokens (a 123-token audio prompt and 16 generated tokens);
+longer contexts are not logit-validated. The long-prompt serve smoke of the
+validation report reaches 933 positions with text only (a 677-token prompt
+and 256 generated tokens) and checks only the lengths and the finish reason.
+Contexts above 933 positions are untested.
 
 ### Serve with the OpenAI-compatible server
 
@@ -205,9 +208,9 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
 | ---------------------- | ------------------------------------- | ---------------- |
 | Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 2, LNC 2)  | Not tested       |
+| Trn2                   | Working (TP 2, LNC 2)                 | Not tested       |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
@@ -294,7 +297,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/audioflamingo3/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 28 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0, on the host CPU of the `trn2.48xlarge` of the
+validation report: 28 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -304,23 +308,134 @@ kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
+
+Every result in this section comes from one run of this folder at this
+revision on one `trn2.48xlarge`, at TP 2 and LNC 2: the unit tests, the
+integration test, then the serve command under Usage with the requests
+described below.
 
 #### Environment
 
-Device results pending.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 2 (audio encoder TP 2) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [nvidia/music-flamingo-hf](https://huggingface.co/nvidia/music-flamingo-hf)
+at revision `e560c33247f20e2f735c87ce9adebb8e53befe69`, the revision that the
+tests pin. The tests read a local snapshot of that revision through
+`MUSIC_FLAMINGO_CHECKPOINT_DIR`. The server got the Hub id with `--revision`,
+and its weight loader read the safetensors files of the Hub's default branch,
+which is at the same revision.
+
+The integration test and the server ran with `OMP_NUM_THREADS=1`,
+`NEURON_LOGICAL_NC_CONFIG=2` and the three timeouts under Usage in their
+environment, and with `"logical_nc_config": 2` in their configuration. The
+integration test ran with `-v -s --timeout=14400`. The workers logged LNC 2,
+24.00 GiB of HBM per logical NeuronCore and 7.71 GiB of model weights per
+rank. TP 2 uses 2 of the 64 logical NeuronCores of the instance (4 physical
+NeuronCores).
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU, the command under Testing with `--timeout=1800` | 28 passed, 0 failed, 0 skipped (55.54 s) |
+| `test_model_accuracy[1-1024]` | TP 2, LNC 2, audio encoder TP 2, BF16, batch 1, model length 1,024, one-step prefill, 3 prompts × 16 greedy tokens (the 123-token audio prompt with the 4-second clip, and text prompts of 6 and 11 tokens), on-device greedy sampling | PASSED (339.528 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, no argmax divergence. Aggregate σ-ratio 1.0198 > 1.0 and `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 (not asserted) |
+| `test_model_accuracy[4-1024]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (369.804 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, no argmax divergence. Aggregate σ-ratio 1.0198 > 1.0 and `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 (not asserted) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/audioflamingo3` (the plugin entry point registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 677-token text prompt (a synthetic ledger of 21 trade records and a request for a report), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 677 prompt tokens, 256 completion tokens (933 of the 1,024 positions), `finish_reason` `length`, 5.7 s |
+
+The integration test took 710.25 s for both cases, including the HuggingFace
+reference (computed once, in 65.73 s, then read from the cache) and the graph
+compilation of each case.
+
+The long-prompt smoke checks the prompt length, the completion length and the
+finish reason only; the logit test is the accuracy check. The first 60
+characters of its greedy completion are
+`' The ledger contains 21 records, each detailing a specific d'`. The prompt
+has 21 records; after a summary, the completion starts to copy the ledger
+from record 1. The smoke does not check the content against the ledger.
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-1024]` | 1/3, audio: the 4-second clip and `Describe this audio.` (123 tokens) | PASSED | 0.0228 at token 10 | 0.0228 at token 10 | 0.0276 at token 8 | 0.0353 at token 8 | 0.0000 (none) |
+| `[1-1024]` | 2/3, `The color of the sky is` | PASSED | 0.0104 at token 14 | 0.0130 at token 0 | 0.0172 at token 5 | 0.0190 at token 11 | 0.0000 (none) |
+| `[1-1024]` | 3/3, `A short summary of the history of the printing press:` | PASSED | 0.0120 at token 8 | 0.0120 at token 8 | 0.0120 at token 8 | 0.0191 at token 0 | 0.0000 (none) |
+| `[4-1024]` | 1/3, audio (as above) | PASSED | 0.0228 at token 10 | 0.0228 at token 10 | 0.0276 at token 8 | 0.0353 at token 8 | 0.0000 (none) |
+| `[4-1024]` | 2/3, `The color of the sky is` | PASSED | 0.0104 at token 14 | 0.0130 at token 0 | 0.0172 at token 5 | 0.0190 at token 11 | 0.0000 (none) |
+| `[4-1024]` | 3/3, `A short summary of the history of the printing press:` | PASSED | 0.0120 at token 8 | 0.0120 at token 8 | 0.0120 at token 8 | 0.0191 at token 0 | 0.0000 (none) |
+
+Neuron against the CPU BF16 reference. Token N is the N-th generated token (0
+is the first); the log gives the position, not the token text. Every
+generated token of every prompt passed: 16 per prompt in `[1-1024]` and 64
+per prompt (16 in each of 4 batch rows) in `[4-1024]`. In `[4-1024]` the
+per-row maxima are the same in all 4 rows. Before it compares, the validator
+removes a constant shift from the logits; the largest shift was 0.172246,
+0.286440 and 0.217722 (prompts 1 to 3) in `[1-1024]`, and 0.172246, 0.286440
+and 0.217726 in `[4-1024]`.
+
+The audio prompt took two engine requests in each case, the text prompts one
+each. The validator follows the FP32 greedy sequence: at generated token 12
+of the audio prompt the Neuron greedy token is not the FP32 greedy token, so
+the validator sent the prompt again with the FP32 tokens 0 to 12 appended
+(136 prompt tokens, from the logged input rate) and validated tokens 13 to
+15 from that request. At token 12, as at every other token, the Neuron token
+is the argmax of the CPU BF16 reference (divergence 0.0000), so the CPU BF16
+reference leaves the FP32 greedy sequence at the same token.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 3/3 prompts). The aggregate criteria do not hold: the σ-ratio is
+1.0198 (> 1.0) and `agg_bc` is FAIL in both cases (the cross-prompt
+Bhattacharyya coefficient is below 0.99 at 4 of the 16 generated tokens,
+lowest 0.9545 at token 5). The test asserts `result.passed` and that vLLM's
+prompt ids equal the HF prompt ids. It does not assert `PER_PROMPT_CHECKS`,
+because every prompt passes the two-way check.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens; ratio of the two printed maxima). The log prints these metrics for
+batch row 0 only; its L-inf and L2 values in `[4-1024]` are the same as in
+`[1-1024]`:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-1024]` | 1/3 (audio) | 0.0426 | 0.0388 | 0.91x | 0.0822 | 0.0785 | 0.95x |
+| `[1-1024]` | 2/3 | 0.0280 | 0.0273 | 0.98x | 0.0583 | 0.0573 | 0.98x |
+| `[1-1024]` | 3/3 | 0.0123 | 0.0167 | 1.36x | 0.0261 | 0.0262 | 1.00x |
+| `[4-1024]` | 1/3 (audio) | 0.0426 | 0.0388 | 0.91x | 0.0822 | 0.0785 | 0.95x |
+| `[4-1024]` | 2/3 | 0.0280 | 0.0273 | 0.98x | 0.0583 | 0.0573 | 0.98x |
+| `[4-1024]` | 3/3 | 0.0123 | 0.0167 | 1.36x | 0.0261 | 0.0262 | 1.00x |
+
+`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
+CPU BF16 maximum, both taken over every batch row and generated token. Both
+hold for all 3 prompts in both cases (`pp_max_linf_1.5x` 3/3,
+`pp_max_l2_1.5x` 3/3).
+
+Token by token, the Neuron error is 1.5 × the CPU BF16 error or more at 4
+tokens: prompt 2, token 5 (L2 0.0187 against 0.0086, 2.17x) and token 13
+(L2 2.17x), and prompt 3, token 12 (L-inf 0.0074 against 0.0044, 1.70x) and
+token 5 (L2 0.0068 against 0.0039, 1.76x). The audio prompt stays below
+1.5 × at every token (largest ratio 1.34x, L-inf at token 6). The per-token
+checks that the log prints for information are `pp_tok_linf_1.5x` 2/3,
+`pp_tok_l2_1.5x` 1/3, `pp_tok_linf_2.0x` 3/3 and `pp_tok_l2_2.0x` 2/3 in both
+cases. The test does not assert them.
 
 #### Serve smoke
 
-Device results pending.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+first 60 characters of each output as a Python string literal.
+
+| Prompt | Output |
+|---|---|
+| `The capital of France is` | `' Paris. The capital of France is Paris. The capital of Franc'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `' A sequence of numbers in which each number is the sum of th'` |
+
+The prompts go to the model as plain text, without the chat template. The
+first output repeats its sentence until `max_tokens`; the third describes the
+Fibonacci sequence in prose.
 
 ### Model configuration
 
@@ -329,7 +444,7 @@ Device results pending.
 | Architecture class | `AudioFlamingo3ForConditionalGeneration` (the `architectures` field of the checkpoint) |
 | Implementation | Whisper-style audio encoder, projector and Qwen2 text decoder, BF16 |
 | Parallelism | TP 2 at LNC 2 on one `trn2.48xlarge` (14 Q heads and 2 KV heads per rank); audio encoder TP 2 (10 heads per rank) |
-| Context length | `--max-model-len 1024`; the integration test prompts have 123 tokens (audio) and 6 and 11 tokens (text), plus 16 generated tokens; contexts above 139 tokens are untested |
+| Context length | `--max-model-len 1024`; the integration test prompts have 123 tokens (audio) and 6 and 11 tokens (text), plus 16 generated tokens (139 positions at most); the long-prompt serve smoke has a 677-token text prompt and 256 generated tokens (933 positions) and checks only the lengths |
 | Prefill | One step per prompt (segmented prefill off) |
 | Audio encoder | One 1536-token attention block per 30-second window; one graph of one block (clips up to 30 seconds) |
 | Registration | `pip install -e contrib/models/audioflamingo3` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -341,17 +456,23 @@ Device results pending.
   degrees, other encoder TP degrees, encoder data parallelism and LNC 1 are
   untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- Contexts above 139 tokens are untested: the longest test prompt is the
-  123-token audio prompt, with 16 generated tokens. A `--max-model-len` above
-  1024, up to the checkpoint's 32768, is untested.
+- The logit test reaches 139 positions: its longest prompt is the 123-token
+  audio prompt, with 16 generated tokens. Longer contexts are untested by the
+  logit test: the long-prompt serve smoke checks only the prompt length, the
+  completion length and the finish reason of one 677-token text prompt with
+  256 generated tokens (933 positions). A sequence that fills all 1,024
+  positions, and a `--max-model-len` above 1024 (up to the checkpoint's
+  32768), are untested.
 - Clips longer than 30 seconds, encoder graphs with more than one block and
   more than one clip in one prompt are untested. The integration test and the
   CPU tests run one 4-second clip.
 - The audio request through `/v1/chat/completions` and the offline `LLM(...)`
-  example in Usage were not run as written. The integration test builds its
-  engine with the same TP, LNC, lengths, buckets and encoder config, plus the
-  logit-validation arguments and its own registration, and sends the clip
-  through `LLM.generate`.
+  example in Usage were not run as written. The serve smokes send text
+  prompts to `/v1/completions` only. Audio input ran only in the integration
+  test, which builds its engine with the same TP, LNC, model length, prefill
+  bucket and encoder config (and `max_num_seqs` equal to its batch size),
+  plus the logit-validation arguments and its own registration, and sends the
+  clip through `LLM.generate`.
 - Not tested: quantization, the FP8 KV cache, prefix caching, segmented
   (chunked) prefill, decode context-length buckets, LoRA, speculative
   decoding, non-greedy on-device sampling, the disaggregated encoder roles,

@@ -134,14 +134,15 @@ raises an error in `embed_multimodal`.
 
 | Feature | Status |
 |---|---|
-| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; covered by the integration test (a 4-second clip, 100 audio tokens), device results pending; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, the same clip) |
-| Text prompt, model length 1024 | Covered by the integration test, device results pending |
-| Contexts above 139 tokens (the audio prompt plus 16 generated tokens), model length above 1024 | Untested |
+| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; covered by the integration test, which passed on Trn2 at TP 2 and LNC 2 with vLLM Neuron 0.32.0.1.3.0 (one 4-second clip, 100 audio tokens, a 123-token prompt, through `LLM.generate`); CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, the same clip). Audio through `vllm serve` is untested |
+| Text prompt, model length 1024 | Covered by the integration test (prompts of 6 and 11 tokens, passed on Trn2 with vLLM Neuron 0.32.0.1.3.0) and by the `vllm serve` smokes of the validation report (`/v1/completions`; the smokes check the outputs as text only) |
+| Contexts above 139 tokens (the audio prompt plus 16 generated tokens) | Not logit-validated; the long-prompt serve smoke ran one 677-token text prompt with 256 generated tokens (933 positions) and checks only the lengths and the finish reason |
+| Contexts above 933 positions (up to the model length of 1024), model length above 1024 | Untested |
 | Clips longer than 30 seconds (more than one encoder block) | In the code, untested; the tested graph holds one block |
-| One-step prefill (segmented prefill off) | Used by the integration test, device results pending |
-| Batch decode | Covered by the batch-4 integration case, device results pending |
+| One-step prefill (segmented prefill off) | Used by the integration test and the serve smokes |
+| Batch decode | Covered by the batch-4 integration case (each prompt in all 4 rows) |
 | Segmented (chunked) prefill | In the code, untested |
-| On-device greedy sampling | Used by the integration test |
+| On-device greedy sampling | Used by the integration test and the serve smokes |
 | Non-greedy on-device sampling | Untested |
 | Precomputed audio embeddings | Not supported |
 | Disaggregated encoder roles (`mm_encoder_only`, `mm_language_model_only`), encoder data parallelism | In the code, untested |
