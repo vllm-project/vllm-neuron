@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Solar-Open loading tests (CPU).
 
 1. ``test_registration_contract``: the plugin entry point registers the

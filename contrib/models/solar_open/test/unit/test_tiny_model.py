@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny full-model test of Solar-Open on CPU: prefill and decode logits against HF.
 
 The test builds the whole ``SolarOpenForCausalLM`` of ``src/`` through the

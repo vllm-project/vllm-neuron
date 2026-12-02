@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the Solar-Open (upstage/Solar-Open-100B) contrib tests.
 
 This file travels with the model. The test modules load it by file location

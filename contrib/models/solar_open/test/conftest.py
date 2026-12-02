@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Pytest configuration for the Solar-Open contrib tests."""
 
 import os
