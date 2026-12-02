@@ -72,7 +72,12 @@ Neuron logits with both references.
 
 The test asserts ``result.passed``. It is true when every prompt passes the
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+most 1.0, or when the aggregate Bhattacharyya check passes. On vLLM Neuron
+0.32.0.1.3.0 the second prompt is over the K5 and K50 bounds at one generated
+token, so both cases pass on the aggregate sigma ratio. The test therefore
+also asserts the per-prompt FP32 checks in ``PER_PROMPT_CHECKS`` for every
+prompt: the largest Neuron error against the FP32 reference must stay below
+1.5 times the largest CPU BF16 error, in L-inf and in L2.
 """
 
 import os
@@ -117,6 +122,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # 32 query heads and 8 KV heads: TP 8 gives each rank 4 query heads and one KV
 # head (no KV replication). The serve example in README.md uses the same TP 8.
@@ -278,6 +288,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

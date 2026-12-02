@@ -107,25 +107,28 @@ TP 8 at LNC 1.
 ## Feature status
 
 The statuses come from the code in this folder and from what the tests in
-`test/` run. "Device integration test" means that
+`test/` run on vLLM Neuron 0.32.0.1.3.0. "Device integration test" means that
 `test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 1, a
-4096-token model length, the two short prompts of the test, 16 validated
-tokens each, batch 1 and 4); its results are pending in the Validation report
-of the model folder's `README.md`.
+4096-token model length, the two short prompts of the test, 7 and 12 tokens,
+16 validated tokens each, batch 1 and 4) and passed. "Serve smoke" means that
+the serve command of the model folder's `README.md` ran on Neuron and answered
+the three short requests and the long-prompt request, whose outputs are not
+checked against a reference. The results are in the Validation report of that
+`README.md`.
 
 | Feature | Status |
 |---|---|
 | Text generation, BF16 checkpoint and compute | Device integration test |
-| TP 8, LNC 1, single node | Device integration test |
+| TP 8, LNC 1, single node | Device integration test; serve smoke |
 | TP 1, 2, 4, 16, 32 | Accepted head layouts, not validated on device. CPU mode covers TP 1 and TP 2 with a tiny random-weight model. |
-| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 4096-token step) |
+| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one step of the 4096-token bucket); the long-prompt serve smoke prefills a 2,993-token prompt in one step, output not checked |
 | Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
-| Fused decode attention kernel | Device integration test (16 decode steps per prompt) |
+| Fused decode attention kernel | Device integration test (15 decode steps per prompt after the token from the prefill); the long-prompt serve smoke decodes 1,023 steps up to 4,017 positions, output not checked |
 | On-device greedy sampling | Device integration test |
 | Context of the two short prompts plus 16 generated tokens | Device integration test |
-| Context beyond the tested prompts, up to 4096 tokens | Untested for logit accuracy |
+| Context beyond the tested prompts, up to 4096 tokens | Untested for logit accuracy. The long-prompt serve smoke (2,993 prompt and 1,024 generated tokens) checks only the token counts and the finish reason |
 | Sliding-window attention (contexts above 4096 tokens) | Not implemented: the factory refuses a `max_model_len` above 4096 |
-| Decode batch sizes 1 and 4 | Device integration test; other batch sizes untested |
+| Decode batch sizes 1 and 4 | Device integration test; other batch sizes untested in the logit test |
 | Prefix caching | Untested (the tests and the serve example turn it off) |
 | FP8 KV cache (`--kv-cache-dtype`) | Kept from the Llama3 code, untested |
 | Data parallelism, decode context parallelism | Kept from the Llama3 code, untested |
@@ -157,7 +160,8 @@ The tests are in the folder above this one:
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
   TP 8 and LNC 1 with a 4096-token model length, and compares the raw logits
   of 16 generated tokens for two short prompts with a HuggingFace golden
-  reference at batch 1 and batch 4.
+  reference at batch 1 and batch 4. It asserts `result.passed` and the
+  per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_gritlm_src`.
