@@ -257,7 +257,9 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 
 - `test_loading.py`: the registration contract (`src/plugin.py`, the
   `pyproject.toml` entry point and the resolution of the architecture through
-  vLLM's `ModelRegistry`), the checkpoint revision that the integration test
+  vLLM's `ModelRegistry`), the check of vLLM's front end that the factory is
+  a text-generation model (the `ModelConfig` of the pinned `config.json` gets
+  the `generate` runner), the checkpoint revision that the integration test
   pins, the parse of the pinned `config.json` and the factory checks, the full
   48-layer model built on the meta device for ranks of TP 16 with EP 16
   (parameter shapes, KV spec, a mapping for every parameter), the weight
@@ -289,7 +291,7 @@ In CPU mode (without `NKI_SIMULATOR=1`) every NKI op runs its PyTorch
 fallback, so the unit tests check the model code and the layouts, not the NKI
 kernels.
 
-The CPU run on vLLM Neuron 0.32.0.1.3.0 gives 55 passed, 0 failed, 0 skipped.
+The CPU run on vLLM Neuron 0.32.0.1.3.0 gives 56 passed, 0 failed, 0 skipped.
 
 All test directories reach the implementation through `test/_local_src.py`,
 which loads `src/` by file location under the unique module name

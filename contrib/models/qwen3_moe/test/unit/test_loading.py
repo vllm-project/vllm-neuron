@@ -6,6 +6,9 @@
    ``vllm.general_plugins`` entry point, ``src/plugin.py`` registers the lazy
    ``"module:Class"`` form for the architecture string of the checkpoint, and
    vLLM's ``ModelRegistry`` resolves the architecture to the factory.
+   ``test_front_end_accepts_text_generation``: vLLM inspects the factory as a
+   text-generation model, and builds a ``ModelConfig`` with the ``generate``
+   runner for the pinned ``config.json``.
    ``test_checkpoint_is_pinned_revision``: the integration test pins the same
    40-character checkpoint revision, and keeps the argmax bound at 1e-5.
 2. ``test_config_parse``: the config of ``src/`` for the pinned
@@ -154,6 +157,45 @@ def test_registration_contract(monkeypatch):
         ModelRegistry.register_model(ARCHITECTURE, factory_cls)
         assert ModelRegistry._try_load_model_cls(ARCHITECTURE) is factory_cls
         assert factory_cls.__module__ == f"{_local_src.SRC_PACKAGE}.factory"
+    finally:
+        if previous is not None:
+            ModelRegistry.models[ARCHITECTURE] = previous
+
+
+def test_front_end_accepts_text_generation(pinned_config_dir):
+    """vLLM's front end takes the registered factory as a text-generation model.
+
+    ``LLM(...)`` and ``vllm serve`` build a ``ModelConfig`` before the engine
+    starts. It inspects the registered class and refuses a class without the
+    text-generation interface with "This model does not support `--runner
+    generate`".
+    """
+    from vllm import ModelRegistry
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.models.interfaces_base import (
+        is_text_generation_model,
+        is_vllm_model,
+    )
+
+    factory_cls = _local_src.load().Qwen3MoeForCausalLM
+    assert is_vllm_model(factory_cls)
+    assert is_text_generation_model(factory_cls)
+
+    previous = ModelRegistry.models.get(ARCHITECTURE)
+    try:
+        ModelRegistry.register_model(ARCHITECTURE, factory_cls)
+        info = ModelRegistry.models[ARCHITECTURE].inspect_model_cls()
+        assert info.is_text_generation_model
+        assert not info.is_pooling_model
+
+        model_config = EngineArgs(
+            model=pinned_config_dir,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=2048,
+        ).create_model_config()
+        assert model_config.runner_type == "generate"
+        assert model_config.architectures == [ARCHITECTURE]
     finally:
         if previous is not None:
             ModelRegistry.models[ARCHITECTURE] = previous

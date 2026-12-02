@@ -46,17 +46,44 @@ class Qwen3MoeForCausalLM(nn.Module):
     This class extends nn.Module to satisfy the vLLM ModelRegistry. The
     registry resolves ``Qwen3MoeForCausalLM`` to this class, and
     ``from_configs`` returns the BF16 implementation in ``model.py``.
+
+    Before the engine starts, vLLM's front end checks the registered class
+    against its text-generation interface: an ``__init__`` that takes
+    ``vllm_config``, a ``forward`` that takes ``input_ids`` and ``positions``,
+    and ``embed_input_ids`` and ``compute_logits`` methods. A class without
+    them is refused with "This model does not support `--runner generate`".
+    The plugin's model runner builds the model through ``from_configs``, so
+    ``embed_input_ids`` and ``compute_logits`` are interface stubs only.
     """
 
     def __init__(
-        self, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
+        self,
+        hf_config: PretrainedConfig,
+        neuron_config: NeuronConfig | None,
+        *,
+        vllm_config=None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self._model = self._select_implementation(hf_config, neuron_config)
 
-    def forward(self, *args, **kwargs):
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *args,
+        **kwargs,
+    ):
         """Send the forward pass to the selected implementation."""
-        return self._model(*args, **kwargs)
+        return self._model(*args, input_ids=input_ids, positions=positions, **kwargs)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Interface stub. The model runner never calls it on this class."""
+        raise NotImplementedError
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Interface stub. The model runner never calls it on this class."""
+        raise NotImplementedError
 
     @classmethod
     def from_configs(
