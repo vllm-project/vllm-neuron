@@ -269,8 +269,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the reference logits for PROMPTS. The
     # checkpoint stores BF16 weights, so the same-dtype reference is BF16.
+    # AutoTokenizer reads the checkpoint config too, and that config is remote
+    # code, so the tokenizer also needs trust_remote_code=True. Without it,
+    # transformers falls back to a generic config that fails to parse the
+    # Llama-3 RoPE scaling.
     model_config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
