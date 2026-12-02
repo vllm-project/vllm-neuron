@@ -96,22 +96,23 @@ the vocabulary.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+The rows below say which test covers each path. Every row that names the
+integration test or the serve smoke ran and passed on vLLM Neuron
+0.32.0.1.3.0, on one trn2.48xlarge at TP 8 and LNC 1; the validation report in
+the folder's `README.md` has the numbers.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Integration test (TP 8, LNC 1) |
-| TP 8 | Integration test (single node, LNC 1) |
-| Other TP sizes | Implemented, not run on device. CPU mode runs a tiny random-weight model at TP 4, and with `GLM4_CHECKPOINT_PATH` set the CPU unit tests load the real weights at TP 8. |
-| Segmented (chunked) prefill, 1024-token chunks | Integration test: each prompt prefills in one chunk. A prefill of more than one chunk runs only in the long-prompt serve smoke of the validation report (the request must complete; no logit check) |
-| Short prompts at a 2048-token model length | Integration test (two short prompts plus 16 generated tokens) |
-| Longer prompts, model lengths above 2048 (up to 131072) | Implemented, untested |
+| BF16 checkpoint and compute | Integration test (TP 8, LNC 1): passed |
+| TP 8 | Integration test (single node, LNC 1): passed |
+| Other TP sizes | Implemented, not run on device. CPU mode runs a tiny random-weight model at TP 4, and the TP size check accepts 1, 2, 4, 8, 16 and 32. |
+| Segmented (chunked) prefill, 1024-token chunks | Integration test: each prompt prefills in one chunk (passed). A prefill of more than one chunk ran only in the long-prompt serve smoke of the validation report: a 1,457-token prompt in two chunks, 512 completion tokens; the request completed, with no logit check |
+| Short prompts at a 2048-token model length | Integration test (prompts of 8 and 13 tokens plus 16 generated tokens): passed |
+| Longer prompts, model lengths above 2048 (up to 131072) | Implemented. Logits untested beyond the short prompts; no device run goes past 1,969 positions (the long-prompt serve smoke) |
 | Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Implemented, not run on device |
-| Fused decode attention kernel with QKV bias | Integration test |
-| On-device greedy sampling | Integration test |
-| Batch 4 decode | Integration test (`[4-2048]`) |
+| Fused decode attention kernel with QKV bias | Integration test: passed |
+| On-device greedy sampling | Integration test: passed |
+| Batch 4 decode | Integration test (`[4-2048]`): passed |
 | Prefix caching | Not tested (every test disables it) |
 | `inputs_embeds` | Not supported, pass `input_ids` |
 | `rope_scaling` other than default | Rejected by the factory |
