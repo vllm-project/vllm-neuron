@@ -251,10 +251,10 @@ def test_weight_shards_reconstruct_checkpoint(tiny_checkpoint, executor):
             o_proj[:, :HIDDEN].T, tensors[f"{hf}.self_attn.o_proj.weight"]
         )
         for shards in per_rank:
+            # Both norms run in torch on the unpadded hidden size.
             gamma = shards[f"{ours}.self_attn.input_layernorm.weight"]
-            assert gamma.shape == (PADDED_HIDDEN,)
-            assert torch.count_nonzero(gamma[HIDDEN:]) == 0, "padded norm gamma"
-            assert torch.equal(gamma[:HIDDEN], tensors[f"{hf}.input_layernorm.weight"])
+            assert gamma.shape == (HIDDEN,)
+            assert torch.equal(gamma, tensors[f"{hf}.input_layernorm.weight"])
             assert torch.equal(
                 shards[f"{ours}.mlp.post_attention_layernorm.weight"],
                 tensors[f"{hf}.post_attention_layernorm.weight"],

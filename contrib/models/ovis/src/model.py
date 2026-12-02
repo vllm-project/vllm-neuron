@@ -16,9 +16,13 @@ HIDDEN PADDING:
   and MLP kernels need a multiple of 128. The residual stream keeps 896. Each
   kernel input is padded with zeros to ``padded_hidden_size`` (1024), and each
   kernel output is sliced back to 896. The padded weight rows and columns are
-  zero. The QKV kernel and the decode kernel get the actual hidden size, so
-  the RMS variance uses 896. The MLP norm runs in torch on the 896 columns,
-  because the MLP kernel has no actual-hidden-size argument.
+  zero. Both RMSNorms of a layer run in torch on the 896 columns, before the
+  padding, so no kernel normalizes its input.
+
+INPUT NORM:
+  The input RMSNorm is not fused into the QKV kernels. vLLM Neuron's Qwen3
+  BF16 model also keeps it out of its decode kernel, because the fused norm
+  perturbs the BF16 decode logits.
 
 PARALLELISM:
   Tensor parallelism (TP) over the heads, the MLP intermediate dimension and
@@ -58,7 +62,6 @@ from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     fused_qkv_weight_loader,
-    last_dim_padding_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
     sharding_weight_loader_with_padding,
@@ -184,9 +187,9 @@ class OvisTextAttention(nn.Module):
     >>> PARALLELISM: TP + SP <<<
     - Q/K/V heads sharded across TP ranks
     - KV heads replicated when fewer than TP size (GQA)
-    - Prefill: all-gather from SP -> pad -> QKV (fused input norm, bias, RoPE)
-      -> attn -> O proj -> slice -> reduce-scatter to SP
-    - Decode: pad -> fused megakernel (fused input norm, bias) -> all-reduce
+    - Prefill: input norm on the SP shard -> all-gather -> pad -> QKV (bias,
+      RoPE) -> attn -> O proj -> slice -> reduce-scatter to SP
+    - Decode: input norm -> pad -> fused megakernel (bias) -> all-reduce
       -> slice
 
     <-- MODEL-SPECIFIC:
@@ -245,10 +248,10 @@ class OvisTextAttention(nn.Module):
         self.o_proj_in_features = o_proj_in_features
         self.qkv_split_indices = [q_size, q_size + kv_size]
 
-        # Pre-attention input RMSNorm. The gamma is padded with zeros, so the
-        # padded columns stay zero after the fused norm.
+        # Pre-attention input RMSNorm. It runs in torch on the unpadded hidden
+        # size, before the padding, like the MLP norm.
         self.input_layernorm = OvisTextRMSNorm(
-            self.padded_hidden_size, config.rms_norm_eps, self.dtype
+            self.hidden_size, config.rms_norm_eps, self.dtype
         )
 
         # KV caches bound externally
@@ -300,10 +303,6 @@ class OvisTextAttention(nn.Module):
                 unpadded_size=self.hidden_size,
             ),
         )
-        set_weight_loader(
-            self.input_layernorm.weight,
-            last_dim_padding_weight_loader(self.padded_hidden_size),
-        )
 
     # ── Forward dispatch ──────────────────────────────────────────────────
 
@@ -316,13 +315,17 @@ class OvisTextAttention(nn.Module):
     ):
         """>>> PARALLELISM: Dispatch to prefill or decode. <<<
 
-        This module owns ``input_layernorm`` and folds it into the QKV kernel on
-        each path, so the caller must not normalize ``hidden_states`` first.
+        This module owns ``input_layernorm`` and applies it in torch before
+        either path, so the caller must not normalize ``hidden_states`` first.
         The input and the output have the unpadded hidden size.
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         max_query_len = attn_metadata[layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
+
+        # Normalize before the dispatch. On prefill this is the SP shard of
+        # this rank, before the all-gather.
+        hidden_states = self.input_layernorm(hidden_states)
 
         if max_query_len <= decode_token_threshold:
             return self.forward_decode(
@@ -351,8 +354,8 @@ class OvisTextAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         tokens = hidden_states.shape[0]
 
-        # Step 1: Fused input RMSNorm + QKV projection + bias + RoPE. The input
-        # is padded. hidden_actual keeps the RMS variance on the real columns.
+        # Step 1: QKV projection + bias + RoPE on the normalized, padded input.
+        # The kernel adds the bias before RoPE, as HF does.
         cos, sin = position_embeddings
         cos_cache = cos.unsqueeze(0)  # [1, T, Dh]
         sin_cache = sin.unsqueeze(0)  # [1, T, Dh]
@@ -361,15 +364,11 @@ class OvisTextAttention(nn.Module):
             hidden=_pad_last(hidden_states, self.padded_hidden_size).unsqueeze(0),
             qkv_weights=self.qkv_proj_weight,
             bias=self.qkv_proj_bias.view(1, -1),
-            hidden_actual=self.hidden_size,
             d_head=self.head_dim,
             cos_cache=cos_cache,
             sin_cache=sin_cache,
             num_q_heads=self.num_attention_heads_per_rank,
             num_kv_heads=self.num_key_value_heads_per_rank,
-            norm_type=NormType.RMS_NORM,
-            norm_weights=self.input_layernorm.weight.view(1, -1),
-            eps=self.input_layernorm.variance_epsilon,
         ).squeeze(0)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
@@ -472,6 +471,7 @@ class OvisTextAttention(nn.Module):
     ):
         """>>> PARALLELISM: Fused megakernel with TP. <<<
         <-- MODEL-SPECIFIC: QKV bias, no QK norm, no sinks, no sliding window.
+        ``hidden_states`` is already normalized by ``input_layernorm``.
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -544,14 +544,13 @@ class OvisTextAttention(nn.Module):
             k_cache = self.k_cache_3d if self.k_cache_3d is not None else self.k_cache
             v_cache = self.v_cache_3d if self.v_cache_3d is not None else self.v_cache
 
-        # <-- MODEL-SPECIFIC: X_hidden_dim_actual keeps the RMS variance on the
-        # real columns. bias_qkv adds the Qwen2 QKV bias.
+        # <-- MODEL-SPECIFIC: X is already normalized (see forward), so the
+        # kernel norm stays off. X_hidden_dim_actual gives the unpadded width.
+        # bias_qkv adds the Qwen2 QKV bias.
         output = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
-            rmsnorm_X_enabled=True,
-            rmsnorm_X_eps=self.input_layernorm.variance_epsilon,
-            rmsnorm_X_gamma=self.input_layernorm.weight.view(1, -1),
+            rmsnorm_X_enabled=False,
             W_qkv=self.qkv_proj_weight,
             bias_qkv=self.qkv_proj_bias.view(1, -1),
             rmsnorm_QK_pre_rope_enabled=False,

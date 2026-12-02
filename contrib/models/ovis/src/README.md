@@ -37,9 +37,11 @@ are handled in this folder:
   which the NKI QKV, decode attention and MLP kernels need. The residual
   stream keeps 896. Each kernel input is padded with zeros to 1024
   (`padded_hidden_size`, the next multiple of 256), and each kernel output is
-  sliced back to 896. The padded weight rows and columns are zero. The QKV
-  kernel and the decode kernel get the actual hidden size, so the RMS
-  variance uses 896. The MLP norm runs in torch on the 896 columns.
+  sliced back to 896. The padded weight rows and columns are zero. Both
+  RMSNorms of a layer run in torch on the 896 columns, before the padding.
+  The input norm is not fused into the QKV kernels: vLLM Neuron's Qwen3 BF16
+  model keeps it out of its decode kernel, because the fused norm perturbs
+  the BF16 decode logits.
 
 ## Files
 
