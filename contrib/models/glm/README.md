@@ -50,8 +50,8 @@ The configuration below runs on one trn2.48xlarge node at TP 8 and LNC 1
 (`"logical_nc_config": 1`, the default of vLLM Neuron 0.32.0.1.3.0, set
 explicitly). TP 8 uses 8 of the node's 128 logical NeuronCores; at LNC 1 a
 logical NeuronCore is one physical NeuronCore with 12 GiB of HBM, and the
-BF16 weights take about 2.4 GB per rank. These are the flags of the tested
-serve run:
+BF16 weights take about 2.4 GB per rank. These are the flags of the serve
+smoke in the validation report:
 
 ```bash
 vllm serve zai-org/glm-4-9b-chat-hf \
@@ -59,7 +59,7 @@ vllm serve zai-org/glm-4-9b-chat-hf \
     --host 127.0.0.1 \
     --dtype bfloat16 \
     --tensor-parallel-size 8 \
-    --max-model-len 9216 \
+    --max-model-len 2048 \
     --max-num-batched-tokens 1024 \
     --max-num-seqs 4 \
     --no-enable-prefix-caching \
@@ -67,21 +67,24 @@ vllm serve zai-org/glm-4-9b-chat-hf \
     --additional-config '{"logical_nc_config": 1, "neuron_config": {"num_batched_tokens_buckets": [1024]}}'
 ```
 
-- `--max-model-len 9216` leaves room for an 8192-token prompt and 1024
-  generated tokens. It is below the checkpoint's `max_position_embeddings`
-  (131072), so no `VLLM_ALLOW_LONG_MAX_MODEL_LEN` is needed. Lengths above
-  9216 are untested.
+- `--max-model-len 2048` is the model length of the integration test. It is
+  below the checkpoint's `max_position_embeddings` (131072), so no
+  `VLLM_ALLOW_LONG_MAX_MODEL_LEN` is needed. Model lengths above 2048 are
+  untested. The logits are validated only for the two short prompts of the
+  integration test (31 and 26 tokens); accuracy at longer prompts is
+  untested.
 - `--max-num-batched-tokens 1024` below `--max-model-len` turns on segmented
-  (chunked) prefill: a prompt prefills in 1024-token chunks, and each chunk
-  attends to the KV cache of the earlier chunks. `num_batched_tokens_buckets`
+  (chunked) prefill: a prompt longer than 1024 tokens prefills in 1024-token
+  chunks, and each chunk attends to the KV cache of the earlier chunks. The
+  prompts of the integration test fit in one chunk. `num_batched_tokens_buckets`
   `[1024]` keeps prefill to one 1024-token graph.
 - Prefix caching and asynchronous scheduling are off in every tested run.
 - The first start compiles the 40-layer graphs, which can take longer than
   vLLM's 600 s engine start timeout. Raise it with
   `VLLM_ENGINE_READY_TIMEOUT_S=7200`, and the 600 s compile timeout of one
-  graph with `NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400`. The tested serve run
-  set both, and `NEURON_LOGICAL_NC_CONFIG=1` to the same degree as
-  `logical_nc_config`.
+  graph with `NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400`. The serve smoke of
+  the validation report sets both, and `NEURON_LOGICAL_NC_CONFIG=1` to the
+  same degree as `logical_nc_config`.
 
 Then send a request:
 
@@ -107,7 +110,7 @@ llm = LLM(
     revision="8599336fc6c125203efb2360bfaf4c80eef1d1bf",
     tensor_parallel_size=8,
     dtype="bfloat16",
-    max_model_len=9216,
+    max_model_len=2048,
     max_num_batched_tokens=1024,
     max_num_seqs=4,
     enable_prefix_caching=False,
@@ -190,22 +193,24 @@ folder per pytest invocation, or pass `--import-mode=importlib`.
 
 Serves the model through vLLM on Neuron at TP 8 and LNC 1 on one node, with
 the offline `LLM(...)` API, and validates the raw logits of 16 decoded tokens
-for 2 prompts of 8000 to 8192 tokens against a HuggingFace reference (an FP32
-baseline and a BF16 pass teacher-forced along the FP32 tokens). It runs two
-cases, `[1-9216]` (batch 1) and `[4-9216]` (batch 4, four copies of each
-prompt), both at a 9216-token model length with segmented prefill in
-1024-token chunks. The tolerance map is the bf16 dense-golden map of the
-template (argmax bound 1e-5; top-5 0.03, top-50 0.05, top-1000 0.08, all
-0.09). The test asserts `result.passed` of `multi_prompt_logit_validation`,
-and that `pp_max_linf_1.5x` and `pp_max_l2_1.5x` hold for every prompt (the
-largest Neuron error against FP32 below 1.5 times the largest CPU BF16 error
-against FP32, per prompt). It needs 8 logical NeuronCores at LNC 1, which
-are 8 physical NeuronCores:
+for 2 short prompts (31 and 26 tokens) against a HuggingFace reference (an
+FP32 baseline and a BF16 pass teacher-forced along the FP32 tokens). It runs
+two cases, `[1-2048]` (batch 1) and `[4-2048]` (batch 4, four copies of each
+prompt), both at a 2048-token model length with a 1024-token prefill chunk;
+each prompt prefills in one chunk. GLM-4 has full causal attention on every
+layer (no sliding window, chunked or local attention, and no ALiBi), so the
+test has no long-prompt case. The tolerance map is the bf16 dense-golden map
+of the template (argmax bound 1e-5; top-5 0.03, top-50 0.05, top-1000 0.08,
+all 0.09). The test asserts `result.passed` of
+`multi_prompt_logit_validation`: every prompt passes the two-way check
+against the tolerance map, or the aggregate σ-ratio is at most 1.0, or the
+aggregate Bhattacharyya check passes. It needs 8 logical NeuronCores at
+LNC 1, which are 8 physical NeuronCores:
 
 ```bash
 GLM4_CHECKPOINT_PATH=/path/to/glm-4-9b-chat-hf \
     pytest contrib/models/glm/test/integration/test_model.py \
-    -v -s --timeout=14400
+    -v -s --timeout=7200
 ```
 
 A first run computes the HuggingFace references on the host CPU (the FP32
@@ -256,18 +261,24 @@ plugin's `MPExecutor` worker pool at the end of the session.
 
 Device results pending. This section will record the environment (image,
 instance, LNC, TP and versions), the results of the unit tests, of
-`test_model_accuracy[1-9216]` and `test_model_accuracy[4-9216]` and of a serve
-smoke with the command under Usage, the per-prompt logit tables and the
-criterion that passed each case.
+`test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]`, the
+per-prompt logit tables and the criterion that passed each case, and two
+serve smokes with the command under Usage: three short `/v1/completions`
+prompts (`max_tokens` 32, `temperature` 0), and one prompt of 1,280 to 1,472
+tokens with 512 generated tokens, which prefills in two 1024-token chunks.
+The long-prompt smoke checks that the request completes; its output is not
+compared with a reference.
 
 ### Exceptions
 
 - Untested: tensor parallel sizes other than 8 on device, LNC 2, Trn3, other
   vLLM Neuron and Neuron SDK versions, and other checkpoints of the
   architecture.
-- Untested: context beyond 9216 tokens (the checkpoint allows 131072), and
-  the flash-attention prefill path (`max_num_batched_tokens >=
-  max_model_len`).
+- Untested: logit accuracy for prompts longer than the two short prompts of
+  the integration test (31 and 26 tokens), including any prompt that
+  prefills in more than one 1024-token chunk; model lengths above 2048 tokens
+  (the checkpoint allows 131072); and the flash-attention prefill path
+  (`max_num_batched_tokens >= max_model_len`).
 - Untested: prefix caching, asynchronous scheduling, non-greedy on-device
   sampling, speculative decoding, the FP8 KV cache and dataset evaluation.
 - Not implemented: quantized weights, LoRA, `inputs_embeds`, pipeline
