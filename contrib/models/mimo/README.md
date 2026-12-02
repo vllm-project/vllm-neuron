@@ -216,8 +216,12 @@ map of the template (argmax bound 1e-5; top-5 0.03, top-50 0.05, top-1000
 0.08, all 0.09). The test asserts `result.passed` of
 `multi_prompt_logit_validation`: every prompt passes the two-way check
 against the tolerance map, or the aggregate σ-ratio is at most 1.0, or the
-aggregate Bhattacharyya check passes. It needs 8 logical NeuronCores at
-LNC 1, which are 8 physical NeuronCores:
+aggregate Bhattacharyya check passes. Because `result.passed` can pass on the
+aggregate alone, the test then asserts the per-prompt FP32 checks
+`PER_PROMPT_CHECKS` (`pp_max_linf_1.5x` and `pp_max_l2_1.5x`) for every
+prompt: the largest Neuron error against the FP32 reference is below 1.5 ×
+the largest CPU BF16 error against the FP32 reference, in L-inf and in L2.
+It needs 8 logical NeuronCores at LNC 1, which are 8 physical NeuronCores:
 
 ```bash
 MIMO_7B_RL_CHECKPOINT=/path/to/MiMo-7B-RL \
@@ -310,8 +314,8 @@ TP 8 uses 8 of the 128 logical NeuronCores of the instance.
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the default native route), no Neuron device | 50 passed, 0 failed, 0 skipped (75.94 s): 35 in `test_loading.py`, 13 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (232.424 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts: prompt 2 has an argmax divergence of 0.5000, over 1 ULP, at generated token 8 (below); every top-K error of both prompts is within `TOL_MAP`. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 (printed, not asserted) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt = 4 × 16) | PASSED (319.681 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts, the same divergence of prompt 2 in all 4 rows. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 (printed, not asserted) |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (232.424 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts: prompt 2 has an argmax divergence of 0.5000, over 1 ULP, at generated token 8 (below); every top-K error of both prompts is within `TOL_MAP`. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt = 4 × 16) | PASSED (319.681 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts, the same divergence of prompt 2 in all 4 rows. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
 | `vllm serve` smoke | The serve command under Usage (port 8000, the default), after `pip install --no-deps -e contrib/models/mimo` (the plugin entry point registers the model; the package has no dependencies) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,447-token prompt (a synthetic ledger of 46 depot records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 5.4 s |
 
@@ -366,9 +370,9 @@ in both cases.
 
 Both cases passed `result.passed` on the aggregate σ-ratio (0.9894 in both,
 ≤ 1.0), not on the per-prompt two-way check (1/2 prompts) and not on `agg_bc`
-(FAIL in both). The test asserts only `result.passed`. The per-prompt FP32
-checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`, which the log prints for
-information, are 2/2 in both cases.
+(FAIL in both). The per-prompt FP32 checks `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x`, which the test asserts after `result.passed`
+(`PER_PROMPT_CHECKS`), are 2/2 in both cases.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens; ratio of the two printed maxima). The log prints these metrics for
@@ -389,7 +393,8 @@ Token by token, the largest Neuron / CPU BF16 ratio is 1.48x for L-inf and
 1.68x for L2, both at prompt 2, token 5 (L2 is also 1.65x at token 4). At
 prompt 2, token 8, the ratios are 1.25x (L-inf) and 1.28x (L2). The per-prompt
 and aggregate checks that the log prints for information, and that the test
-does not assert, are `pp_tok_linf_1.5x` 2/2, `pp_tok_l2_1.5x` 1/2 (prompt 2,
+does not assert, are `pp_max_linf_2.0x` and `pp_max_l2_2.0x` 2/2,
+`pp_tok_linf_1.5x` 2/2, `pp_tok_l2_1.5x` 1/2 (prompt 2,
 tokens 4 and 5), `pp_static_0.03` and `pp_static_0.05` 2/2, `agg_linf_1.5x`
 and `agg_l2_1.5x` PASS, and `agg_linf_1.2x` and `agg_l2_1.2x` FAIL, in both
 cases.

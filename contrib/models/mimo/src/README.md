@@ -131,7 +131,9 @@ The tests are in the folder above this one:
 - `test/unit/test_tiny_e2e.py`: the whole vLLM pipeline in CPU mode at TP 2
   on a random-weight tiny MiMo, against HF.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and compares the raw logits with a HuggingFace golden reference.
+  TP 8 and compares the raw logits with a HuggingFace golden reference. It
+  asserts `result.passed` and then the per-prompt FP32 checks
+  `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_mimo_src`.
