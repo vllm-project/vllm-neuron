@@ -35,8 +35,11 @@ CHECKPOINT_ENV = "BLOOM_CHECKPOINT_PATH"
 
 PADDED_HEAD_DIM = 128
 BLOCK_SIZE = 32
-# 4 blocks of 32 slots are the 128-slot groups of the decode attention mask.
-TABLE_ALIGNMENT = 128 // BLOCK_SIZE
+# The decode attention mask works on groups of 128 slots, and at LNC 2 the
+# decode kernel splits the context over the two physical cores. A context of a
+# multiple of 256 slots (8 blocks of 32) suits both LNC 1 and LNC 2, so the
+# unit tests run whatever NEURON_LOGICAL_NC_CONFIG the environment sets.
+TABLE_ALIGNMENT = 256 // BLOCK_SIZE
 COLLECT_TIMEOUT_S = 1800
 
 # A tiny Bloom geometry: 4 heads of 64 dims, 2 layers. Every dimension divides
@@ -350,7 +353,8 @@ class TinyEngine(nn.Module):
     The sequence uses the cache blocks ``blocks``. Block 0 is the null block of
     the KV cache, so no sequence uses it. The block table pads the row with
     the null block to a multiple of ``TABLE_ALIGNMENT`` entries, because the
-    decode attention mask needs a context of a multiple of 128 slots.
+    decode attention mask needs a context of a multiple of 256 slots at LNC 2
+    (128 at LNC 1).
 
     ``forward(prompt_ids, decode_ids, prefill_pad, decode_pad_rows)``:
     - Prefill the prompt in one step. ``prefill_pad`` extra tokens follow the
