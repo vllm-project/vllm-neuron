@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Falcon through the vLLM offline pipeline on CPU: a tiny checkpoint at TP 4.
 
 The test registers the factory of ``src/`` with vLLM, builds ``LLM(...)`` on the

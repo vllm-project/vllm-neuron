@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Falcon end to end on CPU ranks: a tiny checkpoint at TP 4.
 
 The tiny checkpoint has the Falcon-40B structure (``TINY_CONFIG`` in

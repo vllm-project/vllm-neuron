@@ -66,8 +66,10 @@ vllm serve tiiuae/falcon-40b \
   vLLM Neuron 0.32 default, whatever `NEURON_LOGICAL_NC_CONFIG` the
   environment holds. At LNC 1 a rank has 12 GiB of HBM; at TP 32 the weights
   take about 2.6 GB of it.
-- `--max-model-len 2048` is `max_position_embeddings` of the checkpoint.
-  `--max-num-batched-tokens` equals it, so every prompt is prefilled in one
+- `--max-model-len 2048` is `max_position_embeddings` of the checkpoint. The
+  logit test checks short prompts only; longer prompts are untested for
+  accuracy (see Exceptions). `--max-num-batched-tokens` equals the model
+  length, so every prompt is prefilled in one
   step on the full-prefill path, and vLLM Neuron leaves segmented prefill off.
   The factory refuses a smaller `--max-num-batched-tokens` for which vLLM
   Neuron keeps segmented prefill off, because full prefill does not attend to
@@ -185,19 +187,25 @@ need no checkpoint and no download.
 ### Integration test
 
 Serves the model through vLLM on Neuron at TP 32 and LNC 1 on one
-`trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length. Two prompts
-of 1,990 tokens, built in the test from fixed text and cut with the
-checkpoint's tokenizer, are prefilled in one step each (full prefill), and the
-raw logits of 16 decoded tokens per prompt are validated against a HuggingFace
-reference (`multi_prompt_logit_validation`, three-way: FP32 HF, BF16 HF,
-Neuron) with the template's BF16 tolerance map. The test checks that each
-prompt has 1,950 to 2,032 tokens (1,990 with the pinned tokenizer), so that a
-prompt and its 16 decoded tokens fill at least 1,966 of the 2,048 positions.
-Batch 4 runs four copies of each prompt. The test
-asserts `result.passed`, and also requires every prompt to pass the
-per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`: the largest error
-of the prompt against FP32 is less than 1.5x that of the CPU BF16 reference.
-The HF references run on the host CPU first.
+`trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length. The two
+prompts are single sentences defined in the test ("The Amazon rainforest is
+the largest tropical rainforest in the world, ..." and "The human genome
+contains approximately three billion base pairs of DNA, ..."). Each is
+prefilled in one step (full prefill), and the raw logits of 16 decoded tokens
+per prompt are validated against a HuggingFace reference
+(`multi_prompt_logit_validation`, three-way: FP32 HF, BF16 HF, Neuron) with the
+template's BF16 tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol
+1e-5). Batch 4 runs four copies of each prompt. The test asserts
+`result.passed`: every prompt passes the two-way check (no argmax divergence
+beyond 1 BF16 ULP, every top-K error within the map), or an aggregate
+three-way check passes (`agg_sigma_ratio` at most 1.0, or `agg_bc`). The test
+prints the prompt lengths in tokens. The HF references run on the host CPU
+first.
+
+The logits are checked only at the positions of the two short prompts and
+their 16 decoded tokens. Longer prompts, up to the 2,048-token model length,
+are untested for accuracy. Falcon-40B uses RoPE with full causal attention (no
+sliding window, no ALiBi), so the test has no long-prompt case.
 
 ```bash
 FALCON_CHECKPOINT_PATH=/data/falcon-40b \
@@ -281,6 +289,11 @@ Device results pending.
 - Segmented (chunked) prefill: the `NF.segmented_attention` path exists, but
   no test sets `--max-num-batched-tokens` below `--max-model-len`.
 - Prefix caching: off in every tested configuration (see Usage).
+- Accuracy of prompts longer than the two single-sentence prompts of the
+  integration test: positions past those prompts and their 16 decoded tokens
+  are untested, up to the 2,048-token model length. The long-prompt serve
+  smoke (one prompt of at most 1,472 tokens, 512 generated tokens) checks only
+  that the server returns every token, not the logits.
 - Model lengths above 2048. They need `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`, and
   RoPE runs past the trained length.
 - Sampled (non-greedy) on-device sampling.

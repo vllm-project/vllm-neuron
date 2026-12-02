@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Falcon weight-loading tests. CPU only, no checkpoint download.
 
 These tests check:

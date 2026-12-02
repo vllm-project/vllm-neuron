@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Load this contrib model's own code and test helpers by file location.
 
 A contrib model is not part of the ``vllm_neuron`` package, so the tests cannot
