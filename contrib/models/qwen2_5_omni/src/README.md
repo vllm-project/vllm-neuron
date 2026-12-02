@@ -87,11 +87,11 @@ smaller than `max_model_len` in that case.
 | Feature | Status |
 |---|---|
 | BF16 thinker text generation | Supported; device results pending (TP 4, LNC 1) |
-| Segmented prefill, 1024-token chunks | Supported; covered by the integration test (prompts of 8000 to 8192 tokens), device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
+| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
 | Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Prompts of 8000 to 8192 tokens, model length 9216 | Covered by the integration test, device results pending |
-| Model length beyond 9216 tokens (up to 32768) | Untested |
+| Two short prompts (29 and 24 tokens), model length 2048 | Covered by the integration test, device results pending |
+| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |
 | Image, video or audio input; speech output | Not implemented |

@@ -47,8 +47,8 @@ parallelism 4 at LNC 1 on one `trn2.48xlarge`: 4 logical NeuronCores (4
 physical NeuronCores) of the 128 logical NeuronCores that the instance has at
 LNC 1. 28 Q heads and 4 KV heads give each rank 7 Q heads and 1 KV head, and
 the BF16 thinker weights take about 4 GB of the 12 GiB of HBM of each rank.
-The model length is 9216 tokens with 1024-token prefill chunks (segmented
-prefill).
+The model length is 2048 tokens, and a prompt prefills in one step
+(`--max-num-batched-tokens` equals `--max-model-len`).
 
 ### Serve with the OpenAI-compatible server
 
@@ -66,23 +66,22 @@ vllm serve Qwen/Qwen2.5-Omni-7B \
     --host 127.0.0.1 --port 8000 \
     --revision ae9e1690543ffd5c0221dc27f79834d0294cba00 \
     --tensor-parallel-size 4 \
-    --max-model-len 9216 --max-num-seqs 4 --max-num-batched-tokens 1024 \
+    --max-model-len 2048 --max-num-seqs 4 --max-num-batched-tokens 2048 \
     --no-enable-prefix-caching \
-    --additional-config '{"logical_nc_config": 1, "neuron_config": {"num_batched_tokens_buckets": [1024], "num_seqs_buckets": [4], "kv_segment_size_buckets": [1024]}}'
+    --additional-config '{"logical_nc_config": 1, "neuron_config": {"num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
 ```
 
 The model-specific arguments:
 
-- `--max-num-batched-tokens 1024` with `"kv_segment_size_buckets": [1024]`
-  turns segmented prefill on: a prompt prefills in 1024-token chunks, and
-  each chunk attends to the cached K/V of the earlier chunks. The factory
-  rejects a `--max-num-batched-tokens` smaller than `--max-model-len` when
-  segmented prefill is off, because a later chunk would not see the earlier
-  ones.
+- `--max-num-batched-tokens 2048`, equal to `--max-model-len`, prefills a
+  prompt in one step. The factory rejects a `--max-num-batched-tokens`
+  smaller than `--max-model-len` unless segmented prefill is on
+  (`kv_segment_size_buckets`), because a later chunk would not see the
+  earlier ones. Segmented prefill is untested on a device.
 - `"logical_nc_config": 1` sets the LNC degree explicitly. It is the default
   of vLLM Neuron 0.32, but a Kubernetes device plugin can set
   `NEURON_LOGICAL_NC_CONFIG=2`.
-- The bucket lists compile one prefill chunk size and one decode batch size.
+- The bucket lists compile one prefill size and one decode batch size.
 - `--revision` pins the config and the tokenizer. The vLLM Neuron weight
   loader reads the safetensors files of a Hub id from the Hub's default
   branch (it downloads them without a revision). To serve the weights of the
@@ -111,16 +110,15 @@ llm = LLM(
     model="Qwen/Qwen2.5-Omni-7B",
     revision="ae9e1690543ffd5c0221dc27f79834d0294cba00",
     tensor_parallel_size=4,
-    max_model_len=9216,
+    max_model_len=2048,
     max_num_seqs=4,
-    max_num_batched_tokens=1024,
+    max_num_batched_tokens=2048,
     enable_prefix_caching=False,
     additional_config={
         "logical_nc_config": 1,
         "neuron_config": {
-            "num_batched_tokens_buckets": [1024],
+            "num_batched_tokens_buckets": [2048],
             "num_seqs_buckets": [4],
-            "kv_segment_size_buckets": [1024],
         },
     },
 )
@@ -174,14 +172,15 @@ otherwise.
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 4
 and LNC 1 and validates its logits against the HF reference of the thinker
-text model, with two prompts of 8000 to 8192 tokens at a 9216-token model
-length, batch 1 and batch 4. It needs 4 NeuronCores of one `trn2.48xlarge`. The
-test registers the architecture in its own process and fails early unless
-`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
+text model, with two short prompts (29 and 24 tokens) and 16 generated
+tokens each at a 2048-token model length, batch 1 and batch 4. It asserts
+`result.passed` of `multi_prompt_logit_validation`. It needs 4 NeuronCores of
+one `trn2.48xlarge`. The test registers the architecture in its own process
+and fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
 
 ```bash
 pytest contrib/models/qwen2_5_omni/test/integration/test_model.py \
-    -v -s --timeout=14400
+    -v -s --timeout=7200
 ```
 
 ### Unit tests (CPU mode)
@@ -239,23 +238,25 @@ Device results pending.
 | Architecture class | `Qwen2_5OmniModel` (the `architectures` field of the checkpoint) |
 | Implementation | Thinker text decoder and thinker `lm_head`, BF16 |
 | Parallelism | TP 4 at LNC 1 on one `trn2.48xlarge` (7 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 9216`; the integration test prompts have 8000 to 8192 tokens |
-| Prefill | Segmented, 1024-token chunks with a 1024-token KV segment |
+| Context length | `--max-model-len 2048`; the integration test prompts have 29 and 24 tokens |
+| Prefill | One step per prompt (`--max-num-batched-tokens 2048`) |
 | Registration | `pip install -e contrib/models/qwen2_5_omni` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
-| Model-specific serving args | `--max-num-batched-tokens 1024`, `--no-enable-prefix-caching`, and `logical_nc_config`, `num_batched_tokens_buckets`, `num_seqs_buckets` and `kv_segment_size_buckets` in `--additional-config` |
+| Model-specific serving args | `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, and `logical_nc_config`, `num_batched_tokens_buckets` and `num_seqs_buckets` in `--additional-config` |
 
 ### Exceptions
 
 - Only TP 4 at LNC 1 on one `trn2.48xlarge` is the tested setup. Other TP
   degrees (the model also accepts TP 1 and TP 2) and LNC 2 are untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- Model lengths above 9216 tokens are untested. The checkpoint's
-  `max_position_embeddings` is 32768.
+- The logit test covers only the two short prompts (29 and 24 tokens, plus
+  16 generated tokens). Longer contexts are untested, and so are model
+  lengths above 2048 tokens. The checkpoint's `max_position_embeddings` is
+  32768.
 - Image, video and audio input and speech output are not implemented.
 - Only `/v1/completions` is exercised. The chat template of the checkpoint and
   `/v1/chat/completions` are untested.
-- Not tested: quantization, the FP8 KV cache, prefix caching, a one-step
-  prefill (segmented prefill off), decode context-length buckets, LoRA,
+- Not tested: quantization, the FP8 KV cache, prefix caching, segmented
+  (chunked) prefill on a device, decode context-length buckets, LoRA,
   speculative decoding, non-greedy on-device sampling, and a dataset accuracy
   evaluation.
 - The offline `LLM(...)` example in Usage was not run as written. The

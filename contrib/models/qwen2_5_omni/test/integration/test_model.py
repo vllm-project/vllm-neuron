@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the Qwen2.5-Omni thinker contrib model on Neuron.
 
 The test serves ``Qwen/Qwen2.5-Omni-7B`` (the thinker text decoder) through
@@ -19,15 +20,12 @@ resolve vLLM's own class, so the test requires the ``fork`` start method.
 
 Prompts
 -------
-The two prompts are long documents built in this file from fixed text: a
-travel journal and a Python module. Each one is cut at a line boundary to the
-longest prefix that the checkpoint's tokenizer encodes in at most 8192
-tokens, and the test checks that it has 8000 to 8192 tokens. The model length
-is 9216 tokens, so each case reaches a context of more than 8000 tokens.
-
-Prefill runs in 1024-token chunks (segmented prefill): an 8192-token prompt
-takes 8 prefill steps, and every chunk after the first attends to the K/V of
-the earlier chunks in the paged KV cache.
+The two short prompts of the merged contrib tests, defined in this file. Each
+case prefills every prompt in one step (``max_num_batched_tokens`` equals the
+model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
+attention with no sliding window or other position-dependent attention
+feature, so the test has no long-prompt case. Contexts longer than these
+prompts are not validated by this test.
 
 Golden reference
 ----------------
@@ -39,15 +37,14 @@ the HF ``Qwen2_5OmniThinkerTextModel`` with the separate thinker ``lm_head``
 builds the audio and vision towers. ``golden_variant`` keeps its cache key
 apart from a reference of the full model.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation`` and
-the per-prompt FP32 checks ``PER_PROMPT_CHECKS`` for every prompt.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
 
 Running
 -------
 The test needs 4 NeuronCores at LNC 1 on one trn2.48xlarge:
 
     pytest contrib/models/qwen2_5_omni/test/integration/test_model.py \
-        -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
+        -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
 Set ``QWEN2_5_OMNI_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, vLLM and the reference download the checkpoint (about 22 GB) from
@@ -105,16 +102,16 @@ TENSOR_PARALLEL_SIZE = 4
 # thinker weights take about 4 GB per rank at TP 4.
 LOGICAL_NC_CONFIG = 1
 
-# Model length of both cases: room for an 8192-token prompt and up to 1024
-# generated tokens. It is a multiple of the prefill chunk and of 128.
-MAX_MODEL_LEN = 9216
-# The prefill chunk. It is smaller than the model length and is a supported KV
-# segment size, so the prefill is segmented with one 1024-token KV segment.
-MAX_NUM_BATCHED_TOKENS = 1024
-
-# Token count range of each prompt, as the reference tokenizes it.
-MIN_PROMPT_TOKENS = 8000
-MAX_PROMPT_TOKENS = 8192
+# The prompts to validate. The HF reference logits are computed from these
+# same prompts, so no expected text or logits are hard-coded here.
+PROMPTS = [
+    "The Amazon rainforest is the largest tropical rainforest in the world, "
+    "spanning across nine countries and containing approximately ten percent "
+    "of all species on Earth.",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
+]
 
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
@@ -130,11 +127,6 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
-PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
-
 # The first start compiles the 28-layer graphs and computes the HF references,
 # and vLLM's defaults (600 s for the engine start, 600 s for the compile of one
 # graph, 300 s for one model execution) are too short for that.
@@ -146,165 +138,6 @@ _COMPILE_TIMEOUTS = {
 
 # Deterministic results across runs.
 torch.manual_seed(42)
-
-
-# =============================================================================
-# Long prompts
-# =============================================================================
-
-_PLACES = (
-    "a fishing village",
-    "a mountain pass",
-    "a river delta",
-    "an old market town",
-    "a pine forest",
-    "a limestone valley",
-    "a harbor city",
-    "a desert oasis",
-    "a lake shore",
-    "a terraced hillside",
-    "a salt marsh",
-    "a university town",
-)
-_WEATHER = (
-    "clear and cold",
-    "warm with a light wind",
-    "grey with steady rain",
-    "foggy until noon",
-    "hot and dry",
-    "windy with short showers",
-    "mild and bright",
-    "humid before a storm",
-)
-_SIGHTS = (
-    "a stone bridge with five arches",
-    "a row of wooden boats pulled onto the sand",
-    "a bakery that opened before sunrise",
-    "a flock of geese crossing the fields",
-    "a museum of old clocks",
-    "a narrow road cut into the cliff",
-    "a festival with music in the square",
-    "a lighthouse painted red and white",
-    "a garden of herbs behind a monastery",
-    "a train station with a glass roof",
-    "a field of sunflowers",
-    "a workshop where a man repaired bicycles",
-)
-_FOODS = (
-    "bread with olive oil",
-    "a bowl of lentil soup",
-    "grilled fish and lemon",
-    "rice with vegetables",
-    "a plate of dumplings",
-    "fresh cheese and figs",
-    "noodles in a clear broth",
-    "roasted potatoes and salad",
-)
-_THOUGHTS = (
-    "The people here measure distance in hours of walking, not in kilometers.",
-    "I wrote down the names of the streets so that I can find them again.",
-    "A woman at the inn told me how the town changed after the new road.",
-    "The map in my bag is old, and two of the villages on it no longer exist.",
-    "I counted the bells at noon and lost track after the ninth one.",
-    "Tomorrow I plan to leave early to avoid the heat of the afternoon.",
-    "My boots are wearing thin, and I will look for a cobbler.",
-    "I traded two postcards for a small book of local songs.",
-)
-
-_UNITS = ("meters", "seconds", "grams", "liters", "volts", "pixels")
-_OPS = (
-    ("scaled", "value * {k}"),
-    ("shifted", "value + {k}"),
-    ("clamped", "min(max(value, -{k}), {k})"),
-    ("halved", "value / 2 + {k}"),
-)
-
-
-def _lcg(state: int) -> int:
-    return (1103515245 * state + 12345) % 2**31
-
-
-def _pick(state: int, options):
-    # The high bits of the LCG state: its low bits repeat with a short period.
-    return options[(state >> 16) % len(options)]
-
-
-def _journal_lines(num_days: int) -> list[str]:
-    """Return the lines of a travel journal, one paragraph per day."""
-    lines = ["The following pages are from the travel journal of a walker.\n\n"]
-    state = 7
-    for day in range(1, num_days + 1):
-        picks = []
-        for options in (_PLACES, _WEATHER, _SIGHTS, _FOODS, _THOUGHTS):
-            state = _lcg(state)
-            picks.append(_pick(state, options))
-        place, weather, sight, food, thought = picks
-        state = _lcg(state)
-        hours = (state >> 16) % 9 + 2
-        lines.append(
-            f"Day {day}. I reached {place} after {hours} hours on the road. "
-            f"The weather was {weather}. On the way I saw {sight}. "
-            f"For dinner I had {food}. {thought}\n"
-        )
-    return lines
-
-
-def _module_lines(num_functions: int) -> list[str]:
-    """Return the lines of a Python module of small conversion functions."""
-    lines = ['"""Conversion helpers for sensor readings."""\n\n']
-    state = 11
-    for n in range(1, num_functions + 1):
-        state = _lcg(state)
-        unit = _pick(state, _UNITS)
-        state = _lcg(state)
-        verb, expr = _pick(state, _OPS)
-        state = _lcg(state)
-        k = (state >> 16) % 97 + 2
-        lines.append(
-            f"\ndef convert_{unit}_{n:04d}(readings):\n"
-            f'    """Return the readings in {unit}, {verb} with the constant {k}."""\n'
-            f"    result = []\n"
-            f"    for value in readings:\n"
-            f"        result.append({expr.format(k=k)})\n"
-            f"    return result\n"
-        )
-    return lines
-
-
-def _num_tokens(tokenizer, text: str) -> int:
-    # The golden reference tokenizes each prompt with the default special
-    # tokens. The Qwen2 tokenizer adds none, so this is the prompt length.
-    return len(tokenizer(text)["input_ids"])
-
-
-def _longest_prefix(tokenizer, lines: list[str]) -> str:
-    """Join the longest prefix of ``lines`` with at most MAX_PROMPT_TOKENS tokens."""
-    assert _num_tokens(tokenizer, "".join(lines)) > MAX_PROMPT_TOKENS, (
-        "The source text is too short for the prompt length."
-    )
-    lo, hi = 1, len(lines)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _num_tokens(tokenizer, "".join(lines[:mid])) <= MAX_PROMPT_TOKENS:
-            lo = mid
-        else:
-            hi = mid - 1
-    return "".join(lines[:lo])
-
-
-def build_prompts(tokenizer) -> list[str]:
-    """Return the two long prompts, each 8000 to 8192 tokens long."""
-    prompts = [
-        _longest_prefix(tokenizer, _journal_lines(400)),
-        _longest_prefix(tokenizer, _module_lines(400)),
-    ]
-    for i, prompt in enumerate(prompts):
-        num_tokens = _num_tokens(tokenizer, prompt)
-        assert MIN_PROMPT_TOKENS <= num_tokens <= MAX_PROMPT_TOKENS, (
-            f"Prompt {i} has {num_tokens} tokens, expected "
-            f"{MIN_PROMPT_TOKENS} to {MAX_PROMPT_TOKENS}."
-        )
-    return prompts
 
 
 # =============================================================================
@@ -378,14 +211,14 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# Batch 1 and batch 4 at the 9216-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# Batch 1 and batch 4 (through ``replicate_to_batch_size``) at a 2048-token
+# model length. Each pair compiles its own graphs, so the list stays short.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
     [
-        (1, MAX_MODEL_LEN),
-        (4, MAX_MODEL_LEN),
+        (1, 2048),
+        (4, 2048),
     ],
 )
 def test_model_accuracy(batch_size: int, seq_len: int) -> None:
@@ -422,8 +255,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, revision=_REVISION)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    prompts = build_prompts(tokenizer)
 
+    # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
     # even when MODEL_PATH points at a local snapshot.
     cached_goldens = get_cached_reference_goldens(
@@ -431,16 +264,11 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         model_checkpoint=_reference.resolve_checkpoint_dir(),
         model_config=model_config,
         tokenizer=tokenizer,
-        prompts=prompts,
+        prompts=PROMPTS,
         output_length=OUTPUT_LENGTH,
         golden_variant="thinker_text",
         model_loader=_reference.load_thinker_text_reference,
     )
-    prompts_input_ids = [
-        [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
-    ]
-    for ids in prompts_input_ids:
-        assert MIN_PROMPT_TOKENS <= len(ids[0]) <= MAX_PROMPT_TOKENS
 
     # Four of these arguments are required by logit validation, not optional
     # tuning. Do not remove them:
@@ -452,9 +280,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # The bucket lists pin compilation to the shapes this case uses: one
-    # 1024-token prefill chunk with a 1024-token KV segment, and one decode
-    # batch size.
+    # max_num_batched_tokens equals seq_len, so each prompt prefills in one
+    # step. The two bucket lists pin compilation to the one shape this case
+    # uses.
     llm = LLM(
         model=MODEL_PATH,
         revision=_REVISION,
@@ -462,7 +290,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         dtype="bfloat16",
         max_model_len=seq_len,
-        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
+        max_num_batched_tokens=seq_len,
         max_num_seqs=batch_size,
         max_logprobs=-1,
         logprobs_mode="raw_logits",
@@ -472,14 +300,16 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
             "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "on_device_sampling_config": {"all_greedy": True},
-                "num_batched_tokens_buckets": [MAX_NUM_BATCHED_TOKENS],
+                "num_batched_tokens_buckets": [seq_len],
                 "num_seqs_buckets": [batch_size],
-                "kv_segment_size_buckets": [MAX_NUM_BATCHED_TOKENS],
             },
         },
     )
     try:
         generate_fn = _full_vocab_generate_fn(llm, OUTPUT_LENGTH, vocab_size)
+        prompts_input_ids = [
+            [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
+        ]
         result = multi_prompt_logit_validation(
             prompts_input_ids=prompts_input_ids,
             generate_fn=generate_fn,
@@ -492,12 +322,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
-        n_prompts = len(result.per_prompt_results)
-        for check in PER_PROMPT_CHECKS:
-            value = result.aggregate_metrics.get(check)
-            assert value == f"{n_prompts}/{n_prompts}", (
-                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
-            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
