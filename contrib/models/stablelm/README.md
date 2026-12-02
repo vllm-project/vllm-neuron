@@ -130,8 +130,8 @@ Configuration notes:
   and the integration test configure a 2,048-token model length. The logit
   validation runs prompts of 6 and 11 tokens with 16 generated tokens each,
   and the validation run adds one `vllm serve` request with a 1,726-token
-  prompt and 256 completion tokens, which checks the lengths and the finish
-  reason only. Model lengths above 2,048 tokens are untested (see
+  prompt and 256 completion tokens, which checks the token counts only.
+  Model lengths above 2,048 tokens are untested (see
   [Exceptions](#exceptions)).
 - **Prefill steps.** Without segmented prefill, a prefill step attends only to
   its own tokens. The factory therefore refuses a `--max-num-batched-tokens`
@@ -281,13 +281,10 @@ model on device.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-Every result in this section comes from one run of this folder on one
-`trn2.48xlarge`: the CPU unit tests, the integration test at TP 1 and LNC 1,
-then the serve command under Usage with the requests described below. Since
-that run only the decode context of the CPU unit tests has changed (see
-[Unit tests](#unit-tests-cpu-mode)); the model code, the integration test and
-the serve command are the ones that ran. The rerun of the unit tests on the
-instance is pending.
+Every result in this section comes from one run of the code and tests in
+this folder on one `trn2.48xlarge`: the CPU unit tests, the integration test
+at TP 1 and LNC 1, then the serve command under Usage with the requests
+described below.
 
 #### Environment
 
@@ -307,35 +304,31 @@ integration test and the server set LNC 1, and every worker logs `trn2, LNC 1`,
 uses 1 of the 128 logical NeuronCores of the instance. vLLM logs a KV cache of
 10,848 tokens. The integration test and the server ran with
 `NEURON_LOGICAL_NC_CONFIG=1 VLLM_ENGINE_READY_TIMEOUT_S=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400`,
-and pytest with `--timeout=14400`. The first case computed the HuggingFace
-references on the host CPU, and the second case read them back from the
-golden cache.
+and pytest with `--timeout=14400`. Both cases read the HuggingFace references
+of the two prompts (FP32 and CPU BF16) from the plugin's golden cache: the log
+shows `[GoldenCache] Disk hit` with the same cache key in both cases, so this
+run did not compute them again.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` backend, `NEURON_LOGICAL_NC_CONFIG` not set by the run (see below) | 21 passed, 2 failed, 0 skipped (27.72 s), with the 384-token decode context of that run (see below). `test_attention_prefill_to_decode[wide]` and `[tiny]` failed with `IndexError: index 3979 is out of bounds for dimension 0 with size 384` in `NF.gen_attention_decode_mask`. Rerun with the 512-token context pending |
-| `test_model_accuracy[1-2048]` | TP 1, LNC 1, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (200.200 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. The asserted per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (238.761 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound in all 4 rows (64 of 64 tokens per prompt), no argmax divergence. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (asserted) are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` backend, `NEURON_LOGICAL_NC_CONFIG` not set by the run (see below) | 23 passed, 0 failed, 0 skipped (47.28 s) |
+| `test_model_accuracy[1-2048]` | TP 1, LNC 1, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (192.221 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. The asserted per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (242.712 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound in all 4 rows (64 of 64 tokens per prompt), no argmax divergence. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (asserted) are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
 | `vllm serve` smoke | The serve command under Usage, with the environment variables above, after `pip install --no-deps -e contrib/models/stablelm` (the entry point `stablelm_neuron.plugin:register` registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,726-token prompt (a synthetic ledger of 64 trade records and a question), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 1,726 prompt tokens, 256 completion tokens, `finish_reason` `length`, 6.1 s |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,726-token prompt (a synthetic ledger of 64 trade records and a question), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 1,726 prompt tokens, 256 completion tokens, `finish_reason` `length`, 6.0 s |
 
 The unit tests ran before the integration test, with only
 `VLLM_NEURON_CPU_MODE=1` set, so they kept the `NEURON_LOGICAL_NC_CONFIG` of
-the container environment. In that run the two decode tests padded their
-block table to a context of a multiple of 128 tokens only, 384 tokens for the
-257-token sequence. At LNC 2 the torch path of `NF.gen_attention_decode_mask`
-keeps the 32-token block for a context that is not a multiple of 256, so its
-index of the last position (3979) is past the 384 rows of the mask; on a host
-CPU in the same image, that version gives the same two failures at
-`NEURON_LOGICAL_NC_CONFIG=2` and 23 passed at LNC 1. The tests now pad the
-context to a multiple of 256 tokens (512 tokens), and on a host CPU in the
-same image all 23 pass at LNC 1 and at LNC 2. The integration test and the
-server ran at LNC 1.
+the container environment; `neuron-ls` reports a logical NeuronCore config of
+2 for the instance. The two decode tests ran with the 512-token context of
+[Unit tests](#unit-tests-cpu-mode). The integration test and the server ran
+at LNC 1.
 
-The long-prompt smoke checks the prompt length, the completion length and the
-finish reason only; the logit test is the accuracy check. The completion
+The long-prompt smoke checks the token counts only: at least 1,536 prompt
+tokens and all 256 completion tokens. It records the finish reason but does
+not check it, and the logit test is the accuracy check. The completion
 repeats the ledger from its first record instead of summarizing it: its first
 400 and last 200 characters are text of the prompt (records 1 to 5 and 8 to
 10). Its first 60 characters are
@@ -356,9 +349,7 @@ prompt in `[1-2048]` and 64 per prompt (16 in each of 4 batch rows) in
 `[4-2048]`. In `[4-2048]` the per-row maxima are the same in all 4 rows and
 equal to the `[1-2048]` values. Before it compares, the validator removes a
 constant shift from the logits; the largest shift was 0.042016 (prompt 1) and
-0.024637 (prompt 2) in both cases. The FP32 reference continues the prompts
-with `' a very important part of the landscape. It can be used to create a mood'`
-and `'\nThe first printing press was invented in 1440 by Johannes Gutenberg.'`.
+0.024637 (prompt 2) in both cases.
 
 The validator follows the FP32 greedy sequence and prompts again after the
 first token where the Neuron greedy token differs from it. The log shows one
@@ -397,8 +388,8 @@ not assert them.
 
 `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
 first 60 characters of each output as a Python string literal. The smoke
-checks that each request returns its 32 tokens; it does not compare the text
-with a reference.
+checks that each output is not empty (each request returned 32 completion
+tokens); it does not compare the text with a reference.
 
 | Prompt | Output |
 |---|---|
@@ -408,19 +399,13 @@ with a reference.
 
 ### Exceptions
 
-- **CPU unit tests in the validation run.** In the validation run,
-  `test_attention_prefill_to_decode[wide]` and `[tiny]` failed at the LNC of
-  the environment with a 384-token decode context (see [Results](#results)).
-  With the 512-token context of [Unit tests](#unit-tests-cpu-mode), all 23
-  unit tests pass on a host CPU at LNC 1 and at LNC 2; their rerun on the
-  instance is pending.
 - **Tensor-parallel sizes and LNC.** Only TP 1 at LNC 1 runs on device. TP 2
-  runs only in the CPU unit tests. Other sizes, LNC 2 and more than one node
-  are untested.
+  runs only in the CPU unit tests. Other sizes, LNC 2 on device and more than
+  one node are untested.
 - **Context.** The logit validation covers prompts of 6 and 11 tokens plus 16
   decode tokens at a 2,048-token model length. The `vllm serve` long-prompt
-  smoke (a 1,726-token prompt and 256 completion tokens) checks the lengths
-  and the finish reason, not the logits. Accuracy at positions past those
+  smoke (a 1,726-token prompt and 256 completion tokens) checks the token
+  counts, not the logits. Accuracy at positions past those
   prompts is untested, and model lengths above 2,048 tokens (up to
   `max_position_embeddings` 4,096) are untested.
 - **Prefill.** Chunked prefill with segmented prefill runs only in the CPU

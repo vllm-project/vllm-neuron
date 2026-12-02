@@ -107,7 +107,7 @@ but no test runs it.
 | --- | --- |
 | BF16 weights and compute | Device: `test_model_accuracy[1-2048]` and `[4-2048]`. CPU: the component and tiny end-to-end tests. |
 | Tensor parallelism | Device: TP 1 at LNC 1. CPU: TP 1 and TP 2 end to end and per component. Other TP sizes and LNC 2 are untested on device. |
-| Context | Device: prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one 1,726-token prompt plus 256 decode tokens in the `vllm serve` long-prompt smoke (lengths and finish reason only). Accuracy past the logit-test prompts is untested, and so are model lengths above 2,048 tokens (up to `max_position_embeddings` 4,096). |
+| Context | Device: prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one 1,726-token prompt plus 256 decode tokens in the `vllm serve` long-prompt smoke (token counts only). Accuracy past the logit-test prompts is untested, and so are model lengths above 2,048 tokens (up to `max_position_embeddings` 4,096). |
 | Single-step prefill (`NF.flash_attention`) | Device: both integration cases. CPU: `test_attention_prefill`, `test_logits_match_hf[wide-tp1]` and `[tiny-tp2]`. |
 | Chunked prefill with segmented prefill (prior through `NF.flash_attention`) | CPU only: `test_logits_match_hf[tiny-segmented]` (a 700-token prompt in two 512-token steps). |
 | Fused decode kernel (`NF.attention_decode`) | Device: both integration cases. On CPU the same call runs `torch_attention_decode` (`test_attention_prefill_to_decode`, the tiny end-to-end tests). |
