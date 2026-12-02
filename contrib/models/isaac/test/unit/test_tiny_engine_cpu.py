@@ -169,6 +169,7 @@ def _hf_teacher_forced_logits(model_dir: str, tokens: list[int], dtype):
 
 def test_engine_serves_tiny_checkpoint(tiny_checkpoint):
     """The vLLM engine serves the tiny checkpoint, and its logits match HF."""
+    from transformers import Qwen2Tokenizer
     from vllm import SamplingParams
 
     with _llm(tiny_checkpoint) as llm:
@@ -177,8 +178,10 @@ def test_engine_serves_tiny_checkpoint(tiny_checkpoint):
         assert model_config.dtype == torch.bfloat16
         assert not model_config.is_multimodal_model
         assert not model_config.uses_mrope
+        # vLLM wraps the tokenizer class in a cached subclass.
         tokenizer = llm.get_tokenizer()
-        assert type(tokenizer).__name__ == "Qwen2Tokenizer"
+        assert isinstance(tokenizer, Qwen2Tokenizer)
+        assert len(tokenizer) == 151936
 
         outputs = llm.generate(
             [{"prompt_token_ids": PROMPT}],
