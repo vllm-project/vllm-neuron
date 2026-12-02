@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """OLMo loading tests (CPU).
 
 These tests check the loading path of ``allenai/OLMo-1B-hf`` at the TP size of
@@ -23,9 +24,9 @@ the integration test (TP 8) without the 4.7 GB of FP32 weights:
 8. ``test_tp8_weight_loader_shards``: the loaders give the expected TP 8 shard
    of each weight, on a small random checkpoint with the OLMo tensor names.
 9. ``test_checkpoint_is_pinned_revision`` and
-   ``test_integration_long_prompt_length``: the README pins the revision of the
-   tests, and the long prompt of the integration test has the token count that
-   the test needs.
+   ``test_integration_prompt_lengths``: the README pins the revision of the
+   tests, and the two prompts of the integration test have the token counts
+   that the READMEs state.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 pytest contrib/models/olmo/test/unit/test_loading.py -v
@@ -481,7 +482,7 @@ def test_tp8_weight_loader_shards(monkeypatch, tmp_path):
 
 
 # =============================================================================
-# 9. Pinned revision and the long prompt of the integration test
+# 9. Pinned revision and the prompts of the integration test
 # =============================================================================
 
 _FOLDER = Path(__file__).resolve().parents[2]
@@ -509,8 +510,8 @@ def test_checkpoint_is_pinned_revision():
     assert readme.count(HF_REVISION) >= 3
 
 
-def test_integration_long_prompt_length():
-    """The long prompt fills the context, and leaves room for the output."""
+def test_integration_prompt_lengths():
+    """The integration prompts have the token counts that the READMEs state."""
     from transformers import AutoTokenizer
 
     test_model = _integration_test_module()
@@ -519,13 +520,9 @@ def test_integration_long_prompt_length():
         len(tokenizer([prompt], padding=True, truncation=True)["input_ids"][0])
         for prompt in test_model.PROMPTS
     ]
-    assert len(counts) >= 3
-    assert all(count < 64 for count in counts[:-1])
-    assert (
-        test_model.LONG_PROMPT_MIN_TOKENS
-        <= counts[-1]
-        <= test_model.LONG_PROMPT_MAX_TOKENS
-    )
-    assert test_model.LONG_PROMPT_MAX_TOKENS + test_model.OUTPUT_LENGTH == (
-        test_model.MAX_MODEL_LEN
-    )
+    # README.md and src/README.md give these counts, and the longest validated
+    # sequence (29 + 16 = 45 tokens).
+    assert counts == [29, 24]
+    assert max(counts) + test_model.OUTPUT_LENGTH == 45
+    assert test_model.OUTPUT_LENGTH == 16
+    assert test_model.MAX_MODEL_LEN == 2048

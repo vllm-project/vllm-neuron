@@ -150,9 +150,11 @@ Run each command from the repository root. Every contrib folder has a
 `--import-mode=importlib`).
 
 The integration test serves the model through vLLM on Neuron and validates its
-raw logits against a HuggingFace reference: three prompts (two short prompts
-and a 2,018-token prompt), 16 generated tokens each, at batch 1 and batch 4,
-with a 2,048-token model length. It runs TP 8 at LNC 1 on one trn2.48xlarge.
+raw logits against a HuggingFace reference: two short prompts (29 and 24
+tokens), 16 generated tokens each, at batch 1 and batch 4, with a 2,048-token
+model length (`max_model_len`). The longest validated sequence is 45 tokens;
+logit accuracy at longer contexts is untested. It runs TP 8 at LNC 1 on one
+trn2.48xlarge.
 Set `OLMO_CHECKPOINT_PATH` to a local copy of the pinned revision, or let the
 test download it:
 
@@ -178,7 +180,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   the config parse, the factory checks (including the prefill-step and KV
   cache dtype checks), the TP-size checks, the prefill KV write of a padding
   slot, the checkpoint mapping coverage, the TP 8 weight-loader shards, the
-  pinned revision of this README, and the token count of the long prompt of
+  pinned revision of this README, and the token counts of the two prompts of
   the integration test.
 - `test_components.py` (3 tests): the non-parametric LayerNorm and RoPE
   against HF.
@@ -223,13 +225,21 @@ Device results pending.
 
 #### Serve smoke
 
-Device results pending.
+Device results pending: the three prompts `The capital of France is`,
+`1, 2, 3, 4, 5,` and `def fibonacci(n):` at `max_tokens` 32 and `temperature`
+0, and one long-prompt request (a 1,472-token prompt, `max_tokens` 512) that
+checks the prompt and completion lengths only.
 
 ### Exceptions
 
 - **Other tensor-parallel sizes.** TP 8 is the only device setup. TP 2 runs
   in the CPU tests only; TP 1 and TP 4 are untested.
 - **LNC 2, Trn3, and other plugin versions** are untested.
+- **Contexts longer than the tested prompts.** The logit test validates
+  prompts of 29 and 24 tokens with 16 generated tokens (45 positions at most)
+  under a 2,048-token `max_model_len`. Logit accuracy for longer sequences, up
+  to the 2,048 positions, is untested; the long-prompt serve smoke checks only
+  the prompt and completion lengths, not the output.
 - **Context beyond 2,048 tokens.** `max_position_embeddings` is 2,048. A
   larger `--max-model-len` needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`, and it is
   untested.

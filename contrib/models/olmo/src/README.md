@@ -95,7 +95,8 @@ it.
 | Prefill (flash attention, sequence parallel) | Covered by CPU tests (tiny model, TP 2); integration test (device) |
 | Prefill KV write with padding slots | Covered by CPU tests (`test_prefill_kv_write_pad_slot`, tiny model) |
 | Fused decode attention kernel, more than one KV head per rank | Covered by CPU tests (NKI simulator and torch fallback, tiny model); integration test (device) |
-| Context up to 2048 tokens | Integration test (device): a 2,018-token prompt plus 16 generated tokens |
+| Prompts of 29 and 24 tokens plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
+| Sequences longer than 45 tokens, up to 2048 | Untested (no logit-validated sequence reaches them) |
 | Batch 4 decode | Integration test (device) |
 | Segmented prefill | Implemented, untested (every test prefills each prompt in one step) |
 | `max_num_batched_tokens` below `max_model_len` without segmented prefill | Not supported (the factory rejects it) |
@@ -117,10 +118,11 @@ The tests that ship with this model are in the folder above this one:
 - `test/unit/test_loading.py`: vLLM model protocol, plugin entry point, config
   parse, factory and engine checks, TP checks, the prefill KV write of a
   padding slot, checkpoint mapping coverage (from the safetensors header), TP 8
-  weight-loader shards, the pinned revision, and the long-prompt token count.
+  weight-loader shards, the pinned revision, and the token counts of the
+  integration prompts.
 - `test/unit/test_components.py`: LayerNorm and RoPE against HF.
 - `test/unit/test_tiny_e2e.py`: a random-weight tiny OLMo served through vLLM
   at TP 2 in CPU mode, compared with HF.
 - `test/integration/test_model.py`: serves `allenai/OLMo-1B-hf` through vLLM
-  at TP 8 and compares the raw logits of three prompts with a HuggingFace
+  at TP 8 and compares the raw logits of two short prompts with a HuggingFace
   golden reference.
