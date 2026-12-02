@@ -88,12 +88,12 @@ gives no KV segment size for such a bucket).
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 (device results pending); CPU tests at TP 2 and 4 |
-| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts. Serving: one request with a prompt of up to 1728 tokens, without a logit check (device results pending). Longer prompts and contexts above 2048 tokens are untested |
+| BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 and LNC 1 on vLLM Neuron 0.32.0.1.3.0 (`test_model_accuracy[1-2048]` and `[4-2048]` passed); CPU tests at TP 2 and 4 |
+| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts (6 and 11 tokens, 16 generated tokens each). Serving: one `vllm serve` request with a 1,708-token prompt and 256 generated tokens (1,964 of the 2,048 positions), without a logit check. Longer prompts and contexts above 2048 tokens are untested |
 | Segmented chunked prefill | Implemented | `test_tiny_e2e.py` (512) and `test_components_cpu.py` (64) in CPU mode only |
-| Flash prefill (one-step prompts) | Implemented | Integration test (device results pending); `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
+| Flash prefill (one-step prompts) | Implemented | Integration test and `vllm serve` smokes on vLLM Neuron 0.32.0.1.3.0 (every prompt prefilled in one step, prompts of up to 1,708 tokens); `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
 | Padding slots in KV writes | Implemented | `test_components_cpu.py` in CPU mode |
-| Threshold early exit | Implemented | Integration test (device results pending); `test_components_cpu.py`, `test_checkpoint_cpu.py` |
+| Threshold early exit | Implemented | Integration test on vLLM Neuron 0.32.0.1.3.0, with the checkpoint's threshold of 1.0; `test_components_cpu.py`, `test_checkpoint_cpu.py` |
 | Fixed `early_exit_step` | Implemented | `test_components_cpu.py` only |
 | FP8 KV cache, prompt embeddings | Implemented | Not tested |
 | Prefix caching, sampled requests | Not validated | None |
