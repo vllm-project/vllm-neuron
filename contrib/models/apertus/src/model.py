@@ -34,8 +34,8 @@ xIELU and the down projection on chip, and it returns an FP32 partial sum.
 The TP reduction of the MLP also adds in FP32.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    Apertus-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code.
+  # <-- MODEL-SPECIFIC: ...    Apertus-specific code.
 """
 
 import math
