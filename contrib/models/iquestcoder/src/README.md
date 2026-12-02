@@ -95,26 +95,34 @@ serve example use TP 8 at LNC 2.
 ## Feature status
 
 The statuses come from the code in this folder and from what the tests in
-`test/` run. "Device integration test" means that
-`test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 2, a
-2048-token model length, two prompts of 6 and 11 tokens, 16 validated tokens
-each, batch 1 and 4); its results are pending in the Validation report of the
-model folder's `README.md`.
+`test/` run. The device results are in the validation report of the model
+folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, one `trn2.48xlarge`, TP 8 at
+LNC 2, a 2048-token model length). "Device integration test" means that
+`test/integration/test_model.py` runs the feature on Neuron and validates its
+logits (two short prompts of 6 and 11 tokens, 16 validated tokens each, batch
+1 and 4). "Serve smoke" means the three short `/v1/completions` requests
+against the serve example of the model folder's `README.md`. "Serve
+long-prompt smoke" means one `/v1/completions` request against the same
+server with a 1,450-token prompt and 512 generated tokens (1,962 of the 2,048
+positions); it checks the prompt and completion lengths, and compares no
+logits.
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Device integration test |
-| TP 8, LNC 2, single node | Device integration test |
+| TP 8, LNC 2, single node | Device integration test; serve smoke |
 | TP 1, 2, 4 | Valid head layouts, not validated on device. CPU mode covers TP 1 and TP 2 with a tiny random-weight model, and TP 2 with one tiny decoder layer. |
-| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step) |
+| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step); serve long-prompt smoke (the 1,450-token prompt in one step, no logit check) |
 | Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
-| Fused decode attention kernel | Device integration test (16 decode steps per prompt) |
-| On-device greedy sampling | Device integration test |
-| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False`; the tokenizer cannot decode the padding ids 75885 to 76799 |
+| Fused decode attention kernel | Device integration test (16 decode steps per prompt); serve long-prompt smoke (512 decode steps after the 1,450-token prompt, no logit check) |
+| On-device greedy sampling | Device integration test; serve smoke |
+| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False`; the tokenizer cannot decode the padding ids 75885 to 76799. Logprobs through the OpenAI server are untested |
+| Plugin entry point (`pip install -e`) | Serve smoke, after the install (the installed environment lists `iquestcoder_neuron.plugin:register` among the `vllm.general_plugins` entry points, and the server log shows the factory building `iquestcoder_neuron.model.IQuestCoderForCausalLM`); a CPU unit test calls `plugin.register()` |
 | Context up to 27 positions (prompt plus 16 generated tokens) | Device integration test |
-| Context beyond the tested prompts, up to 2048 tokens | Untested for logit accuracy |
+| Context up to 1,962 positions (a 1,450-token prompt plus 512 generated tokens) | Serve long-prompt smoke only, no logit check |
+| Context beyond 1,962 positions, up to the 2048-token model length | Untested |
 | Context beyond 2048 tokens (up to 131072) | Untested |
-| Decode batch sizes 1 and 4 | Device integration test; other batch sizes untested |
+| Decode batch sizes 1 and 4 | Device integration test; the server warms up one decode batch bucket (4), and one serve smoke request carried 3 prompts. Other batch sizes untested |
 | Prefix caching | Untested (the tests and the serve example turn it off) |
 | FP8 KV cache (`--kv-cache-dtype`) | Kept from the Llama3 code, untested |
 | Data parallelism, decode context parallelism | Kept from the Llama3 code, untested |
