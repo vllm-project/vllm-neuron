@@ -327,15 +327,19 @@ instance.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the default native route), no Neuron device | 35 passed, 0 failed, 0 skipped (41.39 s) |
-| `test_model_accuracy[1-4096]` | TP 8, LNC 1, BF16, batch 1, model length 4,096, single-step prefill (`max_num_batched_tokens` 4,096), 2 prompts (7 and 12 tokens with the BOS token) × 16 greedy tokens, on-device greedy sampling | PASSED (123.534 s) on the aggregate σ-ratio 0.8566 ≤ 1.0. Two-way validation 1/2 prompts: prompt 2 is over K5 and K50 at generated token 1 (below). No argmax divergence. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
-| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (114.106 s) on the aggregate σ-ratio 0.8566 ≤ 1.0. Two-way validation 1/2 prompts, the same prompt over K5 and K50 at the same token in all 4 rows. No argmax divergence. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the default native route), no Neuron device | 35 passed, 0 failed, 0 skipped (42.46 s) |
+| `test_model_accuracy[1-4096]` | TP 8, LNC 1, BF16, batch 1, model length 4,096, single-step prefill (`max_num_batched_tokens` 4,096), 2 prompts (7 and 12 tokens with the BOS token) × 16 greedy tokens, on-device greedy sampling | PASSED (95.083 s): `result.passed` on the aggregate σ-ratio 0.8566 ≤ 1.0, then the asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2. Two-way validation 1/2 prompts: prompt 2 is over K5 and K50 at generated token 1 (below). No argmax divergence |
+| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (113.774 s): `result.passed` on the aggregate σ-ratio 0.8566 ≤ 1.0, then the asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2. Two-way validation 1/2 prompts, the same prompt over K5 and K50 at the same token in all 4 rows. No argmax divergence |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/gritlm` (the plugin entry point registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 2,993-token prompt (a synthetic ledger of 85 trade records and a request for a report), `max_tokens` 1024, `temperature` 0, `ignore_eos` | passed: 2,993 prompt tokens, 1,024 completion tokens (4,017 of the 4,096 positions), `finish_reason` `length`, 16.6 s |
 
-The integration test took 238.54 s for both cases, including the HuggingFace
-reference (computed once, in 20.94 s, then read from the cache) and the graph
-compilation of each case (58.51 s and 50.12 s).
+The integration test took 209.74 s for both cases, including the graph
+extraction, compilation and warmup of each case (59.89 s and 50.42 s). Both
+cases read the HuggingFace reference logits from the golden cache
+(`VLLM_NEURON_GOLDEN_CACHE_DIR`), whose entry is keyed on the model, the
+dtype, the golden variant (the reference loader and the pinned revision), the
+prompts and the output length, so the run computed no reference on the host
+CPU.
 
 The long-prompt smoke checks the prompt length, the completion length and the
 finish reason only; the logit test is the accuracy check. Its first 60
@@ -372,7 +376,7 @@ Both cases passed `result.passed` on the aggregate σ-ratio (0.8566 in both,
 ≤ 1.0), not on the per-prompt two-way check (1/2 prompts) and not on `agg_bc`
 (FAIL in both). The per-prompt FP32 checks `pp_max_linf_1.5x` and
 `pp_max_l2_1.5x`, which the test asserts after `result.passed`, are 2/2 in
-both cases.
+both cases, so both assertions of the shipped test held.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens, with the token where it peaks; ratio of the two printed maxima). The

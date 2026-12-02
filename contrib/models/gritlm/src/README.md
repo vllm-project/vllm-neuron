@@ -110,7 +110,8 @@ The statuses come from the code in this folder and from what the tests in
 `test/` run on vLLM Neuron 0.32.0.1.3.0. "Device integration test" means that
 `test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 1, a
 4096-token model length, the two short prompts of the test, 7 and 12 tokens,
-16 validated tokens each, batch 1 and 4) and passed. "Serve smoke" means that
+16 validated tokens each, batch 1 and 4) and passed both of its assertions,
+`result.passed` and the per-prompt FP32 checks. "Serve smoke" means that
 the serve command of the model folder's `README.md` ran on Neuron and answered
 the three short requests and the long-prompt request, whose outputs are not
 checked against a reference. The results are in the Validation report of that
@@ -124,7 +125,7 @@ checked against a reference. The results are in the Validation report of that
 | Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one step of the 4096-token bucket); the long-prompt serve smoke prefills a 2,993-token prompt in one step, output not checked |
 | Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
 | Fused decode attention kernel | Device integration test (15 decode steps per prompt after the token from the prefill); the long-prompt serve smoke decodes 1,023 steps up to 4,017 positions, output not checked |
-| On-device greedy sampling | Device integration test |
+| On-device greedy sampling | Device integration test; serve smoke (`"all_greedy": true`) |
 | Context of the two short prompts plus 16 generated tokens | Device integration test |
 | Context beyond the tested prompts, up to 4096 tokens | Untested for logit accuracy. The long-prompt serve smoke (2,993 prompt and 1,024 generated tokens) checks only the token counts and the finish reason |
 | Sliding-window attention (contexts above 4096 tokens) | Not implemented: the factory refuses a `max_model_len` above 4096 |
