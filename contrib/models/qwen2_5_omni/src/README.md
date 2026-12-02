@@ -90,7 +90,7 @@ smaller than `max_model_len` in that case.
 | One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
 | Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts (29 and 24 tokens), model length 2048 | Covered by the integration test, device results pending |
+| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
 | Contexts longer than the test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |

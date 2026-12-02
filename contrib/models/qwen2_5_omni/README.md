@@ -172,7 +172,7 @@ otherwise.
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 4
 and LNC 1 and validates its logits against the HF reference of the thinker
-text model, with two short prompts (29 and 24 tokens) and 16 generated
+text model, with two short prompts and 16 generated
 tokens each at a 2048-token model length, batch 1 and batch 4. It asserts
 `result.passed` of `multi_prompt_logit_validation`. It needs 4 NeuronCores of
 one `trn2.48xlarge`. The test registers the architecture in its own process
@@ -240,7 +240,7 @@ tokens with `max_tokens` 512, against the serve command in Usage.
 | Architecture class | `Qwen2_5OmniModel` (the `architectures` field of the checkpoint) |
 | Implementation | Thinker text decoder and thinker `lm_head`, BF16 |
 | Parallelism | TP 4 at LNC 1 on one `trn2.48xlarge` (7 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 2048`; the integration test prompts have 29 and 24 tokens |
+| Context length | `--max-model-len 2048`; the integration test uses two short prompts |
 | Prefill | One step per prompt (`--max-num-batched-tokens 2048`) |
 | Registration | `pip install -e contrib/models/qwen2_5_omni` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
 | Model-specific serving args | `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, and `logical_nc_config`, `num_batched_tokens_buckets` and `num_seqs_buckets` in `--additional-config` |
@@ -250,8 +250,8 @@ tokens with `max_tokens` 512, against the serve command in Usage.
 - Only TP 4 at LNC 1 on one `trn2.48xlarge` is the tested setup. Other TP
   degrees (the model also accepts TP 1 and TP 2) and LNC 2 are untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- The logit test covers only the two short prompts (29 and 24 tokens, plus
-  16 generated tokens). Longer contexts are untested by the logit test: the
+- The logit test covers only the two short prompts (plus 16 generated
+  tokens). Longer contexts are untested by the logit test: the
   long-prompt serve smoke checks only the generated text of one prompt of
   1,280 to 1,472 tokens. Model lengths above 2048 tokens are untested. The
   checkpoint's `max_position_embeddings` is 32768.
