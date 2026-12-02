@@ -48,10 +48,10 @@ differences from vLLM's class:
 ### Serve with the OpenAI-compatible server
 
 The configuration below is the batch-4 configuration of the integration test:
-one trn2.48xlarge node, TP 8 at LNC 2, a 9216-token model length (room for an
-8192-token prompt and 1024 generated tokens), 1024-token prefill chunks and up
-to 4 sequences. At LNC 2 a trn2.48xlarge has 64 logical NeuronCores, and TP 8
-uses 8 of them (16 physical NeuronCores).
+one trn2.48xlarge node, TP 8 at LNC 2, a 9216-token model length (prompt plus
+generated tokens), 1024-token prefill chunks and up to 4 sequences. At LNC 2
+a trn2.48xlarge has 64 logical NeuronCores, and TP 8 uses 8 of them (16
+physical NeuronCores).
 
 vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1, where a rank has 12 GiB of HBM.
 The BF16 weights are about 65 GB, about 8 GB per rank at TP 8, which leaves
@@ -60,8 +60,9 @@ per rank) with the top-level `"logical_nc_config": 2` key of
 `--additional-config`. Setting `NEURON_LOGICAL_NC_CONFIG=2` in the environment
 has the same effect.
 
-The first start compiles the 61-layer graphs, which takes longer than the
-default engine-start and per-graph compile timeouts, so raise them:
+The first start compiles the 61-layer graphs. The integration test and this
+example set three timeouts high as a margin for that compile (vLLM's defaults
+for the engine start and for one model execution are 600 s and 300 s):
 
 ```bash
 export VLLM_ENGINE_READY_TIMEOUT_S=5400
@@ -83,8 +84,8 @@ vllm serve zai-org/GLM-4-32B-0414 \
 
 `--max-num-batched-tokens 1024` below `--max-model-len 9216` makes prefill run
 as segmented (chunked) prefill with one 1024-token graph and a 1024-token KV
-segment: an 8192-token prompt takes 8 prefill steps, and each chunk after the
-first attends to the K/V of the earlier chunks in the paged KV cache. vLLM
+segment: a prompt takes one prefill step per 1024 tokens, and each chunk after
+the first attends to the K/V of the earlier chunks in the paged KV cache. vLLM
 Neuron 0.32.0.1.3.0 turns segmented prefill on by default only when
 `--max-num-batched-tokens` is a supported KV segment size (512, 1024, 2048,
 4096 or 8192) below `--max-model-len`. With another value below
@@ -198,17 +199,17 @@ on one node, with the offline `LLM(...)` API, in the configuration of the
 serve example above (with `max_num_seqs` equal to the batch size): a
 9216-token model length, segmented prefill in 1024-token chunks (one
 1024-token prefill graph, KV segment 1024), BF16 and on-device greedy
-sampling. The test builds two prompts from fixed text in the test file, a
-prose document whose sections repeat in a fixed order and a Python module of
-small generated functions, and cuts each one at a sentence or function
-boundary to 8000 to 8192 tokens of the checkpoint's tokenizer. Each prompt
-runs as 8 prefill chunks. The test validates the raw logits of 16 decoded
-tokens per prompt against a HuggingFace reference (FP32 baseline and BF16
-teacher-forced pass), at batch 1 and batch 4 (four copies of each prompt),
-cases `[1-9216]` and `[4-9216]`. The tolerance map is the bf16 dense-golden
-map of the template (argmax bound 1e-5; top-5 0.03, top-50 0.05, top-1000
-0.08, all 0.09). The test asserts `result.passed`, and `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` on every prompt:
+sampling. It validates two short prompts defined in the test file, 29 and 24
+tokens with the checkpoint's tokenizer, as the template does; each one
+prefills in one chunk. GLM-4-0414 has no sliding window, ALiBi or chunked
+attention, so the test has no long-prompt case. The test validates the raw
+logits of 16 decoded tokens per prompt against a HuggingFace reference (FP32
+baseline and BF16 teacher-forced pass), at batch 1 and batch 4 (four copies
+of each prompt), cases `[1-9216]` and `[4-9216]`. The tolerance map is the
+bf16 dense-golden map of the template (argmax bound 1e-5; top-5 0.03, top-50
+0.05, top-1000 0.08, all 0.09). The test asserts `result.passed`: every
+prompt passes the two-way check against the tolerance map, or the aggregate
+sigma ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
 
 ```bash
 GLM4_0414_CHECKPOINT_PATH=/path/to/GLM-4-32B-0414 \
@@ -294,8 +295,14 @@ Device results pending.
 - Tensor parallel sizes other than 8, LNC 1, more than one node, and Trn3 are
   not tested on device. CPU mode covers TP 2 (one decoder layer) and TP 4 (a
   tiny model).
-- Context beyond 9216 tokens (the checkpoint has 32768 positions), and batch
-  sizes other than 1 and 4, are not tested.
+- Logit accuracy is validated on the two short prompts (29 and 24 tokens)
+  only. Longer prompts, including a prompt that spans several prefill chunks,
+  are untested for accuracy. Prompts up to 8,128 tokens with 1,024 generated
+  tokens run on device only in the serve long-prompt smoke of the validation
+  report, which checks that the request completes and compares no logits.
+- Prompts longer than 8,128 tokens and context beyond 9216 tokens (the
+  checkpoint has 32768 positions) are untested. Batch sizes other than 1 and
+  4 are not tested.
 - Full prefill in one step is not tested on device: the device configuration
   uses segmented prefill. CPU mode covers it with a tiny model.
 - Logits are validated for the first 16 generated tokens of each prompt only.

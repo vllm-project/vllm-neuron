@@ -104,8 +104,12 @@ LNC 2.
 The statuses come from the code in this folder and from what the tests in
 `test/` run. "Device integration test" means that
 `test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 2, a
-9216-token model length, two prompts of 8000 to 8192 tokens, 16 validated
-tokens each, batch 1 and 4). The device results on vLLM Neuron 0.32.0.1.3.0
+9216-token model length with 1024-token prefill chunks, two short prompts of
+29 and 24 tokens, 16 validated tokens each, batch 1 and 4). "Serve
+long-prompt smoke" means one `/v1/completions` request with a prompt of up to
+8,128 tokens and 1,024 generated tokens against the serve example of the
+model folder's `README.md`; it checks that the request completes and compares
+no logits. The device results on vLLM Neuron 0.32.0.1.3.0
 are pending; they go in the Validation report of the model folder's
 `README.md`.
 
@@ -114,14 +118,15 @@ are pending; they go in the Validation report of the model folder's
 | BF16 checkpoint and compute | Device integration test |
 | TP 8 at LNC 2, single node | Device integration test |
 | TP 2, 4, 16, and LNC 1 | Implemented, not validated on device. CPU mode covers TP 4 with a tiny random-weight model and TP 2 with one tiny decoder layer. |
-| Segmented (chunked) prefill, 1024-token chunks | Device integration test: 8 chunks per prompt, each chunk after the first attends to the earlier chunks in the paged KV cache. CPU mode also covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
+| Segmented (chunked) prefill, 1024-token chunks | Device integration test with one chunk per prompt. A prompt that spans several chunks (each chunk after the first attends to the earlier chunks in the paged KV cache): serve long-prompt smoke only, no logit check. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model, against HF. |
 | Full prefill in one step | Implemented, not validated on device: the device configuration sets `max_num_batched_tokens` 1024 below `max_model_len` 9216. CPU mode covers it with a tiny model. |
 | Chunked prefill without segmented prefill | Rejected by the factory. CPU mode covers the rejection with a tiny model and the check itself with unit cases. |
 | Padding slot (-1) in the prefill KV write | Sent to the null block. A CPU unit test covers the full-prefill write. |
-| Fused decode attention kernel | Device integration test (16 decode steps after each 8k-token prompt) |
+| Fused decode attention kernel | Device integration test (16 decode steps after each short prompt) |
 | On-device greedy sampling | Device integration test |
-| Context up to 9216 tokens | Device integration test |
-| Context beyond 9216 tokens (up to 32768) | Implemented, not validated |
+| Logit accuracy beyond the two short prompts | Untested |
+| Prompts up to 8,128 tokens with 1,024 generated tokens | Serve long-prompt smoke only, no logit check |
+| Prompts longer than 8,128 tokens, context beyond 9216 tokens (up to 32768) | Implemented, untested |
 | Decode batch sizes 1 and 4 | Device integration test; other batch sizes not validated |
 | Prefix caching | Not validated (the tests and the serve example disable it). The plugin requires segmented prefill for it. |
 | `inputs_embeds` | Not supported, pass `input_ids` |
@@ -149,9 +154,9 @@ The tests are in the folder above this one:
   TP 4 on a random-weight tiny GLM-4, against HF, with full and segmented
   prefill, and the rejection of chunked prefill without segmented prefill.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and LNC 2 with a 9216-token model length, builds two prompts of 8000 to
-  8192 tokens, and compares the raw logits of 16 generated tokens with a
-  HuggingFace golden reference at batch 1 and batch 4.
+  TP 8 and LNC 2 with a 9216-token model length and 1024-token prefill
+  chunks, and compares the raw logits of 16 generated tokens for two short
+  prompts with a HuggingFace golden reference at batch 1 and batch 4.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_glm4_src`.

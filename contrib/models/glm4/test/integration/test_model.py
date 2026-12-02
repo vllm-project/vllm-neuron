@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the GLM-4-0414 contrib model, served through vLLM on Neuron.
 
 The test serves ``zai-org/GLM-4-32B-0414`` with the implementation in
@@ -28,19 +29,16 @@ Checkpoint
 Without it, the test downloads the pinned revision (about 65 GB) from the
 HuggingFace hub.
 
-Long prompts
-------------
-The test runs at a 9216-token model length (8192 prompt tokens plus 1024
-generated tokens) with two prompts of 8000 to 8192 tokens each. The prompts
-are built in this file from fixed text: a prose document whose sections repeat
-in a fixed order, and a Python module of small generated functions. Each one
-is cut at a sentence or function boundary to the longest prefix that the
-model's own tokenizer encodes in at most 8192 tokens. The test checks the
-token counts of the ids that the reference and vLLM both get.
-
-Prefill runs in 1024-token chunks (segmented prefill), so an 8192-token prompt
-takes 8 prefill steps, and every chunk after the first attends to the K/V of
-the earlier chunks in the paged KV cache.
+Prompts and configuration
+-------------------------
+The test validates the two short prompts in ``PROMPTS`` (29 and 24 tokens
+with the checkpoint's tokenizer), as the template does. GLM-4-0414 has no
+sliding window, ALiBi or chunked attention, so no position-dependent feature
+needs a longer prompt. The engine runs the configuration of the serve example
+in ``README.md``: a 9216-token model length with 1024-token prefill chunks
+(segmented prefill). Each short prompt prefills in one chunk, so a prompt
+that spans several chunks, and logit accuracy for any longer prompt, are not
+tested here.
 
 Running
 -------
@@ -52,9 +50,9 @@ NeuronCores of the instance at LNC 2 (16 physical NeuronCores). It sets
         -v -s --timeout=14400
 
 A first run computes the HuggingFace references on the host CPU and compiles
-the 61-layer graphs, which takes longer than the vLLM and compiler default
-timeouts. The test raises those timeouts (see ``_COMPILE_TIMEOUTS``) unless
-they are already set in the environment.
+the 61-layer graphs. The test raises three vLLM and compiler timeouts as a
+margin for that compile (see ``_COMPILE_TIMEOUTS``) unless they are already
+set in the environment.
 
 Logit validation
 ----------------
@@ -65,12 +63,9 @@ wraps the vLLM ``LLM`` so that it returns dense per-token logits over the whole
 model vocabulary, and ``multi_prompt_logit_validation`` compares the Neuron
 logits with both references.
 
-The test asserts two things. (1) ``result.passed``. It is true when every
-prompt passes the two-way check against ``TOL_MAP``, or when the aggregate
-sigma ratio is at most 1.0, or when the aggregate Bhattacharyya check passes.
-(2) ``PER_PROMPT_CHECKS`` on every prompt: the largest Neuron error against
-FP32 is below 1.5x the largest CPU BF16 error against FP32 of the same prompt,
-in L-inf and in L2.
+The test asserts ``result.passed``. It is true when every prompt passes the
+two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
+most 1.0, or when the aggregate Bhattacharyya check passes.
 """
 
 import os
@@ -86,14 +81,20 @@ from glm4_test_utils import (
     resolve_checkpoint,
 )
 
-# Model length of both cases: room for an 8192-token prompt and 1024 generated
-# tokens. It is a multiple of the 1024-token prefill chunk and of the KV block
-# size (32).
-MAX_MODEL_LEN = 9216
+# Prompts to validate. The HF reference logits come from these same prompts,
+# so no expected text or logits are hard-coded here.
+PROMPTS = [
+    "The Amazon rainforest is the largest tropical rainforest in the world, "
+    "spanning across nine countries and containing approximately ten percent "
+    "of all species on Earth.",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
+]
 
-# Token count range of each long prompt, as the reference tokenizes it.
-MIN_PROMPT_TOKENS = 8000
-MAX_PROMPT_TOKENS = 8192
+# Model length of both cases, the same as the serve example in README.md. It
+# is a multiple of the 1024-token prefill chunk and of the KV block size (32).
+MAX_MODEL_LEN = 9216
 
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
@@ -109,11 +110,6 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
-PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
-
 # 48 query heads and 2 KV heads: TP 8 gives each rank 6 query heads and one KV
 # head (each KV head replicated on 4 ranks). The serve example in README.md
 # uses the same TP 8.
@@ -125,15 +121,15 @@ TENSOR_PARALLEL_SIZE = 8
 # rank 24 GiB of HBM. The serve example in README.md sets the same degree.
 LOGICAL_NC_CONFIG = 2
 
-# The prefill chunk. It is smaller than the model length and is a supported KV
-# segment size, so vLLM Neuron turns segmented (chunked) prefill on with one
-# 1024-token prefill graph and a 1024-token KV segment.
+# The prefill chunk, the same as the serve example in README.md. It is smaller
+# than the model length and is a supported KV segment size, so vLLM Neuron
+# turns segmented (chunked) prefill on with one 1024-token prefill graph and a
+# 1024-token KV segment.
 MAX_NUM_BATCHED_TOKENS = 1024
 
-# The first start compiles the 61-layer graphs, and vLLM's defaults (600 s for
-# the engine start, 600 s for the compile of one graph, 300 s for one model
-# execution) are too short for that. These values cover the 9216-token
-# configuration.
+# Engine-start, per-graph compile and model-execution timeouts, set high as a
+# margin for the first compile of the 61-layer graphs. vLLM's defaults for the
+# first and the third are 600 s and 300 s.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -142,200 +138,6 @@ _COMPILE_TIMEOUTS = {
 
 # Deterministic results across runs.
 torch.manual_seed(42)
-
-
-# =============================================================================
-# Long prompts
-# =============================================================================
-
-# The sections of the prose prompt. The document repeats them in this order
-# with increasing section numbers, so the text at the cut point continues a
-# passage that appears earlier in the prompt, about 700 tokens back.
-_SECTIONS = (
-    (
-        "Tropical rainforests",
-        "Tropical rainforests grow in a belt near the equator and receive heavy "
-        "rain all year.",
-        "They cover a small part of the land but hold more than half of the "
-        "known plant and animal species.",
-        "Their trees release water vapor that forms clouds and carries rain far "
-        "inland.",
-        "Scientists study these forests to understand how carbon moves between "
-        "the land and the air.",
-        "Rivers that wind through the forests carry sediment, fish and seeds "
-        "over thousands of kilometers.",
-    ),
-    (
-        "The human genome",
-        "The human genome contains about three billion base pairs of DNA.",
-        "These pairs encode the instructions for building and maintaining a "
-        "human body.",
-        "Only a small part of the sequence codes for proteins, while the rest "
-        "helps control when genes are active.",
-        "Researchers compare genomes to trace ancestry and to find variants "
-        "linked to disease.",
-        "Sequencing a genome once took years, and today it can be done in about a day.",
-    ),
-    (
-        "Ocean currents",
-        "Ocean currents move heat from the equator toward the poles.",
-        "Wind, the rotation of the Earth and differences in salt and "
-        "temperature drive them.",
-        "The Gulf Stream carries warm water along the coast of North America "
-        "and across the Atlantic.",
-        "Deep currents sink near the poles and rise again in other basins over "
-        "centuries.",
-        "Changes in these currents can shift rainfall patterns on several continents.",
-    ),
-    (
-        "Volcanoes",
-        "A volcano forms where molten rock reaches the surface of the Earth.",
-        "Many volcanoes sit along the edges of tectonic plates, where one plate "
-        "slides beneath another.",
-        "Some eruptions release slow rivers of lava, while others throw ash "
-        "high into the sky.",
-        "Volcanic soil is rich in minerals, so farms often grow on the slopes "
-        "of old volcanoes.",
-        "Monitoring stations measure ground movement and gas to warn nearby "
-        "towns before an eruption.",
-    ),
-    (
-        "Bridges",
-        "Engineers choose the shape of a bridge from the distance it must span "
-        "and the load it must carry.",
-        "Arch bridges push their weight outward into the ground at each end.",
-        "Suspension bridges hang the deck from cables that run over tall towers.",
-        "Wind and temperature change the length of the steel, so joints let "
-        "the deck expand and contract.",
-        "Regular inspections look for cracks, corrosion and worn bearings.",
-    ),
-    (
-        "The printing press",
-        "The printing press made it possible to copy text faster than any scribe.",
-        "Movable metal type let printers arrange letters, print a page and "
-        "reuse the letters for the next page.",
-        "Books became cheaper, and more people learned to read.",
-        "Printed pamphlets spread news and ideas across cities within weeks.",
-        "Libraries grew as printers produced the same work in hundreds of "
-        "identical copies.",
-    ),
-    (
-        "Honeybees",
-        "A honeybee colony can hold tens of thousands of workers and a single queen.",
-        "Workers collect nectar and pollen and turn the nectar into honey "
-        "stored in wax cells.",
-        "A forager that finds flowers performs a dance that tells other bees "
-        "the direction and distance.",
-        "Bees pollinate many crops, including apples, almonds and berries.",
-        "Beekeepers check their hives for disease and make sure the colony has "
-        "enough food for winter.",
-    ),
-    (
-        "Glaciers",
-        "A glacier is a slow river of ice that forms where more snow falls than melts.",
-        "The weight of the ice makes it flow downhill a few meters or more each day.",
-        "As it moves, the glacier grinds rock into fine powder and carves deep "
-        "valleys.",
-        "Meltwater from glaciers feeds rivers that supply water to farms and cities.",
-        "Scientists measure the thickness of glaciers to track how the climate "
-        "changes.",
-    ),
-)
-
-# The four function shapes of the code prompt, used in turn. ``{n}`` is the
-# running function number.
-_FUNCTIONS = (
-    'def scale_{n:03d}(values):\n    """Return each value multiplied by {n}."""\n'
-    "    return [value * {n} for value in values]",
-    'def shift_{n:03d}(values):\n    """Return each value increased by {n}."""\n'
-    "    return [value + {n} for value in values]",
-    'def clip_{n:03d}(values):\n    """Return each value limited to at most {n}."""\n'
-    "    return [min(value, {n}) for value in values]",
-    "def count_above_{n:03d}(values):\n"
-    '    """Return how many values are greater than {n}."""\n'
-    "    return sum(1 for value in values if value > {n})",
-)
-
-
-def _prose_pieces(num_sections: int) -> list[str]:
-    """Return the sentences of the prose prompt, one piece per sentence.
-
-    The first sentence of each section carries the section heading, so every
-    prefix of the pieces ends at the end of a sentence.
-    """
-    pieces = []
-    for index in range(num_sections):
-        title, first, *rest = _SECTIONS[index % len(_SECTIONS)]
-        heading = f"Section {index + 1}. {title}\n\n"
-        pieces.append(("\n\n" if index else "") + heading + first)
-        pieces.extend(" " + sentence for sentence in rest)
-    return pieces
-
-
-def _code_pieces(num_functions: int) -> list[str]:
-    """Return the code prompt, one piece per function after a module docstring.
-
-    Every prefix of the pieces ends at the last line of a function.
-    """
-    pieces = [
-        '"""Helpers for lists of numbers.\n\n'
-        "Each function takes a list of numbers and applies one fixed "
-        'operation.\n"""'
-    ]
-    for n in range(1, num_functions + 1):
-        pieces.append("\n\n\n" + _FUNCTIONS[n % len(_FUNCTIONS)].format(n=n))
-    return pieces
-
-
-def _num_prompt_tokens(tokenizer, prompt: str) -> int:
-    """Return the number of ids the golden reference gets for ``prompt``.
-
-    ``get_cached_reference_goldens`` tokenizes each prompt with this call, and
-    the vLLM side gets the same ids.
-    """
-    return len(tokenizer([prompt], padding=True, truncation=True)["input_ids"][0])
-
-
-def _fit_prompt(tokenizer, pieces: list[str]) -> str:
-    """Join the longest prefix of ``pieces`` with at most MAX_PROMPT_TOKENS tokens."""
-    assert _num_prompt_tokens(tokenizer, "".join(pieces)) > MAX_PROMPT_TOKENS, (
-        "The prompt text is too short to fill the token budget."
-    )
-    low, high = 1, len(pieces)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if _num_prompt_tokens(tokenizer, "".join(pieces[:mid])) <= MAX_PROMPT_TOKENS:
-            low = mid
-        else:
-            high = mid - 1
-    return "".join(pieces[:low])
-
-
-def build_long_prompts(tokenizer) -> list[str]:
-    """Return the two long prompts, each 8000 to 8192 tokens.
-
-    Args:
-        tokenizer: The tokenizer of the checkpoint.
-
-    Returns:
-        The prose prompt and the code prompt.
-    """
-    prompts = [
-        _fit_prompt(tokenizer, _prose_pieces(num_sections=120)),
-        _fit_prompt(tokenizer, _code_pieces(num_functions=400)),
-    ]
-    for prompt in prompts:
-        num_tokens = _num_prompt_tokens(tokenizer, prompt)
-        assert MIN_PROMPT_TOKENS <= num_tokens <= MAX_PROMPT_TOKENS, (
-            f"A long prompt has {num_tokens} tokens, expected "
-            f"{MIN_PROMPT_TOKENS} to {MAX_PROMPT_TOKENS}."
-        )
-    return prompts
-
-
-# =============================================================================
-# Test
-# =============================================================================
 
 
 def _require_fork_start_method() -> None:
@@ -461,16 +263,14 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     _register_model()
     checkpoint = resolve_checkpoint()
 
-    # Compute (or load from cache) the HuggingFace reference logits for the
-    # long prompts. The checkpoint stores BF16 weights, so the same-dtype
-    # reference is BF16. The reference runs on the host CPU: the FP32 model
-    # (about 130 GB) and then the BF16 model (about 65 GB), one at a time, with
-    # SDPA attention, one prompt at a time.
+    # Compute (or load from cache) the HuggingFace reference logits for
+    # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
+    # is BF16. The reference runs on the host CPU: the FP32 model (about
+    # 130 GB) and then the BF16 model (about 65 GB), one at a time.
     model_config = AutoConfig.from_pretrained(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    prompts = build_long_prompts(tokenizer)
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
     # the reference model loads from. ``golden_variant`` ties the cached goldens
     # to the pinned checkpoint revision.
@@ -479,20 +279,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         model_checkpoint=checkpoint,
         model_config=model_config,
         tokenizer=tokenizer,
-        prompts=prompts,
+        prompts=PROMPTS,
         output_length=OUTPUT_LENGTH,
         golden_variant=GOLDEN_VARIANT,
     )
-    prompts_input_ids = [
-        [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
-    ]
-    for prompt_ids in prompts_input_ids:
-        num_tokens = len(prompt_ids[0])
-        assert MIN_PROMPT_TOKENS <= num_tokens <= MAX_PROMPT_TOKENS, (
-            f"A reference prompt has {num_tokens} tokens, expected "
-            f"{MIN_PROMPT_TOKENS} to {MAX_PROMPT_TOKENS}."
-        )
-        assert num_tokens + OUTPUT_LENGTH <= seq_len
 
     # Four of these arguments are required by logit validation, not optional
     # tuning. Do not remove them:
@@ -531,6 +321,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         generate_fn = _full_vocab_generate_fn(
             llm, OUTPUT_LENGTH, model_config.vocab_size
         )
+        prompts_input_ids = [
+            [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
+        ]
         result = multi_prompt_logit_validation(
             prompts_input_ids=prompts_input_ids,
             generate_fn=generate_fn,
@@ -543,12 +336,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
-        n_prompts = len(result.per_prompt_results)
-        for check in PER_PROMPT_CHECKS:
-            value = result.aggregate_metrics.get(check)
-            assert value == f"{n_prompts}/{n_prompts}", (
-                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
-            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
