@@ -115,19 +115,24 @@ request, which also masks the null block (-1 entries of the block table).
 
 "CPU unit tests" means a test in `test/unit/` that ran in CPU mode
 (`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the PyTorch
-fallbacks of the kernels. The NKI kernels do not run in CPU mode. The device
-run is pending, so no row claims device coverage yet.
+fallbacks of the kernels. The NKI kernels do not run in CPU mode. "Device
+integration test" means both cases of `test/integration/test_model.py`
+(batch 1 and batch 4, 2,048-token model length, prompts of 7, 12 and 2,002
+tokens with 16 generated tokens each) at TP 8 and LNC 1 on one
+`trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0. "Serve smoke" means the
+`vllm serve` requests of the validation report in `../README.md`, on the
+same instance and version.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16 compute, BF16 checkpoint | Implemented | CPU unit tests (`test_tiny_model.py`), device integration test pending |
-| Square-root ALiBi bias (prefill, decode, padding) | Implemented | CPU unit tests (`test_alibi.py`, `test_tiny_model.py`), device integration test pending |
-| Bias path of the `attention_cte` kernel | Implemented | CPU unit tests of the eligibility rules and the query group packing with a stand-in kernel (`test_attention_bias_kernel.py`); the kernel itself runs only in the device integration test (pending) |
-| TP 8 at LNC 1 | Implemented | Device integration test pending |
+| BF16 compute, BF16 checkpoint | Implemented | Device integration test, serve smoke, CPU unit tests (`test_tiny_model.py`) |
+| Square-root ALiBi bias (prefill, decode, padding) | Implemented | Device integration test (query-key distances up to 2,016), CPU unit tests (`test_alibi.py`, `test_tiny_model.py`) |
+| Bias path of the `attention_cte` kernel | Implemented | Device integration test and serve smoke (the kernel itself runs only on device); CPU unit tests of the eligibility rules and the query group packing with a stand-in kernel (`test_attention_bias_kernel.py`) |
+| TP 8 at LNC 1 | Implemented | Device integration test, serve smoke |
 | TP 1, 2 and 4 | Implemented | CPU unit tests only (tiny model) |
 | TP 16 | Implemented | Not tested |
-| Batch 1 and batch 4 | Implemented | Device integration test pending; batch 2 decode in the CPU unit tests |
-| Context up to 2,048 tokens | Implemented | Device integration test pending (a 2,002-token prompt and 16 generated tokens at a 2,048-token model length) |
+| Batch 1 and batch 4 | Implemented | Device integration test (batch 1 and batch 4); serve smoke at `--max-num-seqs 4` (one request of 3 prompts); batch 2 decode in the CPU unit tests |
+| Context up to 2,048 tokens | Implemented | Device integration test (a 2,002-token prompt and 16 generated tokens at a 2,048-token model length); serve long-prompt smoke (1,855 prompt tokens and 128 generated tokens, not checked against a reference) |
 | Context above 2,048 tokens | Accepted up to 32,768 | Not tested |
 | Pad slots (-1) in prefill and decode | Implemented | CPU unit tests (`test_pad_slots_keep_live_kv`) |
 | Split prefill, segmented prefill, prefix caching | Rejected at construction | CPU unit tests (`test_config.py`) |
