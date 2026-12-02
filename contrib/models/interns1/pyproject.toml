@@ -1,0 +1,24 @@
+# Installs this folder's src/ as the ``interns1_neuron`` package and registers
+# InternS1ForConditionalGeneration with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/interns1
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-interns1"
+version = "0.1.0"
+description = "Intern-S1 text decoder (InternS1ForConditionalGeneration) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name and drops one of two plugins with the same name.
+[project.entry-points."vllm.general_plugins"]
+interns1_neuron = "interns1_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"interns1_neuron" = "src"}
+packages = ["interns1_neuron"]
