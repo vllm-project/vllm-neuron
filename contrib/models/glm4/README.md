@@ -295,7 +295,7 @@ Device results pending.
 - Tensor parallel sizes other than 8, LNC 1, more than one node, and Trn3 are
   not tested on device. CPU mode covers TP 2 (one decoder layer) and TP 4 (a
   tiny model).
-- Logit accuracy is validated on the two short prompts (29 and 24 tokens)
+- Logit accuracy is validated on the two short prompts
   only. Longer prompts, including a prompt that spans several prefill chunks,
   are untested for accuracy. Prompts up to 8,128 tokens with 1,024 generated
   tokens run on device only in the serve long-prompt smoke of the validation
