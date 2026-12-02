@@ -105,19 +105,32 @@ including the kernel dispatch, stays the plugin's.
   LNC 1, with two short prompts at a 2,048-token model length (one-step
   prefill), at batch 1 and batch 4.
 
-See the folder's top-level `README.md` for the commands.
+See the folder's top-level `README.md` for the commands, and its validation
+report for the device run on vLLM Neuron 0.32.0.1.3.0.
 
 ## Feature Status
 
+"Covered by" names the part of the device run in the validation report of the
+folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`, TP 8, LNC 1,
+a 2,048-token model length) that runs the path: the integration test
+`test_model_accuracy[1-2048]` and `[4-2048]` (two short prompts of 6 and 11
+tokens, logits of 16 generated tokens each, both passed), or the `vllm serve`
+smoke (three short prompts, and one 953-token prompt with 1,024 generated
+tokens that is checked for its lengths and finish reason only). "The tiny CPU
+test" is `test/unit/test_tiny_hyperclovax_e2e.py`.
+
 | Feature | Status |
 |---------|--------|
-| BF16 (from the fp32 checkpoint) | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending) |
-| One-step prefill | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending), and by the tiny CPU test |
+| BF16 (from the fp32 checkpoint) | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]`, and by the serve smoke |
+| One-step prefill | Supported. Logit-validated by `test_model_accuracy[1-2048]` and `[4-2048]` (prompts of 6 and 11 tokens); the long-prompt serve smoke prefills a 953-token prompt in one step without a reference comparison; covered by the tiny CPU test |
 | Segmented prefill | Covered only by the tiny CPU test at 600 tokens. Not tested on Neuron |
-| Model length 2,048, short prompts | Covered by `test_model_accuracy[1-2048]` and `[4-2048]`, which validate 16 generated tokens after two short prompts (device results pending) |
-| Logits of longer prompts | Not validated |
+| Model length 2,048, short prompts | Covered by `test_model_accuracy[1-2048]` and `[4-2048]`, which validate 16 generated tokens after two short prompts (sequences of at most 27 tokens) |
+| Logits of longer prompts | Not validated. The long-prompt serve smoke runs 1,977 of the 2,048 positions (953 prompt and 1,024 generated tokens) without a reference comparison |
 | Model length above 2,048 tokens | Not tested |
-| Batched decode (4 sequences) | Covered by `test_model_accuracy[4-2048]` (device results pending) |
+| Decode (`NF.attention_decode`) | Logit-validated for generated tokens 1 to 15 of each short prompt (token 0 comes from the prefill step); the long-prompt serve smoke runs 1,023 decode steps after the 953-token prompt, without a reference comparison |
+| Batched decode (4 sequences) | Covered by `test_model_accuracy[4-2048]` |
+| On-device greedy sampling | Covered by `test_model_accuracy[1-2048]` and `[4-2048]`, and by the serve smoke (`temperature` 0) |
+| Plugin entry point (`pip install -e`) | Covered by the serve smoke (the server ran after the install, and its weight loader logged the parameter names of `src/model.py`); the registration contract is CPU-tested |
 | Prefix caching | Not tested (needs segmented prefill; refused without it) |
 | Quantization | Not supported |
 | FP8 KV cache | Not tested |

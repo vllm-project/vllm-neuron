@@ -101,9 +101,9 @@ TENSOR_PARALLEL_SIZE = 8
 # per rank. The BF16 weights take about 3.7 GB per rank.
 LOGICAL_NC_CONFIG = 1
 
-# The first start compiles the prefill and decode graphs of the 14B model,
-# and vLLM's defaults (600 s for the engine start, 300 s for one model
-# execution) are too short for that. The test sets these values unless the
+# The first start compiles the prefill and decode graphs of the 14B model.
+# The test raises vLLM's defaults (600 s for the engine start, 300 s for one
+# model execution) to leave headroom for that compile, unless the
 # environment already sets them.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
