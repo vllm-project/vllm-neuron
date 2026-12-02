@@ -80,7 +80,8 @@ rank two, and TP 16 gives each rank one KV head that two ranks share
 
 The tested setup is TP 8 at LNC 1, the default LNC of vLLM Neuron
 0.32.0.1.3.0: 8 of the 128 logical NeuronCores of a `trn2.48xlarge`, with
-12 GiB of HBM per rank. The BF16 weights take about 2.1 GB per rank.
+12 GiB of HBM per rank. In the device run each worker logged 2.06 GiB of
+model weights.
 
 ## Prefill attention
 
@@ -110,13 +111,16 @@ without segmented prefill itself.
 
 ## Feature status
 
-"Exercised" means that the device integration test
-(`test/integration/test_model.py`: vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`,
-TP 8, LNC 1, batch 1 and 4, a 2048-token model length, two one-sentence
-prompts) runs the path; its results go in the validation report of the model
-folder's `README.md`. "CPU-tested" means that a CPU-mode test in `test/unit/`
-covers it. "Implemented, not covered" means that the code path is here but no
-test covers it. "Not supported" means that the factory or the code refuses it.
+"Exercised" means that the device run in the validation report of the model
+folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`, TP 8, LNC 1,
+a 2048-token model length) runs the path: the integration test
+(`test/integration/test_model.py`: batch 1 and 4, two short prompts of 7 and
+12 tokens, logits of 16 generated tokens each), or the `vllm serve` smoke
+(three short prompts, and one 1,454-token prompt with 512 generated tokens
+that is checked for its lengths and finish reason only). "CPU-tested" means
+that a CPU-mode test in `test/unit/` covers it. "Implemented, not covered"
+means that the code path is here but no test covers it. "Not supported" means
+that the factory or the code refuses it.
 
 | Feature | Status |
 |---|---|
@@ -125,15 +129,16 @@ test covers it. "Not supported" means that the factory or the code refuses it.
 | TP 16 | Implemented, not covered: only the head split is CPU-tested |
 | One KV head per rank (the TP 8 and TP 16 decode branch) | Exercised (TP 8); CPU-tested at TP 2 with a tiny model that has 2 KV heads |
 | More than one KV head per rank (the TP 1, 2 and 4 decode branch) | CPU-tested at TP 1 with the same tiny model (2 KV heads on the rank, NKI simulator), and the TP 4 head split; not run on device |
-| Context length | Exercised at a 2048-token model length with two one-sentence prompts and the logits of their first 16 generated tokens. Longer prompts and model lengths above 2048 (up to the checkpoint's 32768 positions) are untested |
-| YaRN RoPE | Exercised at the short-prompt positions of the device test; the RoPE table is CPU-tested against HF at positions up to 32767. Positions past the 8192-position `original_max_position_embeddings` are untested on device |
-| Full prefill (`NF.flash_attention`), one step per prompt | Exercised; CPU-tested (the tiny end-to-end test, and the component test against segmented prefill) |
+| Context length | Logit-validated at a 2048-token model length with two short prompts (7 and 12 tokens) and the logits of their first 16 generated tokens, sequences of at most 28 tokens. The long-prompt serve smoke runs 1,966 of the 2,048 positions (1,454 prompt and 512 generated tokens) without a reference comparison. Logit accuracy for longer prompts, and model lengths above 2048 (up to the checkpoint's 32768 positions), are untested |
+| YaRN RoPE | Logit-validated at the positions of the short prompts (below 28); the long-prompt serve smoke reaches 1,966 positions without a reference comparison; the RoPE table is CPU-tested against HF at positions up to 32767. Positions past the 8192-position `original_max_position_embeddings` are untested on device |
+| Full prefill (`NF.flash_attention`), one step per prompt | Exercised (logit-validated with prompts of 7 and 12 tokens; a 1,454-token prompt in the long-prompt serve smoke); CPU-tested (the tiny end-to-end test, and the component test against segmented prefill) |
 | Segmented prefill (a token budget below the model length) | CPU-tested (two 512-token steps, the second with prior KV, the torch reference of the attention kernel); not run on device |
 | Padding slots (`-1`) in the prefill KV write | CPU-tested (the second segmented step above is padded) |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Fused decode attention kernel | Exercised (2048-token model length) |
+| Fused decode attention kernel | Exercised (logit-validated for the 16 generated tokens of each short prompt; 512 decode steps after the 1,454-token prompt of the long-prompt serve smoke, without a reference comparison) |
 | Prefix caching | Not covered: every test disables prefix caching. The plugin allows it only with segmented prefill |
 | On-device greedy sampling | Exercised; CPU-tested |
+| Plugin entry point (`pip install -e`) | Exercised by the `vllm serve` smoke (the server log names `gemma3_neuron.model`); CPU-tested |
 | Sliding-window layers | Not supported (the factory rejects any `sliding_attention` layer) |
 | Attention logit soft cap | Not supported (the factory rejects `attn_logit_softcapping`) |
 | Attention bias, other activations | Not supported |
