@@ -21,7 +21,7 @@ Supported parallelism: TP (with SP for prefill). The integration test runs
 TP 4.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code, not model-specific.
   # <-- MODEL-SPECIFIC: ...    Glm4MoeLite-specific.
 
 PARALLELISM SHARDING:
