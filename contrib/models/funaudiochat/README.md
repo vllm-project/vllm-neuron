@@ -48,11 +48,12 @@ it while the package is installed. The differences from vLLM's class:
 The configuration of the tests and of the commands below is tensor
 parallelism 8 at LNC 1 on one `trn2.48xlarge`: 8 logical NeuronCores (8
 physical NeuronCores) of the 128 logical NeuronCores that the instance has at
-LNC 1. 32 Q heads and 8 KV heads give each rank 4 Q heads and 1 KV head. From
-the parameter shapes, the BF16 text decoder, embedding and `lm_head` (about
-16.4 GB in total) take about 2.1 GB of the 12 GiB of HBM of each rank. The
-model length is 2048 tokens, and a prompt prefills in one step
-(`--max-num-batched-tokens` equals `--max-model-len`).
+LNC 1. 32 Q heads and 8 KV heads give each rank 4 Q heads and 1 KV head. The
+BF16 text decoder, embedding and `lm_head` (about 16.4 GB in total) take
+1.91 GiB of the 12 GiB of HBM of each rank: every worker of the validation
+run logs 1.91 GiB of model weights. The model length is 2048 tokens, and a
+prompt prefills in one step (`--max-num-batched-tokens` equals
+`--max-model-len`).
 
 ### Serve with the OpenAI-compatible server
 
@@ -143,9 +144,9 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
 | ---------------------- | ------------------------------------- | ---------------- |
 | Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 8, LNC 1)  | Not tested       |
+| Trn2                   | Working (TP 8, LNC 1)                 | Not tested       |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
@@ -236,12 +237,14 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/funaudiochat/test/unit -v --timeout=3600
 ```
 
-Result on vLLM Neuron 0.32.0.1.3.0 (CPU mode, on a host with no Neuron device,
-with the configs, the index and the tokenizer of the pinned revision from the
-HuggingFace Hub): 26 passed, 0 failed, 0 skipped (4 in `test_registration.py`,
-13 in `test_config.py`, 2 in `test_weight_mapping.py`, 2 in
-`test_prefill_attention.py`, 2 in `test_tiny_model_cpu.py`, 3 in
-`test_tiny_e2e.py`).
+Result on vLLM Neuron 0.32.0.1.3.0 (CPU mode): 26 passed, 0 failed, 0 skipped
+(4 in `test_registration.py`, 13 in `test_config.py`, 2 in
+`test_weight_mapping.py`, 2 in `test_prefill_attention.py`, 2 in
+`test_tiny_model_cpu.py`, 3 in `test_tiny_e2e.py`), both on a host with no
+Neuron device (the configs, the index and the tokenizer of the pinned
+revision from the HuggingFace Hub) and on the host CPU of the
+`trn2.48xlarge` of the [validation report](#validation-report) (a local
+snapshot of the pinned revision through `FUNAUDIOCHAT_CHECKPOINT_PATH`).
 
 ### Module tests
 
@@ -250,25 +253,128 @@ This folder has no module tests. `test/unit/test_tiny_model_cpu.py` and
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
+
+Every result in this section comes from one run of the code and the tests in
+this folder on one `trn2.48xlarge`, at TP 8 and LNC 1: the CPU unit tests, the
+integration test, then the serve command under Usage with the requests
+described below.
 
 #### Environment
 
-Device results pending.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1` and `NEURON_LOGICAL_NC_CONFIG=1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [FunAudioLLM/Fun-Audio-Chat-8B](https://huggingface.co/FunAudioLLM/Fun-Audio-Chat-8B)
+at revision `7bf72dc7c705493f817178a0859efff91e9cf73c`, the revision that the
+tests pin. The CPU unit tests and the integration test read a local snapshot
+of that revision through `FUNAUDIOCHAT_CHECKPOINT_PATH`. The server read the
+Hub id with `--revision 7bf72dc7c705493f817178a0859efff91e9cf73c`. At the
+time of the run, the default branch of the Hub repository was at that
+revision (its last change is from 2025-12-24), so the safetensors files that
+the weight loader downloads without a revision were those of the pinned
+revision.
+
+`neuron-ls` reports a logical NeuronCore config of 2 for the instance. The
+integration test and the server set LNC 1, and every worker logs
+`trn2, LNC 1`, 12.00 GiB of HBM per logical NeuronCore and 1.91 GiB of model
+weights. TP 8 uses 8 of the 128 logical NeuronCores of the instance. vLLM
+logs a KV cache of 192,928 tokens. The integration test and the server ran
+with
+`VLLM_NEURON_BACKEND=neuron_native NEURON_LOGICAL_NC_CONFIG=1 VLLM_ENGINE_READY_TIMEOUT_S=5400 NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600`,
+and pytest with `--timeout=14400`. The first case computed the HuggingFace
+references of the two prompts (FP32 and CPU BF16) on the host CPU, and the
+second case read them back from the plugin's golden cache: the log shows
+`[GoldenCache] Disk hit` with the same cache key.
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU of the instance, `FUNAUDIOCHAT_CHECKPOINT_PATH` set, pytest `--timeout=1800`; `NEURON_LOGICAL_NC_CONFIG` not set by the run | 26 passed, 0 failed, 0 skipped (59.624 s) |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (159.698 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. The aggregate σ-ratio 0.8773 ≤ 1.0 also passes; `agg_bc` FAIL. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 (printed, not asserted) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (201.887 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound in all 4 rows (64 of 64 tokens per prompt), no argmax divergence. The aggregate σ-ratio 0.8973 ≤ 1.0 also passes; `agg_bc` FAIL. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 (printed, not asserted) |
+| `vllm serve` smoke | The serve command under Usage, with the environment variables above, after `pip install --no-deps -e contrib/models/funaudiochat` (the entry point `funaudiochat_neuron.plugin:register` registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,447-token prompt (a synthetic ledger of 46 trade records and a question), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens, `finish_reason` `length`, 5.2 s |
+
+The long-prompt smoke checks the token counts only: at least 1,280 prompt
+tokens and all 512 completion tokens. It records the finish reason but does
+not check it, and the logit test is the accuracy check. The prompt and the
+completion together fill 1,959 of the 2,048 positions, and the prompt
+prefills in one step. The question asks for a report of the ledger depot by
+depot, and the completion is a list of dated entries under depot headings.
+The run records its first 400 and last 200 characters. Of the five complete
+entries in the first 400 characters, three match records of the prompt
+(records 1, 13 and 2), one is record 17 with day 171 in place of day 32, and
+one is record 12, a Tbilisi record, listed under Quito. The first 60 characters are
+`' \n\n**Depot in Quito:**\n- **Day 126:** Weighed 955 units of t'`.
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0056 at token 2 | 0.0103 at token 11 | 0.0103 at token 11 | 0.0103 at token 11 | 0.0000, none |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0105 at token 5 | 0.0105 at token 5 | 0.0105 at token 5 | 0.0108 at token 7 | 0.0000, none |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0063 at token 3 | 0.0087 at token 15 | 0.0087 at token 15 | 0.0087 at token 15 | 0.0000, none |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0096 at token 2 | 0.0098 at token 3 | 0.0098 at token 3 | 0.0100 at token 7 | 0.0000, none |
+
+Neuron against the CPU BF16 reference; token = generated token (0 is the
+first). Every generated token of every prompt is within every bound: 16 per
+prompt in `[1-2048]` and 64 per prompt (16 in each of 4 batch rows) in
+`[4-2048]`. In `[4-2048]` the per-row maxima are the same in all 4 rows. They
+differ from the `[1-2048]` values: each case compiles its own graphs, with a
+decode batch of 1 or 4. Before it compares, the validator removes a constant
+shift from the logits; the largest shift was 0.023762 (prompt 1) and
+0.028596 (prompt 2) in `[1-2048]`, and 0.021868 and 0.028728 in `[4-2048]`.
+
+The validator follows the FP32 greedy sequence and prompts again after the
+first token where the Neuron greedy token differs from it. The log shows one
+generate call per prompt in both cases, so the Neuron greedy tokens equal the
+FP32 greedy tokens at all 16 positions of both prompts, in every batch row.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 2/2 prompts). The aggregate σ-ratio, 0.8773 in `[1-2048]` and
+0.8973 in `[4-2048]`, is also ≤ 1.0. `agg_bc` is FAIL in both: the
+cross-prompt Bhattacharyya coefficient is below 0.99 at 1 of the 16
+generated tokens in `[1-2048]` (0.9633, token 7) and at 2 in `[4-2048]`
+(0.9859 at token 6, 0.9838 at token 7). The test asserts only
+`result.passed`; it does not assert the per-prompt FP32 checks, which the log
+prints for information.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens; ratio of the two printed maxima). The log prints these metrics for
+batch row 0 only, so the `[4-2048]` rows are row 0:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | 0.0092 | 0.0082 | 0.89x | 0.0165 | 0.0162 | 0.98x |
+| `[1-2048]` | 2/2 | 0.0118 | 0.0131 | 1.11x | 0.0211 | 0.0161 | 0.76x |
+| `[4-2048]` | 1/2 | 0.0092 | 0.0073 | 0.79x | 0.0165 | 0.0150 | 0.91x |
+| `[4-2048]` | 2/2 | 0.0118 | 0.0131 | 1.11x | 0.0211 | 0.0179 | 0.85x |
+
+`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
+CPU BF16 maximum, both taken over every batch row and generated token. It is
+2/2 for L-inf and for L2 in both cases; the largest ratio above is 1.11x
+(prompt 2, where the Neuron L-inf maximum is at generated token 0 and the CPU
+BF16 maximum at token 7). Token by token, the largest printed L-inf ratio is
+1.68x in `[1-2048]` (prompt 1, token 11) and 1.49x in `[4-2048]` (prompt 2,
+token 0), so the informational per-token check `pp_tok_linf_1.5x` is 1/2 in
+`[1-2048]` and 2/2 in `[4-2048]`. `pp_tok_l2_1.5x` is 2/2 in both. The test
+does not assert them.
 
 #### Serve smoke
 
-Device results pending: three short `/v1/completions` prompts with
-`max_tokens` 32 and `temperature` 0, and one long prompt of at most 1,472
-tokens with `max_tokens` 512, against the serve command in Usage.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+first 60 characters of each output as a Python string literal. The smoke
+checks that each output is not empty (each request returned 32 completion
+tokens); it does not compare the text with a reference.
+
+| Prompt | Output |
+|---|---|
+| `The capital of France is` | `' Paris. What is the capital of Italy?\n\nThe capital of Italy '` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `'\n    if n <= 0:\n        return []\n    elif n == 1:\n        r'` |
 
 ### Model configuration
 
@@ -277,7 +383,7 @@ tokens with `max_tokens` 512, against the serve command in Usage.
 | Architecture class | `FunAudioChatForConditionalGeneration` (the `architectures` field of the checkpoint) |
 | Implementation | Text decoder and `lm_head`, BF16 |
 | Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (4 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 2048`; the integration test uses two short prompts (6 and 11 tokens) |
+| Context length | `--max-model-len 2048`; the integration test uses two short prompts (6 and 11 tokens), and the long-prompt serve smoke one prompt of 1,447 tokens (token counts only) |
 | Prefill | One step per prompt (`--max-num-batched-tokens 2048`) |
 | Registration | `pip install -e contrib/models/funaudiochat` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
 | Model-specific serving args | `--dtype bfloat16`, `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, and `logical_nc_config`, `num_batched_tokens_buckets` and `num_seqs_buckets` in `--additional-config` |
@@ -288,10 +394,11 @@ tokens with `max_tokens` 512, against the serve command in Usage.
   degrees and LNC 2 are untested on a device.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
 - The logit test covers only the two short prompts (6 and 11 tokens, plus 16
-  generated tokens each). Longer contexts are untested by the logit test: the
-  long-prompt serve smoke checks only the generated text of one prompt.
-  Model lengths above 2048 tokens are untested. The checkpoint's
-  `max_position_embeddings` is 262144.
+  generated tokens each). The long-prompt serve smoke (a 1,447-token prompt
+  and 512 completion tokens) checks the token counts, not the logits.
+  Accuracy at positions past the short prompts is untested, and model lengths
+  above 2048 tokens are untested. The checkpoint's `max_position_embeddings`
+  is 262144.
 - Audio input is not implemented. vLLM Neuron 0.32.0.1.3.0 reads the
   encoder budget and the encoder-cache layout of a multimodal model from its
   own model list (`get_max_encoder_embed_budget` and
@@ -307,6 +414,9 @@ tokens with `max_tokens` 512, against the serve command in Usage.
   speculative decoding, non-greedy on-device sampling, and a dataset accuracy
   evaluation.
 - The offline `LLM(...)` example in Usage was not run as written. The
-  integration test builds its engine with the same TP, LNC, lengths and
-  buckets, plus the logit-validation arguments and its own registration.
+  integration test builds `LLM(...)` with the same TP, LNC, model length and
+  prefill bucket, but (in the validation run) from a local snapshot of the
+  pinned revision, with one decode bucket per case (1 or 4), its own
+  registration and the logit-validation arguments (`max_logprobs=-1`,
+  `logprobs_mode="raw_logits"`, `async_scheduling=False`).
 - Other Fun-Audio-Chat checkpoints are untested.

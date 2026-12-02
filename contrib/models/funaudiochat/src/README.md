@@ -130,14 +130,14 @@ list (`vllm_neuron.model.registry.get_models()`, through
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1) |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
-| Prefill attention with the scale in the kernel | Supported; used by the integration test, device results pending; CPU: `test/unit/test_prefill_attention.py` and `test/unit/test_tiny_e2e.py` in the NKI simulator |
+| BF16 text generation | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (TP 8, LNC 1, `trn2.48xlarge`), both cases PASSED, and by the `vllm serve` smoke |
+| One-step prefill (segmented prefill off) | Supported; used by the integration test and the `vllm serve` smokes on the device, up to the 1,447-token long-prompt smoke (token counts only); CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
+| Prefill attention with the scale in the kernel | Supported; used by the integration test on the device; CPU: `test/unit/test_prefill_attention.py` and `test/unit/test_tiny_e2e.py` in the NKI simulator |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts (6 and 11 tokens), model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 262144) | Untested |
-| On-device greedy sampling | Used by the integration test |
+| Batch decode | Supported; covered by the batch-4 integration case on the device (`test_model_accuracy[4-2048]`); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts (6 and 11 tokens), model length 2048 | Covered by the integration test on the device |
+| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 262144) | Logits untested. The long-prompt serve smoke (1,447 prompt tokens and 512 completion tokens, 1,959 of the 2,048 positions) checks the token counts only. Model lengths beyond 2048 tokens are untested |
+| On-device greedy sampling | Used by the integration test and the `vllm serve` smokes (`temperature` 0) |
 | Non-greedy on-device sampling | Untested |
 | Audio input, speech output | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
