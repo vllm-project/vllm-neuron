@@ -63,6 +63,8 @@ LINEAR_ATTENTION = "linear_attention"
 
 # Query rows per block of the full-attention prefill (Qwen3_5Attention.forward_prefill).
 PREFILL_ATTN_BLOCK = 2048
+# Tokens per gathered KV sub-block in decode (Qwen3_5Attention.forward_decode).
+_DECODE_SUB_BLOCK = 32
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -246,6 +248,15 @@ class Qwen3_5Attention(nn.Module):
         )
         self.q_norm = Qwen3_5RMSNorm(self.head_dim, self.rms_norm_eps, self.dtype)
         self.k_norm = Qwen3_5RMSNorm(self.head_dim, self.rms_norm_eps, self.dtype)
+
+        # Decode context gathered per request: ``max_model_len`` rounded up to 512.
+        try:
+            from vllm.config import get_current_vllm_config
+
+            max_len = get_current_vllm_config().model_config.max_model_len
+            self.decode_ctx_len = -(-max_len // 512) * 512
+        except (AssertionError, AttributeError, RuntimeError):
+            self.decode_ctx_len = None
 
         # Bound by ``bind_kv_cache``: [blocks, kv_heads, block_size, head_dim].
         self.k_cache: torch.Tensor | None = None
@@ -564,7 +575,20 @@ class Qwen3_5Attention(nn.Module):
         nh = self.num_heads_per_rank
         groups = self.num_kv_groups  # query heads per KV head
         rows = num_reqs * nkh  # one context row per (request, KV head)
+        # Gather in ``_DECODE_SUB_BLOCK``-token sub-blocks over a 512-aligned
+        # context: the hybrid cache gives attention blocks the recurrent page
+        # size (2B: 288 tokens), and a 29 x 288 = 8352-token context tiles
+        # raggedly through every op below. Positions stay below
+        # ``max_model_len``, so the tail past ``decode_ctx_len`` is never visible.
+        sub = _DECODE_SUB_BLOCK if block_size % _DECODE_SUB_BLOCK == 0 else block_size
+        per_block = block_size // sub
         ctx_len = blocks.shape[1] * block_size
+        if self.decode_ctx_len is not None:
+            ctx_len = min(ctx_len, self.decode_ctx_len)
+        ctx_len -= ctx_len % sub
+        sub_col = torch.arange(ctx_len // sub, device=blocks.device)
+        sub_blocks = blocks[:, sub_col // per_block]  # [reqs, n_sub] block ids
+        sub_offset = (sub_col % per_block).view(1, 1, -1)
 
         # After reshaping [blocks, kv_heads, ...] to [blocks * kv_heads, ...] the
         # row for (block b, kv head h) is ``b * nkh + h``. Each (request, KV head)
@@ -573,10 +597,11 @@ class Qwen3_5Attention(nn.Module):
         # ``groups`` times larger (2x on 2B, 6x on 27B), and on the native route
         # it is a DMA_INDIRECT per row that dominated batch-8 decode.
         kv_heads = torch.arange(nkh, device=blocks.device)
-        base = blocks.unsqueeze(1) * nkh + kv_heads.view(1, nkh, 1)
+        # Sub-block ``o`` of (block ``b``, KV head ``h``) is row ``(b * nkh + h) * per_block + o``.
+        base = (sub_blocks.unsqueeze(1) * nkh + kv_heads.view(1, nkh, 1)) * per_block + sub_offset
 
-        k_flat = self.k_cache.reshape(num_blocks * nkh, block_size, self.head_dim)
-        v_flat = self.v_cache.reshape(num_blocks * nkh, block_size, self.head_dim)
+        k_flat = self.k_cache.reshape(num_blocks * nkh * per_block, sub, self.head_dim)
+        v_flat = self.v_cache.reshape(num_blocks * nkh * per_block, sub, self.head_dim)
         k_ctx = k_flat[base.reshape(-1)].reshape(rows, ctx_len, self.head_dim)
         v_ctx = v_flat[base.reshape(-1)].reshape(rows, ctx_len, self.head_dim)
         # [heads, reqs, dim] -> [reqs * kv_heads, groups, dim]: query head j uses

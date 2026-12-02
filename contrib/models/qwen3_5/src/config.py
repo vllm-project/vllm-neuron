@@ -186,27 +186,32 @@ class Qwen3_5TextConfig:
     def state_shapes(self, tp_size: int) -> tuple[tuple[int, ...], ...]:
         """Per-rank ``(conv_state, recurrent_state)`` shapes of one DeltaNet layer.
 
-        The conv state is ``[conv_dim, kernel - 1]``, the layout of the GDN
-        kernels in ``vllm_neuron.functional.gated_delta_net``. The recurrent
+        The conv state is ``[kernel - 1, conv_dim]``: ``kernel - 1`` contiguous
+        rows, which the state cache moves with few large DMAs. The recurrent
         state is ``[value_heads, head_k_dim, head_v_dim]``. The key heads are
         replicated when they do not divide ``tp_size`` (see
         ``Qwen3_5GatedDeltaNet``), so the conv width uses the per-rank count.
 
         Example:
             >>> cfg.state_shapes(4)  # Qwen3.5-2B  # doctest: +SKIP
-            ((1536, 3), (4, 128, 128))
+            ((3, 1536), (4, 128, 128))
         """
         k_heads = max(1, self.linear_num_key_heads // tp_size)
         v_heads = self.linear_num_value_heads // tp_size
         conv_dim = 2 * k_heads * self.linear_key_head_dim + v_heads * self.linear_value_head_dim
         return (
-            (conv_dim, self.linear_conv_kernel_dim - 1),
+            (self.linear_conv_kernel_dim - 1, conv_dim),
             (v_heads, self.linear_key_head_dim, self.linear_value_head_dim),
         )
 
     def state_dtypes(self) -> tuple[torch.dtype, torch.dtype]:
-        """``(conv_dtype, recurrent_dtype)``: the model dtype and ``mamba_ssm_dtype``."""
-        return (self.torch_dtype, self.ssm_dtype)
+        """``(conv_dtype, recurrent_dtype)``, both ``mamba_ssm_dtype`` (FP32).
+
+        One dtype for the whole page: a BF16 conv window next to the FP32
+        recurrent state is read as a bitcast view of the FP32 page, which the
+        compiler copies with one small DMA per element row at batch > 1.
+        """
+        return (self.ssm_dtype, self.ssm_dtype)
 
     @classmethod
     def from_hf(cls, text_cfg: PretrainedConfig) -> Qwen3_5TextConfig:

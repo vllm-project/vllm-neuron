@@ -2,7 +2,7 @@
 """Gated DeltaNet mixer of Qwen3.5 (the ``linear_attention`` layers).
 
 A DeltaNet layer keeps two fixed-size states per sequence instead of a KV
-cache: the conv window ``[conv_dim, kernel - 1]`` (the pre-conv q/k/v of the
+cache: the conv window ``[kernel - 1, conv_dim]`` (the pre-conv q/k/v of the
 last ``kernel - 1`` tokens) and the delta-rule memory
 ``[value_heads, head_k_dim, head_v_dim]`` in float32. Model Runner V2 keeps
 both in its recurrent state cache (``RecurrentLayerSpec``); this module reads
@@ -317,7 +317,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.state_cache_bases,
             self.state_cache_layout,
             page_ids,
-            (conv.to(self.dtype), rec.to(self.state_dtype)),
+            (conv.to(self.state_dtype), rec.to(self.state_dtype)),
         )
 
     # ── Shared pieces ────────────────────────────────────────────────────
@@ -433,10 +433,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         qkv, z, b, a = self._project(hidden_states)
         qkv = qkv * real.to(qkv.dtype)
-        conv_prev, state = self._read_states(meta)  # [1, C, K-1], [1, H, Dk, Dv]
+        conv_prev, state = self._read_states(meta)  # [1, K-1, C], [1, H, Dk, Dv]
         conv_prev = conv_prev.to(qkv.dtype)
 
-        mixed = self._conv(qkv.t().unsqueeze(0), conv_prev)[0].t()  # [T, C]
+        mixed = self._conv(qkv.t().unsqueeze(0), conv_prev.transpose(1, 2))[0].t()  # [T, C]
         q, k, v = self._split_heads(mixed, (1, num_tokens))
         beta, g = self._gates(b, a)
         beta, g = (beta * real).unsqueeze(0), (g * real).unsqueeze(0)  # [1, T, Hv]
@@ -454,9 +454,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         window = self.conv_kernel_size - 1
         ones = torch.ones(window, dtype=is_real.dtype, device=is_real.device)
         new_conv = self._tail_rows(
-            torch.cat([conv_prev[0].t(), qkv], dim=0), torch.cat([ones, is_real]), window
+            torch.cat([conv_prev[0], qkv], dim=0), torch.cat([ones, is_real]), window
         )
-        self._write_states(meta, new_conv.t().unsqueeze(0), new_state)
+        self._write_states(meta, new_conv.unsqueeze(0), new_state)
 
         core = self._gated_norm(core.reshape(num_tokens, self.num_v_heads, self.head_v_dim), z)
         return core @ self.out_proj_weight
@@ -470,10 +470,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 f"{hidden_states.shape[0]} tokens for {rows} requests."
             )
         qkv, z, b, a = self._project(hidden_states)
-        conv_prev, state = self._read_states(meta)
+        conv_prev, state = self._read_states(meta)  # [B, K-1, C]
         conv_prev = conv_prev.to(qkv.dtype)
 
-        mixed = self._conv(qkv.unsqueeze(-1), conv_prev)[..., 0]  # [B, C]
+        # The conv of one token is K multiply-adds per channel: torch taps over
+        # the contiguous [K-1, C] window are cheaper here than the conv kernel.
+        w = self.conv1d_weight
+        last = self.conv_kernel_size - 1
+        mixed = qkv * w[:, last]
+        for tap in range(last):
+            mixed = mixed + conv_prev[:, tap] * w[:, tap]
+        mixed = F.silu(mixed)  # [B, C]
         q, k, v = self._split_heads(mixed, (rows, 1))
         # The decode kernel spreads its ``rows * heads`` rows over the logical
         # cores; with fewer rows than cores it would compile as an LNC 1 kernel
@@ -498,7 +505,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             core = self._gated_norm(core.reshape(rows, self.num_v_heads, self.head_v_dim), z)
 
-        new_conv = torch.cat([conv_prev[..., 1:], qkv.unsqueeze(-1)], dim=-1)
+        new_conv = torch.cat([conv_prev[:, 1:], qkv.unsqueeze(1)], dim=1)
         self._write_states(meta, new_conv, new_state)
 
         output = core @ self.out_proj_weight
