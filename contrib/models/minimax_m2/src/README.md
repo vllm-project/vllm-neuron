@@ -34,8 +34,8 @@ does not load or use them.
 
 ## Parallelism
 
-The model uses tensor parallelism over one group. The validation runs at
-TP 64 on one `trn2.48xlarge` at LNC 2.
+The model uses tensor parallelism over one group. The device validation ran
+at TP 64 on one `trn2.48xlarge` at LNC 2, on vLLM Neuron 0.32.0.1.3.0.
 
 - Attention: the layout pads the 6 Q heads of each KV group to 8 slots, which
   gives 64 slots. A padded slot holds zero weights (Q, Q norm and O rows) and
@@ -163,11 +163,11 @@ prefill is off.
 
 | Feature | Status |
 |---|---|
-| BF16 inference from the FP8 checkpoint, text only | Supported. Device results pending (see the folder README) |
-| TP 64 at LNC 2 on one `trn2.48xlarge` | Device results pending: `test_model_accuracy[1-2048]` and `[4-2048]` |
+| BF16 inference from the FP8 checkpoint, text only | Supported. Ran on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed, and the serve smoke passed (see the validation report of the folder README) |
+| TP 64 at LNC 2 on one `trn2.48xlarge` | Tested on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed on the aggregate σ-ratio (0.8854 and 0.8963), and the serve command of the folder README passed its smoke |
 | TP 8, 16 and 32 | In the code; untested on a device. TP 2 and TP 4 run in the CPU tests for a tiny checkpoint |
-| On-device greedy sampling | Used by the integration test (device results pending) and the CPU tests |
-| Context up to 2,048 tokens | The logit test uses two short prompts in a 2,048-token model length (device results pending). Longer prompts and longer contexts are untested |
+| On-device greedy sampling | Used by the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0, and by the CPU tests |
+| Context up to 2,048 tokens | The logit test validates two short prompts (6 and 11 tokens) in a 2,048-token model length. The serve long-prompt smoke completed a 1,455-token prompt with 512 tokens (1,967 positions), without an accuracy check. Logit accuracy at longer prompts and model lengths above 2,048 are untested |
 | Segmented and chunked prefill, prefix caching | In the code (segmented attention); untested |
 | Quantized compute (FP8 matmuls) and the FP8 KV cache | Not supported |
 | Speculative decoding, decode context parallelism | Not supported; the factory rejects them |
