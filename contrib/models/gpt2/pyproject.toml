@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``gpt2_neuron`` package and registers
+# GPT2LMHeadModel with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/gpt2
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-gpt2"
+version = "0.1.0"
+description = "GPT2LMHeadModel contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+gpt2_neuron = "gpt2_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"gpt2_neuron" = "src"}
+packages = ["gpt2_neuron"]
