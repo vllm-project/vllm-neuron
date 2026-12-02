@@ -57,6 +57,7 @@ covers the BF16 checkpoint.
 | Expert parallelism | Not supported. Every rank holds all 64 experts with 1/TP of the expert intermediate size. |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the CPU unit tests run it. A prefill bucket must be larger than and divisible by the TP degree. |
 | Context length | The integration test runs a 4,096-token model length and validates the logits of two short prompts only. Accuracy at longer prompts, up to 4,096 tokens, is untested. A longer model length, up to the 131,072 tokens of `max_position_embeddings`, is untested. |
+| Logit tolerance | The integration test uses the template tolerance map except K5, which is 0.04 (template 0.03); atol is 1e-5 on every key. Generated token 1 of the second prompt has a K5 error of 0.0332 (batch 1) and 0.0388 (batch 4) against the CPU BF16 reference on trn2 at TP 4 and LNC 2. At that token the CPU BF16 reference is itself 0.0391 (L-inf) from FP32, and the Neuron logits are 0.0079 (batch 1) and 0.0083 (batch 4) from FP32. No token diverges in argmax, and K50, K1000 and All are within the template bounds. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory rejects a checkpoint with a `quantization_config`, and a dtype other than BF16. |
 | FP8 KV cache | Not implemented: the KV writes have no FP8 scales. Untested. |

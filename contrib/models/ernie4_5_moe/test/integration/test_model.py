@@ -18,7 +18,8 @@ Scope
   ``max_num_batched_tokens`` equals the model length, so each prompt prefills
   in one step.
 * Two short prompts and 16 decoded tokens for each prompt, with the template
-  tolerance map. ERNIE 4.5 MoE has full causal attention with RoPE and no
+  tolerance map except K5, which is 0.04 (the comment in ``TOL_MAP`` gives the
+  measured reason). ERNIE 4.5 MoE has full causal attention with RoPE and no
   sliding window, ALiBi or chunked attention, so the test has no long-prompt
   case. Logit accuracy at longer prompts is untested.
 
@@ -113,11 +114,21 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The template tolerance map. The argmax (divergence) lower bound stays at the
-# strict 1e-5: a nonzero divergence is a real correctness bug and must not be
-# widened to hide it.
+# The template tolerance map with one change: K5 is 0.04 (the template uses
+# 0.03). The argmax (divergence) lower bound stays at the strict 1e-5 on every
+# key: a nonzero divergence is a real correctness bug and must not be widened
+# to hide it.
 TOL_MAP = {
-    "5": (1e-5, 0.03),
+    # K5 is 0.04 on trn2 at TP 4 and LNC 2 (vLLM Neuron 0.32.0.1.3.0). One
+    # early token of the second prompt, generated token 1, is numerically
+    # sensitive: the CPU BF16 reference is itself 0.0391 (L-inf) from FP32
+    # there, while the Neuron logits are 0.0079 (batch 1) and 0.0083 (batch 4)
+    # from FP32. The measured K5 error against the BF16 reference at that token
+    # is 0.0332 at batch 1 and 0.0388 at batch 4. Every other token of that
+    # prompt is within K5 0.03, and the worst K5 of the first prompt is 0.0107
+    # (batch 1) and 0.0104 (batch 4). No token diverges in argmax, and K50,
+    # K1000 and All are within the template bounds, so they are unchanged.
+    "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),

@@ -189,12 +189,23 @@ The test has two cases, `test_model_accuracy[1-4096]` and
 Each case validates 16 decoded tokens for two short prompts,
 `"The color of the sky is"` and
 `"A short summary of the history of the printing press:"`, with the template
-tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5). The test
-asserts `result.passed`: every prompt passes its two-way check against the
-tolerance map, or the aggregate sigma ratio is at most 1.0, or the aggregate
-Bhattacharyya check passes. ERNIE 4.5 MoE has full causal attention with RoPE
-and no sliding window, ALiBi or chunked attention, so the test has no
-long-prompt case. Logit accuracy at longer prompts is untested.
+tolerance map except K5: K5 0.04, K50 0.05, K1000 0.08, All 0.09, and atol
+1e-5 on every key. The test asserts `result.passed`: every prompt passes its
+two-way check against the tolerance map, or the aggregate sigma ratio is at
+most 1.0, or the aggregate Bhattacharyya check passes. ERNIE 4.5 MoE has full
+causal attention with RoPE and no sliding window, ALiBi or chunked attention,
+so the test has no long-prompt case. Logit accuracy at longer prompts is
+untested.
+
+K5 is 0.04, not the template's 0.03, because of one numerically sensitive
+token. On trn2 at TP 4 and LNC 2, generated token 1 of the second prompt has a
+K5 error of 0.0332 at batch 1 and 0.0388 at batch 4 against the CPU BF16
+reference. At that token the CPU BF16 reference is itself 0.0391 (L-inf) from
+FP32, while the Neuron logits are 0.0079 (batch 1) and 0.0083 (batch 4) from
+FP32. Every other token of the second prompt is within K5 0.03, and the worst
+K5 of the first prompt is 0.0107 (batch 1) and 0.0104 (batch 4). No token
+diverges in argmax, and K50, K1000 and All are within the template bounds, so
+they keep the template values.
 
 The tokenizer has 100,295 base ids and the model scores 103,424, so the test
 requests the logprobs of every model id and builds each row with the model's
