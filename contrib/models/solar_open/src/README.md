@@ -106,9 +106,9 @@ setup runs at LNC 2.
 | BF16 weights, BF16 KV cache | Covered by the CPU unit tests (tiny checkpoint, full `load_weights` and forward against transformers). Device results pending. |
 | Tensor parallelism with expert parallelism | TP 32 / EP 32 is the layout of the integration test. The CPU unit tests run TP 2 / EP 2 on a tiny checkpoint with the per-rank head and expert counts of TP 32. Other degrees are untested. |
 | Sequence-parallel prefill | Covered by the CPU tiny-model test. The integration test runs it on device (results pending). |
-| Prefill in one step (`NF.flash_attention`) | Covered on CPU by the tiny-model test. The integration test runs it on device with 8000 to 8192-token prompts at model length 9216 (results pending). |
+| Prefill in one step (`NF.flash_attention`) | Covered on CPU by the tiny-model test. The integration test runs it on device with two short one-sentence prompts at model length 2048 (results pending). |
 | Segmented (chunked) prefill (`NF.segmented_attention`) | Covered on CPU by the tiny-model test (two 128-token chunks). Untested on device. |
-| Context length | 9216 tokens in the integration test. Longer contexts, including positions past `original_max_position_embeddings` (65536) of the YaRN scaling, are untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
+| Context length | The integration test runs a 2048-token model length and validates the logits of two short one-sentence prompts. The long-prompt serve smoke sends one prompt of at most 1472 tokens and generates 512 tokens, with no logit check (results pending). Longer prompts and every model length above 2048, including positions past `original_max_position_embeddings` (65536) of the YaRN scaling, are untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
 | On-device sampling | The integration test runs greedy on-device sampling (`all_greedy`), results pending. Other sampling settings are untested. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test, results pending. |
 | Prefix caching | Untested. It needs segmented prefill. |

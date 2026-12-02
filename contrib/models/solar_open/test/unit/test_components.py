@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Solar-Open component tests on CPU against the transformers reference.
 
 1. ``test_yarn_rope_matches_hf``: the YaRN inverse frequencies, the attention
    factor, cos and sin of the pinned config match the transformers
-   ``SolarOpenRotaryEmbedding``, at the start of the context, up to the
-   9216-token length of the integration test, and up to the 131072 positions
-   of the config.
+   ``SolarOpenRotaryEmbedding``, at the start of the context, at positions
+   8192 to 9216, and up to the 131072 positions of the config.
 2. ``test_rope_builds_on_meta_device``: the RoPE module moves from the meta
    device, as the model runner builds it.
 3. ``test_router_matches_hf``: the sigmoid router with the selection bias picks

@@ -47,11 +47,11 @@ vLLM 0.32.0 has no class for this architecture, so the install adds it.
 The configuration below is the batch-4 configuration of the integration test:
 one trn2.48xlarge node, TP 32 at LNC 2 (32 of the 64 logical NeuronCores, that
 is 64 of the 128 physical NeuronCores, 24 GiB of HBM per rank) with expert
-parallelism over the same 32 ranks (4 complete experts per rank), a 9216-token
-model length (room for an 8192-token prompt and 1024 generated tokens), each
-prompt prefilled in one step, and up to 4 sequences. The first start compiles
-the 48-layer graphs, which takes longer than the default engine-start (600 s)
-and per-graph compile (600 s) timeouts, so raise them:
+parallelism over the same 32 ranks (4 complete experts per rank), a 2048-token
+model length, each prompt prefilled in one step, and up to 4 sequences. The
+first start compiles the 48-layer graphs, which can take longer than the
+default engine-start (600 s) and per-graph compile (600 s) timeouts, so raise
+them:
 
 ```bash
 export VLLM_ENGINE_READY_TIMEOUT_S=10800
@@ -64,12 +64,12 @@ vllm serve upstage/Solar-Open-100B \
     --dtype bfloat16 \
     --tensor-parallel-size 32 \
     --enable-expert-parallel \
-    --max-model-len 9216 \
-    --max-num-batched-tokens 9216 \
+    --max-model-len 2048 \
+    --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
     --no-enable-prefix-caching \
     --no-async-scheduling \
-    --additional-config '{"logical_nc_config": 2, "neuron_config": {"num_batched_tokens_buckets": [9216], "num_seqs_buckets": [4]}}'
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {"num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
 ```
 
 What each model-specific argument does:
@@ -80,7 +80,7 @@ What each model-specific argument does:
   `NEURON_LOGICAL_NC_CONFIG=2` in the environment has the same effect.
 - `--enable-expert-parallel` is required: the model holds complete experts
   with an EP degree equal to the TP size, and raises an error without it.
-- `--max-num-batched-tokens 9216` equal to `--max-model-len` makes each prompt
+- `--max-num-batched-tokens 2048` equal to `--max-model-len` makes each prompt
   prefill in one step, and the plugin then leaves segmented prefill off. The
   factory refuses a smaller step budget while segmented prefill is off,
   because a second prefill step of the same prompt would not attend to the
@@ -88,13 +88,16 @@ What each model-specific argument does:
 - `--no-enable-prefix-caching` is required with this step budget: prefix
   caching needs segmented prefill.
 - `num_batched_tokens_buckets` and `num_seqs_buckets` compile one prefill
-  graph (9216 tokens) and one decode graph (4 sequences). A shorter prompt
-  pads to the 9216-token prefill graph.
+  graph (2048 tokens) and one decode graph (4 sequences). A shorter prompt
+  pads to the 2048-token prefill graph.
 - Prefill is sequence-parallel, so the prefill bucket must be a multiple of
-  the TP size larger than it. 9216 is 288 × 32.
+  the TP size larger than it. 2048 is 64 × 32.
 
-The 9216-token model length is the tested one. The checkpoint config has
-131072 positions, but every model length above 9216 is untested.
+The 2048-token model length is the tested one. The logit test validates two
+short one-sentence prompts, and the long-prompt serve smoke sends one prompt
+of at most 1472 tokens and generates 512 tokens (see "Validation report").
+Longer prompts are untested. The checkpoint config has 131072 positions, and
+every model length above 2048 is untested.
 
 Then send a request:
 
@@ -123,15 +126,15 @@ llm = LLM(
     tensor_parallel_size=32,
     enable_expert_parallel=True,
     dtype="bfloat16",
-    max_model_len=9216,
-    max_num_batched_tokens=9216,
+    max_model_len=2048,
+    max_num_batched_tokens=2048,
     max_num_seqs=4,
     enable_prefix_caching=False,
     async_scheduling=False,
     additional_config={
         "logical_nc_config": 2,
         "neuron_config": {
-            "num_batched_tokens_buckets": [9216],
+            "num_batched_tokens_buckets": [2048],
             "num_seqs_buckets": [4],
         },
     },
@@ -200,18 +203,20 @@ random-weight checkpoints and download nothing.
 The integration test serves the model through vLLM on Neuron at single-node
 TP 32 with expert parallelism and LNC 2, with the offline `LLM(...)` API, in
 the configuration of the serve example above (with `max_num_seqs` equal to the
-batch size): a 9216-token model length, one-step prefill (one 9216-token prefill graph), BF16
-and on-device greedy sampling. The test builds two prompts from fixed text in
-the test file, a prose document whose sections repeat in a fixed order and a
-Python module of small generated functions, and cuts each one at a sentence or
-function boundary to 8000 to 8192 tokens of the checkpoint's tokenizer (8183
-and 8185 tokens). It validates the raw logits of 16 decoded tokens per prompt
-against a HuggingFace reference (FP32 baseline and BF16 teacher-forced pass),
-at batch 1 and batch 4 (four copies of each prompt), cases `[1-9216]` and
-`[4-9216]`. The tolerance map is the bf16 dense-golden map of the template
-(argmax bound 1e-5; top-5 0.03, top-50 0.05, top-1000 0.08, all 0.09). The test
-asserts `result.passed` and also requires `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` on every prompt. It needs 32 logical NeuronCores at LNC 2:
+batch size): a 2048-token model length, one-step prefill (one 2048-token
+prefill graph), BF16 and on-device greedy sampling. The two prompts are
+defined in the test file: the one-sentence prompts "The Amazon rainforest is
+the largest tropical rainforest in the world, ..." and "The human genome
+contains approximately three billion base pairs of DNA, ...". The test
+validates the raw logits of 16 decoded tokens per prompt against a
+HuggingFace reference (FP32 baseline and BF16 teacher-forced pass), at batch
+1 and batch 4 (four copies of each prompt), cases `[1-2048]` and `[4-2048]`.
+The tolerance map is the bf16 dense-golden map of the template (argmax bound
+1e-5; top-5 0.03, top-50 0.05, top-1000 0.08, all 0.09). The test asserts
+`result.passed`, which is true when every prompt passes the two-way check
+against the tolerance map, or when the aggregate sigma-ratio is at most 1.0,
+or when the aggregate Bhattacharyya check passes. It needs 32 logical
+NeuronCores at LNC 2:
 
 ```bash
 SOLAR_OPEN_CHECKPOINT_DIR=/path/to/Solar-Open-100B \
@@ -221,9 +226,9 @@ NEURON_LOGICAL_NC_CONFIG=2 \
 ```
 
 A first run computes the HuggingFace references on the host CPU: the FP32
-model (about 410 GB of host memory) and then the BF16 model, one at a time,
-with SDPA attention. The run then compiles the TP 32 graphs for each case. The
-test sets `VLLM_ENGINE_READY_TIMEOUT_S=10800`,
+model (about 410 GB of host memory) and then the BF16 model, one at a time.
+The run then compiles the TP 32 graphs for each case. The test sets
+`VLLM_ENGINE_READY_TIMEOUT_S=10800`,
 `NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600` and
 `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600` unless they are already set. The
 golden cache directory is `VLLM_NEURON_GOLDEN_CACHE_DIR`.
@@ -294,17 +299,23 @@ transformers run in CPU mode in `test/unit/test_components.py` and
 ### vLLM Neuron 0.32.0.1.3.0
 
 Device results pending. The device run covers the CPU unit tests, the two
-integration cases `test_model_accuracy[1-9216]` and
-`test_model_accuracy[4-9216]`, and a `vllm serve` smoke with the serve command
-above.
+integration cases `test_model_accuracy[1-2048]` and
+`test_model_accuracy[4-2048]`, and, with the serve command above, a `vllm
+serve` smoke (`/v1/completions`, `temperature` 0, `max_tokens` 32, the prompts
+`The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):`) and a
+long-prompt serve smoke (one prompt of 1280 to 1472 tokens, 512 generated
+tokens, no logit check).
 
 ### Exceptions
 
 - Tensor-parallel degrees other than 32, LNC 1, and more than one node.
 - Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
-- Model lengths other than 9216, including the YaRN range past
+- Model lengths other than 2048, including the YaRN range past
   `original_max_position_embeddings` (65536) up to the 131072 positions of the
   config.
+- Logit validation of prompts longer than the two short prompts of the test.
+  The long-prompt serve smoke checks only that a prompt of at most 1472 tokens
+  and 512 generated tokens complete.
 - Batch sizes other than 1 and 4 on device.
 - Segmented (chunked) prefill on device; CPU mode covers it with a tiny model.
 - Prefix caching (it needs segmented prefill).
