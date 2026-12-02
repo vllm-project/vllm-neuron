@@ -135,7 +135,7 @@ The shared helpers come from the plugin: `paged_slot_indices`, `KVSpec` and
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts and an image prompt (one 224 x 224 image) | Tested on device (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`): both cases pass on the aggregate σ-ratio, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3 | `test/integration/test_model.py` (TP 16, LNC 1; batch 1 and 4; README validation report) |
+| Text prompts and an image prompt (one 224 x 224 image) | Tested on device (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`): both cases pass `result.passed` on the aggregate σ-ratio (0.9393) and the asserted per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (3/3) | `test/integration/test_model.py` (TP 16, LNC 1; batch 1 and 4; README validation report) |
 | Image encoder, image merge, decode, text-only prompt | On device (one image per prompt) and on CPU | `test/integration/test_model.py` (TP 16); `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Prefill with padding slots (-1) against the reference | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Several images in one encoder call (2 encoder runs) | CPU only | `test/unit/test_tiny_model_cpu.py` |

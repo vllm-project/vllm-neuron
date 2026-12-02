@@ -337,9 +337,10 @@ kernels.
 Every result in this section comes from one run on one `trn2.48xlarge`, at
 TP 16 and LNC 1, of the tests in this folder: the unit tests, the integration
 test, then the serve command under Usage with the requests described below.
-In that run the integration test asserted `result.passed` and the image-token
-positions. The test also asserts `PER_PROMPT_CHECKS`; the run logged both
-checks at 3/3 in both cases, the values that those assertions require.
+The integration test ran as it ships: in both cases it asserted
+`result.passed`, the per-prompt FP32 checks `PER_PROMPT_CHECKS`
+(`pp_max_linf_1.5x` and `pp_max_l2_1.5x`, 3/3 in both cases) and the
+image-token positions, and every assertion held.
 
 #### Environment
 
@@ -371,22 +372,24 @@ logical core, and the engine logged a KV cache of 108,512 tokens. TP 16 uses
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, on the host CPU of the same instance | 42 passed, 0 failed, 0 skipped (10.46 s): 32 in `test_config.py`, 6 in `test_tiny_model_cpu.py`, 4 in `test_registration.py` |
-| `test_model_accuracy[1-2048]` | TP 16 and encoder TP 16, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (two text prompts of 7 and 12 tokens, and the image prompt of 283 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (178.189 s). `result.passed` on the aggregate σ-ratio 0.9393 ≤ 1.0; two-way validation 0/3 prompts: each prompt is over K5 and K50 and has an argmax divergence beyond 1 ULP (below); `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (118.455 s). The same values: σ-ratio 0.9393 ≤ 1.0, two-way validation 0/3 prompts, `agg_bc` FAIL, `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3. Every token result is the same in all 4 rows and the same as in `[1-2048]` |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, on the host CPU of the same instance | 42 passed, 0 failed, 0 skipped (23.64 s): 32 in `test_config.py`, 6 in `test_tiny_model_cpu.py`, 4 in `test_registration.py` |
+| `test_model_accuracy[1-2048]` | TP 16 and encoder TP 16, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (two text prompts of 7 and 12 tokens, and the image prompt of 283 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (189.049 s). `result.passed` on the aggregate σ-ratio 0.9393 ≤ 1.0; two-way validation 0/3 prompts: each prompt is over K5 and K50 and has an argmax divergence beyond 1 ULP (below); `agg_bc` FAIL. The asserted `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (116.378 s). The same values: σ-ratio 0.9393 ≤ 1.0, two-way validation 0/3 prompts, `agg_bc` FAIL, the asserted `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3. Every token result is the same in all 4 rows and the same as in `[1-2048]` |
 | `vllm serve` smoke | The serve command under Usage (with `--port 8000`), after `pip install --no-deps -e contrib/models/openvla` (the plugin entry point registers the model) | passed (3/3 prompts): a non-empty completion of 32 tokens each. One request with all 3 prompts at `max_tokens` 16 returned the first 16 characters of each output |
-| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,460-token text prompt (a synthetic ledger of 40 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,460 prompt tokens, 512 completion tokens (1,972 of the 2,048 positions), `finish_reason` `length`, 7.4 s |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,460-token text prompt (a synthetic ledger of 40 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,460 prompt tokens, 512 completion tokens (1,972 of the 2,048 positions), `finish_reason` `length`, 7.5 s |
 
-The integration test took 297.57 s for both cases, including the CPU
-reference (computed once, in 27.78 s, then read from the cache) and the
-engine start of each case. No image request went through the server.
+The integration test took 306.46 s for both cases, including the CPU
+reference (computed once by `[1-2048]`, in 30.46 s, then read from the cache
+by `[4-2048]`) and the engine start of each case. No image request went
+through the server.
 
 The long-prompt smoke checks the prompt length, the completion length and the
 finish reason only; the logit test is the accuracy check. Like the short serve
 outputs below, its completion is action tokens: the first 60 characters are
-`'ὺὺὺ과ὺ测ὺ과ὺ测ὺὺὺ論ὺ测ὺ과ὺ测ὺ과ὺ测ὺ과ὺ测飛ὺ测ὺ员健論员员测飛雅과员员员员员ὺ論员健論员员员员ὺ論员健論'`, and the
-first 400 and last 200 characters, the parts that the run keeps, encode back
-with the pinned tokenizer to 400 and 200 ids, all from 31744 to 31999.
+`'ὺὺὺ과ὺ测ὺ과ὺ测ὺὺὺ論ὺ测ὺ과ὺ测ὺ과ὺ测ὺ과ὺ测飛ὺ测ὺ员健論员员测飛雅과员员员员员ὺ論员健論员员员员ὺ論员健論'`. In the
+first 400 and last 200 characters, the parts that the run keeps, each
+character is one token of the pinned tokenizer, with an id from 31744 to
+31999.
 
 #### Logit validation
 
@@ -432,7 +435,7 @@ and generated token, divided by the RMS of the CPU BF16 errors against FP32),
 not on the per-prompt two-way check (0/3 prompts) and not on `agg_bc` (FAIL
 in both). The per-prompt FP32 checks `pp_max_linf_1.5x` and
 `pp_max_l2_1.5x`, which the test asserts after `result.passed`, are 3/3 in
-both cases.
+both cases, so those assertions held as well.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens, with the token where it peaks; ratio of the two printed maxima). The
@@ -443,10 +446,10 @@ row 0:
 |---|---|---|---|---|---|---|---|
 | `[1-2048]` | 1/3 | 0.0363 (token 13) | 0.0316 (token 0) | 0.87x | 0.0268 (token 2) | 0.0220 (token 0) | 0.82x |
 | `[1-2048]` | 2/3 | 0.0520 (token 3) | 0.0714 (token 5) | 1.37x | 0.0316 (token 3) | 0.0370 (token 4) | 1.17x |
-| `[1-2048]` | 3/3 | 0.0574 (token 12) | 0.0521 (token 13) | 0.91x | 0.0226 (token 4) | 0.0234 (token 11) | 1.04x |
+| `[1-2048]` | 3/3 | 0.0574 (token 12) | 0.0521 (token 13) | 0.91x | 0.0226 (tokens 4 and 11) | 0.0234 (token 11) | 1.04x |
 | `[4-2048]` | 1/3 | 0.0363 (token 13) | 0.0316 (token 0) | 0.87x | 0.0268 (token 2) | 0.0220 (token 0) | 0.82x |
 | `[4-2048]` | 2/3 | 0.0520 (token 3) | 0.0714 (token 5) | 1.37x | 0.0316 (token 3) | 0.0370 (token 4) | 1.17x |
-| `[4-2048]` | 3/3 | 0.0574 (token 12) | 0.0521 (token 13) | 0.91x | 0.0226 (token 4) | 0.0234 (token 11) | 1.04x |
+| `[4-2048]` | 3/3 | 0.0574 (token 12) | 0.0521 (token 13) | 0.91x | 0.0226 (tokens 4 and 11) | 0.0234 (token 11) | 1.04x |
 
 `pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
 CPU BF16 maximum, both taken over every batch row and generated token. It is
@@ -475,10 +478,11 @@ has 32 characters, so the literals are the whole outputs.
 | `1, 2, 3, 4, 5,` | `'甲甲甲健操ḳਿਿ甲健健甲健ĚĚ反ḳ反ḳ反甲健甲健甲健甲健甲健甲健'` |
 | `def fibonacci(n):` | `'개ŸŸ식Ÿḷ嘉微微微微微微微微微微微微微現現現現微微微微微現甲甲'` |
 
-The outputs are action tokens, not text. Each output encodes back with the
-pinned tokenizer to 32 ids, as many as its completion tokens, all from 31744
-to 31999: the last 256 ids of the 32,000-id Llama-2 vocabulary, which
-`predict_action` in the checkpoint's model code turns into action bins.
+The outputs are action tokens, not text. Each of the 32 characters of an
+output, as many as its completion tokens, is one token of the pinned
+tokenizer with an id from 31744 to 31999: the last 256 ids of the 32,000-id
+Llama-2 vocabulary, which `predict_action` in the checkpoint's model code
+turns into action bins.
 openvla-7b answers these text prompts with action tokens too. The serve smoke
 checks only that each request returns a non-empty completion, not its
 content; the logit test is the accuracy check.
