@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Factory for the Ouro model. It validates the config and selects the implementation."""
 
 from typing import Any

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Component checks of the Ouro modules against the independent reference.
 
 Each ``check_*`` function builds one real Ouro module in ``MPExecutor``

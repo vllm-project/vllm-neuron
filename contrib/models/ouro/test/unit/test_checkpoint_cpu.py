@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Ouro-1.4B tests in CPU mode with the real weights.
 
 These tests read the pinned ``ByteDance/Ouro-1.4B`` checkpoint (2.9 GB) from

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 # Import hf_config first. The import registers the "ouro" model type with
 # AutoConfig, so that transformers and vLLM parse the checkpoint config without
 # remote code.

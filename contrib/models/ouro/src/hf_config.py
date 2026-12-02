@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """HuggingFace configuration class for Ouro.
 
 The Ouro checkpoint has ``model_type: "ouro"``, and transformers does not

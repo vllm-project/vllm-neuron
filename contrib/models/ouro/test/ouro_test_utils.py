@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the Ouro tests: checkpoints, harnesses and metadata.
 
 Checkpoints

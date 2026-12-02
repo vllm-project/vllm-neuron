@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test of Ouro through vLLM in CPU mode (TP 2).
 
 The test runs the full vLLM pipeline on CPU with the tiny random-weight

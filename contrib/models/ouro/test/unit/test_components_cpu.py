@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Ouro component tests in CPU mode, with a tiny random-weight checkpoint.
 
 The tiny checkpoint (``ouro_test_utils.TINY_CONFIG``) has the Ouro
