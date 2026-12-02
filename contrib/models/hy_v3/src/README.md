@@ -50,23 +50,24 @@ BF16 checkpoint.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 64 at LNC 2 is the tested degree (`test/integration/test_model.py`). The factory rejects a degree that does not divide the 64 Q heads, or that neither divides the 8 KV heads nor is a multiple of them; the model rejects a degree that does not divide the MLP intermediate sizes. Other degrees run only in the CPU unit tests (TP 1, 2 and 4) and are untested on device. |
-| LNC | LNC 2. Each of the 64 ranks holds about 9.3 GB of weights, and LNC 2 gives it 24 GiB of HBM. LNC 1 is untested. |
-| Expert parallelism | EP 64 over the TP group (`--enable-expert-parallel` with the default `ep_degree`) is the tested setting. Other EP degrees run only in the CPU unit tests. |
+| Tensor parallelism | TP 64 at LNC 2 ran on device with vLLM Neuron 0.32.0.1.3.0 (`test/integration/test_model.py` and the serve smoke in the README validation report). The factory rejects a degree that does not divide the 64 Q heads, or that neither divides the 8 KV heads nor is a multiple of them; the model rejects a degree that does not divide the MLP intermediate sizes. Other degrees run only in the CPU unit tests (TP 1, 2 and 4) and are untested on device. |
+| LNC | LNC 2. In the device run, each of the 64 ranks logs 8.84 GiB of model weights and 24.00 GiB of HBM per logical NeuronCore, and no log has an `[lnc1-fallback]` warning. LNC 1 is untested. |
+| Expert parallelism | EP 64 over the TP group (`--enable-expert-parallel` with the default `ep_degree`) ran on device, in the integration test and the serve smoke. Other EP degrees run only in the CPU unit tests. |
 | Data parallelism with EP | The code can span EP over data-parallel replicas (`wide_ep_group` collectives only). It runs only in the CPU unit tests (`test_hy_v3_modules.py`), and is untested on device. |
-| Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the tiny CPU test run it. |
-| Context length | The integration test runs a 2,048-token model length and validates the logits of two short prompts only. Accuracy at longer prompts, up to 2,048 tokens, is untested, and so is any model length above 2,048, up to the 262,144 tokens of `max_position_embeddings`. |
-| On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
+| Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the serve smoke run it on device, and the tiny CPU test runs it on CPU. |
+| Context length | The integration test runs a 2,048-token model length and validates the logits of two short prompts only. Accuracy at longer prompts, up to 2,048 tokens, is untested, and so is any model length above 2,048, up to the 262,144 tokens of `max_position_embeddings`. The long-prompt serve smoke reaches 1,958 of the 2,048 positions (1,446 prompt tokens and 512 generated tokens) and checks only the lengths and the finish reason. |
+| On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test and the serve smoke run greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Present in the code (quantize-on-write under `kv_cache_dtype=fp8`), untested. |
 | Tied embeddings | Not supported. The factory requires a separate `lm_head.weight`. |
 | Linear bias | Not supported. The factory rejects `attention_bias=True` and `mlp_bias=True`. |
 | Router variants | Only the sigmoid router with normalized top-k weights. The factory rejects `moe_router_use_sigmoid=False` and `route_norm=False`. |
 | Multi-token prediction | Not supported. The MTP layer is not built. |
-| Prefix caching | Untested. The tests run with prefix caching off. |
+| Prefix caching | Untested. The tests and the serve smoke run with prefix caching off. |
 | Chunked and segmented prefill | The prefill attention uses `NF.segmented_attention` when segmented prefill is on; untested. With segmented prefill off, the factory rejects `max_num_batched_tokens < max_model_len`, because a later prefill step would not read the earlier tokens. |
 | Padding slots in the KV write | The prefill and decode KV writes map slots through `paged_slot_indices` (or `scatter_new_kv`), which send `PAD_SLOT_ID` (-1) to the null block. |
-| LoRA, speculative decoding | Untested. |
+| LoRA | Not supported. |
+| Speculative decoding | Untested. The MTP layer is not built, so MTP speculative decoding is not supported. |
 
 ## Kernel Paths
 
