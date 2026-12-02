@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test of the GLM-4-0414 implementation through vLLM, in CPU mode.
 
 The test runs the whole vLLM pipeline on CPU with a random-weight tiny

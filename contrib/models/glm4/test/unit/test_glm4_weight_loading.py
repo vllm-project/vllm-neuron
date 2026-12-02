@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """GLM-4-32B-0414 checkpoint loading tests (CPU only).
 
 The tests use the TP 8 sharding of the integration test and the serve

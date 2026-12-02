@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the GLM-4-0414 (zai-org/GLM-4-32B-0414) contrib tests.
 
 This file holds the checkpoint helpers, the independent references and the

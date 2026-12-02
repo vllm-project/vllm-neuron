@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """GLM-4-0414 CPU tests: registration, config and components.
 
 These tests run in CPU mode (``VLLM_NEURON_CPU_MODE=1``) and need no Neuron
