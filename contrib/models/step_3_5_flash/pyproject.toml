@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``step_3_5_flash_neuron`` package and
+# registers Step3p5ForCausalLM with vLLM in every process (front end, engine
+# core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/step_3_5_flash
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-step-3-5-flash"
+version = "0.1.0"
+description = "Step3p5ForCausalLM (Step-3.5-Flash) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+step_3_5_flash_neuron = "step_3_5_flash_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"step_3_5_flash_neuron" = "src"}
+packages = ["step_3_5_flash_neuron"]
