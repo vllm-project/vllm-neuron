@@ -87,7 +87,7 @@ vllm serve XiaomiMiMo/MiMo-7B-RL \
   (`kv_segment_size_buckets`) is on; that setup is untested on device.
 - Prefix caching and asynchronous scheduling are off in every tested run.
 - The engine compiles the graphs at start. In the validation run the engine
-  start, compilation included, took 188.97 s for this server, below vLLM's
+  start, compilation included, took 187.70 s for this server, below vLLM's
   600 s default engine start timeout. The serve smoke still raised that
   timeout with `VLLM_ENGINE_READY_TIMEOUT_S=7200`, and the 600 s default
   compile timeout of one graph with `NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400`.
@@ -313,16 +313,16 @@ TP 8 uses 8 of the 128 logical NeuronCores of the instance.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the default native route), no Neuron device | 50 passed, 0 failed, 0 skipped (75.94 s): 35 in `test_loading.py`, 13 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (232.424 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts: prompt 2 has an argmax divergence of 0.5000, over 1 ULP, at generated token 8 (below); every top-K error of both prompts is within `TOL_MAP`. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt = 4 × 16) | PASSED (319.681 s) on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts, the same divergence of prompt 2 in all 4 rows. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the default native route), no Neuron device | 50 passed, 0 failed, 0 skipped (46.73 s): 35 in `test_loading.py`, 13 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (229.419 s). `result.passed` holds on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts: prompt 2 has an argmax divergence of 0.5000, over 1 ULP, at generated token 8 (below); every top-K error of both prompts is within `TOL_MAP`. The asserted `PER_PROMPT_CHECKS` hold: `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt = 4 × 16) | PASSED (331.210 s). `result.passed` holds on the aggregate σ-ratio 0.9894 ≤ 1.0. Two-way validation 1/2 prompts, the same divergence of prompt 2 in all 4 rows. The asserted `PER_PROMPT_CHECKS` hold: `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
 | `vllm serve` smoke | The serve command under Usage (port 8000, the default), after `pip install --no-deps -e contrib/models/mimo` (the plugin entry point registers the model; the package has no dependencies) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,447-token prompt (a synthetic ledger of 46 depot records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 5.4 s |
 
-The integration test took 553.02 s for both cases, including the HuggingFace
-reference (computed once, in 28.94 s, then read from the disk cache) and the
-graph compilation of each case (engine start 129.52 s and 127.13 s). The
-server's engine start took 188.97 s, for the graphs of one 2,048-token
+The integration test took 561.54 s for both cases, including the HuggingFace
+reference (computed once, in 27.68 s, then read from the disk cache) and the
+graph compilation of each case (engine start 131.00 s and 127.21 s). The
+server's engine start took 187.70 s, for the graphs of one 2,048-token
 prefill bucket and of decode at batch 1, 2 and 4.
 
 The long-prompt smoke checks the prompt length, the completion length and the
