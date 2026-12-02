@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test of Gemma3 (rnj-1 layout) through vLLM in CPU mode.
 
 The test runs the full vLLM pipeline on CPU with a random-weight tiny

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Factory for Gemma3 (text) model selection based on the configuration."""
 
 from typing import Any

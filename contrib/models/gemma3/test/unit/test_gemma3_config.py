@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Gemma3 (rnj-1) registration, config, RoPE and weight-mapping tests (CPU, no download).
 
 The tests read the pinned ``config.json`` of ``EssentialAI/rnj-1-instruct``
@@ -212,7 +213,7 @@ def _vllm_config(budget, max_model_len, neuron_config, cache_dtype="auto"):
 @pytest.mark.parametrize(
     "budget, neuron_config, cache_dtype, accepted",
     [
-        # The tested configuration: 8192-token steps and KV segments.
+        # Explicit 8192-token KV segments.
         (8192, {"kv_segment_size_buckets": [8192]}, "auto", True),
         # The plugin turns segmented prefill on for a supported segment size.
         (8192, {}, "auto", True),
