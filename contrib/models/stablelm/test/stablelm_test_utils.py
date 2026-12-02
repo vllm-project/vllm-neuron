@@ -124,8 +124,13 @@ WIDE_TP = 1
 LAYER_IDX = 0
 BLOCK_SIZE = 32
 # gen_attention_decode_mask needs a context (block table width x block size)
-# that is a multiple of 128.
+# that is a multiple of LNC x 128: at LNC 2 the decode kernel splits the
+# context over the two physical cores. A multiple of 2 x 128 = 256 tokens
+# suits LNC 1 and LNC 2, so the decode tests run the same context whatever
+# NEURON_LOGICAL_NC_CONFIG the environment sets.
 _P_MAX = 128
+_MAX_LNC = 2
+_CONTEXT_ALIGNMENT = _MAX_LNC * _P_MAX
 COLLECT_TIMEOUT_S = 3600.0
 
 _LOCAL_SRC_NAME = "contrib_stablelm_local_src"
@@ -401,11 +406,12 @@ def hf_attention_decode(checkpoint, hidden, pos, cache, dtype):
 def table_blocks_for(total_tokens: int) -> int:
     """Return the block table width for ``total_tokens``.
 
-    The width is a multiple of 4, so the context (width x 32) is a multiple of
-    128, as ``gen_attention_decode_mask`` requires.
+    The width is a multiple of 8, so the context (width x 32) is a multiple of
+    256, as ``gen_attention_decode_mask`` requires at LNC 1 and LNC 2. For
+    example, 257 tokens take 9 blocks, padded to 16 (a 512-token context).
     """
     blocks = -(-total_tokens // BLOCK_SIZE)
-    per_tile = _P_MAX // BLOCK_SIZE
+    per_tile = _CONTEXT_ALIGNMENT // BLOCK_SIZE
     return -(-blocks // per_tile) * per_tile
 
 

@@ -256,23 +256,20 @@ pytest contrib/models/stablelm/test/integration/test_model.py \
   prefill.
 
 ```bash
-NEURON_LOGICAL_NC_CONFIG=1 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
+VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 pytest contrib/models/stablelm/test/unit/ -v --timeout=1800
 ```
 
 Result of this command on a host CPU in the vLLM Neuron 0.32.0.1.3.0 image:
-23 passed, 0 failed, 0 skipped.
+23 passed, 0 failed, 0 skipped, both with `NEURON_LOGICAL_NC_CONFIG=1` (the
+default when the variable is unset) and with `NEURON_LOGICAL_NC_CONFIG=2`.
 
-The unit tests target LNC 1, the default. Set `NEURON_LOGICAL_NC_CONFIG=1` as
-above where the environment sets another degree (on Kubernetes the Neuron
-device plugin sets the variable). With `NEURON_LOGICAL_NC_CONFIG=2`,
-`test_attention_prefill_to_decode[wide]` and `[tiny]` fail with an
-`IndexError` and the other 21 pass; the validation run below shows the same
-two failures. The test sizes its decode context to a multiple of 128 tokens
-(384 tokens for its 257-token sequence). At LNC 2 the torch path of
-`NF.gen_attention_decode_mask` keeps the 32-token block for a context that is
-not a multiple of 256, so its index of the last position (3979) is past the
-384 rows of the mask.
+The decode attention mask (`NF.gen_attention_decode_mask`) needs a decode
+context of a multiple of LNC × 128 tokens: at LNC 2 it follows the layout of
+a decode kernel that splits the context over the two physical cores. The
+decode tests therefore pad the block table to a context of a multiple of
+256 tokens, which suits LNC 1 and LNC 2 (512 tokens for the 257-token
+sequence of `test_attention_prefill_to_decode`).
 
 ### Optional: module tests
 
@@ -284,10 +281,13 @@ model on device.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-Every result in this section comes from one run of this folder at this
-revision on one `trn2.48xlarge`: the CPU unit tests, the integration test at
-TP 1 and LNC 1, then the serve command under Usage with the requests
-described below.
+Every result in this section comes from one run of this folder on one
+`trn2.48xlarge`: the CPU unit tests, the integration test at TP 1 and LNC 1,
+then the serve command under Usage with the requests described below. Since
+that run only the decode context of the CPU unit tests has changed (see
+[Unit tests](#unit-tests-cpu-mode)); the model code, the integration test and
+the serve command are the ones that ran. The rerun of the unit tests on the
+instance is pending.
 
 #### Environment
 
@@ -315,7 +315,7 @@ golden cache.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` backend, `NEURON_LOGICAL_NC_CONFIG` not set by the run (see below) | 21 passed, 2 failed, 0 skipped (27.72 s). `test_attention_prefill_to_decode[wide]` and `[tiny]` failed with `IndexError: index 3979 is out of bounds for dimension 0 with size 384` in `NF.gen_attention_decode_mask` |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` backend, `NEURON_LOGICAL_NC_CONFIG` not set by the run (see below) | 21 passed, 2 failed, 0 skipped (27.72 s), with the 384-token decode context of that run (see below). `test_attention_prefill_to_decode[wide]` and `[tiny]` failed with `IndexError: index 3979 is out of bounds for dimension 0 with size 384` in `NF.gen_attention_decode_mask`. Rerun with the 512-token context pending |
 | `test_model_accuracy[1-2048]` | TP 1, LNC 1, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (200.200 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. The asserted per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
 | `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (238.761 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound in all 4 rows (64 of 64 tokens per prompt), no argmax divergence. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (asserted) are 2/2. The aggregate σ-ratio 0.5839 ≤ 1.0 also passes; `agg_bc` FAIL |
 | `vllm serve` smoke | The serve command under Usage, with the environment variables above, after `pip install --no-deps -e contrib/models/stablelm` (the entry point `stablelm_neuron.plugin:register` registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
@@ -323,12 +323,16 @@ golden cache.
 
 The unit tests ran before the integration test, with only
 `VLLM_NEURON_CPU_MODE=1` set, so they kept the `NEURON_LOGICAL_NC_CONFIG` of
-the container environment. On a host CPU in the same image, the same command
-with `NEURON_LOGICAL_NC_CONFIG=2` gives the same result (21 passed, and the
-same two tests fail with the same `IndexError`), and the command under
-[Unit tests](#unit-tests-cpu-mode), which sets LNC 1, gives 23 passed. That
-section explains the failure. The integration test and the server ran at
-LNC 1.
+the container environment. In that run the two decode tests padded their
+block table to a context of a multiple of 128 tokens only, 384 tokens for the
+257-token sequence. At LNC 2 the torch path of `NF.gen_attention_decode_mask`
+keeps the 32-token block for a context that is not a multiple of 256, so its
+index of the last position (3979) is past the 384 rows of the mask; on a host
+CPU in the same image, that version gives the same two failures at
+`NEURON_LOGICAL_NC_CONFIG=2` and 23 passed at LNC 1. The tests now pad the
+context to a multiple of 256 tokens (512 tokens), and on a host CPU in the
+same image all 23 pass at LNC 1 and at LNC 2. The integration test and the
+server ran at LNC 1.
 
 The long-prompt smoke checks the prompt length, the completion length and the
 finish reason only; the logit test is the accuracy check. The completion
@@ -404,11 +408,12 @@ with a reference.
 
 ### Exceptions
 
-- **CPU unit tests at LNC 2.** In the validation run,
+- **CPU unit tests in the validation run.** In the validation run,
   `test_attention_prefill_to_decode[wide]` and `[tiny]` failed at the LNC of
-  the environment, and they fail the same way on a host CPU with
-  `NEURON_LOGICAL_NC_CONFIG=2` (see [Results](#results) and
-  [Unit tests](#unit-tests-cpu-mode)). All 23 unit tests pass at LNC 1.
+  the environment with a 384-token decode context (see [Results](#results)).
+  With the 512-token context of [Unit tests](#unit-tests-cpu-mode), all 23
+  unit tests pass on a host CPU at LNC 1 and at LNC 2; their rerun on the
+  instance is pending.
 - **Tensor-parallel sizes and LNC.** Only TP 1 at LNC 1 runs on device. TP 2
   runs only in the CPU unit tests. Other sizes, LNC 2 and more than one node
   are untested.

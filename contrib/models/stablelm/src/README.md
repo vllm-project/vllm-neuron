@@ -99,18 +99,18 @@ accumulates them.
 "Device" means that the validation run on Trn2 with vLLM Neuron 0.32.0.1.3.0
 covers it: the integration test at TP 1 and LNC 1, or the `vllm serve` smokes
 of the validation report in `../README.md`. "CPU" means a unit test in
-`../test/unit/` runs it without Neuron hardware, at LNC 1 (the command in
-`../README.md` sets it). "Not run" means the code path exists, but no test
-runs it.
+`../test/unit/` runs it without Neuron hardware; the unit tests pass at
+`NEURON_LOGICAL_NC_CONFIG=1` and `=2`. "Not run" means the code path exists,
+but no test runs it.
 
 | Feature | Status |
 | --- | --- |
 | BF16 weights and compute | Device: `test_model_accuracy[1-2048]` and `[4-2048]`. CPU: the component and tiny end-to-end tests. |
-| Tensor parallelism | Device: TP 1 at LNC 1. CPU: TP 1 and TP 2 end to end and per component. Other TP sizes and LNC 2 are untested. |
+| Tensor parallelism | Device: TP 1 at LNC 1. CPU: TP 1 and TP 2 end to end and per component. Other TP sizes and LNC 2 are untested on device. |
 | Context | Device: prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one 1,726-token prompt plus 256 decode tokens in the `vllm serve` long-prompt smoke (lengths and finish reason only). Accuracy past the logit-test prompts is untested, and so are model lengths above 2,048 tokens (up to `max_position_embeddings` 4,096). |
 | Single-step prefill (`NF.flash_attention`) | Device: both integration cases. CPU: `test_attention_prefill`, `test_logits_match_hf[wide-tp1]` and `[tiny-tp2]`. |
 | Chunked prefill with segmented prefill (prior through `NF.flash_attention`) | CPU only: `test_logits_match_hf[tiny-segmented]` (a 700-token prompt in two 512-token steps). |
-| Fused decode kernel (`NF.attention_decode`) | Device: both integration cases. On CPU the same call runs `torch_attention_decode` (`test_attention_prefill_to_decode`, the tiny end-to-end tests). At LNC 2, `test_attention_prefill_to_decode` fails on CPU (see Testing in `../README.md`). |
+| Fused decode kernel (`NF.attention_decode`) | Device: both integration cases. On CPU the same call runs `torch_attention_decode` (`test_attention_prefill_to_decode`, the tiny end-to-end tests). |
 | Decode batch 1 and 4 | Device: `[1-2048]` (batch 1) and `[4-2048]` (batch 4). |
 | Padding slots in the KV writes | CPU: `test_padding_slots_write_the_null_block`. |
 | Prefill kernel chunks at TP 1 | CPU: `test_prefill_chunk_plan`, and the `wide` component and end-to-end cases (the widths of the real model at TP 1). |
