@@ -51,6 +51,8 @@ dense per-token logits, and ``multi_prompt_logit_validation`` compares the
 three. ``result.passed`` is true when every prompt passes the two-way check
 against ``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when
 the aggregate Bhattacharyya check passes. The test asserts ``result.passed``.
+Because that can pass on the aggregate alone, the test then asserts the
+per-prompt FP32 checks of ``PER_PROMPT_CHECKS`` for every prompt.
 
 Prompts and context length
 --------------------------
@@ -107,6 +109,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one is true for a prompt
+# when the largest Neuron error against FP32 is below 1.5x the largest CPU
+# BF16 error against FP32 for the same prompt (L-inf and L2).
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The single-node tensor-parallel size. GPT-NeoX-20B has 64 Q heads and 64 KV
 # heads (multi-head attention), so TP 8 gives 8 Q heads and 8 KV heads per
@@ -268,6 +275,13 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        assert n_prompts == len(PROMPTS)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

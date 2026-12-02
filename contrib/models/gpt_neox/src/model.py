@@ -21,8 +21,9 @@ GPT-NeoX differs from those models in these items:
 Supported parallelism: TP, SP.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    GPT-NeoX-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep it when you
+                                adapt this file to another model.
+  # <-- MODEL-SPECIFIC: ...    GPT-NeoX-specific. Change it for another model.
 
 PARTIAL ROTARY LAYOUT:
   The fused decode kernel and the NF torch fallbacks rotate the full head with

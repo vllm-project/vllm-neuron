@@ -101,17 +101,17 @@ fallback. Only TP 8 runs on device.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 is the integration test setup (device results pending); TP 2 is covered by the CPU unit tests on a tiny checkpoint |
+| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 ran on Trn2 with vLLM Neuron 0.32.0.1.3.0 (the integration test at batch 1 and 4, and the serve smoke); TP 2 is covered by the CPU unit tests on a tiny checkpoint; other TP sizes are untested |
 | Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin |
-| Context length | The integration test validates at most 27 positions (prompts of 6 and 11 tokens, 16 generated tokens) under a 2,048-token `max_model_len`. Longer contexts are untested |
+| Context length | The integration test validates the logits of at most 27 positions (prompts of 6 and 11 tokens, 16 generated tokens) under a 2,048-token `max_model_len`. The long-prompt serve smoke runs 1,977 positions (a 1,465-token prompt and 512 generated tokens) and checks only the token counts and the finish reason. Logit accuracy at longer contexts is untested |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention DP | Not supported |
 | Segmented (chunked) prefill | `NF.segmented_attention` when `kv_segment_size` is set. Untested. Without segmented prefill the factory rejects `max_num_batched_tokens` below `max_model_len` |
 | Prefix caching | Untested; every test turns it off |
-| On-device sampling | The shared `Sampler`; only greedy sampling is tested |
+| On-device sampling | The shared `Sampler`; only greedy sampling (`"all_greedy": true`) is tested, in the integration test and the serve smoke |
 | Speculative decoding | The rejection sampler path is present; untested |
 | FP8 KV cache | Not supported; the factory rejects it |
 | Quantized weights | Not supported |
 | `inputs_embeds` | Not supported, the model raises a ValueError |
-| LNC | LNC 1 is the tested setup (device results pending); LNC 2 is untested |
+| LNC | LNC 1 ran on Trn2 (integration test and serve smoke, with `"logical_nc_config": 1` and `NEURON_LOGICAL_NC_CONFIG=1`); LNC 2 is untested |
 | Trn3 | Untested |
