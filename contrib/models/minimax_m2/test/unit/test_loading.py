@@ -12,6 +12,7 @@ Run with:
         contrib/models/minimax_m2/test/unit/test_loading.py -v
 """
 
+import json
 import pathlib
 import re
 import tomllib
@@ -24,7 +25,10 @@ from minimax_m2_test_utils import (
     TinyDims,
     hf_dequant,
     hf_reference_config,
+    load_hf_fp8_reference,
+    load_hf_reference,
     tiny_config_dict,
+    write_dequantized_checkpoint,
     write_tiny_checkpoint,
 )
 
@@ -336,6 +340,28 @@ def test_fp8_dequant_matches_transformers(tiny_state):
         assert torch.equal(region, expected[128:256, 0:128])
     with pytest.raises(ValueError, match="not aligned"):
         loaders.dequant_fp8_block(w, s, rows=(64, 128))
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16], ids=["float32", "bfloat16"]
+)
+def test_hf_fp8_reference_matches_dequantized_copy(tiny_checkpoint, tmp_path, dtype):
+    """The integration test's FP8 reference loader gives the dequantized weights.
+
+    ``load_hf_fp8_reference`` loads the FP8 checkpoint without ``accelerate``.
+    Every parameter must equal, bit for bit, the transformers model of the copy
+    that ``Fp8Dequantize`` dequantized in float32, loaded in the same dtype.
+    """
+    ref_dir = write_dequantized_checkpoint(tiny_checkpoint, str(tmp_path / "ref"))
+    expected = load_hf_reference(ref_dir, dtype).state_dict()
+    with open(f"{tiny_checkpoint}/config.json") as f:
+        config = hf_reference_config(json.load(f), attn_implementation="sdpa")
+    actual = load_hf_fp8_reference(tiny_checkpoint, config, dtype).state_dict()
+    assert config.quantization_config["quant_method"] == "fp8"
+    assert actual.keys() == expected.keys()
+    for name, value in expected.items():
+        assert actual[name].dtype == value.dtype, name
+        assert torch.equal(actual[name], value), name
 
 
 @pytest.mark.parametrize("tp", [2, 4])

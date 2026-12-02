@@ -12,16 +12,22 @@
   checkpoint gives the RoPE width as ``rotary_dim``, which the transformers
   config does not read, so the helper writes ``partial_rotary_factor`` into
   ``rope_parameters``.
+* ``load_hf_fp8_reference``: the transformers model of an FP8 checkpoint,
+  dequantized on the host CPU without ``accelerate``. The integration test
+  loads the published checkpoint with it.
 * ``ThreadGroup`` and ``run_ranks``: an all-reduce between threads. Each thread
   is one TP rank with its own weight shard.
 
-The HF reference weights come from the transformers FP8 loader (or its
-``Fp8Dequantize`` operation), never from the loaders in ``src/``.
+The HF reference weights come from the transformers ``Fp8Dequantize``
+operation, never from the loaders in ``src/``.
 """
 
+import copy
 import json
 import os
+import re
 import threading
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from functools import reduce
@@ -267,6 +273,127 @@ def hf_dequant(
     from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 
     return Fp8Dequantize(None)._dequantize_one(weight, scale, dtype)
+
+
+_ATTENTION_SCALE = re.compile(
+    r"^model\.layers\.(\d+)\.self_attn\.([qkvo])_proj\.weight_scale_inv$"
+)
+_EXPERT_SCALE = re.compile(
+    r"^model\.layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.(w[123])\.weight_scale_inv$"
+)
+
+
+def _scaled_region(params: dict, scale_key: str, intermediate: int) -> torch.Tensor:
+    """Return the region of a transformers parameter that ``scale_key`` scales.
+
+    transformers keeps each attention projection under the checkpoint name. It
+    stacks the experts of a layer into ``gate_up_proj`` ([experts, 2 x
+    intermediate, hidden], ``w1`` rows first, then ``w3`` rows) and
+    ``down_proj`` ([experts, hidden, intermediate], from ``w2``).
+    """
+    match = _ATTENTION_SCALE.match(scale_key)
+    if match:
+        layer, proj = match.groups()
+        return params[f"model.layers.{layer}.self_attn.{proj}_proj.weight"].data
+    match = _EXPERT_SCALE.match(scale_key)
+    if match:
+        layer, expert, proj = match.groups()
+        experts = f"model.layers.{layer}.mlp.experts"
+        if proj == "w2":
+            return params[f"{experts}.down_proj"].data[int(expert)]
+        gate_up = params[f"{experts}.gate_up_proj"].data[int(expert)]
+        return gate_up[:intermediate] if proj == "w1" else gate_up[intermediate:]
+    raise ValueError(f"No transformers parameter for the FP8 scale {scale_key!r}.")
+
+
+def load_hf_fp8_reference(
+    checkpoint_dir: str, config, dtype: torch.dtype, attn_implementation="sdpa"
+):
+    """Load the transformers MiniMaxM2ForCausalLM of an FP8 checkpoint on CPU.
+
+    The transformers FP8 loader needs ``accelerate``, which the vLLM Neuron
+    image does not install. This loader does the same dequantization without
+    it, in two steps:
+
+    1. It loads the checkpoint with ``quantization_config`` removed from a copy
+       of ``config``. transformers builds the plain modules, converts the keys
+       as usual and casts each FP8 weight to ``dtype`` without its scale. The
+       cast is exact: every e4m3 value is also a float32 and a bfloat16 value.
+       transformers reports the ``weight_scale_inv`` keys as unexpected.
+    2. It reads each ``weight_scale_inv`` from the checkpoint and replaces the
+       matching region with the transformers ``Fp8Dequantize`` result of that
+       region and the scale. ``Fp8Dequantize`` computes
+       ``(fp8.float() * scale).to(dtype)``, which is what the transformers FP8
+       loader computes for a load in ``dtype``.
+
+    The loader checks that the block grid of every scale (``weight_block_size``
+    blocks) covers its region exactly, and that it scaled every attention
+    projection and every expert matrix once.
+
+    Args:
+        checkpoint_dir: Local directory of the FP8 checkpoint.
+        config: The transformers config of the reference. It keeps its
+            ``quantization_config``; the loader changes only a copy.
+        dtype: The dtype to load the model in.
+        attn_implementation: The transformers attention backend.
+
+    Returns:
+        The model in eval mode.
+    """
+    from safetensors import safe_open
+    from transformers import AutoModelForCausalLM
+
+    quant = config.quantization_config
+    if not isinstance(quant, dict):
+        quant = quant.to_dict()
+    block_rows, block_cols = quant["weight_block_size"]
+    plain = copy.deepcopy(config)
+    del plain.quantization_config
+    model = AutoModelForCausalLM.from_pretrained(
+        checkpoint_dir,
+        config=plain,
+        dtype=dtype,
+        trust_remote_code=False,
+        attn_implementation=attn_implementation,
+    )
+
+    index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    if os.path.exists(index_path):
+        with open(index_path) as f:
+            weight_map = json.load(f)["weight_map"]
+    else:
+        with safe_open(os.path.join(checkpoint_dir, "model.safetensors"), "pt") as f:
+            weight_map = {key: "model.safetensors" for key in f.keys()}
+    scales_by_file = defaultdict(list)
+    for key, filename in weight_map.items():
+        if key.endswith(".weight_scale_inv"):
+            scales_by_file[filename].append(key)
+
+    params = dict(model.named_parameters())
+    intermediate = plain.intermediate_size
+    scaled = 0
+    with torch.no_grad():
+        for filename, keys in sorted(scales_by_file.items()):
+            with safe_open(os.path.join(checkpoint_dir, filename), "pt") as f:
+                for key in keys:
+                    scale = f.get_tensor(key)
+                    region = _scaled_region(params, key, intermediate)
+                    covered = (scale.shape[0] * block_rows, scale.shape[1] * block_cols)
+                    if covered != tuple(region.shape):
+                        raise ValueError(
+                            f"{key} has the block grid {tuple(scale.shape)} of "
+                            f"{block_rows} x {block_cols} blocks, which does not "
+                            f"cover its weight {tuple(region.shape)}."
+                        )
+                    region.copy_(hf_dequant(region, scale, region.dtype))
+                    scaled += 1
+    expected = plain.num_hidden_layers * (4 + 3 * plain.num_local_experts)
+    if scaled != expected:
+        raise ValueError(
+            f"Applied {scaled} FP8 scales, expected {expected} (4 attention "
+            f"projections and 3 matrices of each expert in every layer)."
+        )
+    return model.eval()
 
 
 class ThreadGroup:

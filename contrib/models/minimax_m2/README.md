@@ -199,9 +199,13 @@ run (or pass `--import-mode=importlib`).
 The integration test serves the model through vLLM on Neuron and validates
 its logits against a HuggingFace reference. It needs one `trn2.48xlarge`
 (TP 64 at LNC 2). The HuggingFace reference (the transformers
-`MiniMaxM2ForCausalLM`, which needs `accelerate` for the FP8 checkpoint) runs
-on the host CPU: it loads the checkpoint one time in FP32, which needs about
-920 GB of host memory, and casts that copy to BF16 for the second pass. Set
+`MiniMaxM2ForCausalLM`) runs on the host CPU: it loads the checkpoint one time
+in FP32, which needs about 920 GB of host memory, and casts that copy to BF16
+for the second pass. The transformers FP8 loader needs `accelerate`, which the
+vLLM Neuron image does not install, so the test loads the checkpoint without
+its `quantization_config` and applies each `weight_scale_inv` with the
+transformers `Fp8Dequantize` operation (`load_hf_fp8_reference` in
+`test/minimax_m2_test_utils.py`), which gives the same weights. Set
 `VLLM_NEURON_GOLDEN_CACHE_DIR` to keep the reference logits between runs, and
 `MINIMAX_M2_CHECKPOINT_DIR` to a local snapshot of the pinned revision. The
 test sets `logical_nc_config` to 2 and passes the `--hf-overrides` values of
@@ -238,7 +242,7 @@ has no long-prompt case. Logit accuracy at longer prompts is untested.
 
 `test/unit/` needs no Neuron hardware and no MiniMax-M2.5 weights. The tests
 write a seeded tiny FP8 checkpoint in the layout of the published one. There
-are 40 tests; on vLLM Neuron 0.32.0.1.3.0 the run gives 40 passed, 0 failed,
+are 42 tests; on vLLM Neuron 0.32.0.1.3.0 the run gives 42 passed, 0 failed,
 0 skipped:
 
 ```bash
@@ -246,15 +250,16 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/minimax_m2/test/unit/ -v --timeout=1800
 ```
 
-- `test_loading.py` (29 tests): the plugin entry point and the
+- `test_loading.py` (31 tests): the plugin entry point and the
   registration contract, the replacement of vLLM's own registry entry, the
   pins of the integration test and both READMEs, the config mapping of the
   published `config.json` (including the `rotary_dim` and
   `partial_rotary_factor` forms and the padded head count override), the
   TP 64 head, KV head and expert layout, the factory and engine rejections,
   the weight mappings of all 64 ranks, the FP8 block dequant against the
-  transformers `Fp8Dequantize` (bit for bit), and the per-rank QKV, O, Q norm
-  and expert shards at TP 2 and TP 4.
+  transformers `Fp8Dequantize` (bit for bit), the FP8 reference loader of the
+  integration test against the dequantized copy in FP32 and BF16 (bit for
+  bit), and the per-rank QKV, O, Q norm and expert shards at TP 2 and TP 4.
 - `test_components.py` (9 tests): the router, the sharded Q
   norm, the partial RoPE, the attention (prefill path and paged-cache path)
   and the MoE block at TP 4 on thread ranks, each compared with the module of
@@ -296,7 +301,7 @@ on one `trn2.48xlarge` at LNC 2 and TP 64.
 
 | Test | Configuration | Result |
 |---|---|---|
-| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 40 passed, 0 failed, 0 skipped |
+| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 42 passed, 0 failed, 0 skipped |
 | `test_model_accuracy[1-2048]` | TP 64, LNC 2, batch 1, model length 2,048 | Device results pending |
 | `test_model_accuracy[4-2048]` | TP 64, LNC 2, batch 4, model length 2,048 | Device results pending |
 

@@ -38,10 +38,14 @@ The reference is the transformers ``MiniMaxM2ForCausalLM`` (not the remote code
 of the checkpoint), loaded on CPU. The checkpoint gives the RoPE width as
 ``rotary_dim``, which the transformers config does not read, so
 ``_reference_config`` writes ``partial_rotary_factor`` into
-``rope_parameters``. ``_SingleLoadReference`` loads the model one time in FP32
-(the transformers FP8 loader dequantizes each weight in FP32) and casts that
-copy in place to BF16 for the second pass. The transformers FP8 loader computes
-``(fp8.float() * scale).to(dtype)``, so the cast gives the same BF16 weights as
+``rope_parameters``. The transformers FP8 loader needs ``accelerate``, which
+the vLLM Neuron image does not install, so ``load_hf_fp8_reference`` (in
+``test/minimax_m2_test_utils.py``) loads the checkpoint without its
+``quantization_config`` and then applies each ``weight_scale_inv`` with the
+transformers ``Fp8Dequantize`` operation, which computes
+``(fp8.float() * scale).to(dtype)`` as the FP8 loader does.
+``_SingleLoadReference`` loads the model one time in FP32 and casts that copy
+in place to BF16 for the second pass. The cast gives the same BF16 weights as
 a BF16 load, and the FP32 load of the 230B-parameter checkpoint is done once.
 The FP32 copy needs about 920 GB of host memory.
 
@@ -81,6 +85,7 @@ import time
 
 import pytest
 import torch
+from minimax_m2_test_utils import load_hf_fp8_reference
 
 
 def _load_local_src():
@@ -242,18 +247,13 @@ class _SingleLoadReference:
 
     @staticmethod
     def _load(model_checkpoint: str, dtype: torch.dtype, config):
-        from transformers import AutoModelForCausalLM
-
-        # Without a GPU, the transformers FP8 loader dequantizes each weight
-        # directly in ``dtype``.
-        model = AutoModelForCausalLM.from_pretrained(
-            model_checkpoint,
-            config=config,
-            dtype=dtype,
-            trust_remote_code=False,
-            attn_implementation="sdpa",
+        # The transformers FP8 loader needs ``accelerate``, which the vLLM
+        # Neuron image does not install. This loader applies the block scales
+        # with the transformers ``Fp8Dequantize`` operation instead, which
+        # gives the weights of the transformers FP8 loader in ``dtype``.
+        return load_hf_fp8_reference(
+            model_checkpoint, config, dtype, attn_implementation="sdpa"
         )
-        return model.eval()
 
 
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
