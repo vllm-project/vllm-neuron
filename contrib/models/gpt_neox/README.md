@@ -263,8 +263,10 @@ QKV layout and a decoder layer with HF on CPU.
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
 Every result in this section comes from one run on one `trn2.48xlarge`, at
-TP 8 and LNC 1: the unit tests, the integration test, then the serve command
-under Usage with the requests described below.
+TP 8 and LNC 1, of the tests in this folder as they ship: the unit tests, the
+integration test (with its `result.passed` and `PER_PROMPT_CHECKS`
+assertions), then the serve command under Usage with the requests described
+below.
 
 #### Environment
 
@@ -282,9 +284,10 @@ tests pin. The integration test read a local snapshot of that revision through
 with `--revision`.
 
 The integration test and the server ran with `VLLM_NEURON_BACKEND=neuron_native`,
-`NEURON_LOGICAL_NC_CONFIG=1` and `VLLM_ENGINE_READY_TIMEOUT_S=7200` in the
-environment, in addition to `"logical_nc_config": 1`. Each of the 8 workers of
-each integration case and of the server logged
+`NEURON_LOGICAL_NC_CONFIG=1`, `VLLM_ENGINE_READY_TIMEOUT_S=7200` and
+`NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400` in the environment, in addition to
+`"logical_nc_config": 1`. In each integration case and in the server, every
+HBM line that the workers logged reads
 `Neuron HBM: 5.31 GiB used, 6.69 GiB free (trn2, LNC 1)`, with 5.30 GiB of
 model weights in the 12.00 GiB of HBM of its logical core, and the engine
 logged a KV cache of 19,712 tokens. TP 8 uses 8 of the 128 logical
@@ -294,22 +297,23 @@ NeuronCores of the instance.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the backend defaults to `neuron_native`), no Neuron device | 34 passed, 0 failed, 0 skipped (15.34 s): 22 in `test_loading.py`, 10 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (161.475 s) on the aggregate σ-ratio 0.7227 ≤ 1.0. Two-way validation 1/2 prompts: prompt 1 is over K5 (0.0457 > 0.03) and All (0.0906 > 0.09) at generated token 3 (below). `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (147.612 s) on the aggregate σ-ratio 0.7227 ≤ 1.0. Two-way validation 1/2 prompts: the same prompt over K5 and All at generated token 3, in each of the 4 rows. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (the backend defaults to `neuron_native`), no Neuron device | 34 passed, 0 failed, 0 skipped (14.80 s): 22 in `test_loading.py`, 10 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts (6 and 11 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (160.720 s). `result.passed` on the aggregate σ-ratio 0.7227 ≤ 1.0; two-way validation 1/2 prompts: prompt 1 is over K5 (0.0457 > 0.03) and All (0.0906 > 0.09) at generated token 3 (below). The asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (146.122 s). `result.passed` on the aggregate σ-ratio 0.7227 ≤ 1.0; two-way validation 1/2 prompts: the same prompt over K5 and All at generated token 3, in each of the 4 rows. The asserted `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/gpt_neox` (the plugin entry point registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,465-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,465 prompt tokens, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length`, 11.9 s |
 
-The integration test took 309.97 s for both cases, including the HuggingFace
-reference (computed once, in 45.34 s, then read from the cache) and the graph
+The integration test took 307.76 s for both cases, including the HuggingFace
+reference (computed once, in 46.17 s, then read from the cache) and the graph
 compilation of each case.
 
 The long-prompt smoke checks the prompt length, the completion length and the
 finish reason only; the logit test is the accuracy check. The first 60
 characters of its output are
-`'\n\nRecord 1: On day 126, the depot in Quito weighed 955 units'`: the greedy
-completion restates the records of the prompt from record 1, and its 512
-tokens end at the start of record 20.
+`'\n\nRecord 1: On day 126, the depot in Quito weighed 955 units'`. The greedy
+completion repeats the records of the prompt: its first 400 and last 200
+characters, the parts that the run keeps, are records 1 to 5 and 18 to 20 of
+the prompt word for word, and its 512 tokens end at the start of record 20.
 
 #### Logit validation
 
@@ -342,7 +346,7 @@ Both cases passed `result.passed` on the aggregate σ-ratio (0.7227 ≤ 1.0 in
 both), not on the per-prompt two-way check (1/2 prompts) and not on `agg_bc`
 (FAIL in both). The per-prompt FP32 checks `pp_max_linf_1.5x` and
 `pp_max_l2_1.5x`, which the test asserts after `result.passed`, are 2/2 in
-both cases.
+both cases, so those assertions held as well.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens, with the token where it peaks; ratio of the two printed maxima). The

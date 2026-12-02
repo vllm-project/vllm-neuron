@@ -102,7 +102,7 @@ fallback. Only TP 8 runs on device.
 | Feature | Status |
 |---|---|
 | Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 ran on Trn2 with vLLM Neuron 0.32.0.1.3.0 (the integration test at batch 1 and 4, and the serve smoke); TP 2 is covered by the CPU unit tests on a tiny checkpoint; other TP sizes are untested |
-| Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin |
+| Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin. SP is on in every prefill at TP > 1, so it ran in the TP 8 device runs on Trn2 (the integration test and the serve smoke) and in the TP 2 CPU test `test_tiny_e2e.py` |
 | Context length | The integration test validates the logits of at most 27 positions (prompts of 6 and 11 tokens, 16 generated tokens) under a 2,048-token `max_model_len`. The long-prompt serve smoke runs 1,977 positions (a 1,465-token prompt and 512 generated tokens) and checks only the token counts and the finish reason. Logit accuracy at longer contexts is untested |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention DP | Not supported |
