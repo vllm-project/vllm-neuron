@@ -80,11 +80,11 @@ generation, with no vision or audio encoder.
 
 | Feature | Status | Notes |
 |---|---|---|
-| TP (head sharding) | Supported | The legal TP degrees are 1 and 2, because `num_key_value_heads` is 2. TP 2 runs in the integration test (device results pending); TP 1 and TP 2 build in the CPU unit tests |
-| SP (sequence parallel) | Supported | Prefill only. The prefill bucket must divide by the TP degree |
-| Context length | 2048-token model length in the integration test (device results pending) | Two short prompts and one prompt of 1408 to 1472 tokens at a 2048-token model length. The checkpoint allows 131072 positions; prompts above 1472 tokens and every context above 2048 are untested. The CPU RoPE test checks the tables to position 131071 |
-| Sliding window (1024) | In the integration test (device results pending) | The long prompt (1408 to 1472 tokens) crosses the 1025-key window in prefill and decode. The CPU unit tests cross the 64-token window of the tiny checkpoint |
-| Single-step prefill | In the integration test (device results pending) | `max_num_batched_tokens` equal to `max_model_len` (2048) |
+| TP (head sharding) | Supported | The legal TP degrees are 1 and 2, because `num_key_value_heads` is 2. TP 2 at LNC 1 passes the integration test on Neuron (vLLM Neuron 0.32.0.1.3.0); TP 1 runs only in the CPU unit tests, which build the full-size model at TP 1 and TP 2 |
+| SP (sequence parallel) | Supported | Prefill only, at every TP above 1, so every prefill of the integration test (TP 2) runs it. The prefill bucket must divide by the TP degree |
+| Context length | 2048-token model length, in the integration test | Two short prompts (6 and 11 tokens) and one prompt of 1408 to 1472 tokens (1442 in the tested run), each with 16 validated decode tokens, at a 2048-token model length. The checkpoint allows 131072 positions; prompts above 1472 tokens and every context above 2048 are untested. The CPU RoPE test checks the tables to position 131071 |
+| Sliding window (1024) | In the integration test | The long prompt (1442 tokens in the tested run) crosses the 1025-key window in prefill and in each of its 16 decode steps. The CPU unit tests cross the 64-token window of the tiny checkpoint |
+| Single-step prefill | In the integration test | `max_num_batched_tokens` equal to `max_model_len` (2048), one 2048-token prefill bucket |
 | Segmented (chunked) prefill | CPU unit tests only | `test_tiny_e2e.py` runs a 700-token prompt in two 512-token chunks. Untested on Neuron |
 | Prefix caching | Not tested | |
 | DP, EP, PP | Not supported | |
