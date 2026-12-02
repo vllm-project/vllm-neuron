@@ -96,7 +96,12 @@ class MiniMaxM2ForCausalLM(nn.Module):
             ValueError: The config has a feature that the implementation does
                 not have.
         """
-        if _get(hf_config, "quantization_config"):
+        # vLLM turns the cleared ``quantization_config`` ({}) into
+        # {"quant_method": ""}, so check for a quantization method.
+        quant_cfg = _get(hf_config, "quantization_config") or {}
+        if not isinstance(quant_cfg, dict):
+            quant_cfg = quant_cfg.to_dict()
+        if quant_cfg.get("quant_method"):
             raise ValueError(
                 "MiniMax-M2 on Neuron converts the FP8 checkpoint weights to "
                 "bfloat16 at load time and does not set up vLLM quantization. "
