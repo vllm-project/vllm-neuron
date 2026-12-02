@@ -164,7 +164,7 @@ prefill is off.
 | Feature | Status |
 |---|---|
 | BF16 inference from the FP8 checkpoint, text only | Supported. Ran on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed, and the serve smoke passed (see the validation report of the folder README) |
-| TP 64 at LNC 2 on one `trn2.48xlarge` | Tested on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed on the aggregate σ-ratio (0.8854 and 0.8963), and the serve command of the folder README passed its smoke |
+| TP 64 at LNC 2 on one `trn2.48xlarge` | Tested on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed `result.passed` on the aggregate σ-ratio (0.8854 and 0.8963), with the per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2, and the serve command of the folder README passed its smoke. The integration test also asserts those two checks for every prompt (`PER_PROMPT_CHECKS`); the rerun of the test with that assertion is pending |
 | TP 8, 16 and 32 | In the code; untested on a device. TP 2 and TP 4 run in the CPU tests for a tiny checkpoint |
 | On-device greedy sampling | Used by the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0, and by the CPU tests |
 | Context up to 2,048 tokens | The logit test validates two short prompts (6 and 11 tokens) in a 2,048-token model length. The serve long-prompt smoke completed a 1,455-token prompt with 512 tokens (1,967 positions), without an accuracy check. Logit accuracy at longer prompts and model lengths above 2,048 are untested |
