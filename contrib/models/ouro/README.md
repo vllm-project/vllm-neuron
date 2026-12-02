@@ -247,8 +247,7 @@ validates its logits against the reference:
 
 - batch 1 and batch 4, at a maximum model length of 2048 tokens with
   `max_num_batched_tokens` 2048, so each prompt prefills in one step;
-- two short prompts defined in the test, of 27 and 24 tokens with the
-  checkpoint's tokenizer. Ouro uses full attention with default RoPE in every
+- two short prompts defined in the test. Ouro uses full attention with default RoPE in every
   layer (no sliding window, no ALiBi, no chunked attention), so the test has
   no long-prompt case;
 - 16 generated tokens per prompt and the template's tolerance map
