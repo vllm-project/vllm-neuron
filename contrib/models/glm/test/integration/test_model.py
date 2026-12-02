@@ -32,8 +32,7 @@ downloads the pinned revision (about 19 GB) from the HuggingFace hub.
 
 Prompts and lengths
 -------------------
-Both cases run the two short prompts of ``PROMPTS`` (31 and 26 tokens with the
-checkpoint's tokenizer) at a 2048-token model length. GLM-4 has full causal attention on every layer, with
+Both cases run the two short prompts of ``PROMPTS`` at a 2048-token model length. GLM-4 has full causal attention on every layer, with
 no sliding window, chunked or local attention and no ALiBi, so the test has no
 long-prompt case. Prefill runs with a 1024-token chunk (segmented prefill on),
 and each short prompt fits in one chunk. Logit accuracy at longer prompts is
