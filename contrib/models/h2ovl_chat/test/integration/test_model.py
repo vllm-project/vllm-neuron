@@ -65,9 +65,9 @@ placeholder to the same token ids as the reference prompt.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1) on one
-trn2.48xlarge: 16 of the 128 logical NeuronCores, which are 16 physical
-NeuronCores, with 12 GiB of HBM per rank:
+The test runs at TP 16 and LNC 2 (``logical_nc_config`` 2) on one
+trn2.48xlarge: 16 of the 64 logical NeuronCores, which are 32 physical
+NeuronCores, with 24 GiB of HBM per rank:
 
     pytest contrib/models/h2ovl_chat/test/integration/test_model.py \
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
@@ -124,10 +124,15 @@ assert REVISION == _reference.REVISION
 # 1 KV head, which two ranks share. Vision encoder: 16 heads at encoder TP 4
 # (4 heads on each rank) and encoder DP 4.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree, set explicitly. vLLM Neuron 0.32 defaults to 1, where a rank
-# has 12 GiB of HBM. The BF16 weights are about 4.3 GB, under 0.5 GB per rank
-# at TP 16, so LNC 1 fits.
-LOGICAL_NC_CONFIG = 1
+# The LNC degree, set explicitly (vLLM Neuron 0.32 defaults to 1). At encoder
+# TP 4 x DP 4, each encoder DP group holds ranks 4 apart ([0, 4, 8, 12], ...).
+# At LNC 1 a Trn2 device holds 8 logical cores, and vLLM Neuron refuses a group
+# with a rank stride of 4 that spans devices: the runtime cannot build its
+# collective. At LNC 2 a device holds 4 logical cores, and the stride of 4
+# puts one rank of the group on each of 4 devices, a shape that it accepts.
+# A rank has 24 GiB of HBM at LNC 2; the BF16 weights are about 4.3 GB, under
+# 0.5 GB per rank at TP 16.
+LOGICAL_NC_CONFIG = 2
 
 # The model length of both cases.
 MAX_MODEL_LEN = 4096

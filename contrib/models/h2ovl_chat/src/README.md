@@ -121,7 +121,7 @@ the base level.
 
 | Feature | Status |
 |---|---|
-| Text prompts, image prompts with one image | Implemented; covered by `test/integration/test_model.py` at TP 16 and LNC 1 (device results pending) and by `test/unit/test_tiny_model_cpu.py` on CPU |
+| Text prompts, image prompts with one image | Implemented; covered by `test/integration/test_model.py` at TP 16 and LNC 2 (device results pending) and by `test/unit/test_tiny_model_cpu.py` on CPU |
 | Batch 1 and batch 4 | Covered by the integration test (device results pending) |
 | Prompts up to about 1,300 tokens at a 4096-token model length | Covered by the integration test (device results pending); longer prompts are untested |
 | Images of 5 tiles (multi-scale adaptive cropping of a 448 x 448 picture) | Covered by the integration test (device results pending); other tile counts run only in the CPU unit tests |

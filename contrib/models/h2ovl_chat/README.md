@@ -52,15 +52,20 @@ vLLM's class:
   parallelism are not supported.
 
 The configuration of the tests and of the commands below is tensor
-parallelism 16 at LNC 1 on one `trn2.48xlarge`. At LNC 1 the instance has 128
-logical NeuronCores, and TP 16 uses 16 of them (16 physical NeuronCores), with
-12 GiB of HBM per rank. The text decoder's 32 Q heads and 8 KV heads give
+parallelism 16 at LNC 2 on one `trn2.48xlarge`. At LNC 2 the instance has 64
+logical NeuronCores, and TP 16 uses 16 of them (32 physical NeuronCores), with
+24 GiB of HBM per rank. The text decoder's 32 Q heads and 8 KV heads give
 each rank 2 Q heads and 1 KV head, which two ranks share. The vision encoder
 runs at encoder TP 4 (4 heads per rank) and encoder data parallelism 4 (the
 tiles of a run split over 4 groups of 4 ranks). The BF16 weights are about
-4.3 GB, under 0.5 GB per rank at TP 16. LNC 1 is the default of vLLM Neuron
-0.32.0.1.3.0; the commands set it explicitly with the top-level
-`"logical_nc_config": 1` key of `--additional-config`.
+4.3 GB, under 0.5 GB per rank at TP 16. The commands set LNC 2 with the
+top-level `"logical_nc_config": 2` key of `--additional-config`; vLLM Neuron
+0.32.0.1.3.0 defaults to LNC 1. LNC 2 is required by the encoder layout, not
+by memory: each encoder DP group holds ranks 4 apart (`[0, 4, 8, 12]`, ...).
+At LNC 1 such a group spans two devices of 8 logical cores, a shape that
+vLLM Neuron refuses when the workers start (the runtime cannot build its
+collective). At LNC 2 the group puts one rank on each of 4 devices, a shape
+that it accepts.
 
 ### Serve with the OpenAI-compatible server
 
@@ -86,7 +91,7 @@ vllm serve h2oai/h2ovl-mississippi-2b \
     --no-enable-prefix-caching \
     --no-async-scheduling \
     --limit-mm-per-prompt '{"image": 1}' \
-    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [4096], "num_seqs_buckets": [4]}, "encoder_neuron_config": {"tp_size": 4, "dp_size": 4, "num_encoder_input_buckets": [16384], "encoder_attention_block_size": 1024}}'
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [4096], "num_seqs_buckets": [4]}, "encoder_neuron_config": {"tp_size": 4, "dp_size": 4, "num_encoder_input_buckets": [16384], "encoder_attention_block_size": 1024}}'
 ```
 
 The model-specific arguments:
@@ -107,7 +112,7 @@ The model-specific arguments:
   prefills in one step and segmented prefill stays off. The factory refuses an
   engine in which a prompt can prefill in more than one step while segmented
   prefill is off, because a later chunk would not attend to the earlier ones.
-- `"logical_nc_config": 1` sets LNC 1 (see above).
+- `"logical_nc_config": 2` sets LNC 2 (see above).
 - The bucket lists compile one prefill size and one decode batch size.
 - `"on_device_sampling_config": {"all_greedy": true}` makes on-device sampling
   greedy, the tested setting. Non-greedy sampling is untested.
@@ -154,7 +159,7 @@ llm = LLM(
     async_scheduling=False,
     limit_mm_per_prompt={"image": 1},
     additional_config={
-        "logical_nc_config": 1,
+        "logical_nc_config": 2,
         "neuron_config": {
             "on_device_sampling_config": {"all_greedy": True},
             "num_batched_tokens_buckets": [4096],
@@ -204,7 +209,7 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
 | ---------------------- | ------------------------------------- | ---------------- |
 | Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 16, LNC 1) | Not tested       |
+| Trn2                   | Device results pending (TP 16, LNC 2) | Not tested       |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -239,7 +244,7 @@ its basename, so collect one model per invocation, or pass
 `--import-mode=importlib`.
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 16
-and LNC 1 on one `trn2.48xlarge` and validates its logits against a CPU
+and LNC 2 on one `trn2.48xlarge` and validates its logits against a CPU
 reference, at a 4096-token model length, batch 1 and batch 4 (each prompt in
 4 sequences): the two text prompts `"The color of the sky is"` and
 `"A short summary of the history of the printing press:"`, and an image
@@ -286,13 +291,15 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   `register()`, vLLM's view of the factory (a multimodal text generation model
   with vLLM's H2OVL processor of this architecture), and the pinned revision
   in the tests and this README.
-- `test_config.py` (28 tests): the config of the pinned `config.json` and of
+- `test_config.py` (29 tests): the config of the pinned `config.json` and of
   its transformers 5 layout, each config setting that the config classes
   refuse, the setup that the factory accepts and each setting that it refuses,
   the engine checks (a prefill in more than one step without segmented
   prefill, the KV cache dtype, the tiles of an image against the largest
   encoder bucket), the tile bound against vLLM's H2OVL tiling over many image
-  sizes, the encoder bucket selection and the encoder runs of several images.
+  sizes, the encoder bucket selection, the encoder runs of several images,
+  and the encoder DP groups of the integration test's layout against the
+  plugin's Trn2 group-shape check (accepted at LNC 2, refused at LNC 1).
 - `test_components.py` (8 tests): the head padding of the text attention with
   the padded RoPE tables against RoPE and the attention scores of the real
   head, the padded Q, K, V and o_proj loaders at TP 16, the vision QKV
@@ -311,7 +318,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   the transformers `MistralForCausalLM` with the reference image tokens. The
   comparisons are three-way (FP32 reference, BF16 reference, the model).
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 45 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 46 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -345,7 +352,7 @@ Device results pending.
 |---|---|
 | Architecture class | `H2OVLChatModel` (the `architectures` field of the checkpoint) |
 | Implementation | InternViT-300M vision encoder, pixel shuffle, `mlp1` projector and Mistral text decoder (head_dim 80 padded to 128 for the kernels), BF16 |
-| Parallelism | TP 16 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 shared KV head per rank); vision encoder TP 4 (4 heads per rank) and encoder DP 4 |
+| Parallelism | TP 16 at LNC 2 on one `trn2.48xlarge` (2 Q heads and 1 shared KV head per rank); vision encoder TP 4 (4 heads per rank) and encoder DP 4 |
 | Context length | `--max-model-len 4096`; the longest integration test prompt (the image prompt) has about 1,300 tokens, plus 16 generated tokens; the long-prompt serve check (results pending) sends one 3,008-token text prompt with 1,024 generated tokens; logit accuracy at longer prompts and contexts above 4096 tokens (the checkpoint allows 8192 positions) are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | Checkpoint default tiling (up to 13 tiles for one image), one 16-tile encoder graph, one tile per 1024-patch attention block |
@@ -354,8 +361,9 @@ Device results pending.
 
 ### Exceptions
 
-- Only TP 16 at LNC 1 on one `trn2.48xlarge` is the tested setup. Other TP
-  degrees, LNC 2, and other encoder TP and DP degrees are untested.
+- Only TP 16 at LNC 2 on one `trn2.48xlarge` is the tested setup. Other TP
+  degrees and other encoder TP and DP degrees are untested. LNC 1 with
+  encoder TP 4 x DP 4 does not start (see Usage).
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
 - Logit accuracy at prompts longer than the image prompt (about 1,300
   tokens) and contexts above 4096 tokens are untested. The checkpoint allows

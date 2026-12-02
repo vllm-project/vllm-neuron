@@ -16,6 +16,8 @@ These tests check:
    H2OVL tiling over many image sizes.
 4. The encoder bucket selection and the split of the images of one call into
    encoder runs.
+5. The encoder DP groups of the integration test's layout (TP 16, encoder
+   TP 4 x DP 4) pass the plugin's Trn2 group-shape check at its LNC degree.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -357,3 +359,47 @@ def test_encoder_bucket_selection_and_runs():
     assert runs([13], 16) == [[0]]
     with pytest.raises(ValueError, match="largest encoder bucket holds 16"):
         runs([5, 17], 16)
+
+
+def _integration_test_module():
+    """Load ``test/integration/test_model.py`` by file location, for its settings."""
+    name = "contrib_h2ovl_chat_integration_test_model"
+    if name not in sys.modules:
+        path = pathlib.Path(__file__).resolve().parents[1] / "integration"
+        spec = importlib.util.spec_from_file_location(name, path / "test_model.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def test_encoder_dp_groups_fit_the_tested_lnc():
+    """The encoder DP groups of the integration test have a shape Trn2 accepts.
+
+    At TP 16, encoder TP 4 x DP 4 gives the encoder DP groups ``[0, 4, 8, 12]``,
+    ``[1, 5, 9, 13]``, ... (rank stride 4). vLLM Neuron refuses that shape at
+    LNC 1, where it spans two devices of 8 logical cores, and accepts it at
+    LNC 2, where it puts one rank on each of 4 devices. The test runs the
+    group builder and the shape check of the plugin on the integration test's
+    settings, so a change of the LNC degree or of the encoder layout that the
+    workers would refuse fails here on CPU.
+    """
+    from vllm_neuron.parallel.neuron_parallel_state import (
+        _build_dp_column_group_ranks,
+        _trn2_group_shape_is_supported,
+    )
+
+    settings = _integration_test_module()
+    encoder = settings.ENCODER_NEURON_CONFIG
+    world_size = settings.TENSOR_PARALLEL_SIZE
+    assert encoder["tp_size"] * encoder["dp_size"] == world_size
+    groups = _build_dp_column_group_ranks(
+        world_size, encoder["tp_size"], encoder["dp_size"]
+    )
+    assert groups[0] == [0, 4, 8, 12]
+    assert len(groups) == encoder["tp_size"]
+
+    assert settings.LOGICAL_NC_CONFIG == 2
+    for ranks in groups:
+        assert _trn2_group_shape_is_supported(sorted(ranks), 2)
+        assert not _trn2_group_shape_is_supported(sorted(ranks), 1)
