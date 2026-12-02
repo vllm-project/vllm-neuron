@@ -16,6 +16,7 @@ given the norm module, because the decode kernel fuses the norm.
 from __future__ import annotations
 
 import logging
+import os
 
 import nki.language as nl
 import torch
@@ -52,6 +53,33 @@ BLOCK_SIZE = 128
 SELECTIVE_LOADING_THRESHOLD = 1.0
 # The router fused into ``moe_block_tkg`` supports top-k <= 8.
 MAX_KERNEL_TOP_K = 8
+FP8 = torch.float8_e4m3fn
+# Decode through ``kernels/moe_tkg_hits*.py`` (only the local experts that were
+# routed to) for batches up to the batch kernel's token tile.
+HITS_MAX_TOKENS = 128
+
+
+def _pack_first_permutation(keep: torch.Tensor) -> torch.Tensor:
+    """One-hot permutation ``P[..., i, j]`` moving the ``keep`` entries first, in order.
+
+    Built from prefix sums (matmuls with a triangular matrix), not a sort:
+    ``torch.topk`` / ``argsort`` lower to a sort, which neuronx-cc rejects on
+    trn2 (NCC_EVRF029). Copied from ``contrib/models/mimo_v2_5``.
+    """
+    n = keep.shape[-1]
+    k = keep.to(torch.float32)
+    upper = torch.triu(torch.ones(n, n, dtype=torch.float32, device=keep.device))
+    kept_before = k @ upper - k
+    dropped_before = (1 - k) @ upper - (1 - k)
+    total_kept = k.sum(dim=-1, keepdim=True)
+    pos = torch.where(keep, kept_before, total_kept + dropped_before)
+    target = torch.arange(n, dtype=torch.float32, device=keep.device)
+    return (pos.unsqueeze(-1) == target).to(torch.float32)
+
+
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    """FP8 -> uint8 view, so CPU slicing and copies never touch FP8 kernels."""
+    return t.view(torch.uint8) if t.dtype == FP8 else t
 
 
 def _expert_gate_up_loader(
@@ -84,17 +112,18 @@ def _expert_gate_up_loader(
             )
         start = (rank % num_shards) * shard_size
 
-        out = torch.empty((num_experts, hidden, 2, shard_size), dtype=dtype)
+        work = torch.uint8 if dtype == FP8 else dtype
+        out = torch.empty((num_experts, hidden, 2, shard_size), dtype=work)
         # Row-slices of each expert's matrix, so each read is
         # ``shard_size * hidden`` contiguous elements rather than a strided walk.
-        gate = source[:, start : start + shard_size, :]
-        out[:, :, 0, :] = gate.transpose(1, 2).to(dtype)
+        gate = _bytes(source[:, start : start + shard_size, :])
+        out[:, :, 0, :] = gate.transpose(1, 2).to(work)
         del gate
-        up = source[
-            :, intermediate_size + start : intermediate_size + start + shard_size, :
-        ]
-        out[:, :, 1, :] = up.transpose(1, 2).to(dtype)
-        return out
+        up = _bytes(
+            source[:, intermediate_size + start : intermediate_size + start + shard_size, :]
+        )
+        out[:, :, 1, :] = up.transpose(1, 2).to(work)
+        return out.view(FP8) if dtype == FP8 else out
 
     return SafetensorsWeightLoader(transform=transform)
 
@@ -122,14 +151,38 @@ def _expert_down_loader(
         num_experts, hidden, _ = source.get_shape()
         start = (rank % num_shards) * shard_size
 
-        out = torch.empty((num_experts, shard_size, hidden), dtype=dtype)
+        work = torch.uint8 if dtype == FP8 else dtype
+        out = torch.empty((num_experts, shard_size, hidden), dtype=work)
         for first in range(0, num_experts, chunk_experts):
             last = min(first + chunk_experts, num_experts)
-            group = source[first:last]
-            out[first:last] = (
-                group[:, :, start : start + shard_size].transpose(1, 2).to(dtype)
-            )
-        return out
+            group = _bytes(source[first:last])
+            out[first:last] = group[:, :, start : start + shard_size].transpose(1, 2).to(work)
+        return out.view(FP8) if dtype == FP8 else out
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _expert_gate_up_scale_loader(
+    intermediate_size: int, shard_size: int, num_shards: int
+) -> SafetensorsWeightLoader:
+    """Per-row FP8 scales ``[E, 2I]`` (gate rows, then up rows) -> ``[E_local, 2, I/tp_degree]``."""
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        (source,) = slices
+        start = (rank % num_shards) * shard_size
+        gate = source[:, start : start + shard_size]
+        up = source[:, intermediate_size + start : intermediate_size + start + shard_size]
+        return torch.stack([gate, up], dim=1).float()
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _expert_down_scale_loader() -> SafetensorsWeightLoader:
+    """Per-row FP8 scales of down ``[E, H]``: one per output row, so not sharded on I."""
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        (source,) = slices
+        return source[:].float()
 
     return SafetensorsWeightLoader(transform=transform)
 
@@ -247,22 +300,40 @@ class Qwen3_5SparseMoeBlock(nn.Module):
         h, i_r = self.hidden_size, self.inter_per_rank
 
         # Routed experts, in the layout both kernels want. Only this rank's
-        # experts under EP; all of them under TP.
+        # experts under EP; all of them under TP. A converted FP8 checkpoint
+        # (``convert_checkpoint.py``) gives FP8 weights with one FP32 scale per
+        # output row (W8A16 in the kernels).
+        self.fp8 = moe.fp8_experts
+        w_dtype = FP8 if self.fp8 else self.dtype
         self.experts_gate_up_weight = nn.Parameter(
-            torch.empty(self.num_local_experts, h, 2, i_r, dtype=self.dtype)
+            torch.empty(self.num_local_experts, h, 2, i_r, dtype=w_dtype), requires_grad=False
         )
         self.experts_down_weight = nn.Parameter(
-            torch.empty(self.num_local_experts, i_r, h, dtype=self.dtype)
+            torch.empty(self.num_local_experts, i_r, h, dtype=w_dtype), requires_grad=False
         )
         gate_up_loader = _expert_gate_up_loader(
             intermediate_size=self.intermediate_size,
             shard_size=i_r,
             num_shards=self.tp_degree,
-            dtype=self.dtype,
+            dtype=w_dtype,
         )
         down_loader = _expert_down_loader(
-            shard_size=i_r, num_shards=self.tp_degree, dtype=self.dtype
+            shard_size=i_r, num_shards=self.tp_degree, dtype=w_dtype
         )
+        loaders = {"gate_up": gate_up_loader, "down": down_loader}
+        if self.fp8:
+            self.experts_gate_up_scale = nn.Parameter(
+                torch.empty(self.num_local_experts, 2, i_r, dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.experts_down_scale = nn.Parameter(
+                torch.empty(self.num_local_experts, h, dtype=torch.float32),
+                requires_grad=False,
+            )
+            loaders["gate_up_scale"] = _expert_gate_up_scale_loader(
+                self.intermediate_size, i_r, self.tp_degree
+            )
+            loaders["down_scale"] = _expert_down_scale_loader()
         if self.ep_degree > 1:
             local_experts = list(
                 range(
@@ -274,19 +345,22 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             # transform above runs, so the other ranks' experts are never read
             # off disk. Both transforms take the expert count from the source
             # shape, so they compose unchanged.
-            gate_up_loader = expert_parallel_tensor_dim_loader(
-                local_experts, gate_up_loader
-            )
-            down_loader = expert_parallel_tensor_dim_loader(local_experts, down_loader)
             # The loader is handed the *global* TP rank, but under EP the
             # intermediate-dimension shard index is this rank's position inside
             # its own EP partition. Outermost, so it overrides the rank the
             # wrapper passes down.
             ep_tp_rank = self.ep_tp_group.rank_in_group
-            gate_up_loader = with_rank_override(gate_up_loader, rank=ep_tp_rank)
-            down_loader = with_rank_override(down_loader, rank=ep_tp_rank)
-        set_weight_loader(self.experts_gate_up_weight, gate_up_loader)
-        set_weight_loader(self.experts_down_weight, down_loader)
+            loaders = {
+                k: with_rank_override(
+                    expert_parallel_tensor_dim_loader(local_experts, v), rank=ep_tp_rank
+                )
+                for k, v in loaders.items()
+            }
+        set_weight_loader(self.experts_gate_up_weight, loaders["gate_up"])
+        set_weight_loader(self.experts_down_weight, loaders["down"])
+        if self.fp8:
+            set_weight_loader(self.experts_gate_up_scale, loaders["gate_up_scale"])
+            set_weight_loader(self.experts_down_scale, loaders["down_scale"])
 
         # Router. Replicated and **global** -- every rank scores every expert,
         # even under EP: the decode kernel computes the full router itself and
@@ -491,13 +565,21 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             padding_mask=padding_mask,
         )
 
+        gate_up_w, down_w = self.experts_gate_up_weight, self.experts_down_weight
+        if self.fp8:
+            # Prefill runs the BF16 kernel on this rank's experts dequantized in the
+            # graph; FP8 row scales in ``moe_cte`` gave wrong output.
+            gate_up_w = (
+                gate_up_w.to(torch.float32) * self.experts_gate_up_scale.unsqueeze(1)
+            ).to(self.dtype)
+            down_w = (down_w.to(torch.float32) * self.experts_down_scale.unsqueeze(1)).to(self.dtype)
         out = NF.moe_cte(
             implementation=MoECTEImplementation.shard_on_block,
             conditions=conditions,
             hidden_states=normed,
             expert_affinities_masked=expert_affinities_masked,
-            gate_up_proj_weight=self.experts_gate_up_weight,
-            down_proj_weight=self.experts_down_weight,
+            gate_up_proj_weight=gate_up_w,
+            down_proj_weight=down_w,
             activation_function=ActFnType.SiLU,
             block_size=BLOCK_SIZE,
             token_position_to_id=token_position_to_id.to(dtype=torch.int32),
@@ -521,6 +603,8 @@ class Qwen3_5SparseMoeBlock(nn.Module):
         rank: torch.Tensor | None,
     ) -> torch.Tensor:
         total_tokens = hidden_states.shape[0]
+        if self._use_hits(total_tokens):
+            return self._forward_decode_hits(hidden_states, norm)
         # Selective loading: below the threshold the kernel DMAs only the experts
         # the batch actually selected. ``rank_id`` tells the kernel which slice
         # of the global expert ids this rank holds -- all of them under pure TP,
@@ -545,6 +629,8 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             router_weights=self.router_weight.T,
             expert_gate_up_weights=self.experts_gate_up_weight,
             expert_down_weights=self.experts_down_weight,
+            expert_gate_up_weights_scale=self.experts_gate_up_scale if self.fp8 else None,
+            expert_down_weights_scale=self.experts_down_scale if self.fp8 else None,
             rank_id=rank_id,
             top_k=self.top_k,
             eps=self.eps,
@@ -564,6 +650,88 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             out = out[0]
 
         out = out + self._shared_expert(norm(hidden_states))
+        return self._combine(out, is_prefill=False)
+
+    def _use_hits(self, num_tokens: int) -> bool:
+        """Hit kernels under EP, or for top-k above the fused router's limit.
+
+        ``moe_block_tkg`` is all-expert under EP and its router stops at top-8,
+        so 397B-A17B (EP 8, top-10) otherwise reads all 64 local experts of every
+        layer at every step. ``QWEN3_5_DECODE_HITS=0`` turns this off.
+        """
+        if os.environ.get("QWEN3_5_DECODE_HITS", "1") == "0":
+            return False
+        return num_tokens <= HITS_MAX_TOKENS and (
+            self.ep_degree > 1 or self.top_k > MAX_KERNEL_TOP_K
+        )
+
+    def _forward_decode_hits(self, hidden_states: torch.Tensor, norm: nn.Module) -> torch.Tensor:
+        """Decode over only this rank's routed experts (``kernels/moe_tkg_hits*.py``).
+
+        One token: the top-k slots whose expert is local are packed first and
+        ``moe_tkg_hits`` loops over their count. More tokens: the local experts
+        any token routed to are packed first, with their affinity columns, and
+        ``moe_tkg_hits_batch`` reads each once for the whole batch.
+        """
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        from .kernels.moe_tkg_hits import moe_tkg_hits
+        from .kernels.moe_tkg_hits_batch import moe_tkg_hits_batch
+
+        normed = norm(hidden_states)
+        logits = normed.float() @ self.router_weight.float().T  # [T, E]
+        probs = torch.softmax(logits, dim=-1)
+        top_values, top_index = torch.topk(probs, self.top_k, dim=-1)
+        top_values = top_values / top_values.sum(dim=-1, keepdim=True)
+        affinities = torch.zeros_like(probs).scatter(1, top_index, top_values)
+
+        e_l = self.num_local_experts
+        device = normed.device
+        local_aff = NF.get_local_expert_affinities(
+            affinities, self._local_expert_indices(device)
+        ).to(torch.float32)  # [T, E_L]
+        base = self._ep_rank_tensor(device).to(torch.long).reshape(1, 1) * e_l
+        local_idx = top_index.to(torch.long) - base  # local if in [0, E_L)
+        scales = {}
+        if self.fp8:
+            scales = dict(
+                expert_gate_up_weights_scale=self.experts_gate_up_scale,
+                expert_down_weights_scale=self.experts_down_scale,
+            )
+        grid = get_logical_nc_config()
+        if normed.shape[0] == 1:
+            valid = (local_idx >= 0) & (local_idx < e_l)
+            perm = _pack_first_permutation(valid)  # [1, K, K]
+            ids = torch.where(valid, local_idx, 0).to(torch.float32)
+            packed = (ids.unsqueeze(-1) * perm).sum(dim=1)  # [1, K], local hits first
+            out = wrap_nki(moe_tkg_hits)[grid](
+                hidden_input=normed,
+                expert_gate_up_weights=self.experts_gate_up_weight,
+                expert_down_weights=self.experts_down_weight,
+                expert_affinities=local_aff,
+                expert_index=packed.to(torch.int32),
+                num_hits=valid.sum(dim=1, keepdim=True, dtype=torch.int32),
+                activation_fn=ActFnType.SiLU,
+                **scales,
+            )
+        else:
+            expert = torch.arange(e_l, device=device, dtype=torch.long)
+            hit = (local_idx.unsqueeze(-1) == expert.view(1, 1, e_l)).any(dim=1).any(dim=0)
+            perm = _pack_first_permutation(hit)  # [E_L, E_L]
+            order = (expert.to(torch.float32).unsqueeze(-1) * perm).sum(dim=0)  # hit experts first
+            out = wrap_nki(moe_tkg_hits_batch)[grid](
+                hidden_input=normed,
+                expert_gate_up_weights=self.experts_gate_up_weight,
+                expert_down_weights=self.experts_down_weight,
+                expert_affinities=local_aff @ perm,  # columns in the same order
+                expert_index=order.view(1, e_l).to(torch.int32),
+                num_hits=hit.sum(dtype=torch.int32).view(1, 1),
+                activation_fn=ActFnType.SiLU,
+                **scales,
+            )
+        out = out.to(self.dtype) + self._shared_expert(normed)
         return self._combine(out, is_prefill=False)
 
     def _forward_decode_unfused(
@@ -604,6 +772,8 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             hidden_input=normed,
             expert_gate_up_weights=self.experts_gate_up_weight,
             expert_down_weights=self.experts_down_weight,
+            expert_gate_up_weights_scale=self.experts_gate_up_scale if self.fp8 else None,
+            expert_down_weights_scale=self.experts_down_scale if self.fp8 else None,
             expert_affinities=local_affinities.contiguous().to(self.dtype),
             expert_index=top_index.to(torch.int32),
             # The kernel only takes rank_id on the all-expert path, and under EP

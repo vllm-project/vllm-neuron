@@ -17,5 +17,5 @@ dependencies = []
 qwen3_5 = "qwen3_5.plugin:register"
 
 [tool.setuptools]
-package-dir = {"qwen3_5" = "src"}
-packages = ["qwen3_5"]
+package-dir = {"qwen3_5" = "src", "qwen3_5.kernels" = "src/kernels"}
+packages = ["qwen3_5", "qwen3_5.kernels"]

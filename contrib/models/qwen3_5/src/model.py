@@ -1114,6 +1114,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                     "shared_down_proj_weight": "shared_expert.down_proj.weight",
                     "shared_expert_gate_weight": "shared_expert_gate.weight",
                 }
+                if layer.mlp.fp8:
+                    mlp["experts_gate_up_scale"] = "experts.gate_up_proj_scale"
+                    mlp["experts_down_scale"] = "experts.down_proj_scale"
             else:
                 mlp = {
                     f"{name}_weight": f"{name}.weight"
@@ -1199,6 +1202,9 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         target = self.text_config.torch_dtype
         keep_fp32 = {"dt_bias", "A_log"}
         for name, tensor in rank_sharded.items():
+            # FP8 expert weights and their FP32 row scales keep their dtypes.
+            if tensor.dtype == torch.float8_e4m3fn or name.endswith("_scale"):
+                continue
             if name.rsplit(".", 1)[-1] in keep_fp32:
                 rank_sharded[name] = tensor.to(torch.float32)
             elif tensor.dtype != target:

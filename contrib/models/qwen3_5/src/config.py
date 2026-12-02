@@ -44,6 +44,8 @@ class Qwen3_5MoeParams:
     # this checkpoint does not carry the flag, so True is the checkpoint's
     # behaviour rather than a default we chose.
     norm_topk_prob: bool = True
+    # Routed experts in the FP8 row-scaled layout of ``convert_checkpoint.py``.
+    fp8_experts: bool = False
 
     @classmethod
     def from_hf(cls, text_cfg: PretrainedConfig) -> Qwen3_5MoeParams | None:
@@ -319,7 +321,20 @@ class Qwen3_5Config:
         text_cfg = getattr(hf_config, "text_config", None)
         if text_cfg is None:
             raise ValueError("Qwen3.5 config is missing text_config")
-        return cls(text_config=Qwen3_5TextConfig.from_hf(text_cfg))
+        text = Qwen3_5TextConfig.from_hf(text_cfg)
+        quant = getattr(hf_config, "neuron_quantization", None) or {}
+        if getattr(hf_config, "quantization_config", None) or getattr(
+            text_cfg, "quantization_config", None
+        ):
+            raise NotImplementedError(
+                "Convert the FP8 checkpoint first: python -m qwen3_5.convert_checkpoint "
+                "--src <FP8 checkpoint> --dst <output>, and serve the output."
+            )
+        if quant.get("format") == "fp8_row_experts":
+            if text.moe is None:
+                raise ValueError("fp8_row_experts needs a MoE checkpoint.")
+            text.moe.fp8_experts = True
+        return cls(text_config=text)
 
     @classmethod
     def from_configs(
