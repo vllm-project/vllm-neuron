@@ -128,26 +128,30 @@ It imports no other model package.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+On vLLM Neuron 0.32.0.1.3.0, on one trn2.48xlarge at TP 16 with EP 16 and
+LNC 2, the unit tests, both cases of the integration test (`[1-2048]` and
+`[4-2048]`) and the two serve smokes passed. The validation report in the
+folder's `README.md` has the numbers. Each row names the test that covers
+the path.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Integration test (TP 16 with EP 16, LNC 2); CPU unit tests |
-| TP 16 with EP 16, one node | Integration test |
+| BF16 checkpoint and compute | Integration test and serve smokes (TP 16 with EP 16, LNC 2); CPU unit tests |
+| TP 16 with EP 16, one node, LNC 2 | Integration test and serve smokes (16 of the 64 logical NeuronCores, 3.61 GiB of model weights per rank) |
 | TP 2 with EP 2 and without EP | CPU unit tests (tiny checkpoints) |
 | Other TP sizes, TP 16 without EP | Implemented, not run on device |
 | LNC 1 (PyTorch fallback of the MoE kernels) | Implemented in the plugin, untested |
-| Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test (two short prompts plus 16 generated tokens) |
-| Longer prompts, model lengths above 2048 (up to 40960) | Implemented, untested |
+| Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test (prompts of 6 and 11 tokens plus 16 generated tokens) |
+| A 1,447-token prompt at a 2048-token model length, prefill in one step | Long-prompt serve smoke only: 512 generated tokens, `finish_reason` `length`; the output is not compared with a reference |
+| Logit accuracy for prompts longer than 11 tokens; model lengths above 2048 (up to 40960) | Implemented, untested |
 | Segmented (chunked) prefill | Implemented; CPU tiny-model test only, not run on device |
-| `router_topk` kernel in the prefill router (`router.py`) | Integration test; the CPU tests check its gate and call arguments only |
+| `router_topk` kernel in the prefill router (`router.py`) | Integration test and serve smokes (the compile logs of all 16 ranks guard on `router_topk_jit`); the CPU tests check its gate and call arguments only |
 | MoE prefill kernel (`moe_cte`) and MoE decode kernel (`moe_block_tkg`) | Integration test |
 | Fused decode attention kernel | Integration test |
 | Padding slots (-1) in the KV writes | CPU unit tests (prefill and decode) |
 | On-device greedy sampling | Integration test |
 | Batch 4 decode | Integration test (`[4-2048]`) |
+| `vllm serve` through the `pyproject.toml` entry point | Serve smokes (3 short prompts and one 1,447-token prompt) |
 | Prefix caching | Not tested (every test disables it) |
 | FP8 KV cache | Code path present, not tested |
 | `inputs_embeds` | Not supported, pass `input_ids` |
