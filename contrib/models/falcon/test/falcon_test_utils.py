@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the Falcon (tiiuae/falcon-40b) contrib tests.
 
 This file travels with the model. It sits at the ``test/`` root because
@@ -88,7 +89,9 @@ PINNED_CONFIG = {
     "vocab_size": 65024,
 }
 
-# The tensor-parallel degree of the integration test and the README.
+# The single-node tensor-parallel degree of the integration test and the
+# README. 128 Q heads and 8 KV heads: TP 32 gives 4 Q heads and 1 KV head per
+# rank (each KV head is on 4 ranks).
 TP_SIZE = 32
 
 
