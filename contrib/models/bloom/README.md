@@ -270,6 +270,10 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/bloom/test/unit/ -v
 ```
 
+The unit tests pass with `NEURON_LOGICAL_NC_CONFIG` unset, `1` or `2`: the
+decode steps of `test_tiny_model.py` use a context of 512 cache slots, which
+the CPU fallback of the decode attention mask accepts at LNC 1 and LNC 2.
+
 Every contrib folder has a `test/integration/test_model.py`, so collect one
 model folder per pytest invocation, or pass `--import-mode=importlib`.
 
@@ -280,9 +284,9 @@ and the full model with Hugging Face on CPU.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (2026-12-01)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-Device results pending. The CPU unit tests below ran on 2026-12-01 in the
+Device results pending. The CPU unit tests below ran on 2026-12-02 in the
 image of the environment table, without Neuron devices.
 
 #### Environment
@@ -301,7 +305,8 @@ Checkpoint: `bigscience/bloom-560m` at revision
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native`, the image above without Neuron devices | 20 passed, 0 failed |
 | Integration logit test, `test_model_accuracy[1-2048]` | batch 1, max model length 2,048, TP 1, LNC 1 | Device results pending |
 | Integration logit test, `test_model_accuracy[4-2048]` | batch 4, max model length 2,048, TP 1, LNC 1 | Device results pending |
-| `vllm serve` smoke | the serve command under Usage | Device results pending |
+| `vllm serve` smoke | the serve command under Usage, three short `/v1/completions` requests | Device results pending |
+| `vllm serve` long-prompt smoke | the serve command under Usage, one prompt of at most 1,856 tokens with `max_tokens` 128 | Device results pending |
 
 #### Logit validation
 
