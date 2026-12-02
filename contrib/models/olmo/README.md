@@ -236,7 +236,7 @@ checks the prompt and completion lengths only.
   in the CPU tests only; TP 1 and TP 4 are untested.
 - **LNC 2, Trn3, and other plugin versions** are untested.
 - **Contexts longer than the tested prompts.** The logit test validates
-  prompts of 29 and 24 tokens with 16 generated tokens (45 positions at most)
+  the two short prompts with 16 generated tokens
   under a 2,048-token `max_model_len`. Logit accuracy for longer sequences, up
   to the 2,048 positions, is untested; the long-prompt serve smoke checks only
   the prompt and completion lengths, not the output.

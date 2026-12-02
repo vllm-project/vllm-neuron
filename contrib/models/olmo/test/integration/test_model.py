@@ -55,7 +55,7 @@ prompt.
 
 Prompts and context length
 --------------------------
-Two short prompts (29 and 24 tokens with the pinned tokenizer), each followed
+Two short prompts, each followed
 by ``OUTPUT_LENGTH`` generated tokens. Every case configures the model's
 2,048-token ``max_position_embeddings`` as ``max_model_len``, but the longest
 sequence that the test validates is 29 + 16 = 45 tokens. OLMo has no
@@ -98,7 +98,7 @@ OUTPUT_LENGTH = 16
 # The model length of every case: the model's max_position_embeddings.
 MAX_MODEL_LEN = 2048
 
-# Prompts to validate (29 and 24 tokens). The HF reference logits come from
+# Prompts to validate. The HF reference logits come from
 # these same prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",

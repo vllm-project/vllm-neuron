@@ -95,7 +95,7 @@ it.
 | Prefill (flash attention, sequence parallel) | Covered by CPU tests (tiny model, TP 2); integration test (device) |
 | Prefill KV write with padding slots | Covered by CPU tests (`test_prefill_kv_write_pad_slot`, tiny model) |
 | Fused decode attention kernel, more than one KV head per rank | Covered by CPU tests (NKI simulator and torch fallback, tiny model); integration test (device) |
-| Prompts of 29 and 24 tokens plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
+| Two short prompts plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
 | Sequences longer than 45 tokens, up to 2048 | Untested (no logit-validated sequence reaches them) |
 | Batch 4 decode | Integration test (device) |
 | Segmented prefill | Implemented, untested (every test prefills each prompt in one step) |
