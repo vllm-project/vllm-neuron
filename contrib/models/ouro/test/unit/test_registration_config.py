@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Ouro registration and config tests (CPU, no weights).
 
 1. ``test_plugin_register``: ``src/plugin.py``'s ``register()`` registers
@@ -182,7 +183,7 @@ def test_prefill_chunking_guard():
 
     check = src_package().OuroForCausalLM.check_prefill_chunking
 
-    # The tested configuration: 1024-token chunks with 1024-token segments.
+    # A segmented configuration: 1024-token chunks with 1024-token segments.
     segmented = NeuronConfig(
         kv_segment_size_buckets=[1024], num_batched_tokens_buckets=[1024]
     )

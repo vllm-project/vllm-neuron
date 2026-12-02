@@ -71,10 +71,12 @@ it selects the same step as the HF model.
 The RMSNorms and the early-exit selection are torch operations.
 
 The model takes the segmented path whenever the attention metadata has a KV
-segment size. With `kv_segment_size_buckets` set (the configuration of the
-README and of the integration test), the runner gives one for every prefill
-chunk, so every chunk, the first one included, runs `NF.segmented_attention`,
-and each later chunk attends to the KV cache of the earlier ones.
+segment size. With `kv_segment_size_buckets` set, the runner gives one for
+every prefill chunk, so every chunk, the first one included, runs
+`NF.segmented_attention`, and each later chunk attends to the KV cache of the
+earlier ones. The device configuration of the README and of the integration
+test does not set it: `max_num_batched_tokens` equals `max_model_len`, so
+every prompt prefills in one step through `NF.flash_attention`.
 `NF.flash_attention` attends only to the tokens of the current step. It runs
 when segmented prefill is off, which is correct only when every prompt
 prefills in one step. So the factory stops at startup when
@@ -87,9 +89,9 @@ gives no KV segment size for such a bucket).
 | Feature | Status | Covered by |
 |---|---|---|
 | BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 (device results pending); CPU tests at TP 2 and 4 |
-| Context up to 9216 tokens | Implemented | Integration test with prompts of 8000-8192 tokens (device results pending) |
-| Segmented chunked prefill | Implemented | Integration test (1024-token chunks and segments, device results pending); `test_tiny_e2e.py` (512) and `test_components_cpu.py` (64) in CPU mode |
-| Flash prefill (one-step prompts) | Implemented | `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode only |
+| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts (27 and 24 tokens). Serving: one request with a prompt of up to 1728 tokens, without a logit check (device results pending). Longer prompts and contexts above 2048 tokens are untested |
+| Segmented chunked prefill | Implemented | `test_tiny_e2e.py` (512) and `test_components_cpu.py` (64) in CPU mode only |
+| Flash prefill (one-step prompts) | Implemented | Integration test (device results pending); `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
 | Padding slots in KV writes | Implemented | `test_components_cpu.py` in CPU mode |
 | Threshold early exit | Implemented | Integration test (device results pending); `test_components_cpu.py`, `test_checkpoint_cpu.py` |
 | Fixed `early_exit_step` | Implemented | `test_components_cpu.py` only |

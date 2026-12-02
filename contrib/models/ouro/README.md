@@ -60,14 +60,13 @@ Four settings are specific to this model:
   the node is configured for LNC 1), set it to 1 as well.
 - **KV memory is 4x a 24-layer model.** Each of the 4 loop steps writes its
   own KV cache. At TP 8 one token takes 96 KiB of KV cache on each rank, so
-  4 sequences of 9216 tokens take 3.4 GiB on each rank.
+  4 sequences of 2048 tokens take 0.75 GiB on each rank.
 
 ### Serve with the OpenAI-compatible server
 
 These are the flags of the device configuration: a maximum model length of
-9216 tokens (a prompt of up to 8192 tokens plus 1024 generated tokens) and up
-to 4 sequences. `--host 127.0.0.1` keeps the server local to the host; it
-listens on port 8000.
+2048 tokens and up to 4 sequences. `--host 127.0.0.1` keeps the server local
+to the host; it listens on port 8000.
 
 ```bash
 vllm serve ByteDance/Ouro-1.4B \
@@ -75,29 +74,26 @@ vllm serve ByteDance/Ouro-1.4B \
     --revision 574fa66cb8bf5abdc979642d01cf2b79b16bfab1 \
     --dtype bfloat16 \
     --tensor-parallel-size 8 \
-    --max-model-len 9216 \
-    --max-num-batched-tokens 1024 \
+    --max-model-len 2048 \
+    --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
     --no-enable-prefix-caching \
     --no-async-scheduling \
-    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [1024], "kv_segment_size_buckets": [1024], "num_seqs_buckets": [4]}}'
+    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
 ```
 
-This matches the batch-4 case of the integration test, so with a shared
-Neuron compile cache the server reuses those graphs. The server prefills a
-long prompt in chunks of 1024 tokens (`--max-num-batched-tokens`), one
-request at a time. With `kv_segment_size_buckets` set, each chunk runs the
-segmented attention kernel, and each chunk after the first attends to the KV
-cache that the earlier chunks wrote. The factory stops at startup if a long
-prompt would prefill in chunks without segmented prefill (see
-[src/README.md](src/README.md)). The three bucket lists compile one prefill
-graph and one decode graph instead of a power-of-two ladder of each.
-`all_greedy` makes every request greedy; remove it to serve sampled
-requests, a path that is not validated for this model. `--no-async-scheduling`
-matches the integration test, which needs it because the async path returns
-before it computes logprobs. The first start compiles the graphs; if that
-takes longer than vLLM's default engine startup timeout of 600 s, raise
-`VLLM_ENGINE_READY_TIMEOUT_S`.
+These are the engine settings of the batch-4 case of the integration test.
+`--max-num-batched-tokens` equals `--max-model-len`, so every prompt
+prefills in one step. The two
+bucket lists compile one prefill graph and one decode graph instead of a
+power-of-two ladder of each. The factory stops at startup if a prompt would
+prefill in chunks without segmented prefill (see
+[src/README.md](src/README.md)). `all_greedy` makes every request greedy;
+remove it to serve sampled requests, a path that is not validated for this
+model. `--no-async-scheduling` matches the integration test, which needs it
+because the async path returns before it computes logprobs. The first start
+compiles the graphs; if that takes longer than vLLM's default engine startup
+timeout of 600 s, raise `VLLM_ENGINE_READY_TIMEOUT_S`.
 
 Then send a request:
 
@@ -126,8 +122,8 @@ llm = LLM(
     revision="574fa66cb8bf5abdc979642d01cf2b79b16bfab1",
     tensor_parallel_size=8,
     dtype="bfloat16",
-    max_model_len=9216,
-    max_num_batched_tokens=1024,
+    max_model_len=2048,
+    max_num_batched_tokens=2048,
     max_num_seqs=4,
     enable_prefix_caching=False,
     async_scheduling=False,
@@ -135,8 +131,7 @@ llm = LLM(
         "logical_nc_config": 1,
         "neuron_config": {
             "on_device_sampling_config": {"all_greedy": True},
-            "num_batched_tokens_buckets": [1024],
-            "kv_segment_size_buckets": [1024],
+            "num_batched_tokens_buckets": [2048],
             "num_seqs_buckets": [4],
         },
     },
@@ -173,9 +168,9 @@ outside the tested cell is untested, not known to be broken.
 |---|---|
 | BF16 checkpoint | Tested with BF16 only. Quantized checkpoints are rejected by the factory |
 | Tensor parallelism | TP 8 at LNC 1 in the device configuration; TP 2 and 4 in the CPU tests (TP 8 for the CPU KV spec check); other TP degrees not validated on device |
-| Context length | Maximum model length 9216 in the device configuration: prompts of 8000-8192 tokens in the integration test and a long-prompt serve request (device results pending). Longer contexts (the checkpoint allows 65536) are untested |
+| Context length | Maximum model length 2048 in the device configuration. The integration test validates the logits of two short prompts (see [Integration test](#integration-test-neuron)), and the serve smoke runs one prompt of up to 1728 tokens with 256 generated tokens (device results pending). Longer prompts, and every context above 2048 tokens (the checkpoint allows 65536), are untested |
 | Batch size | 1 and 4 in the device configuration; larger batches not validated |
-| Chunked (segmented) prefill | 1024-token chunks with 1024-token KV segments in the device configuration; 512-token chunks and segments in the CPU end-to-end test. Other chunk and segment sizes not validated. Chunked prefill without segmented prefill is rejected by the factory |
+| Chunked (segmented) prefill | Implemented. Covered by the CPU tests only (512-token chunks and segments in the CPU end-to-end test, 64-token segments in the component tests); not tested on device. Chunked prefill without segmented prefill is rejected by the factory |
 | Early exit | Threshold exit (`early_exit_threshold`; the checkpoint uses 1.0). A fixed `early_exit_step` is implemented and covered by a CPU unit test only |
 | Prefix caching | Not validated (every test disables it) |
 | Sampled (non-greedy) requests | Not validated (every test decodes greedily) |
@@ -250,26 +245,23 @@ compare each module with the reference.
 Serves the model through vLLM at TP 8 and LNC 1 on one `trn2.48xlarge` and
 validates its logits against the reference:
 
-- batch 1 and batch 4, at a maximum model length of 9216 tokens;
-- two prompts built in the test from fixed text and cut to 8100 tokens with
-  the checkpoint's tokenizer (the test checks that each one re-tokenizes to
-  8000-8192 tokens). The first one ends inside a repeat of a story that
-  starts about 7800 tokens earlier; the second one is ledger lines with a
-  short repeating pattern;
-- chunked prefill in 1024-token chunks with 1024-token KV segments, so each
-  prompt prefills in 8 chunks through the segmented attention kernel;
+- batch 1 and batch 4, at a maximum model length of 2048 tokens with
+  `max_num_batched_tokens` 2048, so each prompt prefills in one step;
+- two short prompts defined in the test, of 27 and 24 tokens with the
+  checkpoint's tokenizer. Ouro uses full attention with default RoPE in every
+  layer (no sliding window, no ALiBi, no chunked attention), so the test has
+  no long-prompt case;
 - 16 generated tokens per prompt and the template's tolerance map
   (0.03/0.05/0.08/0.09, atol 1e-5). The test asserts `result.passed` and the
   per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (2/2 prompts)
   against the CPU BF16 reference.
 
-The reference runs on the host CPU in FP32 and in BF16 at the full prompt
-length, which takes tens of minutes in the first case; the second case reads
-the cached reference logits. The test needs 8 logical NeuronCores:
+The reference runs on the host CPU in FP32 and in BF16; the second case
+reads the cached reference logits. The test needs 8 logical NeuronCores:
 
 ```bash
 OURO_CHECKPOINT_PATH=/path/to/Ouro-1.4B \
-pytest contrib/models/ouro/test/integration/test_model.py -v -s --timeout=14400
+pytest contrib/models/ouro/test/integration/test_model.py -v -s --timeout=7200
 ```
 
 Without `OURO_CHECKPOINT_PATH` the test downloads the pinned revision. The
@@ -281,14 +273,23 @@ start method, so do not set `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
 
 ### vLLM Neuron 0.32.0.1.3.0
 
-Device results pending.
+Device results pending: the integration test above (`test_model_accuracy[1-2048]`
+and `test_model_accuracy[4-2048]`), the CPU unit tests, a `vllm serve` smoke
+with the command in [Usage](#serve-with-the-openai-compatible-server) (three
+short `/v1/completions` requests, `max_tokens` 32, `temperature` 0), and one
+`vllm serve` request with a prompt of up to 1728 tokens and 256 generated
+tokens.
 
 ### Exceptions
 
 - TP degrees other than 8 on device, LNC 2, Trn3 and other vLLM Neuron
   versions are not tested.
-- Batch sizes other than 1 and 4, context beyond 9216 tokens, and prefill
-  chunk and KV segment sizes other than 1024 are not tested on device.
+- Batch sizes other than 1 and 4 are not tested on device. Logit validation
+  covers only the two short prompts; the long serve request has no logit
+  check. Prompts longer than 1728 tokens and every context above 2048 tokens
+  (the checkpoint allows 65536) are untested.
+- Chunked (segmented) prefill runs only in the CPU tests; it is not tested on
+  device.
 - Prefix caching, sampled (non-greedy) requests, the FP8 KV cache, prompt
   embeddings, a fixed `early_exit_step` on device, LoRA, quantized
   checkpoints and dataset evaluation are not tested. Speculative decoding is
