@@ -214,8 +214,8 @@ export STABLELM_CHECKPOINT_PATH=/data/stablelm-3b-4e1t
 `LLM(...)` API on one node at TP 1 and LNC 1, and runs two cases,
 `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]` (batch 1 and
 batch 4, model length 2,048). Each case validates the raw logits of two
-prompts (`The Amazon rainforest …`, 29 tokens, and `The human genome …`, 24
-tokens), 16 decode tokens each, against a HuggingFace golden reference
+prompts (`The color of the sky is` and `A short summary of the history of the
+printing press:`), 16 decode tokens each, against a HuggingFace golden reference
 (three-way: Neuron, CPU BF16 and CPU FP32). The tolerance map has the strict
 `1e-5` argmax bound and top-K logit bounds of 0.03 (K=5), 0.05 (K=50), 0.08
 (K=1000) and 0.09 (all). The test asserts `result.passed`, and then that both
