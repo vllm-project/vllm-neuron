@@ -129,7 +129,7 @@ the image as pixel data.
 | Feature | Status |
 |---|---|
 | OCR request (one image and an instruction), BF16 | Supported; covered by the integration test (a 1176 x 1540 page, 9240 patches, 2310 image tokens), device results pending; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 392 x 504 image) |
-| Text prompt (29 tokens), model length 4096 | Covered by the integration test, device results pending |
+| Text prompt, model length 4096 | Covered by the integration test, device results pending |
 | Contexts above 2,345 tokens (the OCR prompt plus 16 generated tokens), model length above 4096 | Untested |
 | One-step prefill (segmented prefill off) | Used by the integration test, device results pending |
 | Batch decode | Covered by the batch-4 integration case, device results pending |
