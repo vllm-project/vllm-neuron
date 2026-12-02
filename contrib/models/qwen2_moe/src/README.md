@@ -116,24 +116,28 @@ holds all 60 experts; expert parallelism is not implemented.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+Every row that names the integration test or a serve smoke ran on vLLM
+Neuron 0.32.0.1.3.0 on one trn2.48xlarge at TP 8 and LNC 2, and passed: both
+integration cases (`[1-2048]` and `[4-2048]`), the serve smoke and the
+long-prompt serve smoke. The validation report in the folder's `README.md`
+has the numbers. "Not run on device" means that only the CPU unit tests reach
+the path.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Integration test (TP 8, LNC 2) |
-| TP 8 | Integration test (single node, LNC 2) |
-| Other TP sizes | Implemented, not run on device. The CPU unit tests run the MoE block at TP 1 against HF and build the full model for each rank of TP 8. |
+| BF16 checkpoint and compute | Integration test, passed (TP 8, LNC 2) |
+| TP 8 | Integration test and serve smokes, passed (single node, LNC 2) |
+| Other TP sizes | Implemented, not run on device. The CPU unit tests run the MoE block at TP 1 against HF. |
 | LNC 1 (PyTorch fallback of the MoE kernels) | Implemented in the plugin, untested |
-| Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test (two short prompts plus 16 generated tokens) |
-| Longer prompts, model lengths above 2048 (up to 8192) | Implemented, untested |
+| Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test, passed (prompts of 6 and 11 tokens, 16 generated tokens each) |
+| A 1,447-token prompt at a 2048-token model length, prefill in one step | Long-prompt serve smoke: the request completes with 512 generated tokens (1,959 of the 2,048 positions). Its output is not compared with a reference, so logit accuracy at longer prompts is untested |
+| Model lengths above 2048 (up to 8192) | Implemented, untested |
 | Segmented (chunked) prefill (`kv_segment_size_buckets`) | Implemented, not run on device |
-| MoE prefill kernel (`moe_cte`) and MoE decode kernel (`moe_block_tkg`, selective expert loading) | Integration test |
-| `router_topk` kernel without renormalization (`router.py`) | Integration test (prefill router and shared-expert gate) |
-| Fused decode attention kernel with QKV bias | Integration test |
-| On-device greedy sampling | Integration test |
-| Batch 4 decode | Integration test (`[4-2048]`) |
+| MoE prefill kernel (`moe_cte`) and MoE decode kernel (`moe_block_tkg`, selective expert loading) | Integration test, passed |
+| `router_topk` kernel without renormalization (`router.py`) | Integration test, passed (prefill router and shared-expert gate) |
+| Fused decode attention kernel with QKV bias | Integration test, passed |
+| On-device greedy sampling | Integration test, passed |
+| Batch 4 decode | Integration test (`[4-2048]`), passed |
 | Prefix caching | Not tested (every test disables it) |
 | FP8 KV cache | Code path present, not tested |
 | `inputs_embeds` | Not supported, pass `input_ids` |
@@ -152,10 +156,10 @@ The tests are in the folder above this one:
 - `test/unit/test_qwen2_moe_cpu.py`: CPU-mode registration contract, the
   `pyproject.toml` entry point, the check that vLLM's front end accepts the
   factory as a text generation model, config parse and factory checks, the full
-  model on the meta device for the 8 ranks of TP 8 against the checkpoint
-  tensor list, the expert and QKV-bias loaders, the padded-prefill KV write,
-  the router and shared-expert gate against HF, and the MoE block against HF
-  `Qwen2MoeSparseMoeBlock`.
+  model on the meta device for ranks 0 and 7 of TP 8 against the checkpoint
+  tensor list, the expert and QKV-bias loaders at TP 8, the padded-prefill KV
+  write, the router and shared-expert gate against HF, and the MoE block
+  against HF `Qwen2MoeSparseMoeBlock`.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
   TP 8 and LNC 2 and compares the raw logits with a HuggingFace golden
   reference.
