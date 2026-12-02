@@ -133,11 +133,7 @@ OCR_INSTRUCTION = "Read the text in the image."
 PAGE_IMAGE_TOKENS = 2310
 
 # The text prompt, without an image.
-TEXT_PROMPT = (
-    "The Amazon rainforest is the largest tropical rainforest in the world, "
-    "spanning across nine countries and containing approximately ten percent "
-    "of all species on Earth."
-)
+TEXT_PROMPT = "The color of the sky is"
 
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
