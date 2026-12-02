@@ -238,7 +238,8 @@ has no long-prompt case. Logit accuracy at longer prompts is untested.
 
 `test/unit/` needs no Neuron hardware and no MiniMax-M2.5 weights. The tests
 write a seeded tiny FP8 checkpoint in the layout of the published one. There
-are 40 tests:
+are 40 tests; on vLLM Neuron 0.32.0.1.3.0 the run gives 40 passed, 0 failed,
+0 skipped:
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -293,7 +294,11 @@ on one `trn2.48xlarge` at LNC 2 and TP 64.
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 40 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 64, LNC 2, batch 1, model length 2,048 | Device results pending |
+| `test_model_accuracy[4-2048]` | TP 64, LNC 2, batch 4, model length 2,048 | Device results pending |
 
 #### Logit validation
 
