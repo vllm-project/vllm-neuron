@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``telechat3_neuron`` package and registers
+# TeleChat3ForCausalLM with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/telechat3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-telechat3"
+version = "0.1.0"
+description = "TeleChat3 (TeleChat3ForCausalLM, TeleChat3-36B-Thinking) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+telechat3_neuron = "telechat3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"telechat3_neuron" = "src"}
+packages = ["telechat3_neuron"]
