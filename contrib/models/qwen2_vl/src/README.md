@@ -90,8 +90,9 @@ rounds to BF16 and then scales by the weight, as the HF RMSNorm does.
 
 | Feature | Status |
 |---------|--------|
-| Text generation, TP 2, LNC 2, 2048-token model length, batch 1 and 4 | Covered by `test/integration/test_model.py` (two short prompts, device results pending) |
-| Contexts longer than the test prompts (6 and 11 tokens plus 16 generated) | Untested by the logit test; model lengths above 2048 untested |
+| Text generation at TP 2 and LNC 2, batch 1 and 4, prompts of 6 and 11 tokens plus 16 generated tokens (engine model length 2048) | Covered by `test/integration/test_model.py`: both cases PASSED on vLLM Neuron 0.32.0.1.3.0 on the per-prompt two-way check (aggregate σ-ratio 1.0482 and 1.0388) |
+| `vllm serve` with the plugin entry point, `/v1/completions`, TP 2, LNC 2 | Serve smoke on vLLM Neuron 0.32.0.1.3.0: 3 short prompts and one 1,447-token prompt with 512 generated tokens; checks that text comes back, not its content |
+| Contexts longer than the test prompts (6 and 11 tokens plus 16 generated) | Untested by the logit test (the long-prompt serve smoke checks only the token counts); model lengths above 2048 untested |
 | TP 2 at LNC 1 | CPU unit tests only (`test_tiny_model_cpu.py`); untested on a device |
 | Segmented (chunked) prefill | CPU unit tests only; untested on a device |
 | Image and video input | Not implemented |
