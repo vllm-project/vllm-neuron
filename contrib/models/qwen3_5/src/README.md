@@ -27,11 +27,13 @@ The factory declares vLLM's hybrid interface, so vLLM plans a hybrid KV cache
 and the platform serves the model on Model Runner V2.
 
 - Full-attention layers: paged `(k_cache, v_cache)`, `LayerSpec`.
-- DeltaNet layers: `RecurrentLayerSpec` with two states per sequence, the conv
-  window `[conv_dim, kernel - 1]` (BF16) and the delta-rule memory
-  `[value_heads, head_k_dim, head_v_dim]` (FP32). The layer reads and writes
-  them with `vllm_neuron.functional.recurrent_state` from the recurrent
-  metadata of each step.
+- DeltaNet layers: `RecurrentLayerSpec` with two FP32 states per sequence, the
+  delta-rule memory `[value_heads, head_k_dim, head_v_dim]` first and the conv
+  window `[rows, conv_dim]` (`kernel - 1` rows, padded to a whole 8 KB state
+  row) second. The layer reads and writes both in one call each with
+  `vllm_neuron.functional.recurrent_state` from the recurrent metadata of each
+  step. Pages move between the KV-cache groups, so the state words are written
+  with bit 7 clear: a recycled page read back as BF16 K/V is always finite.
 
 ## Kernels
 
@@ -39,8 +41,11 @@ and the platform serves the model on Model Runner V2.
 `gdn_conv1d` (conv + SiLU), `gdn_prefill` (chunked delta rule) and
 `gdn_decode` (one step, fused gated norm). The torch references in the same
 module run when a kernel rejects the shape (for example on CPU). The 6
-attention layers run in torch, because head_dim 256 is above the
-flash-attention kernel limit.
+attention layers prefill in torch, because head_dim 256 is above the
+flash-attention kernel limit. Decode runs nkilib's `attention_block_tkg`
+(`NF.attention_decode`: QKV, q/k norm, partial RoPE, paged attention) where it
+applies (one KV head per rank, 512-aligned context; `QWEN3_5_DECODE_ATTN_KERNEL=0`
+keeps torch); the output gate and `o_proj` stay in torch.
 
 `moe.py` runs the routed experts on the plugin's MoE functions:
 `NF.router`, `NF.build_blockwise_mapping` and `NF.moe_cte` in prefill, the

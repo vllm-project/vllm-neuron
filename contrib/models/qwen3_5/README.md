@@ -158,6 +158,9 @@ vllm serve <dir>/Qwen3.5-397B-A17B-neuron-fp8 \
 Greedy outputs match the BF16 checkpoint's text on the factual prompts and the
 6993-token needle. Prefill dequantizes the experts to BF16 in the graph.
 
+`vllm bench serve`, 1024 input / 256 output tokens: TPOT 16.5 ms at
+concurrency 1, ITL 38.9 ms (TPOT 52.6 ms, 235.6 output tok/s) at concurrency 16.
+
 ## Testing
 
 ```bash

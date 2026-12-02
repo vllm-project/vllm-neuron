@@ -22,7 +22,8 @@ is a silent-wrong-output hazard rather than a crash:
   ``THWTHW...`` rather than laid out in chunks.
 
 ``head_dim`` is 256, above the flash-attention kernel's ``MAX_HEAD_DIM`` of 128,
-so the 6 attention layers run in torch rather than on the kernel. That was
+so the 6 attention layers prefill in torch rather than on the kernel (decode
+uses ``attention_block_tkg``, which takes ``head_dim`` 256). That was
 *expected* to be the performance ceiling; measured, it is not — torch attention is
 6-8% of prefill, because at TP=4 there are only 2 query heads per rank so the
 ``[2, seq, seq]`` score matrix is cheap.
@@ -35,6 +36,7 @@ cache (``RecurrentLayerSpec``). Padded rows read and write vLLM's null block 0.
 
 from __future__ import annotations
 
+import os
 
 import torch
 import torch.nn as nn
@@ -48,6 +50,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
     set_weight_loader,
     sharding_weight_loader,
     with_rank_override,
@@ -86,6 +89,10 @@ class Qwen3_5RMSNorm(nn.Module):
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return (hidden_states * (1.0 + self.weight.float())).to(input_dtype)
+
+    def scale(self) -> torch.Tensor:
+        """``1 + weight``, the multiplier of a plain RMSNorm, in the weight dtype."""
+        return (1.0 + self.weight.float()).to(self.weight.dtype)
 
 
 class Qwen3_5RotaryEmbedding(nn.Module):
@@ -180,9 +187,11 @@ class Qwen3_5Attention(nn.Module):
     replicated: ranks 0-1 both hold KV head 0 (matching their Q heads 0-3) and
     ranks 2-3 hold KV head 1.
 
-    Both paths compute attention in torch: ``head_dim`` 256 rules out
-    ``NF.flash_attention``, and the decode megakernel fuses a QKV projection and
-    full-width RoPE that do not match this layer's gate and partial rotary.
+    Prefill computes attention in torch: ``head_dim`` 256 rules out
+    ``NF.flash_attention``. Decode runs nkilib's ``attention_block_tkg``
+    (``_forward_decode_kernel``) where it applies: it fuses the QKV projection,
+    q/k norm, the partial RoPE and paged attention, and handles ``head_dim`` 256;
+    the gate and ``o_proj`` stay in torch.
     """
 
     def __init__(self, config: Qwen3_5TextConfig, layer_idx: int):
@@ -194,6 +203,7 @@ class Qwen3_5Attention(nn.Module):
         self.hidden_size = config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
         self.scaling = config.head_dim**-0.5
+        self.rotary_half = config.rotary_dim // 2
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -234,14 +244,14 @@ class Qwen3_5Attention(nn.Module):
         self.o_size = self.q_size // self.q_replicas
         self.o_offset = (self.rank % self.q_replicas) * self.o_size
 
-        self.q_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, 2 * self.q_size, dtype=self.dtype)
+        # ``q_proj`` is split at load time: its query halves go in front of K and V
+        # in ``qkv_proj_weight`` (the fused layout the decode kernel takes) and its
+        # gate halves into ``gate_proj_weight``.
+        self.qkv_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
         )
-        self.k_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, self.kv_size, dtype=self.dtype)
-        )
-        self.v_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, self.kv_size, dtype=self.dtype)
+        self.gate_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, self.q_size, dtype=self.dtype)
         )
         self.o_proj_weight = nn.Parameter(
             torch.empty(self.o_size, self.hidden_size, dtype=self.dtype)
@@ -270,23 +280,42 @@ class Qwen3_5Attention(nn.Module):
             num_shards=self.world_size // self.q_replicas,
             is_storage_transposed=True,
         )
-        set_weight_loader(
-            self.q_proj_weight,
-            q_loader
-            if self.q_replicas == 1
-            else with_rank_override(q_loader, self.rank // self.q_replicas),
-        )
+        if self.q_replicas > 1:
+            q_loader = with_rank_override(q_loader, self.rank // self.q_replicas)
         # Replicated KV: several ranks share one KV head, so the shard index is
         # the KV head this rank's queries attend to, not the TP rank.
-        kv_loader = sharding_weight_loader(
-            shard_dim=1,
-            shard_size=self.kv_size,
-            num_shards=max(num_kv_heads // self.num_kv_heads_per_rank, 1),
-            is_storage_transposed=True,
+        kv_loader = with_rank_override(
+            sharding_weight_loader(
+                shard_dim=1,
+                shard_size=self.kv_size,
+                num_shards=max(num_kv_heads // self.num_kv_heads_per_rank, 1),
+                is_storage_transposed=True,
+            ),
+            self.rank // self.num_kv_replicas,
         )
-        kv_shard = self.rank // self.num_kv_replicas
-        for param in (self.k_proj_weight, self.v_proj_weight):
-            set_weight_loader(param, with_rank_override(kv_loader, kv_shard))
+        nh, hd = self.num_heads_per_rank, self.head_dim
+
+        def q_part(slices, rank, part):  # 0: query, 1: gate
+            q = q_loader.load(slices[:1], rank)
+            return q.view(q.shape[0], nh, 2, hd)[:, :, part].reshape(q.shape[0], nh * hd)
+
+        set_weight_loader(
+            self.qkv_proj_weight,
+            SafetensorsWeightLoader(
+                transform=lambda slices, rank: torch.cat(
+                    [
+                        q_part(slices, rank, 0),
+                        kv_loader.load(slices[1:2], rank),
+                        kv_loader.load(slices[2:3], rank),
+                    ],
+                    dim=1,
+                )
+            ),
+        )
+        set_weight_loader(
+            self.gate_proj_weight,
+            SafetensorsWeightLoader(transform=lambda slices, rank: q_part(slices, rank, 1)),
+        )
         # ``num_heads * head_dim`` rows split contiguously across the world. With
         # replicated query heads that lands each of a head's replica ranks on a
         # different ``o_size`` window of that head's rows, matching ``o_offset``.
@@ -312,23 +341,13 @@ class Qwen3_5Attention(nn.Module):
         tokens = hidden_states.shape[0]
         hidden_states = hidden_states.to(self.dtype)
 
-        qg = (hidden_states @ self.q_proj_weight).view(
-            tokens, self.num_heads_per_rank, 2 * self.head_dim
+        q, k, v = (hidden_states @ self.qkv_proj_weight).split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
         )
-        q, gate = qg.chunk(2, dim=-1)
-        gate = gate.reshape(tokens, self.q_size)
-
-        q = self.q_norm(q).transpose(0, 1)
-        k = self.k_norm(
-            (hidden_states @ self.k_proj_weight).view(
-                tokens, self.num_kv_heads_per_rank, self.head_dim
-            )
-        ).transpose(0, 1)
-        v = (
-            (hidden_states @ self.v_proj_weight)
-            .view(tokens, self.num_kv_heads_per_rank, self.head_dim)
-            .transpose(0, 1)
-        )
+        gate = hidden_states @ self.gate_proj_weight
+        q = self.q_norm(q.reshape(tokens, self.num_heads_per_rank, self.head_dim)).transpose(0, 1)
+        k = self.k_norm(k.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim)).transpose(0, 1)
+        v = v.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
 
         return (
             apply_partial_rotary(q, cos, sin),
@@ -527,6 +546,99 @@ class Qwen3_5Attention(nn.Module):
             output = self.tp_group.reduce_scatter(output, dim=0)
         return output.contiguous()
 
+    def _use_decode_kernel(self, hidden_states, block_table, block_size: int) -> bool:
+        """Whether decode attention runs on nkilib's ``attention_block_tkg``.
+
+        It takes ``head_dim`` up to 512 (a multiple of 128 above 128), partial
+        rotary inside the first 128 dims, and block KV. One KV head per rank
+        keeps the 2D block table and 3D cache it reads; contexts are kept
+        512-aligned (the decode context buckets), which it tiles cleanly.
+        ``QWEN3_5_DECODE_ATTN_KERNEL=0`` keeps the torch path.
+        """
+        from vllm_neuron.functional.attention.attention_decode import (
+            _can_use_attention_block_kernel,
+        )
+        from vllm_neuron.functional.attention.attention_decode_mask import _resize_block_len
+
+        if os.environ.get("QWEN3_5_DECODE_ATTN_KERNEL", "1") == "0":
+            return False
+        if self.num_kv_heads_per_rank != 1 or hidden_states.shape[0] != block_table.shape[0]:
+            return False
+        if self.head_dim > 512 or (self.head_dim > 128 and self.head_dim % 128):
+            return False
+        s_prior = block_table.shape[1] * block_size
+        if 2 * self.rotary_half > min(self.head_dim, 128) or s_prior % 512:
+            return False
+        # The kernel splits a page into sub-blocks; above 8 tokens they must be
+        # a multiple of 8 (2B's 288-token pages split to 18 at a 4608 context).
+        try:
+            sub = _resize_block_len(
+                block_size, block_table.shape[0], self.num_heads_per_rank, 1, s_prior
+            )
+        except AssertionError:
+            return False
+        if sub > 8 and sub % 8:
+            return False
+        x = hidden_states.view(block_table.shape[0], 1, -1)
+        return _can_use_attention_block_kernel(x, self.v_cache.squeeze(1), block_table)
+
+    def _forward_decode_kernel(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        metadata: dict,
+    ) -> torch.Tensor:
+        """One fused kernel for QKV, q/k norm, partial RoPE and paged attention.
+
+        The kernel reads the cache as it was before this step and attends to
+        this token's own K/V as the active column; it hands those back
+        (``update_cache=False``: it cannot write a ``head_dim`` > 128 cache) and
+        ``_write_kv`` stores them. The gate and ``o_proj`` stay in torch.
+        """
+        import vllm_neuron.functional as NF
+
+        block_table = metadata["block_table_tensor"]
+        num_reqs = block_table.shape[0]
+        num_blocks = self.k_cache.shape[0]
+        hidden_states = hidden_states.to(self.dtype)
+        # Padded rows and the unused tail of the table read the null block 0.
+        live_rows = (metadata["slot_mapping"].view(num_reqs, -1)[:, 0] > 0).view(-1, 1)
+        bt = block_table.to(torch.long)
+        blocks = torch.where(live_rows & (bt > 0) & (bt < num_blocks), bt, torch.zeros_like(bt))
+        cos, sin = position_embeddings  # [reqs, rotary_dim / 2]
+        cos = cos.to(self.dtype).transpose(0, 1).reshape(-1, num_reqs, 1)
+        sin = sin.to(self.dtype).transpose(0, 1).reshape(-1, num_reqs, 1)
+        out, k_new, v_new = NF.attention_decode(
+            X=hidden_states.view(num_reqs, 1, self.hidden_size),
+            W_qkv=self.qkv_proj_weight,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_eps=self.rms_norm_eps,
+            rmsnorm_QK_pre_rope_W_Q=self.q_norm.scale().view(1, self.head_dim),
+            rmsnorm_QK_pre_rope_W_K=self.k_norm.scale().view(1, self.head_dim),
+            cos=cos,
+            sin=sin,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=blocks.to(torch.int32),
+            K_cache=self.k_cache.squeeze(1),
+            V_cache=self.v_cache.squeeze(1),
+            attention_mask=None,
+            softmax_scale=self.scaling,
+            pos_ids=positions.view(num_reqs, 1).to(torch.float32),
+            update_cache=False,
+        )
+        # k_new [head_dim, reqs, 1], v_new [reqs, 1, 1, head_dim] -> [1, reqs, head_dim].
+        k = k_new.reshape(self.head_dim, num_reqs).transpose(0, 1).unsqueeze(0)
+        v = v_new.reshape(1, num_reqs, self.head_dim)
+        self._write_kv(k, v, metadata)
+
+        gate = hidden_states @ self.gate_proj_weight
+        output = self._finish(out.reshape(num_reqs, self.q_size), gate)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
+
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
@@ -536,6 +648,10 @@ class Qwen3_5Attention(nn.Module):
     ) -> torch.Tensor:
         block_table = metadata["block_table_tensor"]
         num_reqs = block_table.shape[0]
+        if self._use_decode_kernel(hidden_states, block_table, metadata["block_size"]):
+            return self._forward_decode_kernel(
+                hidden_states, positions, position_embeddings, metadata
+            )
         cos, sin = position_embeddings
         q, k, v, gate = self._qkv(hidden_states, cos, sin)
         self._write_kv(k, v, metadata)
@@ -938,7 +1054,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                         name=f"layers.{i}.linear_attn",
                         state_shapes=shapes,
                         state_dtypes=dtypes,
-                        state_names=("conv", "recurrent"),
+                        state_names=("recurrent", "conv"),
                         state_backend_type=MambaAttentionBackendEnum.GDN_ATTN,
                     )
                 )
@@ -1149,9 +1265,10 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
             else:
                 mixer_hf = f"{hf}.self_attn"
                 mixer = f"{ours}.self_attn"
-                mappings[f"{mixer}.q_proj_weight"] = f"{mixer_hf}.q_proj.weight"
-                mappings[f"{mixer}.k_proj_weight"] = f"{mixer_hf}.k_proj.weight"
-                mappings[f"{mixer}.v_proj_weight"] = f"{mixer_hf}.v_proj.weight"
+                mappings[f"{mixer}.qkv_proj_weight"] = [
+                    f"{mixer_hf}.{name}_proj.weight" for name in ("q", "k", "v")
+                ]
+                mappings[f"{mixer}.gate_proj_weight"] = f"{mixer_hf}.q_proj.weight"
                 mappings[f"{mixer}.o_proj_weight"] = f"{mixer_hf}.o_proj.weight"
                 mappings[f"{mixer}.q_norm.weight"] = f"{mixer_hf}.q_norm.weight"
                 mappings[f"{mixer}.k_norm.weight"] = f"{mixer_hf}.k_norm.weight"

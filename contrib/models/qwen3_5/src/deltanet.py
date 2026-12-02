@@ -137,6 +137,23 @@ def _stacked_shard_loader(
     return SafetensorsWeightLoader(transform=transform)
 
 
+def _finite_as_bf16(state: torch.Tensor) -> torch.Tensor:
+    """Clear bit 7 of each float32 state word, so its pages read back finite as bf16.
+
+    Pages are recycled between KV-cache groups: a page attention gets can still
+    hold a DeltaNet state, and its tail past the sequence's last token is read
+    (and masked) by the decode attention. Read as bf16, the low half of a float32
+    word is NaN or infinite when its bits 14..7 are all set, and ``0 * NaN`` in
+    ``attn @ v`` NaNs the row. With bit 7 clear (a change of at most 2**-16 of
+    the value) both halves of every finite word are finite bf16. Zeroing the
+    pages instead, when attention first writes them, cost 10 ms per decode step
+    at batch 1 (two NKI row-kernel calls per attention layer).
+    """
+    if state.dtype != torch.float32:
+        return state
+    return (state.view(torch.int32) & ~0x80).view(torch.float32)
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     """Gated DeltaNet mixer, TP-sharded over value heads.
 
@@ -287,21 +304,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     # ── State cache ──────────────────────────────────────────────────────
 
     def bind_state(self, views: list[torch.Tensor]) -> None:
-        """Bind this layer's ``[pages, conv_dim, K-1]`` and ``[pages, H, Dk, Dv]`` views."""
+        """Bind this layer's ``[pages, H, Dk, Dv]`` and ``[pages, rows, conv_dim]`` views."""
         bases, layout = prepare_mamba_state_cache_access(views)
         self.state_cache_bases = tuple(bases)
         self.state_cache_layout = layout
 
     def _read_states(self, meta: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Read ``(conv [B, conv_dim, K-1], recurrent [B, H, Dk, Dv])``; cold rows read zeros."""
+        """Read ``(conv [B, K-1, conv_dim], recurrent [B, H, Dk, Dv])``; cold rows read zeros."""
         page_ids = meta["recurrent_state_read_page_ids"].to(torch.int32)
         cold = meta.get("recurrent_state_cold")
         if cold is None:
             cold = ~meta["recurrent_state_read_valid"].to(torch.bool)
-        conv, rec = read_mamba_state_pages(
+        rec, conv = read_mamba_state_pages(
             self.state_cache_bases, self.state_cache_layout, page_ids, cold=cold
         )
-        return conv, rec
+        return conv[:, : self.conv_kernel_size - 1], rec
 
     def _write_states(self, meta: dict, conv: torch.Tensor, rec: torch.Tensor) -> None:
         """Write the final state of each row. Invalid rows point to the null page."""
@@ -313,11 +330,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 "decoding, prefix caching) are not supported."
             )
         page_ids = meta["recurrent_state_write_page_ids"].to(torch.int32)
+        pad = self.state_cache_layout[1][2][1] - conv.shape[1]  # conv rows past the window
+        conv = conv.to(self.state_dtype)
+        if pad:
+            conv = torch.cat([conv, conv.new_zeros(conv.shape[0], pad, conv.shape[2])], dim=1)
         write_mamba_state_pages(
             self.state_cache_bases,
             self.state_cache_layout,
             page_ids,
-            (conv.to(self.state_dtype), rec.to(self.state_dtype)),
+            (_finite_as_bf16(rec.to(self.state_dtype)), _finite_as_bf16(conv)),
         )
 
     # ── Shared pieces ────────────────────────────────────────────────────
