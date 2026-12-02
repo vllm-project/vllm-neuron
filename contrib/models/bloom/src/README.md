@@ -96,17 +96,22 @@ small, which keeps the bfloat16 rounding small.
 
 "CPU unit tests" means a test in `test/unit/` that ran in CPU mode
 (`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the torch
-fallbacks of the kernels. The NKI kernels do not run in CPU mode. The device
-run is pending, so no row claims device coverage yet.
+fallbacks of the kernels. The NKI kernels do not run in CPU mode. "Device
+integration test" means `test/integration/test_model.py` (batch 1 and batch 4,
+model length 2,048, prompts of 6, 11 and 2,016 tokens with 16 generated tokens
+each), and "serve smoke" means the two `vllm serve` checks of the validation
+report in `../README.md` (prompts of 5 to 10 tokens with 32 generated tokens,
+and one 1,855-token prompt with 128 generated tokens). Both ran on one
+`trn2.48xlarge` at TP 1 and LNC 1 on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16 compute, FP16 checkpoint | Implemented | CPU unit tests (`test_tiny_model.py`), device run pending |
-| ALiBi layout | Implemented | CPU unit tests (`test_alibi.py`, `test_tiny_model.py`), device run pending |
-| TP 1 | Implemented | CPU unit tests, device integration test pending |
+| BF16 compute, FP16 checkpoint | Implemented | CPU unit tests (`test_tiny_model.py`), device integration test, serve smoke |
+| ALiBi layout | Implemented | CPU unit tests (`test_alibi.py`, `test_tiny_model.py`), device integration test (positions up to 2,031) |
+| TP 1 | Implemented | CPU unit tests, device integration test, serve smoke (LNC 1) |
 | TP 2 | Implemented | CPU unit tests only |
 | Other TP degrees | Implemented | Not tested |
-| Context up to 2,048 tokens | Implemented | Device integration test pending (prompt of 1,952 to 2,016 tokens) |
+| Context up to 2,048 tokens | Implemented | Device integration test (a 2,016-token prompt and 16 generated tokens reach position 2,031), serve smoke (1,855 + 128 tokens) |
 | Context above 2,048 tokens | Accepted up to 65,536 | Not tested |
 | `apply_residual_connection_post_layernorm=True` | Implemented | CPU unit tests only |
 | Pad slots (-1) in prefill and decode | Implemented | CPU unit tests (`test_pad_slots_keep_live_kv`) |
