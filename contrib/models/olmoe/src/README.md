@@ -55,7 +55,7 @@ BF16 checkpoint.
 | LNC | LNC 2. The BF16 `moe_cte` (shard_on_block) and `moe_block_tkg` kernels need 2 physical NeuronCores. At LNC 1 they take their PyTorch fallbacks; LNC 1 is untested. |
 | Expert parallelism | Not supported. Every rank holds all experts. |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the tiny CPU test run it. |
-| Context length | 4096, the checkpoint's `max_position_embeddings`, is the model length of the integration test. The test validates the logits of two short prompts (29 and 24 tokens) only; accuracy at longer prompts, up to 4,096 tokens, is untested. |
+| Context length | 4096, the checkpoint's `max_position_embeddings`, is the model length of the integration test. The test validates the logits of two short prompts only; accuracy at longer prompts, up to 4,096 tokens, is untested. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Present in the code (quantize-on-write under `kv_cache_dtype=fp8`), untested. |

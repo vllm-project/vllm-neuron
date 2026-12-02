@@ -15,7 +15,7 @@ Scope
 * A model length of 4,096 tokens (``max_position_embeddings`` of the
   checkpoint), at batch 1 and batch 4. ``max_num_batched_tokens`` equals the
   model length, so each prompt prefills in one step.
-* Two short prompts (29 and 24 tokens with the pinned tokenizer) and 16
+* Two short prompts and 16
   decoded tokens for each prompt, with the template tolerance map. OLMoE has full causal attention
   with RoPE and no sliding window, ALiBi or chunked attention, so the test has
   no long-prompt case. Logit accuracy at longer prompts is untested.
