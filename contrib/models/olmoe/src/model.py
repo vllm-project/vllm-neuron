@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """
 OLMoE BF16 Implementation
 =========================
@@ -565,18 +566,6 @@ class OlmoeAttention(nn.Module):
             .to(self.dtype)
         )
 
-        assert positions is not None
-        pos_ids = positions.view(1, B * S_decode)
-        attention_mask = NF.gen_attention_decode_mask(
-            pos_ids=pos_ids.to(torch.float32),
-            bs=B,
-            q_head=self.num_attention_heads_per_rank,
-            s_active=S_decode,
-            s_prior=S_ctx,
-            start_pos=None,
-            block_len=block_size,
-        )
-
         # KV heads > 1 reach the fused kernel only with a per-head 3D block
         # table and the 4D cache. One KV head uses the 3D cache and a 2D table.
         # The torch fallback gathers GQA heads from the 4D cache with the 2D
@@ -598,6 +587,25 @@ class OlmoeAttention(nn.Module):
             v_cache = (
                 self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
             )
+
+        # The decode kernel and its torch fallback fold the KV heads of the
+        # cache into the batch, and the block layout of the mask depends on
+        # that folded geometry. Build the mask for the KV heads of the cache
+        # that the kernel reads. With the default of one KV head, the layout
+        # differs at LNC 2 for some shapes (for example batch 1 with a
+        # 256-token context), and decode then attends to the wrong slots.
+        assert positions is not None
+        pos_ids = positions.view(1, B * S_decode)
+        attention_mask = NF.gen_attention_decode_mask(
+            pos_ids=pos_ids.to(torch.float32),
+            bs=B,
+            q_head=self.num_attention_heads_per_rank,
+            s_active=S_decode,
+            s_prior=S_ctx,
+            start_pos=None,
+            block_len=block_size,
+            kv_heads=NF.cache_kv_heads(v_cache),
+        )
 
         # Step 2: Fused decode attention. The identity W_qkv keeps X unchanged.
         output, K_new, V_new = NF.attention_decode(

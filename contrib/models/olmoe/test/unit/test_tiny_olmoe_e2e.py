@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test of OLMoE in CPU mode.
 
 The test runs the full vLLM pipeline on CPU with a random-weight tiny OLMoE
@@ -17,6 +18,10 @@ The tiny config keeps the OLMoE-specific paths:
 * TP 2 with 4 Q heads and 4 KV heads gives 2 Q heads and 2 KV heads for each
   rank, and an expert intermediate shard of 128, the per-rank geometry of
   OLMoE-1B-7B at TP 8.
+* LNC 2, as in serving. With 2 KV heads per rank, batch 1 and a 256-token
+  context, the decode attention mask has a different block layout than with
+  one KV head, so the test checks that the mask follows the KV heads of the
+  cache.
 
 The checkpoint is saved in the layout of the published checkpoint: one
 ``gate_proj``, ``up_proj`` and ``down_proj`` tensor for each expert.
@@ -69,9 +74,14 @@ ARCHITECTURE = "OlmoeForCausalLM"
 # CPU-mode engine settings:
 # - VLLM_ENABLE_V1_MULTIPROCESSING=0: run the engine core in this process.
 # - VLLM_NEURON_MIN_KV_BUDGET_GIB=0: CPU mode has no HBM budget.
+# - NEURON_LOGICAL_NC_CONFIG=2: the LNC degree of the serving configuration
+#   (README and integration test). The block layout of the decode attention
+#   mask depends on the LNC degree, so the test checks the layout that serving
+#   uses.
 _ENV_OVERRIDES = {
     "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": "0",
+    "NEURON_LOGICAL_NC_CONFIG": "2",
 }
 
 NUM_LAYERS = 2
