@@ -47,11 +47,13 @@ Three settings are specific to this model:
 - **Use a TP degree that divides the 32 query heads and the 128256-token
   vocabulary.** The device test uses TP 8 (4 query heads and one KV head on
   each rank).
-- **Keep segmented prefill on when a prompt can take more than one prefill
-  step.** With `--max-num-batched-tokens` below `--max-model-len`, use a
-  token budget of 512, 1024, 2048, 4096 or 8192, or set
-  `kv_segment_size_buckets` (with an FP8 KV cache, also set
-  `fp8_packed_kv`); the factory rejects the other chunked configurations (see [src/README.md](src/README.md#prefill-attention)).
+- **Prefill every prompt in one step, as the tested setup does.** The
+  commands below set `--max-num-batched-tokens` equal to `--max-model-len`.
+  A smaller token budget splits a long prompt into several prefill steps,
+  which needs the plugin's segmented prefill (a budget of 512, 1024, 2048,
+  4096 or 8192, or `kv_segment_size_buckets`); that path is not run on
+  device, and the factory rejects the other chunked configurations (see
+  [src/README.md](src/README.md#prefill-attention)).
 
 ### Serve with the OpenAI-compatible server
 
@@ -61,34 +63,33 @@ vllm serve EssentialAI/rnj-1-instruct \
     --host 127.0.0.1 \
     --dtype bfloat16 \
     --tensor-parallel-size 8 \
-    --max-model-len 9216 \
-    --max-num-batched-tokens 8192 \
+    --max-model-len 2048 \
+    --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
     --block-size 32 \
     --no-enable-prefix-caching \
     --no-async-scheduling \
-    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [8192], "kv_segment_size_buckets": [8192], "num_seqs_buckets": [4]}}'
+    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
 ```
 
 `--host 127.0.0.1` keeps the server local to the host; it listens on port
 8000. This is the configuration of the batch-4 case of the integration test:
-a 9216-token model length (an 8192-token prompt plus 1024 generated tokens),
-prefill steps of 8192 tokens, and up to 4 sequences in a decode step.
+a 2048-token model length, one prefill step of up to 2048 tokens per prompt,
+and up to 4 sequences in a decode step.
 
 - **LNC.** `"logical_nc_config": 1` selects LNC 1, the default of vLLM Neuron
   0.32.0.1.3.0. It is set explicitly so that a `NEURON_LOGICAL_NC_CONFIG`
   from the environment does not change it (on Kubernetes the Neuron device
   plugin sets 2). At LNC 1, TP 8 uses 8 of the 128 logical NeuronCores of a
   `trn2.48xlarge` (8 physical cores), with 12 GiB of HBM per rank; the BF16
-  weights take about 2.2 GB per rank.
-- **Prefill.** `--max-num-batched-tokens 8192` is below the model length, so
-  vLLM runs chunked prefill, and `kv_segment_size_buckets` turns on the
-  plugin's segmented prefill with an 8192-token KV segment. A prompt of up to
-  8192 tokens prefills in one step. A longer prompt prefills in two steps,
-  and the second step reads the first 8192 tokens back from the KV cache as
-  one segment; the integration test does not run that case.
-- **Buckets.** The three bucket lists compile one prefill graph and one decode
+  weights take about 2.1 GB per rank.
+- **Prefill.** `--max-num-batched-tokens 2048` equals the model length, so
+  every prompt prefills in one step, without segmented prefill.
+- **Buckets.** The two bucket lists compile one prefill graph and one decode
   graph instead of a ladder of each.
+- **Context.** The logit test validates two one-sentence prompts at this
+  2048-token model length. Longer prompts, and longer model lengths up to
+  the checkpoint's 32768 positions, are untested.
 - **Sampling.** `all_greedy` makes every request greedy; remove it (and
   `--no-async-scheduling`) to serve sampled requests, a path that was not run
   for this model. The checkpoint's `generation_config.json` sets
@@ -121,8 +122,8 @@ llm = LLM(
     revision="5ef96d7a82b2bff8009192979432c9bc64e870cd",
     tensor_parallel_size=8,
     dtype="bfloat16",
-    max_model_len=9216,
-    max_num_batched_tokens=8192,
+    max_model_len=2048,
+    max_num_batched_tokens=2048,
     max_num_seqs=4,
     block_size=32,
     enable_prefix_caching=False,
@@ -131,8 +132,7 @@ llm = LLM(
         "logical_nc_config": 1,
         "neuron_config": {
             "on_device_sampling_config": {"all_greedy": True},
-            "num_batched_tokens_buckets": [8192],
-            "kv_segment_size_buckets": [8192],
+            "num_batched_tokens_buckets": [2048],
             "num_seqs_buckets": [4],
         },
     },
@@ -169,9 +169,9 @@ outside the tested cell is untested, not known-broken.
 |---|---|
 | FP32 checkpoint, BF16 serving | Supported (other served dtypes are rejected by the factory) |
 | Tensor parallelism | TP 8 at LNC 1 (integration test). The decode branch of TP 8 and TP 16 (one KV head per rank) is CPU-tested with a tiny model at TP 2, and the decode branch of TP 1, 2 and 4 (more than one KV head per rank) at TP 1. No test in this folder runs a TP other than 8 on device |
-| Context length | 9216-token model length with prompts of 8178 to 8192 tokens; the integration test validates the logits of the first 16 generated tokens, at positions up to 8206, past the 8192 positions of the YaRN `original_max_position_embeddings`. Generation further into the 9216-token context is not validated against a reference, and longer contexts (the checkpoint has 32768 positions) are not validated |
+| Context length | 2048-token model length with two one-sentence prompts; the integration test validates the logits of the first 16 generated tokens of each. Longer prompts and model lengths above 2048 (the checkpoint has 32768 positions, and its YaRN RoPE an `original_max_position_embeddings` of 8192) are untested |
 | Batch size | 1 and 4 (integration test) |
-| Prefill | Segmented prefill, one 8192-token step per prompt with no prior KV (integration test). A prompt longer than 8192 tokens (a second step that reads prior KV) and full prefill without segments are CPU-tested only. Chunked prefill without segmented prefill is rejected by the factory |
+| Prefill | Full prefill, one step per prompt (integration test). Segmented prefill (a token budget below the model length) is CPU-tested only. Chunked prefill without segmented prefill is rejected by the factory |
 | Prefix caching | Not validated (every test disables prefix caching) |
 | Sliding-window Gemma 3 checkpoints | Not supported (the factory rejects `sliding_attention` layers) |
 | Speculative decoding, quantized checkpoints, FP8 KV cache, data parallelism | Not tested |
@@ -200,23 +200,18 @@ when it builds the model:
 
 The integration test serves the model through vLLM at TP 8 and LNC 1 on one
 `trn2.48xlarge` and validates its logits against a HuggingFace reference:
-batch 1 and batch 4, a 9216-token model length, two prompts of 8178 to 8192
-tokens, 16 generated tokens per prompt, the template's tolerance map and the
-per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`. The test asserts
-`result.passed`, which is true when every prompt passes the two-way check
-against the CPU BF16 reference, or the aggregate σ-ratio is at most 1.0, or
-the aggregate Bhattacharyya check passes; it then asserts both per-prompt
-checks on every prompt. The prompts are synthetic documents that the test
-builds from fixed text and fits to at most 8192 tokens with the checkpoint's
-tokenizer; each prompt prefills in one 8192-token segmented-prefill step. The
-test needs 8 logical NeuronCores, and the HF reference runs the 8B model on
-the host CPU in FP32 and BF16 over both long prompts, so allow a generous
-timeout:
+batch 1 and batch 4, a 2048-token model length, the two one-sentence prompts
+defined in the test file, 16 generated tokens per prompt and the template's
+tolerance map. The test asserts only `result.passed`, which is true when
+every prompt passes the two-way check against the CPU BF16 reference, or the
+aggregate σ-ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes. The test needs 8 logical NeuronCores, and the HF reference runs the
+8B model on the host CPU in FP32 and BF16:
 
 ```bash
 GEMMA3_CHECKPOINT_PATH=/path/to/rnj-1-instruct \
 VLLM_NEURON_BACKEND=neuron_native \
-pytest contrib/models/gemma3/test/integration/test_model.py -v -s --timeout=14400
+pytest contrib/models/gemma3/test/integration/test_model.py -v -s --timeout=7200
 ```
 
 Without `GEMMA3_CHECKPOINT_PATH` the test downloads the pinned revision.
@@ -268,11 +263,16 @@ Device results pending. The run uses the configuration above: one
 `5ef96d7a82b2bff8009192979432c9bc64e870cd`, the unit tests, both integration
 cases and a `vllm serve` smoke with the Usage command.
 
+On the host CPU (`VLLM_NEURON_CPU_MODE=1`), the unit tests give 26 passed,
+0 failed, 0 skipped.
+
 ### Exceptions
 
 - **Logit accuracy is validated for the first 16 generated tokens after each
-  prompt.** Generation further into the 9216-token context is not compared
-  with a reference.
+  of two one-sentence prompts.** Longer prompts, generation further into the
+  context, and model lengths above 2048 (up to the checkpoint's 32768
+  positions, including positions past the 8192 of the YaRN
+  `original_max_position_embeddings`) are untested.
 - **TP sizes other than 8 are not run on device.** The decode branch of TP 1,
   2 and 4 (more than one KV head per rank) is CPU-tested at TP 1 with a tiny
   model only, and TP 16 is not tested.
@@ -280,7 +280,5 @@ cases and a `vllm serve` smoke with the Usage command.
   checkpoint's `generation_config.json` sets `temperature` 0.2; sampled
   serving is not tested.
 - LNC 2, Trn3, plugin versions other than 0.32.0.1.3.0, prefix caching,
-  prompts longer than 8,192 tokens (segmented prefill with prior KV), full
-  prefill without segments on device, contexts beyond 9,216 tokens,
-  quantized checkpoints, the FP8 KV cache, LoRA, speculative decoding and
-  dataset evaluation are not tested.
+  chunked or segmented prefill on device, quantized checkpoints, the FP8 KV
+  cache, LoRA, speculative decoding and dataset evaluation are not tested.
