@@ -31,8 +31,7 @@ HuggingFace hub.
 
 Prompts and configuration
 -------------------------
-The test validates the two short prompts in ``PROMPTS`` (29 and 24 tokens
-with the checkpoint's tokenizer), as the template does. GLM-4-0414 has no
+The test validates the two short prompts in ``PROMPTS``, as the template does. GLM-4-0414 has no
 sliding window, ALiBi or chunked attention, so no position-dependent feature
 needs a longer prompt. The engine runs the configuration of the serve example
 in ``README.md``: a 9216-token model length with 1024-token prefill chunks

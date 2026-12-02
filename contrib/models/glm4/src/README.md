@@ -104,8 +104,8 @@ LNC 2.
 The statuses come from the code in this folder and from what the tests in
 `test/` run. "Device integration test" means that
 `test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 2, a
-9216-token model length with 1024-token prefill chunks, two short prompts of
-29 and 24 tokens, 16 validated tokens each, batch 1 and 4). "Serve
+9216-token model length with 1024-token prefill chunks, two short prompts,
+16 validated tokens each, batch 1 and 4). "Serve
 long-prompt smoke" means one `/v1/completions` request with a prompt of up to
 8,128 tokens and 1,024 generated tokens against the serve example of the
 model folder's `README.md`; it checks that the request completes and compares
