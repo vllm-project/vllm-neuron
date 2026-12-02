@@ -20,7 +20,7 @@ route (`neuron_native`) of vLLM Neuron 0.32.0.1.3.0. The target checkpoint is
 | Hidden size | 1024 |
 | Attention heads | 16 (MHA, 16 KV heads), head dim 64, padded to 128 |
 | MLP | Non-gated, 4096, GELU (tanh approximation), with biases |
-| Norm | LayerNorm with bias, epsilon 1e-5 |
+| Norm | LayerNorm with bias, epsilon 1e-5. BF16 input and output; the statistics and the affine step use fp32, as torch's LayerNorm does for a BF16 tensor on CPU |
 | Position | ALiBi (no RoPE, no learned positions) |
 | Embedding | LayerNorm after the word embedding |
 | LM head | Tied to the word embedding |

@@ -289,7 +289,15 @@ def _cast_loader(dtype: torch.dtype) -> SafetensorsWeightLoader:
 
 
 class BloomLayerNorm(nn.Module):
-    """LayerNorm with weight and bias (mean subtraction, not RMSNorm)."""
+    """LayerNorm with weight and bias (mean subtraction, not RMSNorm).
+
+    The input and the output are BF16. The mean, the variance and the affine
+    step use fp32, and the result rounds to BF16 once. That is the arithmetic
+    of torch's LayerNorm on a BF16 tensor on CPU, which is how the HF BF16
+    reference computes it. A few channels of the Bloom residual stream hold
+    values about 100 times the RMS of the others, so a mean and a variance
+    accumulated in BF16 lose precision.
+    """
 
     def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype):
         super().__init__()
@@ -301,8 +309,12 @@ class BloomLayerNorm(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return F.layer_norm(
-            hidden_states, self.weight.shape, self.weight, self.bias, self.eps
-        )
+            hidden_states.float(),
+            self.weight.shape,
+            self.weight.float(),
+            self.bias.float(),
+            self.eps,
+        ).to(hidden_states.dtype)
 
 
 # =============================================================================
