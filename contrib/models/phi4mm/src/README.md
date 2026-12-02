@@ -144,11 +144,12 @@ through `paged_slot_indices` of `vllm_neuron.model.kv_cache`.
 
 | Feature | Status |
 |---------|--------|
-| BF16 text generation, single-step prefill, TP 8, LNC 1 | Integration test (`test/integration/test_model.py`), device results pending |
-| Batch 1 and 4, 4096-token model length, short prompts | Integration test, device results pending |
+| BF16 text generation, single-step prefill, TP 8, LNC 1 | Validated on Neuron with vLLM Neuron 0.32.0.1.3.0 on one `trn2.48xlarge`: integration test (`test/integration/test_model.py`), both cases PASSED |
+| Batch 1 and 4, 4096-token model length, LongRoPE short factors, short prompts (6 and 11 tokens, 16 generated tokens) | Validated on Neuron: `test_model_accuracy[1-4096]` and `test_model_accuracy[4-4096]` PASSED (batch 4 holds the same prompt in every row) |
+| `vllm serve` through the plugin entry point, TP 8, LNC 1 | Serve smoke on Neuron: 3 short prompts and one 3,769-token prompt completed; no comparison with a reference |
 | TP 2, single-step prefill, short and long LongRoPE factors | CPU unit tests only (`test/unit/test_tiny_e2e.py`, tiny checkpoint) |
 | LongRoPE long factors (`max_model_len` above 4096) | CPU unit tests only (`test/unit/test_components.py`, `test/unit/test_tiny_e2e.py`); untested on Neuron |
-| Context beyond the short test prompts | Untested (a serve request of up to 3776 tokens checks only that it completes) |
+| Context beyond the short test prompts | Accuracy untested (one 3,769-token serve request completed with 256 tokens, with no logit or text check) |
 | Segmented prefill (`kv_segment_size_buckets`) | Code path present, untested |
 | Prefix caching | Untested (needs segmented prefill) |
 | Image and audio input, LoRA adapters | Not implemented |
