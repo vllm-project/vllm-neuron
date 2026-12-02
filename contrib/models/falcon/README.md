@@ -188,9 +188,8 @@ need no checkpoint and no download.
 
 Serves the model through vLLM on Neuron at TP 32 and LNC 1 on one
 `trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length. The two
-prompts are single sentences defined in the test ("The Amazon rainforest is
-the largest tropical rainforest in the world, ..." and "The human genome
-contains approximately three billion base pairs of DNA, ..."). Each is
+prompts are short and defined in the test ("The color of the sky is" and
+"A short summary of the history of the printing press:"). Each is
 prefilled in one step (full prefill), and the raw logits of 16 decoded tokens
 per prompt are validated against a HuggingFace reference
 (`multi_prompt_logit_validation`, three-way: FP32 HF, BF16 HF, Neuron) with the
