@@ -289,7 +289,10 @@ def reference_state_dict(checkpoint: str, dtype: torch.dtype) -> dict:
                 else:
                     state[name] = tensor
 
-    for layer, parts in experts.items():
+    # Stack one layer at a time and drop its per-expert tensors, so the peak
+    # memory stays near one copy of the weights.
+    for layer in sorted(experts):
+        parts = experts.pop(layer)
         num = 1 + max(e for e, _ in parts)
         prefix = f"model.layers.{layer}.mlp.experts."
         state[prefix + "gate_up_proj"] = torch.stack(
