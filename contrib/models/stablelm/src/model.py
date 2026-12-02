@@ -14,8 +14,8 @@ Reference checkpoint: stablelm-3b-4e1t (dense, MHA 32Q/32KV, head_dim 80,
 SiLU, LayerNorm with bias, partial rotary 0.25, untied lm_head).
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    StableLM-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code.
+  # <-- MODEL-SPECIFIC: ...    StableLM-specific code.
 
 PARTIAL ROTARY LAYOUT:
   HF StableLM rotates the first ``rotary_dim`` (20) channels of each head and

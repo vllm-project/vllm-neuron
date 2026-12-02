@@ -127,9 +127,11 @@ Configuration notes:
 - **Dtype.** The checkpoint stores BF16 weights, and the implementation
   computes in BF16. The factory refuses a checkpoint dtype other than BF16.
 - **Context length.** `max_position_embeddings` is 4,096. The commands above
-  and the integration test configure a 2,048-token model length, and the
-  logit validation runs prompts of 24 and 29 tokens. Every longer context is
-  untested (see [Exceptions](#exceptions)).
+  and the integration test configure a 2,048-token model length. The logit
+  validation runs prompts of 24 and 29 tokens, and the device run adds one
+  `vllm serve` request with a prompt of about 1,728 tokens and 256 completion
+  tokens, which checks the lengths and the finish reason only. Model lengths
+  above 2,048 tokens are untested (see [Exceptions](#exceptions)).
 - **Prefill steps.** Without segmented prefill, a prefill step attends only to
   its own tokens. The factory therefore refuses a `--max-num-batched-tokens`
   below `--max-model-len` unless segmented prefill is on (a supported step
@@ -294,9 +296,10 @@ Device results pending.
 - **Tensor-parallel sizes.** Only TP 1 (at LNC 1) runs on device. TP 2 runs
   only in the CPU unit tests. Other sizes are untested.
 - **Context.** The logit validation covers prompts of 24 and 29 tokens plus
-  16 decode tokens at a 2,048-token model length. Longer prompts and model
-  lengths above 2,048 tokens (up to `max_position_embeddings` 4,096) are
-  untested.
+  16 decode tokens at a 2,048-token model length. The `vllm serve`
+  long-prompt smoke (a prompt of about 1,728 tokens and 256 completion tokens)
+  checks the lengths and the finish reason, not the logits. Model lengths
+  above 2,048 tokens (up to `max_position_embeddings` 4,096) are untested.
 - **Prefill.** Chunked prefill with segmented prefill runs only in the CPU
   tiny end-to-end test. No device run covers it.
 - **Untested or not supported.** Trn3; other plugin and SDK versions;

@@ -106,7 +106,7 @@ hardware. "Not run" means the code path exists, but no test runs it.
 | --- | --- |
 | BF16 weights and compute | Device (pending): `test_model_accuracy[1-2048]` and `[4-2048]`. CPU: the component and tiny end-to-end tests. |
 | Tensor parallelism | Device (pending): TP 1 at LNC 1. CPU: TP 1 and TP 2 end to end and per component. |
-| Context | Device (pending): prompts of 24 and 29 tokens plus 16 decode tokens at a 2,048-token model length. Longer contexts (up to `max_position_embeddings` 4,096) are untested. |
+| Context | Device (pending): prompts of 24 and 29 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one prompt of about 1,728 tokens plus 256 decode tokens in the `vllm serve` long-prompt smoke (lengths and finish reason only). Model lengths above 2,048 tokens (up to `max_position_embeddings` 4,096) are untested. |
 | Single-step prefill (`NF.flash_attention`) | Device (pending): both integration cases. CPU: `test_attention_prefill`, `test_logits_match_hf[wide-tp1]` and `[tiny-tp2]`. |
 | Chunked prefill with segmented prefill (prior through `NF.flash_attention`) | CPU only: `test_logits_match_hf[tiny-segmented]` (a 700-token prompt in two 512-token steps). |
 | Fused decode kernel (`NF.attention_decode`) | Device (pending): both integration cases. On CPU the same call runs `torch_attention_decode` (`test_attention_prefill_to_decode`, the tiny end-to-end tests). |
