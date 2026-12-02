@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the Gemma3 (rnj-1) contrib tests.
 
 The HuggingFace reference side uses the built-in ``transformers`` Gemma3 text

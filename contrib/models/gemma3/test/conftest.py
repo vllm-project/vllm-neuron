@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Created by Neuron Agentic Development (NAD)
 """Pytest configuration for the Gemma3 (rnj-1) contrib tests.
 
 Three things live here:
@@ -41,7 +40,8 @@ def _worker_pool_cleanup():
 
     ``MPExecutor`` keeps its worker processes in a module-level pool so later
     tests can reuse them. Those workers outlive the last test, so without this
-    shutdown pytest prints its summary and then never exits.
+    shutdown pytest prints its summary and then never exits. The plugin's own
+    test suite shuts the pool down the same way.
     """
     pid = os.getpid()
     yield

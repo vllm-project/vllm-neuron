@@ -80,7 +80,7 @@ rank two, and TP 16 gives each rank one KV head that two ranks share
 
 The tested setup is TP 8 at LNC 1, the default LNC of vLLM Neuron
 0.32.0.1.3.0: 8 of the 128 logical NeuronCores of a `trn2.48xlarge`, with
-12 GiB of HBM per rank. The BF16 weights take about 2.1 GB per rank.
+12 GiB of HBM per rank. The BF16 weights take about 2.2 GB per rank.
 
 ## Prefill attention
 
@@ -92,15 +92,15 @@ metadata:
   tokens of the step. The plugin uses it when segmented prefill is off: when
   `kv_segment_size_buckets` is not set and `max_num_batched_tokens` is at
   least `max_model_len` or is not a supported segment size (512, 1024, 2048,
-  4096 or 8192), or with an FP8 KV cache without `fp8_packed_kv`. The tested
-  configuration (`max_model_len` and `max_num_batched_tokens` both 2048)
-  uses it for every prefill step.
+  4096 or 8192), or with an FP8 KV cache without `fp8_packed_kv`.
 - **Segmented prefill** (`kv_segment_size` > 0): the step writes its K/V to
   the paged cache first, then `NF.segmented_attention` reads the prior and
   the new K/V back through the block table, in segments of `kv_segment_size`
   tokens. The plugin uses it when `kv_segment_size_buckets` is set, or by
   default when `max_num_batched_tokens` is below `max_model_len` and is a
-  supported segment size. The device test does not run it.
+  supported segment size. The tested configuration (`max_model_len` 9216,
+  `max_num_batched_tokens` 8192, `kv_segment_size_buckets` `[8192]`) uses
+  it for every prefill step.
 
 The full-prefill branch reads no prior K/V. So the factory rejects a
 configuration in which a prompt can prefill in more than one step while
@@ -112,8 +112,8 @@ without segmented prefill itself.
 
 "Exercised" means that the device integration test
 (`test/integration/test_model.py`: vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`,
-TP 8, LNC 1, batch 1 and 4, a 2048-token model length, two one-sentence
-prompts) runs the path; its results go in the validation report of the model
+TP 8, LNC 1, batch 1 and 4, a 9216-token model length, prompts of 8178 to 8192
+tokens) runs the path; its results go in the validation report of the model
 folder's `README.md`. "CPU-tested" means that a CPU-mode test in `test/unit/`
 covers it. "Implemented, not covered" means that the code path is here but no
 test covers it. "Not supported" means that the factory or the code refuses it.
@@ -125,13 +125,14 @@ test covers it. "Not supported" means that the factory or the code refuses it.
 | TP 16 | Implemented, not covered: only the head split is CPU-tested |
 | One KV head per rank (the TP 8 and TP 16 decode branch) | Exercised (TP 8); CPU-tested at TP 2 with a tiny model that has 2 KV heads |
 | More than one KV head per rank (the TP 1, 2 and 4 decode branch) | CPU-tested at TP 1 with the same tiny model (2 KV heads on the rank, NKI simulator), and the TP 4 head split; not run on device |
-| Context length | Exercised at a 2048-token model length with two one-sentence prompts and the logits of their first 16 generated tokens. Longer prompts and model lengths above 2048 (up to the checkpoint's 32768 positions) are untested |
-| YaRN RoPE | Exercised at the short-prompt positions of the device test; the RoPE table is CPU-tested against HF at positions up to 32767. Positions past the 8192-position `original_max_position_embeddings` are untested on device |
-| Full prefill (`NF.flash_attention`), one step per prompt | Exercised; CPU-tested (the tiny end-to-end test, and the component test against segmented prefill) |
-| Segmented prefill (a token budget below the model length) | CPU-tested (two 512-token steps, the second with prior KV, the torch reference of the attention kernel); not run on device |
+| Context length | Exercised up to a 9216-token model length: prompts of 8178 to 8192 tokens, and the logits of the first 16 generated tokens, at positions up to 8206. Generation further into the context is not validated against a reference; contexts longer than 9216 tokens are not validated |
+| YaRN RoPE | Exercised, including positions past the 8192-position `original_max_position_embeddings`; the RoPE table is CPU-tested against HF at positions up to 32767 |
+| Segmented prefill, one step with no prior KV (an 8192-token step and KV segment) | Exercised |
+| Segmented prefill with prior KV (a prompt longer than one step) | CPU-tested (two 512-token steps, the torch reference of the attention kernel); not validated on device |
 | Padding slots (`-1`) in the prefill KV write | CPU-tested (the second segmented step above is padded) |
+| Full prefill (`NF.flash_attention`) | CPU-tested (the tiny end-to-end test, and the component test against segmented prefill); not run by the device test, which uses segmented prefill |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Fused decode attention kernel | Exercised (2048-token model length) |
+| Fused decode attention kernel | Exercised (9216-token KV context) |
 | Prefix caching | Not covered: every test disables prefix caching. The plugin allows it only with segmented prefill |
 | On-device greedy sampling | Exercised; CPU-tested |
 | Sliding-window layers | Not supported (the factory rejects any `sliding_attention` layer) |

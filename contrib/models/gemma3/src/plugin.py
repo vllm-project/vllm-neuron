@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Created by Neuron Agentic Development (NAD)
 """Register the Neuron ``Gemma3ForCausalLM`` with vLLM.
 
 Installed as a ``vllm.general_plugins`` entry point (``pyproject.toml`` in the

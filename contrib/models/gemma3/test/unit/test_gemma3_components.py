@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# Created by Neuron Agentic Development (NAD)
 """Gemma3 (rnj-1) component tests in CPU mode, against the HF Gemma3 modules.
 
 The tests use random weights (the real checkpoint stores about 33 GB of FP32
@@ -235,14 +234,13 @@ def test_decoder_layer_order(monkeypatch):
 def test_segmented_prefill_matches_full_prefill(monkeypatch):
     """The segmented-prefill branch matches the full-prefill branch.
 
-    With segmented prefill on, every prefill step runs
-    ``NF.segmented_attention`` (the ``kv_segment_size`` branch of
-    ``Gemma3Attention.forward_prefill``). That branch writes the new K/V to the
-    paged cache and reads the whole context back through the block table, so
-    it depends on the cache write, the block table and the prior token count,
-    which the full-prefill branch (``NF.flash_attention`` over the new tokens)
-    does not use. The device integration test prefills each prompt in one
-    full-prefill step, so this test is what covers the segmented branch.
+    The device integration test prefills each 8178-8192-token prompt in one
+    8192-token step through ``NF.segmented_attention`` (the ``kv_segment_size``
+    branch of ``Gemma3Attention.forward_prefill``). That branch writes the new
+    K/V to the paged cache and reads the whole context back through the block
+    table, so it depends on the cache write, the block table and the prior
+    token count, which the full-prefill branch (``NF.flash_attention`` over
+    the new tokens) does not use.
 
     A 700-token prompt runs once through the full-prefill branch, and once in
     two 512-token segmented steps: tokens 0-511 with no prior KV, then tokens
