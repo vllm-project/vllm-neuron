@@ -221,7 +221,7 @@ BLOOM_CHECKPOINT_PATH=/data/bloom-560m \
 `--timeout` comes from the `pytest-timeout` plugin (`pip install
 pytest-timeout`); drop it if the plugin is not installed.
 
-- The prompts are two short prompts (30 and 24 tokens) and one long prompt of
+- The prompts are two short prompts and one long prompt of
   2,016 tokens, built in the test from fixed word lists. With its 16 generated
   tokens, the long prompt reaches position 2,031 of the 2,048-token context.
 - The test asserts `result.passed`, and then the per-prompt FP32 checks
