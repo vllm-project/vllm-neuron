@@ -86,6 +86,9 @@ Model-specific serving arguments:
   The weights take about 1.7 GB per rank.
 - `--max-num-batched-tokens 4096` equals `--max-model-len`, so each prompt
   prefills in one step. 4,096 is `max_position_embeddings` of the checkpoint.
+  The logits are validated for prompts of 29 and 24 tokens only (see
+  Testing). Accuracy at longer prompts, up to the 4,096-token model length, is
+  untested.
 - `num_batched_tokens_buckets` `[4096]` and `num_seqs_buckets` `[1, 4]` limit
   the compile to one prefill graph and two decode graphs. A shorter prompt
   pads to the 4,096-token prefill graph.
@@ -176,16 +179,19 @@ NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
 The integration test does not need the `pip install`: it registers the factory
 itself, from the test process, before it builds the engine. vLLM's engine-core
 and worker processes inherit that registration through the default `fork`
-start method, so the test skips when `VLLM_WORKER_MULTIPROC_METHOD` is set to
-another method.
+start method, so the test fails early with an explanation when
+`VLLM_WORKER_MULTIPROC_METHOD` is set to another method.
 
 The test has two cases, `test_model_accuracy[1-4096]` and
-`test_model_accuracy[4-4096]` (batch 1 and batch 4, 4,096-token context). Each
-case validates 16 decoded tokens for two prompts: a short sentence and a
-4,054-token ledger document that the test builds, which reaches position 4,069
-of the context. The test asserts `result.passed` and the per-prompt FP32
-checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt, with the
-template tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5).
+`test_model_accuracy[4-4096]` (batch 1 and batch 4, 4,096-token model length).
+Each case validates 16 decoded tokens for two short prompts, of 29 and 24
+tokens with the pinned tokenizer, with the template tolerance map (K5 0.03,
+K50 0.05, K1000 0.08, All 0.09, atol 1e-5). The test asserts `result.passed`:
+every prompt passes its two-way check against the tolerance map, or the
+aggregate sigma ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes. OLMoE has full causal attention with RoPE and no sliding window, ALiBi
+or chunked attention, so the test has no long-prompt case. Logit accuracy at
+longer prompts is untested.
 
 ### Optional: unit tests
 
@@ -198,8 +204,9 @@ template tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5).
   the prefill KV write with padding slots (-1), and the router against the HF
   OLMoE router.
 - `test_tiny_olmoe_e2e.py`: a random-weight tiny OLMoE checkpoint served
-  through vLLM in CPU mode at TP 2 (model build, `load_weights`, prefill,
-  decode, sampling), with the logits checked against HF in FP32 and BF16.
+  through vLLM in CPU mode at TP 2 and LNC 2 (model build, `load_weights`,
+  prefill, decode with the decode attention mask built for 2 KV heads per
+  rank, sampling), with the logits checked against HF in FP32 and BF16.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -253,7 +260,9 @@ FP32 in prefill and in decode.
   `--max-num-batched-tokens` equal to `--max-model-len`, so each prompt
   prefills in one step. The factory rejects a smaller token budget when
   segmented prefill is off.
-- **Context:** the runs use the 4,096-token context of the checkpoint. A longer
+- **Context:** the runs use the 4,096-token model length of the checkpoint.
+  The logits are validated for two prompts of 29 and 24 tokens only. Logit
+  accuracy at longer prompts, up to 4,096 tokens, is untested. A longer
   `--max-model-len` needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and is untested.
 - **LoRA, speculative decoding, sampled (non-greedy) on-device sampling:**
   untested.

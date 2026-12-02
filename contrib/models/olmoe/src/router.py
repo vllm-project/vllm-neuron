@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """OLMoE prefill router, adapted from ``vllm_neuron/functional/moe/router.py``.
 
 OLMoE routes with a softmax over all experts, then takes the top-k

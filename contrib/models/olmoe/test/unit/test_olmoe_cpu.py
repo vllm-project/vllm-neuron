@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """OLMoE registration, config, construction, loader and router tests (CPU mode).
 
 These tests need no Neuron device and no OLMoE weights. They check:

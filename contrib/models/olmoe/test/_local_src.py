@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Load this contrib model's ``src/`` package by file location.
 
 A contrib folder should keep working when it is copied into an application

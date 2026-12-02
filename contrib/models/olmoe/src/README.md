@@ -43,6 +43,9 @@ BF16 checkpoint.
   before the router, so that the later cast to BF16 is exact.
 - The tensor-parallel partial sums of the prefill MoE output are added in FP32
   (FP32 reduce-scatter), then rounded one time to BF16.
+- The decode attention mask is built for the KV heads of the cache that the
+  decode kernel reads (`NF.cache_kv_heads`), because the block layout of the
+  mask depends on the folded KV-head geometry at LNC 2.
 
 ## Feature Status
 
@@ -52,7 +55,7 @@ BF16 checkpoint.
 | LNC | LNC 2. The BF16 `moe_cte` (shard_on_block) and `moe_block_tkg` kernels need 2 physical NeuronCores. At LNC 1 they take their PyTorch fallbacks; LNC 1 is untested. |
 | Expert parallelism | Not supported. Every rank holds all experts. |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the tiny CPU test run it. |
-| Context length | 4096, the checkpoint's `max_position_embeddings`. The integration test has a 4,054-token prompt that reaches position 4,069. |
+| Context length | 4096, the checkpoint's `max_position_embeddings`, is the model length of the integration test. The test validates the logits of two short prompts (29 and 24 tokens) only; accuracy at longer prompts, up to 4,096 tokens, is untested. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Present in the code (quantize-on-write under `kv_cache_dtype=fp8`), untested. |
@@ -77,6 +80,7 @@ PyTorch fallback.
 | Prefill | Causal attention | `NF.flash_attention` |
 | Prefill | Segmented prefill attention | `NF.segmented_attention` |
 | Prefill | Output projection | `NF.o_proj` |
+| Prefill | RMSNorm | `OlmoeRMSNorm.forward_rounded` (PyTorch) |
 | Prefill | Router | `softmax_topk_router` in `router.py` (`router_topk` kernel) |
 | Prefill | Routed experts (blockwise) | `NF.moe_cte` (shard_on_block) with `NF.build_blockwise_mapping` |
 | Decode | QKV projection | `NF.qkv_proj` |
