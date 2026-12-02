@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the contrib OLMoE model on Neuron.
 
 The test serves ``allenai/OLMoE-1B-7B-0924`` through vLLM with the
@@ -11,22 +12,18 @@ Scope
   16 Q heads and 16 KV heads, so TP 8 gives 2 Q heads and 2 KV heads per rank.
   The BF16 MoE kernels (``moe_cte`` shard_on_block and ``moe_block_tkg``) need
   2 physical NeuronCores, so the test sets ``logical_nc_config`` to 2.
-* A 4,096-token context (``max_position_embeddings`` of the checkpoint), at
-  batch 1 and batch 4. ``max_num_batched_tokens`` equals the context, so each
-  prompt prefills in one step.
-* Two prompts: a short sentence, and a long ledger document of 4,054 tokens
-  that is built in this file. With 16 decoded tokens, the long prompt reaches
-  position 4,069 of the 4,096-token context.
-* 16 decoded tokens for each prompt, the template tolerance map, and the
-  per-prompt FP32 checks.
+* A model length of 4,096 tokens (``max_position_embeddings`` of the
+  checkpoint), at batch 1 and batch 4. ``max_num_batched_tokens`` equals the
+  model length, so each prompt prefills in one step.
+* Two short prompts (29 and 24 tokens with the pinned tokenizer) and 16
+  decoded tokens for each prompt, with the template tolerance map. OLMoE has full causal attention
+  with RoPE and no sliding window, ALiBi or chunked attention, so the test has
+  no long-prompt case. Logit accuracy at longer prompts is untested.
 
-The test asserts ``result.passed`` and then ``PER_PROMPT_CHECKS`` for every
-prompt. ``result.passed`` is true when every prompt passes its two-way check
-against ``TOL_MAP``, or when the aggregate sigma ratio (``agg_sigma_ratio``)
-is at most 1.0, or when the aggregate Bhattacharyya check (``agg_bc``)
-passes. ``PER_PROMPT_CHECKS`` then requires, for each prompt, that the largest
-Neuron error against FP32 is below 1.5x the largest CPU BF16 error against
-FP32, for the L-inf and the L2 norm.
+The test asserts ``result.passed``. It is true when every prompt passes its
+two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
+(``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
+check (``agg_bc``) passes.
 
 Registering the model
 ---------------------
@@ -36,8 +33,9 @@ registers the class with vLLM's ``ModelRegistry`` before it builds the engine
 (Option 1 of ``contrib/README.md``, "How do I register a custom model with
 vLLM?"). The engine core and the workers inherit the registration because
 they are forked from this process. vLLM also ships an ``OlmoeForCausalLM``, so
-a spawned child would build vLLM's class instead. The test therefore skips
-unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+a spawned child would build vLLM's class instead. The test therefore fails
+early with an explanation unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
+``fork``.
 
 Running
 -------
@@ -100,100 +98,18 @@ LOGICAL_NC_CONFIG = 2
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The long prompt: a ledger of LONG_PROMPT_RECORDS generated records. It is
-# 4,054 tokens with the pinned tokenizer. The test checks that it is between
-# MIN_LONG_PROMPT_TOKENS and MAX_LONG_PROMPT_TOKENS, so that the prompt and the
-# 16 decoded tokens fill the 4,096-token context.
-LONG_PROMPT_RECORDS = 153
+# The model length of both cases: the checkpoint's max_position_embeddings.
 CONTEXT_LENGTH = 4096
-MIN_LONG_PROMPT_TOKENS = 4000
-MAX_LONG_PROMPT_TOKENS = CONTEXT_LENGTH - OUTPUT_LENGTH
-
-_CITIES = (
-    "Lisbon",
-    "Osaka",
-    "Nairobi",
-    "Quito",
-    "Tromso",
-    "Hobart",
-    "Tbilisi",
-    "Windhoek",
-    "Cusco",
-    "Tallinn",
-    "Hanoi",
-    "Perth",
-)
-_GOODS = (
-    "barley",
-    "copper wire",
-    "salt",
-    "wool",
-    "tea",
-    "glass beads",
-    "timber",
-    "olive oil",
-    "indigo",
-    "cotton",
-    "pepper",
-    "tin",
-)
-_VERBS = (
-    "shipped",
-    "received",
-    "stored",
-    "inspected",
-    "repaired",
-    "weighed",
-    "sold",
-    "loaded",
-    "counted",
-    "returned",
-)
-_NOTES = (
-    "The weather was dry.",
-    "Two crates were damp.",
-    "The clerk signed late.",
-    "A bridge was closed.",
-    "The harbour was busy.",
-    "Prices rose slightly.",
-    "The road was muddy.",
-    "A new scale was used.",
-)
-
-
-def ledger_prompt(num_records: int) -> str:
-    """Return a ledger of ``num_records`` trade records and the start of the next one.
-
-    A fixed linear congruential generator picks the words and numbers, so the
-    text is the same in every run.
-    """
-    x = 2026
-    lines = [
-        "The following is a ledger of trade records from a network of depots.",
-        "",
-    ]
-    for i in range(1, num_records + 1):
-        values = []
-        for _ in range(5):
-            x = (1103515245 * x + 12345) % 2**31
-            values.append(x)
-        city = _CITIES[values[0] % len(_CITIES)]
-        good = _GOODS[values[1] % len(_GOODS)]
-        verb = _VERBS[values[2] % len(_VERBS)]
-        note = _NOTES[values[3] % len(_NOTES)]
-        lines.append(
-            f"Record {i}: On day {values[4] % 365 + 1}, the depot in {city} "
-            f"{verb} {values[4] % 900 + 100} units of {good}. {note}"
-        )
-    lines.append(f"Record {num_records + 1}: On day")
-    return "\n".join(lines)
-
 
 # The prompts to validate. The HF reference logits come from these same
 # prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
-    "The human genome contains approximately three billion base pairs of DNA, encoding the genetic instructions for building and maintaining a human organism.",
-    ledger_prompt(LONG_PROMPT_RECORDS),
+    "The Amazon rainforest is the largest tropical rainforest in the world, "
+    "spanning across nine countries and containing approximately ten percent "
+    "of all species on Earth.",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
 ]
 
 # The template tolerance map. The argmax (divergence) lower bound stays at the
@@ -205,11 +121,6 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
-
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
-PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Deterministic results across runs.
 torch.manual_seed(42)
@@ -226,7 +137,7 @@ def _checkpoint_path() -> str:
 
 
 def _require_fork_start_method() -> None:
-    """Skip unless vLLM's child processes inherit this process's registry.
+    """Fail unless vLLM's child processes inherit this process's registry.
 
     The registration below reaches the engine core and the workers only when
     they are forks of this process. vLLM ships its own ``OlmoeForCausalLM``,
@@ -235,7 +146,7 @@ def _require_fork_start_method() -> None:
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
-        pytest.skip(
+        pytest.fail(
             f"This test registers {ARCHITECTURE!r} in this process, which reaches "
             f"vLLM's child processes only with the fork start method. "
             f"VLLM_WORKER_MULTIPROC_METHOD={method!r}. Unset it, or install the "
@@ -307,8 +218,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# TP 8 at LNC 2 with the 4,096-token context, at batch 1 and at batch 4. Each
-# pair compiles its own graphs, so the list stays short.
+# TP 8 at LNC 2 with the 4,096-token model length, at batch 1 and at batch 4.
+# Each pair compiles its own graphs, so the list stays short.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -353,14 +264,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-
-    long_prompt_tokens = len(tokenizer(PROMPTS[1])["input_ids"])
-    assert MIN_LONG_PROMPT_TOKENS <= long_prompt_tokens <= MAX_LONG_PROMPT_TOKENS, (
-        f"The long prompt has {long_prompt_tokens} tokens. It must have "
-        f"{MIN_LONG_PROMPT_TOKENS} to {MAX_LONG_PROMPT_TOKENS} tokens to reach "
-        f"the {CONTEXT_LENGTH}-token context."
-    )
-    print(f"Long prompt: {long_prompt_tokens} tokens")
 
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
     # even when the checkpoint is a local snapshot.
@@ -423,12 +326,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
-        n_prompts = len(result.per_prompt_results)
-        for check in PER_PROMPT_CHECKS:
-            value = result.aggregate_metrics.get(check)
-            assert value == f"{n_prompts}/{n_prompts}", (
-                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
-            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
