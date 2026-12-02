@@ -54,7 +54,7 @@ The structure follows the plugin's Qwen3 decoder (`vllm_neuron/model/qwen3`).
 | LNC | LNC 2 (24 GiB of HBM per rank; the BF16 weights take about 8.5 GB per rank at TP 8). LNC 1 is untested. |
 | Expert parallelism | Not supported. Every rank holds all 7 experts with 1/TP of the expert intermediate size, zero-padded to a multiple of 128 (1,376 to 1,408 at TP 8). |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the CPU unit tests run it. |
-| Context length | 4096, the checkpoint's `max_position_embeddings`, is the model length of the integration test. The test validates the logits of two short prompts (29 and 24 tokens) only; accuracy at longer prompts, up to 4,096 tokens, is untested. |
+| Context length | 4096, the checkpoint's `max_position_embeddings`, is the model length of the integration test. The test validates the logits of two short prompts only; accuracy at longer prompts, up to 4,096 tokens, is untested. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Not supported. The factory rejects a `kv_cache_dtype` other than `auto` or `bfloat16`. |

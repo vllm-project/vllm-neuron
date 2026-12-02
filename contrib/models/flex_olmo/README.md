@@ -92,7 +92,7 @@ Model-specific serving arguments:
   computes in BF16.
 - `--max-num-batched-tokens 4096` equals `--max-model-len`, so each prompt
   prefills in one step. 4,096 is `max_position_embeddings` of the checkpoint.
-  The logits are validated for prompts of 29 and 24 tokens only (see
+  The logits are validated for the two short prompts only (see
   Testing). Logit accuracy at longer prompts, up to the 4,096-token model
   length, is untested.
 - `num_batched_tokens_buckets` `[4096]` and `num_seqs_buckets` `[1, 4]` limit
@@ -299,7 +299,7 @@ and MoE outputs are added in FP32 and rounded one time to BF16.
   untested. The factory rejects a smaller token budget when segmented prefill
   is off.
 - **Context:** the runs use the 4,096-token model length of the checkpoint.
-  The logits are validated for two prompts of 29 and 24 tokens only. Logit
+  The logits are validated for two short prompts only. Logit
   accuracy at longer prompts, up to 4,096 tokens, is untested. A longer
   `--max-model-len` needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and is untested.
 - **Speculative decoding:** not supported; the model raises an error.
