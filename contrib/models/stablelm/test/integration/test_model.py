@@ -42,9 +42,9 @@ prompts run on the host CPU first:
 
 Context
 -------
-Each case configures a 2,048-token model length. The two prompts are 29 and
-24 tokens long with the checkpoint's tokenizer, so with the 16 generated
-tokens the test reaches position 44 at most. StableLM has no
+Each case configures a 2,048-token model length. The two prompts are 6 and
+11 tokens long with the checkpoint's tokenizer, so with the 16 generated
+tokens no sequence is longer than 27 tokens. StableLM has no
 position-dependent feature other than RoPE (no sliding window, no ALiBi, no
 chunked attention), so the test uses short prompts only, and longer contexts
 are untested. ``max_num_batched_tokens`` equals the model length, so each
