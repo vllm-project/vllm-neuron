@@ -580,11 +580,15 @@ class Qwen3_5Attention(nn.Module):
         # size (2B: 288 tokens), and a 29 x 288 = 8352-token context tiles
         # raggedly through every op below. Positions stay below
         # ``max_model_len``, so the tail past ``decode_ctx_len`` is never visible.
-        sub = _DECODE_SUB_BLOCK if block_size % _DECODE_SUB_BLOCK == 0 else block_size
-        per_block = block_size // sub
         ctx_len = blocks.shape[1] * block_size
         if self.decode_ctx_len is not None:
             ctx_len = min(ctx_len, self.decode_ctx_len)
+        # Whole blocks when the context is 512-aligned (fewest gather descriptors:
+        # each is one GpSimd indirect DMA), else sub-blocks.
+        sub = block_size
+        if ctx_len % 512 or ctx_len % block_size:
+            sub = _DECODE_SUB_BLOCK if block_size % _DECODE_SUB_BLOCK == 0 else block_size
+        per_block = block_size // sub
         ctx_len -= ctx_len % sub
         sub_col = torch.arange(ctx_len // sub, device=blocks.device)
         sub_blocks = blocks[:, sub_col // per_block]  # [reqs, n_sub] block ids
