@@ -124,9 +124,9 @@ The shared helpers come from the plugin: `paged_slot_indices`, `KVSpec` and
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 16 on device (results pending); TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 2 KV heads. The TP degree must divide the 32 Q heads (and so the 32 KV heads), the 11008 MLP rows and the 32064 vocabulary rows. |
+| Text TP | TP 16 at LNC 1 on device (the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0); TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 2 KV heads. The TP degree must divide the 32 Q heads (and so the 32 KV heads), the 11008 MLP rows and the 32064 vocabulary rows. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision TP | Encoder TP 16 on device (results pending); encoder TP 2 in the CPU tests | The encoder TP degree must divide the 16 heads of each tower, the MLP widths 4096 and 4304 and the projector width 8704. Set `"tp_size"` in `encoder_neuron_config` to the TP degree. |
+| Vision TP | Encoder TP 16 on device (the image prompt of the integration test); encoder TP 2 in the CPU tests | The encoder TP degree must divide the 16 heads of each tower, the MLP widths 4096 and 4304 and the projector width 8704. Set `"tp_size"` in `encoder_neuron_config` to the TP degree. |
 | Vision DP | No | The factory refuses an encoder DP degree above 1. |
 | Component DP, DCP, EP | No | The factory refuses them. The model has no experts. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
@@ -135,13 +135,15 @@ The shared helpers come from the plugin: `paged_slot_indices`, `KVSpec` and
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts and an image prompt (one 224 x 224 image) | Device results pending | `test/integration/test_model.py` (TP 16, LNC 1; batch 1 and 4) |
-| Image encoder, image merge, prefill with padding slots, decode, text-only prompt | CPU only | `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
+| Text prompts and an image prompt (one 224 x 224 image) | Tested on device (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`): both cases pass on the aggregate σ-ratio, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3 | `test/integration/test_model.py` (TP 16, LNC 1; batch 1 and 4; README validation report) |
+| Image encoder, image merge, decode, text-only prompt | On device (one image per prompt) and on CPU | `test/integration/test_model.py` (TP 16); `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
+| Prefill with padding slots (-1) against the reference | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Several images in one encoder call (2 encoder runs) | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Not supported by vLLM's OpenVLA processor | - |
-| Context up to 2048 tokens | Device results pending: the logit test prompts have fewer than 300 tokens; the long-prompt serve check sends one text prompt of up to 1,472 tokens with 512 generated tokens | `test/integration/test_model.py`, README validation report |
-| Logit accuracy above 300 tokens | Untested | - |
+| Context up to 2048 tokens | Logit accuracy tested up to 299 positions (prompts of 7, 12 and 283 tokens, plus 16 generated tokens). The long-prompt serve smoke ran a 1,460-token text prompt with 512 generated tokens (1,972 positions) and checks only the lengths and the finish reason | `test/integration/test_model.py`; long-prompt serve smoke in the README validation report |
+| Logit accuracy above 299 positions | Untested | - |
 | Chunked or segmented prefill, prefix caching | Refused | `test/unit/test_config.py` |
 | FP8 KV cache, quantization, speculative decoding | Refused | `test/unit/test_config.py` |
 | LoRA, pipeline parallelism | Not implemented | - |
+| Image requests through the OpenAI-compatible server | Untested | - |
 | Non-greedy on-device sampling | Untested | - |
