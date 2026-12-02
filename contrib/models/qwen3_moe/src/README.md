@@ -172,7 +172,8 @@ The tests are in the folder above this one:
   against HF.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
   TP 16 with EP 16 and LNC 2 and compares the raw logits with a HuggingFace
-  golden reference.
+  golden reference, with the tolerance map of the template except a top-5
+  bound of 0.04 (the folder's `README.md` gives the measured reason).
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_qwen3_moe_src`.

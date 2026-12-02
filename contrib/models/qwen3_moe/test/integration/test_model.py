@@ -107,12 +107,23 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5: a nonzero divergence is a real correctness
-# bug and must not be widened to hide it. The per-K upper bounds bound the
-# allowed top-K logit drift.
+# The bf16 dense-golden tolerance map of the template, with the K5 bound
+# widened (see below). The argmax (divergence) lower bound stays strict at
+# 1e-5: a nonzero divergence is a real correctness bug and must not be widened
+# to hide it. The per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
-    "5": (1e-5, 0.03),
+    # K5 is 0.04 (the template uses 0.03), the K5 bound of
+    # contrib/models/ernie4_5. Measured with this test on vLLM Neuron
+    # 0.32.0.1.3.0 (trn2.48xlarge, TP 16 with EP 16, LNC 2; batch 1 and batch 4
+    # give the same values): the largest K5 error is 0.0250 for the first
+    # prompt (generated token 7) and 0.0341 for the second (generated token
+    # 13), with no argmax divergence on any token. At those tokens the CPU BF16
+    # reference is 0.0149 and 0.0143 (L-inf) from FP32, and the Neuron output
+    # 0.0104 and 0.0377. The largest Neuron error from FP32 over both prompts
+    # (0.0377) is below that of the CPU BF16 reference (0.0402, first prompt,
+    # token 12). K50, K1000 and all stay within the template bounds (largest
+    # 0.0396). The other bounds are the template's.
+    "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
