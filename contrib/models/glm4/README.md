@@ -199,8 +199,8 @@ on one node, with the offline `LLM(...)` API, in the configuration of the
 serve example above (with `max_num_seqs` equal to the batch size): a
 9216-token model length, segmented prefill in 1024-token chunks (one
 1024-token prefill graph, KV segment 1024), BF16 and on-device greedy
-sampling. It validates two short prompts defined in the test file, 29 and 24
-tokens with the checkpoint's tokenizer, as the template does; each one
+sampling. It validates two short prompts defined in the test file, as the
+template does; each one
 prefills in one chunk. GLM-4-0414 has no sliding window, ALiBi or chunked
 attention, so the test has no long-prompt case. The test validates the raw
 logits of 16 decoded tokens per prompt against a HuggingFace reference (FP32
