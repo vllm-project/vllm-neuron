@@ -48,8 +48,8 @@ VLLM_ENGINE_READY_TIMEOUT_S=7200 vllm serve naver-hyperclovax/HyperCLOVAX-SEED-T
     --host 127.0.0.1 \
     --dtype bfloat16 \
     --tensor-parallel-size 8 \
-    --max-model-len 9216 \
-    --max-num-batched-tokens 1024 \
+    --max-model-len 2048 \
+    --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
     --no-enable-prefix-caching \
     --additional-config '{"logical_nc_config": 1}'
@@ -58,16 +58,15 @@ VLLM_ENGINE_READY_TIMEOUT_S=7200 vllm serve naver-hyperclovax/HyperCLOVAX-SEED-T
 - `--dtype bfloat16` keeps vLLM's model dtype equal to the BF16 compute dtype
   of this implementation (the loader casts each FP32 weight to BF16). The
   tests run with it.
-- `--max-num-batched-tokens 1024` is smaller than `--max-model-len` and is a
-  supported KV segment size, so vLLM Neuron turns segmented prefill on: a
-  prompt longer than 1,024 tokens prefills in 1,024-token steps, and each step
-  attends to the K/V that the earlier steps wrote to the paged KV cache.
-  Without segmented prefill a prefill step attends only to its own tokens, so
-  the factory refuses a token budget below the model length (and prefix
-  caching) when segmented prefill is off, with an error that starts with
-  `HyperCLOVAX on Neuron needs segmented prefill`. A token budget of at least
-  `--max-model-len` (each prompt prefills in one step) is the other accepted
-  setup; the integration test runs it at a model length of 2,048.
+- `--max-model-len 2048` and `--max-num-batched-tokens 2048` are the model
+  length and the token budget of one step of the integration test. With a
+  token budget of at least `--max-model-len`, each prompt prefills in one
+  step. A prefill step without segmented prefill attends only to its own
+  tokens, so the factory refuses a token budget below the model length (and
+  prefix caching) when segmented prefill is off, with an error that starts
+  with `HyperCLOVAX on Neuron needs segmented prefill`. Segmented prefill
+  (`--max-num-batched-tokens` of 512, 1,024, 2,048, 4,096 or 8,192, smaller
+  than `--max-model-len`) runs only in the CPU unit tests, not on Neuron.
 - `--no-enable-prefix-caching`: prefix caching is not tested with this model.
 - `VLLM_ENGINE_READY_TIMEOUT_S=7200`: the first start compiles the prefill and
   decode graphs of the 14B model, which takes longer than vLLM's default
@@ -79,7 +78,7 @@ VLLM_ENGINE_READY_TIMEOUT_S=7200 vllm serve naver-hyperclovax/HyperCLOVAX-SEED-T
   LNC 1. `logical_nc_config` wins over the variable (see
   `docs/design/vllm/additional-config.md`).
 - `config.json` allows 131,072 positions, so a longer `--max-model-len` needs
-  no `VLLM_ALLOW_LONG_MAX_MODEL_LEN`. Model lengths above 9,216 are untested.
+  no `VLLM_ALLOW_LONG_MAX_MODEL_LEN`. Model lengths above 2,048 are untested.
 
 Then send a request:
 
@@ -107,8 +106,8 @@ llm = LLM(
     revision="9b74e35d4c7e4ffec489f4171273caca8948a2b9",
     dtype="bfloat16",
     tensor_parallel_size=8,
-    max_model_len=9216,
-    max_num_batched_tokens=1024,
+    max_model_len=2048,
+    max_num_batched_tokens=2048,
     max_num_seqs=4,
     enable_prefix_caching=False,
     additional_config={"logical_nc_config": 1},
@@ -147,7 +146,7 @@ transformers 5.17 use their built-in HyperCLOVAX configuration.
 
 Prefill runs sequence-parallel, so each prefill token bucket must be larger
 than the TP degree and divisible by it; the model raises an error otherwise.
-The buckets of the tested setups (1,024 and 2,048 tokens) are.
+The 2,048-token bucket of the integration test is.
 
 To iterate without Neuron hardware, run in CPU mode by setting
 `VLLM_NEURON_CPU_MODE=1`; the tiny end-to-end unit test does exactly that.
@@ -224,21 +223,20 @@ export HYPERCLOVAX_CHECKPOINT_PATH=/data/HyperCLOVAX-SEED-Think-14B
 The integration test serves the model with the offline `LLM(...)` API on one
 node at TP 8 and LNC 1, and validates its raw per-token logits for 16
 generated tokens against a HuggingFace reference (an FP32 baseline plus a
-BF16 pass teacher-forced along the FP32 greedy sequence). It has three cases:
+BF16 pass teacher-forced along the FP32 greedy sequence). It has two cases:
 
 | Case | Prompts | Model length | Token budget of one step | Prefill |
 |---|---|---|---|---|
-| `test_model_accuracy[1-2048]` | the 2 prompts of `PROMPTS` | 2,048 | 2,048 | one step (flash attention) |
-| `test_model_accuracy[4-2048]` | the same, each in 4 batch rows | 2,048 | 2,048 | one step (flash attention) |
-| `test_model_accuracy[4-9216]` | 2 prompts of 8,000 to 8,192 tokens built in the test, each in 4 batch rows | 9,216 | 1,024 | segmented, 8 steps per prompt |
+| `test_model_accuracy[1-2048]` | the 2 short prompts of `PROMPTS` | 2,048 | 2,048 | one step |
+| `test_model_accuracy[4-2048]` | the same, each in 4 batch rows | 2,048 | 2,048 | one step |
 
-Each case asserts `result.passed` of `multi_prompt_logit_validation` (every
-prompt within `TOL_MAP` against the BF16 reference, or an aggregate check: the
-sigma ratio at most 1.0 or the Bhattacharyya check) and then the per-prompt
-FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt. Without
-`HYPERCLOVAX_CHECKPOINT_PATH` the test downloads the pinned revision (about
-59 GB). The HF reference runs on the host CPU, first in FP32 and then in
-BF16; the FP32 weights alone take about 59 GB of host memory.
+Each case asserts `result.passed` of `multi_prompt_logit_validation`, which
+holds when every prompt is within `TOL_MAP` against the BF16 reference, or
+when an aggregate check passes (the sigma ratio at most 1.0, or the
+Bhattacharyya check). Without `HYPERCLOVAX_CHECKPOINT_PATH` the test downloads
+the pinned revision (about 59 GB). The HF reference runs on the host CPU,
+first in FP32 and then in BF16; the FP32 weights alone take about 59 GB of
+host memory.
 
 ```bash
 pytest contrib/models/hyperclovax/test/integration/test_model.py \
@@ -300,9 +298,12 @@ Device results pending.
 - TP sizes other than 8 on Neuron (TP 1 and TP 2 ran on CPU only), more than
   one node, Trn3 and vLLM Neuron versions other than 0.32.0.1.3.0 are not
   tested.
-- The logit test validates contexts of up to 8,207 tokens (prompts of at
-  most 8,192 tokens, then 16 generated tokens). Model lengths above 9,216
-  tokens (the checkpoint allows 131,072) are not tested.
-- Prefix caching, the FP8 KV cache, quantization, LoRA, speculative decoding,
-  non-greedy on-device sampling and dataset evaluation are not tested.
+- The logit test validates 16 generated tokens after each of two short
+  prompts, at a 2,048-token model length. The logits of longer prompts are
+  not validated, and model lengths above 2,048 tokens (the checkpoint allows
+  131,072) are untested.
+- Chunked prefill and segmented prefill on Neuron (segmented prefill runs
+  only in the CPU unit tests), prefix caching, the FP8 KV cache,
+  quantization, LoRA, speculative decoding, non-greedy on-device sampling and
+  dataset evaluation are not tested.
 - Other HyperCLOVAX checkpoints are not tested.

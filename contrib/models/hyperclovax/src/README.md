@@ -102,8 +102,8 @@ including the kernel dispatch, stays the plugin's.
 - `test/unit/test_factory.py`, `test/unit/test_checkpoint.py` and
   `test/unit/test_tiny_hyperclovax_e2e.py`: CPU-mode tests.
 - `test/integration/test_model.py`: TP 8 logit validation on one Trn2 node at
-  LNC 1, at model lengths of 2,048 (one-step prefill) and 9,216 (segmented
-  prefill, 8,000 to 8,192-token prompts).
+  LNC 1, with two short prompts at a 2,048-token model length (one-step
+  prefill), at batch 1 and batch 4.
 
 See the folder's top-level `README.md` for the commands.
 
@@ -111,12 +111,13 @@ See the folder's top-level `README.md` for the commands.
 
 | Feature | Status |
 |---------|--------|
-| BF16 (from the fp32 checkpoint) | Supported. Covered by `test_model_accuracy[1-2048]`, `[4-2048]` and `[4-9216]` (device results pending) |
+| BF16 (from the fp32 checkpoint) | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending) |
 | One-step prefill | Supported. Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending), and by the tiny CPU test |
-| Segmented prefill | Supported. Covered by `test_model_accuracy[4-9216]` (device results pending), and by the tiny CPU test at 600 tokens |
-| Prompts of 8,000 to 8,192 tokens (model length 9,216) | Covered by `test_model_accuracy[4-9216]`, which validates 16 generated tokens with up to 8,207 tokens of context (device results pending) |
-| Model length above 9,216 tokens | Not tested |
-| Batched decode (4 sequences) | Covered by `test_model_accuracy[4-2048]` and `[4-9216]` (device results pending) |
+| Segmented prefill | Covered only by the tiny CPU test at 600 tokens. Not tested on Neuron |
+| Model length 2,048, short prompts | Covered by `test_model_accuracy[1-2048]` and `[4-2048]`, which validate 16 generated tokens after two short prompts (device results pending) |
+| Logits of longer prompts | Not validated |
+| Model length above 2,048 tokens | Not tested |
+| Batched decode (4 sequences) | Covered by `test_model_accuracy[4-2048]` (device results pending) |
 | Prefix caching | Not tested (needs segmented prefill; refused without it) |
 | Quantization | Not supported |
 | FP8 KV cache | Not tested |
