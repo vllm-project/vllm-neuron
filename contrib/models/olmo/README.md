@@ -150,9 +150,9 @@ Run each command from the repository root. Every contrib folder has a
 `--import-mode=importlib`).
 
 The integration test serves the model through vLLM on Neuron and validates its
-raw logits against a HuggingFace reference: two short prompts (29 and 24
+raw logits against a HuggingFace reference: two short prompts (6 and 11
 tokens), 16 generated tokens each, at batch 1 and batch 4, with a 2,048-token
-model length (`max_model_len`). The longest validated sequence is 45 tokens;
+model length (`max_model_len`). The longest validated sequence is 27 tokens;
 logit accuracy at longer contexts is untested. It runs TP 8 at LNC 1 on one
 trn2.48xlarge.
 Set `OLMO_CHECKPOINT_PATH` to a local copy of the pinned revision, or let the
@@ -169,7 +169,7 @@ The test asserts `result.passed` and, for every prompt, the per-prompt checks
 ### Unit tests (CPU mode)
 
 The unit tests run in CPU mode with no Neuron hardware, in under a minute.
-They are 17 tests:
+They are 18 tests:
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -182,8 +182,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   slot, the checkpoint mapping coverage, the TP 8 weight-loader shards, the
   pinned revision of this README, and the token counts of the two prompts of
   the integration test.
-- `test_components.py` (3 tests): the non-parametric LayerNorm and RoPE
-  against HF.
+- `test_components.py` (4 tests): the non-parametric LayerNorm and RoPE
+  against HF, including a bit-exact check of the RoPE rotation on BF16 q/k.
 - `test_tiny_e2e.py` (2 tests): a random-weight tiny OLMo (FP32 checkpoint,
   tied embeddings, 4 KV heads per rank) served through `LLM(...)` at TP 2,
   through the NKI kernels in the simulator and through the torch fallback,
@@ -236,7 +236,7 @@ checks the prompt and completion lengths only.
   in the CPU tests only; TP 1 and TP 4 are untested.
 - **LNC 2, Trn3, and other plugin versions** are untested.
 - **Contexts longer than the tested prompts.** The logit test validates
-  the two short prompts with 16 generated tokens
+  prompts of 6 and 11 tokens with 16 generated tokens (27 positions at most)
   under a 2,048-token `max_model_len`. Logit accuracy for longer sequences, up
   to the 2,048 positions, is untested; the long-prompt serve smoke checks only
   the prompt and completion lengths, not the output.

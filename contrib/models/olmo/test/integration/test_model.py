@@ -55,10 +55,10 @@ prompt.
 
 Prompts and context length
 --------------------------
-Two short prompts, each followed
+Two short prompts (6 and 11 tokens with the pinned tokenizer), each followed
 by ``OUTPUT_LENGTH`` generated tokens. Every case configures the model's
 2,048-token ``max_position_embeddings`` as ``max_model_len``, but the longest
-sequence that the test validates is 29 + 16 = 45 tokens. OLMo has no
+sequence that the test validates is 11 + 16 = 27 tokens. OLMo has no
 position-dependent feature (no sliding window, no ALiBi, no chunked or local
 attention) that a short prompt cannot reach, so the test has no long-prompt
 case; logit accuracy at longer contexts is untested.

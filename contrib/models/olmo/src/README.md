@@ -25,6 +25,9 @@ of them are in this folder:
 - Every norm (before attention, before the MLP and the final norm) is a
   LayerNorm with **no weight and no bias**: it subtracts the mean and divides
   by the standard deviation, in FP32. The checkpoint has no norm tensors.
+- HF OLMo keeps the RoPE cos/sin in FP32, rotates the BF16 q and k in FP32,
+  and rounds the result to BF16 one time. Prefill and decode both do the same
+  calculation (`apply_rotary_pos_emb` in `model.py`).
 - The embeddings are tied. The checkpoint has no `lm_head.weight`; the loader
   reads `model.embed_tokens.weight` for the LM head.
 - The HF config can clamp Q/K/V (`clip_qkv`). This checkpoint sets it to
@@ -61,12 +64,15 @@ integration test runs TP 8 (2 Q heads and 2 KV heads per rank) at LNC 1.
   The prompt length (after bucketing) must be larger than TP and divisible by
   it. The prefill KV write maps a padding slot (`-1`) to the null block with
   `paged_slot_indices`.
-- Decode uses the fused attention kernel (`NF.attention_decode`: QKV, RoPE,
-  attention, output projection and the KV-cache write) and an all-reduce. The
-  model passes the shared 2D block table and the shared write slots. A rank
-  holds more than one KV head, so for the NKI kernel `NF.attention_decode`
-  builds the per-head block table and the per-head write slots itself; the
-  torch fallback uses the shared forms.
+- Decode computes Q/K/V with `NF.qkv_proj` and applies the FP32 RoPE of the
+  prefill path. Then the fused attention kernel (`NF.attention_decode`) gets
+  `[q, k, v]` as its input with a 0/1 selection matrix as `W_qkv` and no
+  cos/sin, and does the attention, the output projection and the KV-cache
+  write; an all-reduce follows. The kernel's own RoPE would round cos/sin and
+  the rotation to BF16. The model passes the shared 2D block table and the
+  shared write slots. A rank holds more than one KV head, so for the NKI
+  kernel `NF.attention_decode` builds the per-head block table and the
+  per-head write slots itself; the torch fallback uses the shared forms.
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 ## Engine checks
@@ -95,8 +101,8 @@ it.
 | Prefill (flash attention, sequence parallel) | Covered by CPU tests (tiny model, TP 2); integration test (device) |
 | Prefill KV write with padding slots | Covered by CPU tests (`test_prefill_kv_write_pad_slot`, tiny model) |
 | Fused decode attention kernel, more than one KV head per rank | Covered by CPU tests (NKI simulator and torch fallback, tiny model); integration test (device) |
-| Two short prompts plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
-| Sequences longer than 45 tokens, up to 2048 | Untested (no logit-validated sequence reaches them) |
+| Prompts of 6 and 11 tokens plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
+| Sequences longer than 27 tokens, up to 2048 | Untested (no logit-validated sequence reaches them) |
 | Batch 4 decode | Integration test (device) |
 | Segmented prefill | Implemented, untested (every test prefills each prompt in one step) |
 | `max_num_batched_tokens` below `max_model_len` without segmented prefill | Not supported (the factory rejects it) |

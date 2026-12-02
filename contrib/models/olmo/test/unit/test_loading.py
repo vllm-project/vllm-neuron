@@ -521,8 +521,8 @@ def test_integration_prompt_lengths():
         for prompt in test_model.PROMPTS
     ]
     # README.md and src/README.md give these counts, and the longest validated
-    # sequence (29 + 16 = 45 tokens).
-    assert counts == [29, 24]
-    assert max(counts) + test_model.OUTPUT_LENGTH == 45
+    # sequence (11 + 16 = 27 tokens).
+    assert counts == [6, 11]
+    assert max(counts) + test_model.OUTPUT_LENGTH == 27
     assert test_model.OUTPUT_LENGTH == 16
     assert test_model.MAX_MODEL_LEN == 2048

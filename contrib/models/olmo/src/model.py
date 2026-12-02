@@ -20,8 +20,11 @@ ANNOTATION GUIDE:
 KERNEL PATHS:
   Prefill: NF.qkv_proj -> torch RoPE -> NF.flash_attention or
            NF.segmented_attention -> NF.o_proj. MLP: NF.mlp.
-  Decode:  NF.attention_decode (fused QKV, RoPE, attention, O proj, KV write)
-           with the shared block table. MLP: NF.mlp.
+  Decode:  NF.qkv_proj -> torch RoPE -> NF.attention_decode (attention, O
+           proj, KV write; a 0/1 selection matrix as W_qkv and no in-kernel
+           RoPE) with the shared block table. MLP: NF.mlp.
+  RoPE runs as in HF OLMo on both paths: FP32 cos/sin, the rotation in FP32,
+  and one rounding of q and k to BF16.
 """
 
 import logging
@@ -108,14 +111,20 @@ def apply_rotary_pos_emb(
 
     Args:
         q: [Nh, T, Dh], k: [Nkv, T, Dh]
-        cos: [T, Dh], sin: [T, Dh]
+        cos: [T, Dh], sin: [T, Dh] in FP32
 
     Returns:
-        Rotated (q, k) tensors
+        The rotated (q, k) tensors, in the dtype of q and k.
     """
-    cos = cos.unsqueeze(0)  # [1, T, Dh]
-    sin = sin.unsqueeze(0)  # [1, T, Dh]
-    return _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
+    # <-- MODEL-SPECIFIC: HF OLMo keeps cos/sin in FP32. Its rotation of BF16
+    # q and k runs in FP32, and it rounds the result to BF16 one time
+    # (``q_embed.to(q_type)`` in ``modeling_olmo.apply_rotary_pos_emb``). Do
+    # the same calculation. A BF16 rotation rounds cos/sin and each product.
+    cos = cos.float().unsqueeze(0)  # [1, T, Dh]
+    sin = sin.float().unsqueeze(0)  # [1, T, Dh]
+    q_rot = _apply_rotary_emb(q.float(), cos, sin).to(q.dtype)
+    k_rot = _apply_rotary_emb(k.float(), cos, sin).to(k.dtype)
+    return q_rot, k_rot
 
 
 class OlmoRotaryEmbedding(nn.Module):
@@ -164,12 +173,13 @@ class OlmoAttention(nn.Module):
     >>> PARALLELISM: TP <<<
     - Q/K/V heads are sharded across TP ranks
     - KV heads are replicated when there are fewer KV heads than TP ranks
-    - Prefill: all-gather input -> QKV proj -> attention -> O proj -> reduce-scatter
-    - Decode: fused megakernel with TP all-reduce
+    - Prefill: all-gather input -> QKV proj -> RoPE -> attention -> O proj
+      -> reduce-scatter
+    - Decode: QKV proj -> RoPE -> fused megakernel -> TP all-reduce
 
     <-- MODEL-SPECIFIC:
     - Separate Q/K/V checkpoint tensors, no bias
-    - Default RoPE, no sinks, no sliding window
+    - Default RoPE in FP32 (as HF OLMo), no sinks, no sliding window
     - A rank can hold more than one KV head (for example 2 at TP 8). The cache
       of a rank is then [num_blocks, nkh, block_size, head_dim].
     """
@@ -221,7 +231,11 @@ class OlmoAttention(nn.Module):
 
         self.q_size = q_size
         self.kv_size = kv_size
+        self.qkv_size = qkv_size
         self.qkv_split_indices = [q_size, q_size + kv_size]
+        # Width of the decode megakernel input X = [q, k, v, zero padding]. The
+        # megakernel needs a multiple of 128; the model hidden size is one.
+        self.decode_kernel_width = max(self.hidden_size, -(-qkv_size // 128) * 128)
 
         # KV caches are bound externally via bind_kv_cache()
         self.k_cache = None
@@ -441,9 +455,18 @@ class OlmoAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
     ):
-        """Decode: fused megakernel for token generation.
+        """Decode: QKV projection and RoPE, then the fused decode megakernel.
 
-        >>> PARALLELISM: The megakernel handles TP internally. <<<
+        <-- MODEL-SPECIFIC: The megakernel RoPE rounds cos/sin and the rotation
+        to BF16, and HF OLMo rotates in FP32. So this path computes Q/K/V with
+        ``NF.qkv_proj`` and applies the FP32 RoPE of the prefill path. Then it
+        puts ``[q, k, v, 0]`` into the megakernel input X. The megakernel W_qkv
+        is a 0/1 selection matrix, so its projection gives ``[q, k, v]`` again
+        without a numerical change, and the megakernel gets no cos/sin. The
+        megakernel does the paged attention, the output projection and the
+        KV-cache write.
+
+        >>> PARALLELISM: TP all-reduce after the megakernel. <<<
 
         The call passes the shared 2D block table and the shared write slots.
         A rank can hold more than one KV head (2 at TP 8). For the NKI kernel,
@@ -455,29 +478,44 @@ class OlmoAttention(nn.Module):
         block_table = attn_metadata[layer_name]["block_table_tensor"]
 
         B = block_table.shape[0]
-        tokens, hidden = hidden_states.shape
+        tokens, _ = hidden_states.shape
         S_decode = tokens // B
         assert tokens == B * S_decode
 
         hidden_states = hidden_states.to(self.dtype)
-        X = hidden_states.view(B, S_decode, hidden)
 
-        # Change the RoPE layout for the megakernel: [T, Hd] -> [Hd/2, B, S]
+        # -- Q/K/V projection and FP32 RoPE -----------------------------------
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            bias=None,
+        ).squeeze(0)  # [T, qkv_size]
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+
         cos, sin = position_embeddings
-        half_d = self.head_dim // 2
-        cos_kernel = (
-            cos[:, :half_d]
-            .view(B, S_decode, half_d)
-            .permute(2, 0, 1)
-            .contiguous()
-            .to(self.dtype)
-        )
-        sin_kernel = (
-            sin[:, :half_d]
-            .view(B, S_decode, half_d)
-            .permute(2, 0, 1)
-            .contiguous()
-            .to(self.dtype)
+        q = q.reshape(tokens, self.num_attention_heads_per_rank, self.head_dim)
+        k = k.reshape(tokens, self.num_key_value_heads_per_rank, self.head_dim)
+        q, k = apply_rotary_pos_emb(q.transpose(0, 1), k.transpose(0, 1), cos, sin)
+        q = q.transpose(0, 1).reshape(tokens, -1)
+        k = k.transpose(0, 1).reshape(tokens, -1)
+
+        parts = [q, k, v]
+        pad_width = self.decode_kernel_width - self.qkv_size
+        if pad_width > 0:
+            parts.append(
+                torch.zeros(
+                    tokens, pad_width, dtype=self.dtype, device=hidden_states.device
+                )
+            )
+        X = torch.cat(parts, dim=-1).view(B, S_decode, self.decode_kernel_width)
+
+        # Row i of the selection matrix selects column i of X. The rows for the
+        # zero padding are zero.
+        W_select = torch.eye(
+            self.decode_kernel_width,
+            self.qkv_size,
+            dtype=self.dtype,
+            device=hidden_states.device,
         )
 
         # The kernel makes the causal mask on chip from the prior-token count.
@@ -491,17 +529,18 @@ class OlmoAttention(nn.Module):
         kv_cache_update_idx = slot_mapping.view(B, S_decode).to(torch.uint32)
 
         # >>> PARALLELISM: Fused megakernel with TP-sharded weights <<<
-        # The kernel writes the new K/V into the cache (update_cache=True).
+        # The kernel writes the new K/V (K after RoPE) into the cache
+        # (update_cache=True).
         output = NF.attention_decode(
             X=X,
-            X_hidden_dim_actual=self.hidden_size,
+            X_hidden_dim_actual=self.decode_kernel_width,
             rmsnorm_X_enabled=False,
-            W_qkv=self.qkv_proj_weight,
+            W_qkv=W_select,
             bias_qkv=None,
             rmsnorm_QK_pre_rope_enabled=False,
             rmsnorm_QK_post_rope_enabled=False,
-            cos=cos_kernel,
-            sin=sin_kernel,
+            cos=None,
+            sin=None,
             rope_contiguous_layout=True,
             K_cache_transposed=False,
             active_blocks_table=active_blocks_table,
@@ -749,8 +788,9 @@ class OlmoModel(nn.Module):
             input_ids, scatter_tokens=is_prefill, rank=rank
         )
 
+        # <-- MODEL-SPECIFIC: FP32 cos/sin, as HF OLMo gives them to its RoPE.
         position_embeddings = self.rotary_emb(
-            positions, device=hidden_states.device, dtype=hidden_states.dtype
+            positions, device=hidden_states.device, dtype=torch.float32
         )
 
         for decoder_layer in self.layers:
