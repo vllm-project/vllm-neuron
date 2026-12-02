@@ -364,6 +364,16 @@ class Qwen3Attention(nn.Module):
             k_flash = k.transpose(1, 2)
             v_flash = v
 
+            # Packed prefill (max_prefills_per_batch > 1): keep each prompt to
+            # its own tokens. The runner adds these keys only in that mode.
+            bound_min = attn_metadata[layer_name].get("packed_bound_min")
+            bound_max = attn_metadata[layer_name].get("packed_bound_max")
+            if bound_min is not None:
+                heads = q_flash.shape[0]
+                bound_min = bound_min.view(1, tokens, 1).expand(heads, -1, -1)
+                bound_max = bound_max.view(1, tokens, 1).expand(heads, -1, -1)
+                bound_min, bound_max = bound_min.contiguous(), bound_max.contiguous()
+
             attn_output = NF.flash_attention(
                 q_flash,
                 k_flash,
@@ -371,6 +381,8 @@ class Qwen3Attention(nn.Module):
                 scale=self.scaling,
                 tp_q=False,
                 tp_out=True,
+                bound_min=bound_min,
+                bound_max=bound_max,
             )
 
         # Step 5: Output projection

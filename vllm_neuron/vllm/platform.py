@@ -798,6 +798,25 @@ class NeuronPlatform(Platform):
         # Set custom scheduler for Neuron platform
         scheduler_config = vllm_config.scheduler_config
 
+        # Packed prefill (max_prefills_per_batch > 1) must pack whole prompts.
+        # The single-shot prefill attention only sees the current step, so a
+        # prompt split to fill the token budget would lose its first chunk.
+        # When every prompt fits in one step, chunking buys nothing: turn it off.
+        neuron_cfg = (vllm_config.additional_config or {}).get("neuron_config") or {}
+        if (
+            int(neuron_cfg.get("max_prefills_per_batch", 1)) > 1
+            and scheduler_config.enable_chunked_prefill
+            and scheduler_config.max_num_batched_tokens >= model_config.max_model_len
+        ):
+            logger.warning(
+                "max_prefills_per_batch > 1: disabling chunked prefill so packed "
+                "steps hold whole prompts (max_num_batched_tokens=%d >= "
+                "max_model_len=%d).",
+                scheduler_config.max_num_batched_tokens,
+                model_config.max_model_len,
+            )
+            scheduler_config.enable_chunked_prefill = False
+
         if scheduler_config.enable_chunked_prefill:
             logger.warning(
                 "Chunked prefill is enabled on Neuron platform. Currently Neuron only supports"
