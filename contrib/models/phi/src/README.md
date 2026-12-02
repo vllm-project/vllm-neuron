@@ -116,27 +116,27 @@ compares the bias with the bias, and keeps the weight logic of the plugin.
 
 ## Feature status
 
-"Device" means that a run on Trn2 with vLLM Neuron 0.32.0.1.3.0 covers it:
-the integration test, or the `vllm serve` smokes of the validation report in
-`../README.md`. Device results are pending, so no row claims a device result
-yet. "CPU" means a unit test in `../test/unit/` runs it without Neuron
-hardware. "Not run" means the code path exists, but no test runs it.
+"Device" means that the run on Trn2 (one `trn2.48xlarge`, TP 8, LNC 1) with
+vLLM Neuron 0.32.0.1.3.0 in the validation report of `../README.md` covers
+it: the integration test, or the `vllm serve` smokes. "CPU" means a unit
+test in `../test/unit/` runs it without Neuron hardware. "Not run" means the
+code path exists, but no test runs it.
 
 | Feature | Status |
 | --- | --- |
-| BF16 compute from the float16 checkpoint | Device (pending): `test_model_accuracy[1-2048]` and `[4-2048]`. CPU: `test_tiny_phi_tp2_logits_match_hf` (a float16 tiny checkpoint). |
-| Tensor parallelism | Device (pending): TP 8 at LNC 1. CPU: TP 2 end to end and for the MLP. |
-| Context | Device (pending): prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one prompt of about 1,472 tokens plus 512 decode tokens in the `vllm serve` long-prompt smoke (lengths and finish reason only). Longer prompts are untested. |
-| Single-step prefill (`NF.flash_attention`) | Device (pending): both integration cases. CPU: `test_tiny_phi_tp2_logits_match_hf`. |
+| BF16 compute from the float16 checkpoint | Device: `test_model_accuracy[1-2048]` and `[4-2048]`, both PASSED on `agg_bc` with `PER_PROMPT_CHECKS` 2/2. CPU: `test_tiny_phi_tp2_logits_match_hf` (a float16 tiny checkpoint). |
+| Tensor parallelism | Device: TP 8 at LNC 1. CPU: TP 2 end to end and for the MLP. |
+| Context | Device: prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one 1,470-token prompt plus 512 decode tokens (1,982 positions) in the `vllm serve` long-prompt smoke (lengths and finish reason only). Longer prompts are untested. |
+| Single-step prefill (`NF.flash_attention`) | Device: both integration cases, and the 1,470-token prompt of the long-prompt smoke (one step, logits not checked). CPU: `test_tiny_phi_tp2_logits_match_hf`. |
 | Chunked prefill with segmented prefill (`NF.segmented_attention`) | Not run. |
-| Fused decode kernel (`NF.attention_decode`) | Device (pending): both integration cases. CPU: `test_decode_kernel_call_contract` checks the inputs of the call only. |
+| Fused decode kernel (`NF.attention_decode`) | Device: both integration cases. CPU: `test_decode_kernel_call_contract` checks the inputs of the call only. |
 | Torch decode path (`_forward_decode_torch`) | CPU: `test_tiny_phi_tp2_logits_match_hf` (two sequences decoded together). |
-| Decode batch 1 and 4 | Device (pending): `[1-2048]` (batch 1) and `[4-2048]` (batch 4). |
+| Decode batch 1 and 4 | Device: `[1-2048]` (batch 1) and `[4-2048]` (batch 4). |
 | Padding slots in the KV writes | CPU: `test_kv_cache_write_maps_padding_slot_to_null_block` (prefill and torch decode). On device the decode kernel skips an out-of-range slot. |
 | Dense and fc2 biases added before the residual (BF16 add order) | CPU: `test_decoder_layer_adds_biases_before_residual` (prefill and decode). |
 | LM head bias on every rank | CPU: `test_lm_head_keeps_presharded_bias`, and the TP 2 end-to-end test. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device (pending): the integration test uses both. CPU: the tiny end-to-end test. |
-| Registration through the plugin entry point | Device (pending): the `vllm serve` smokes, after `pip install -e`. CPU: `test_plugin_entry_point_and_lazy_registration`. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device: the integration test uses both. CPU: the tiny end-to-end test. |
+| Registration through the plugin entry point | Device: the `vllm serve` smokes, after `pip install --no-deps -e contrib/models/phi`. CPU: `test_plugin_entry_point_and_lazy_registration`. |
 | Prefix caching | Not run. Every test and command disables it. |
 | Speculative decoding | Not run. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`. |
 | `qk_layernorm`, tied embeddings, GQA | Not implemented; the factory refuses them. |
