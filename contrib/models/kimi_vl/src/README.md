@@ -91,12 +91,13 @@ of that revision and loads them from their snapshot directory. The plugin's
 ## Feature status
 
 "Covered by" names a test in `../test/` that runs the feature. The CPU unit
-tests ran on vLLM Neuron 0.32.0.1.3.0; the device results of the integration
-test are pending (see the README's validation report).
+tests, the integration test and the serve smoke ran on vLLM Neuron
+0.32.0.1.3.0, the device runs on one `trn2.48xlarge` at TP 16 and LNC 1 (see
+the README's validation report).
 
 | Feature | Status |
 | --- | --- |
-| Text generation | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py`. On device by `test/integration/test_model.py` (TP 16, LNC 1, two single-sentence prompts of 27 and 24 tokens and 16 decoded tokens each, `max_model_len` 2,048, batch 1 and batch 4): results pending. |
+| Text generation | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py`. On device by `test/integration/test_model.py` (TP 16, LNC 1, two single-sentence prompts of 27 and 24 tokens and 16 decoded tokens each, `max_model_len` 2,048, batch 1 and batch 4): both cases passed. `vllm serve` with the README command passed the serve smoke. |
 | Image and video input | Not implemented. The class does not declare multimodal support to vLLM (covered by `test/unit/test_registration.py`), and `forward` rejects `inputs_embeds`. |
 | Registration through the plugin entry point | Covered by `test/unit/test_registration.py`. |
 | Config parsing and the factory checks | Covered by `test/unit/test_registration.py` (the pinned `config.json` through vLLM's `KimiVLConfig`, and 9 rejected settings). |
@@ -105,13 +106,13 @@ test are pending (see the README's validation report).
 | Router (top-k choice and weights) | Covered by `test/unit/test_components.py`: 6 of 64 experts, against the HF router at TP 4. |
 | MoE block (routed experts with EP, shared experts) | Covered by `test/unit/test_components.py`: three-way against the HF block at TP 4. |
 | Full prefill (segmented prefill off) and decode | Covered on CPU by `test/unit/test_tiny_model.py` (a 250-token prompt in one step, then 16 decode steps, three-way against HF). Not used on device: the tested configuration turns segmented prefill on. |
-| Segmented prefill and decode | Covered on CPU by `test/unit/test_tiny_model.py` (two 128-token steps, then 16 decode steps, three-way against HF) and by `test/unit/test_tiny_e2e.py` (the vLLM offline pipeline at TP 4, batch 2, 512-token steps; the 700-token prompt takes two steps). On device by `test/integration/test_model.py` (each prompt fits in one 1,024-token step): results pending. |
-| Prompts longer than the two single-sentence prompts | Untested for accuracy, up to the 2,048-token model length. The decoder has no sliding window, no ALiBi and no chunked attention, so the integration test has no long-prompt case. |
+| Segmented prefill and decode | Covered on CPU by `test/unit/test_tiny_model.py` (two 128-token steps, then 16 decode steps, three-way against HF) and by `test/unit/test_tiny_e2e.py` (the vLLM offline pipeline at TP 4, batch 2, 512-token steps; the 700-token prompt takes two steps). On device by `test/integration/test_model.py` (each prompt fits in one 1,024-token step): passed. On device, a prompt that takes more than one step ran only in the long-prompt serve smoke of the validation report (1,467 prompt tokens, 512 generated tokens), which checks the lengths and the finish reason, not the logits. |
+| Prompts longer than the two single-sentence prompts | Untested for accuracy, up to the 2,048-token model length. The long-prompt serve smoke (1,467 prompt tokens, 1,979 of the 2,048 positions) checks only the lengths. The decoder has no sliding window, no ALiBi and no chunked attention, so the integration test has no long-prompt case. |
 | Padding slots in the KV write | Covered by `test/unit/test_tiny_model.py`: the prefill pads to 256 tokens with slot -1, and the unused last cache block stays zero. |
 | Rejection of chunked prefill without segmented prefill, and of an FP8 KV cache | Covered by `test/unit/test_registration.py`. |
 | Revision of the weight files | Covered by `test/unit/test_registration.py`, with `snapshot_download` replaced by a stub. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py`: results pending. |
-| NKI kernels | The NF calls above. The CPU tests run their PyTorch implementations. Device results pending. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py`: passed. |
+| NKI kernels | The NF calls above. The CPU tests run their PyTorch implementations. On device, the integration test and the serve smoke run these calls at TP 16 and LNC 1; their logs do not record which calls ran the NKI kernel and which the PyTorch implementation. No log of the run has an `[lnc1-fallback]` warning. |
 | Prefix caching | Untested. The tested configurations turn it off. |
 | Speculative decoding | Not implemented. `forward` rejects `spec_decode_metadata`. |
 | Non-greedy on-device sampling | Untested. |
