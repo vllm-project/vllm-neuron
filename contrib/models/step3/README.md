@@ -73,8 +73,9 @@ these values unless they are set; `NEURON_LOGICAL_NC_CONFIG=2` matches the
 `"logical_nc_config": 2` of the command:
 
 ```bash
-export NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \
-    NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
+export NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
+    VLLM_ENGINE_READY_TIMEOUT_S=14400 NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
 ```
 
 ```bash
@@ -228,7 +229,7 @@ test registers the architecture in its own process and fails early unless
 `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
 
 ```bash
-NEURON_LOGICAL_NC_CONFIG=2 \
+NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/step3/test/integration/test_model.py \
     -v -s --timeout=36000
 ```

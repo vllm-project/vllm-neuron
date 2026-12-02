@@ -58,7 +58,7 @@ reference on the host CPU and compiles the Neuron graphs, which takes longer
 than the default engine-start, compile and first-step time limits, so the test
 raises them (``_COMPILE_TIMEOUTS``) unless they are set::
 
-    NEURON_LOGICAL_NC_CONFIG=2 \\
+    NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/step3/test/integration/test_model.py \\
         -v -s --timeout=36000
 
