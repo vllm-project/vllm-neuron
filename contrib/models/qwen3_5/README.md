@@ -90,7 +90,7 @@ print(llm.generate(["The capital of France is"],
 
 ## Compatibility Matrix
 
-All rows: trn2.48xlarge, vLLM Neuron 0.32.0.1.3.0, Neuron SDK 2.34, BF16.
+All rows: trn2.48xlarge, vLLM Neuron 0.32.0.1.3.0, Neuron SDK 2.34; BF16 unless noted.
 LNC 2 is the recommended setting (`NEURON_LOGICAL_NC_CONFIG=2` or
 `--additional-config '{"logical_nc_config": 2}'`).
 
@@ -102,6 +102,7 @@ LNC 2 is the recommended setting (`NEURON_LOGICAL_NC_CONFIG=2` or
 | Qwen3.5-35B-A3B | TP 16, EP 4 | 2 (recommended) | Working |
 | Qwen3.5-35B-A3B | TP 16, EP 4 | 1 | Working; the MoE kernels need 2 cores, so they fall back to torch (`[lnc1-fallback]`) |
 | Qwen3.5-397B-A17B | TP 64, EP 8 | 2 | Working (whole instance) |
+| Qwen3.5-397B-A17B-FP8 (converted, see below) | TP 64, EP 8 | 2 | Working (whole instance) |
 
 `test/integration/test_model.py` (logit validation against HuggingFace, batch
 1 and 4) passes for Qwen3.5-2B and Qwen3.5-27B at LNC 2.
@@ -124,7 +125,38 @@ Qwen3.5-397B-A17B needs the whole instance: 725 GiB of BF16 weights, so LNC 2
 with TP 64, and EP 8 for the decode kernel (`moe_intermediate_size` 1024). Its
 32 query heads do not divide TP 64; `src/plugin.py` lets the TP size be a whole
 multiple of the head count, and the modules replicate the heads. It routes
-top-10, so decode uses `moe_tkg` with the router in torch.
+top-10, more than the fused MoE kernels take, so decode reads only the routed
+local experts (`src/kernels/moe_tkg_hits*.py`; `QWEN3_5_DECODE_HITS=0` reads all
+of them).
+
+### Qwen3.5-397B-A17B-FP8
+
+The FP8 checkpoint (128 x 128 block scales, e4m3 range 448) is converted once to
+Trn2 FP8: the routed experts are requantized to one scale per output row in the
+range 240 (median error 2.6%), and the other FP8 weights become BF16. It halves
+the expert reads of a decode step.
+
+```bash
+python -m qwen3_5.convert_checkpoint --src <dir>/Qwen3.5-397B-A17B-FP8 \
+    --dst <dir>/Qwen3.5-397B-A17B-neuron-fp8 --workers 24
+```
+
+Serve the converted folder with decode context buckets, so each decode row
+gathers only the context it has (bucket sizes must be multiples of 384: 128 and
+the 96-token attention block):
+
+```bash
+vllm serve <dir>/Qwen3.5-397B-A17B-neuron-fp8 \
+    --tensor-parallel-size 64 --enable-expert-parallel \
+    --max-model-len 8192 --max-num-seqs 16 --max-num-batched-tokens 2048 \
+    --no-enable-prefix-caching --limit-mm-per-prompt '{"image": 0, "video": 0}' \
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {"ep_degree": 8,
+        "num_seqs_buckets": [1, 16], "decode_context_length_buckets": [1536, 4608],
+        "kv_segment_size_buckets": [2048], "num_batched_tokens_buckets": [2048]}}'
+```
+
+Greedy outputs match the BF16 checkpoint's text on the factual prompts and the
+6993-token needle. Prefill dequantizes the experts to BF16 in the graph.
 
 ## Testing
 
