@@ -76,13 +76,13 @@ projections. The implementation is adapted from the BF16 Qwen3 model in
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 28 Q heads, the 4 KV heads (or a multiple of them), the 18944 MLP columns and the 152064-entry vocabulary: TP 1, 2 and 4. The integration test runs TP 4 at LNC 1. TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Runs in the integration test at TP 4. |
-| Context length | The integration test runs two short prompts at a 2048-token model length. Longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
-| Single-step prefill (segmented prefill off) | Runs in the integration test: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
+| Tensor parallelism | The code supports TP sizes that divide the 28 Q heads, the 4 KV heads (or a multiple of them), the 18944 MLP columns and the 152064-entry vocabulary: TP 1, 2 and 4. TP 4 at LNC 1 passed the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0 (one `trn2.48xlarge`). TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
+| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Ran in the integration test and the serve smoke at TP 4. |
+| Context length | The integration test validates the logits of two short prompts (6 and 11 tokens, 16 generated tokens each) at a 2048-token model length. The serve smoke ran one 1,727-token prompt with 256 generated tokens at the same model length, with no logit or text check. The accuracy of longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
+| Single-step prefill (segmented prefill off) | Ran in the integration test and the serve smoke: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | Runs in the CPU unit tests only (attention layer, NKI kernels in the simulator), not on Neuron. |
-| On-device sampling | The integration test runs greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4. |
+| On-device sampling | The integration test and the serve smoke ran greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
+| Batch size | The integration test ran batch 1 and batch 4, with the same prompt in every row of a batch. The serve smoke ran one request with 3 different prompts, with no reference check. Other batch sizes, and the logits of batches of different prompts, are untested. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16. |
 | Sliding window attention | Not supported. The factory refuses `use_sliding_window: true` and any `layer_types` entry other than `full_attention`. |
