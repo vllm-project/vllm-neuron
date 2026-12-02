@@ -14,8 +14,8 @@ Supported parallelism: TP, SP.
 Starting model: allenai/OLMo-1B-hf (dense, MHA 16Q/16KV, SiLU, tied embeddings).
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    OLMo-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep it for another model.
+  # <-- MODEL-SPECIFIC: ...    OLMo-specific. Change it for another model.
 
 KERNEL PATHS:
   Prefill: NF.qkv_proj -> torch RoPE -> NF.flash_attention or

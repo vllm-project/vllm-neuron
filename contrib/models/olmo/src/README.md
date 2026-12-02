@@ -89,25 +89,29 @@ The factory reads vLLM's engine config when the engine builds the model:
 
 "Covered by CPU tests" means a test in `test/unit/` exercises the path.
 "Integration test (device)" means `test/integration/test_model.py` exercises
-it; its device results are pending. "Implemented, untested" means the code
-path is here but no test covers it. "Not supported" means the code refuses
-it.
+it; both of its cases passed on one trn2.48xlarge with vLLM Neuron
+0.32.0.1.3.0 at TP 8 and LNC 1 (the validation report in the model README has
+the results). "Serve smoke (device)" means the `vllm serve` requests of that
+report exercise it: they check that each output is not empty and, for the long
+prompt, the prompt and completion lengths; they compare no logits.
+"Implemented, untested" means the code path is here but no test covers it.
+"Not supported" means the code refuses it.
 
 | Feature | Status |
 |---|---|
-| BF16 compute from the FP32 checkpoint | Covered by CPU tests (tiny model, TP 2); integration test (device) |
-| TP 8, single node, LNC 1 | Integration test (device) |
+| BF16 compute from the FP32 checkpoint | Covered by CPU tests (tiny model, TP 2); integration test (device); serve smoke (device) |
+| TP 8, single node, LNC 1 | Integration test (device); serve smoke (device) |
 | TP 1, 2, 4 | TP 2 covered by CPU tests; TP 1 and 4 implemented, untested |
-| Prefill (flash attention, sequence parallel) | Covered by CPU tests (tiny model, TP 2); integration test (device) |
+| Prefill (flash attention, sequence parallel) | Covered by CPU tests (tiny model, TP 2); integration test (device), prompts of 6 and 11 tokens in the 2,048-token prefill bucket |
 | Prefill KV write with padding slots | Covered by CPU tests (`test_prefill_kv_write_pad_slot`, tiny model) |
-| Fused decode attention kernel, more than one KV head per rank | Covered by CPU tests (NKI simulator and torch fallback, tiny model); integration test (device) |
+| Fused decode attention kernel, more than one KV head per rank | Covered by CPU tests (NKI simulator and torch fallback, tiny model); integration test (device), 2 KV heads per rank at TP 8 |
 | Prompts of 6 and 11 tokens plus 16 generated tokens, `max_model_len` 2048 | Integration test (device) |
-| Sequences longer than 27 tokens, up to 2048 | Untested (no logit-validated sequence reaches them) |
-| Batch 4 decode | Integration test (device) |
+| Sequences longer than 27 tokens, up to 2048 | Logit accuracy untested (no logit-validated sequence reaches them). Serve smoke (device): a 1,465-token prompt in one prefill step plus 512 generated tokens, 1,977 positions |
+| Batch 4 decode | Integration test (device), `[4-2048]` |
 | Segmented prefill | Implemented, untested (every test prefills each prompt in one step) |
 | `max_num_batched_tokens` below `max_model_len` without segmented prefill | Not supported (the factory rejects it) |
 | Prefix caching | Untested (every test turns it off) |
-| On-device greedy sampling | Covered by CPU tests; integration test (device) |
+| On-device greedy sampling | Covered by CPU tests; integration test (device); serve smoke (device) |
 | Non-greedy on-device sampling | Untested |
 | Sliding-window attention | Not supported (OLMo does not use one) |
 | `inputs_embeds` | Not supported; pass `input_ids` |
