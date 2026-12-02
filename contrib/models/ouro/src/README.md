@@ -89,7 +89,7 @@ gives no KV segment size for such a bucket).
 | Feature | Status | Covered by |
 |---|---|---|
 | BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 (device results pending); CPU tests at TP 2 and 4 |
-| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts (27 and 24 tokens). Serving: one request with a prompt of up to 1728 tokens, without a logit check (device results pending). Longer prompts and contexts above 2048 tokens are untested |
+| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts. Serving: one request with a prompt of up to 1728 tokens, without a logit check (device results pending). Longer prompts and contexts above 2048 tokens are untested |
 | Segmented chunked prefill | Implemented | `test_tiny_e2e.py` (512) and `test_components_cpu.py` (64) in CPU mode only |
 | Flash prefill (one-step prompts) | Implemented | Integration test (device results pending); `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
 | Padding slots in KV writes | Implemented | `test_components_cpu.py` in CPU mode |
