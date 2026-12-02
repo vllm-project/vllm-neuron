@@ -103,7 +103,7 @@ TOL_MAP = {
 TENSOR_PARALLEL_SIZE = WORLD_SIZE
 
 # The LNC degree, set explicitly. It is the 0.32.0.1.3.0 default. At LNC 1 a
-# rank has 12 GiB of HBM; Hunyuan-7B-Instruct has about 1.9 GB of BF16 weights
+# rank has 12 GiB of HBM; Hunyuan-7B-Instruct has about 2 GB of BF16 weights
 # per rank at TP 8.
 LOGICAL_NC_CONFIG = 1
 
