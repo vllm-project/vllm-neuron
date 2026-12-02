@@ -217,7 +217,12 @@ prompts (`The color of the sky is` and `A short summary of the history of the
 printing press:`), 16 decode tokens each, against a HuggingFace golden
 reference (three-way: Neuron, CPU BF16 and CPU FP32). The tolerance map has
 the strict `1e-5` argmax bound and top-K logit bounds of 0.03 (K=5), 0.05
-(K=50), 0.08 (K=1000) and 0.09 (all). The test asserts `result.passed`. The
+(K=50), 0.08 (K=1000) and 0.09 (all). The test asserts `result.passed`,
+which passes when every prompt is within these bounds, or on the aggregate
+`agg_sigma_ratio` (at most 1.0) or `agg_bc`. It also asserts
+`PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` and `pp_max_l2_1.5x` must be 2/2,
+so for each prompt the largest Neuron error against FP32 (L-inf and L2) is
+below 1.5 times the largest error of the CPU BF16 reference. The
 model scores 51,200 ids and the tokenizer has 50,295 tokens (`vocab_size`
 50,257 without the added tokens), so the test requests the logits of all
 51,200 ids itself. It needs 8 NeuronCores.
@@ -240,12 +245,13 @@ pytest contrib/models/phi/test/integration/test_model.py \
   transformers 5 `rope_parameters` form, the factory checks (checkpoint and
   engine settings), and the checkpoint mapping coverage against the HF
   tensor names.
-- `test_components.py` (20 tests): the head-channel permutation and
+- `test_components.py` (22 tests): the head-channel permutation and
   the partial RoPE against HF, the decode RoPE table width, the QKV and bias
   loaders (also under a `meta` default device), the LM head bias load, a
   padding slot (`-1`) in the KV cache write, LayerNorm, the MLP at TP 2
-  against torch, and the decode kernel call (its inputs, with the kernel
-  reported as available).
+  against torch, the order of the bias and residual adds of the decoder
+  layer in BF16 (prefill and decode), and the decode kernel call (its
+  inputs, with the kernel reported as available).
 - `test_tiny_e2e.py` (1 test): the full vLLM offline pipeline at TP 2 on a
   random-weight float16 checkpoint with head_dim 80 and rotary_dim 32, two
   prompts decoded together, with the raw logits of every vocabulary id
@@ -257,7 +263,7 @@ pytest contrib/models/phi/test/unit/ -v --timeout=1800
 ```
 
 Result on the host CPU in the vLLM Neuron 0.32.0.1.3.0 environment:
-39 passed, 0 failed, 0 skipped.
+41 passed, 0 failed, 0 skipped.
 
 ### Optional: module tests
 

@@ -79,7 +79,10 @@ and 4 KV heads on each rank). Prefill is sequence-parallel: each rank takes a
 slice of the prompt, so a prefill bucket must be a multiple of the TP size and
 larger than it. Each layer sums the attention and the MLP partial outputs of
 a rank before one collective (a reduce-scatter in prefill, an all-reduce in
-decode), and adds the dense and fc2 biases one time after it.
+decode). It adds the dense and fc2 biases one time to the reduced sum, and
+then adds the residual: `h = x + ((sum + dense_b) + fc2_b)`. As in HF
+(`attn_out + mlp_out + residual`), the residual comes last, so in BF16 each
+layer rounds one sum at the magnitude of the residual stream.
 
 - **Prefill** runs `NF.qkv_proj` (with the QKV bias), the partial RoPE, a KV
   cache write, then `NF.flash_attention` over the tokens of the step, and
@@ -130,6 +133,7 @@ hardware. "Not run" means the code path exists, but no test runs it.
 | Torch decode path (`_forward_decode_torch`) | CPU: `test_tiny_phi_tp2_logits_match_hf` (two sequences decoded together). |
 | Decode batch 1 and 4 | Device (pending): `[1-2048]` (batch 1) and `[4-2048]` (batch 4). |
 | Padding slots in the KV writes | CPU: `test_kv_cache_write_maps_padding_slot_to_null_block` (prefill and torch decode). On device the decode kernel skips an out-of-range slot. |
+| Dense and fc2 biases added before the residual (BF16 add order) | CPU: `test_decoder_layer_adds_biases_before_residual` (prefill and decode). |
 | LM head bias on every rank | CPU: `test_lm_head_keeps_presharded_bias`, and the TP 2 end-to-end test. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device (pending): the integration test uses both. CPU: the tiny end-to-end test. |
 | Registration through the plugin entry point | Device (pending): the `vllm serve` smokes, after `pip install -e`. CPU: `test_plugin_entry_point_and_lazy_registration`. |

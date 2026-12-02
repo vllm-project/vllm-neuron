@@ -57,7 +57,13 @@ Logit validation
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits of every
 vocabulary id, and ``multi_prompt_logit_validation`` compares the three. The
-test asserts ``result.passed``.
+test asserts ``result.passed``. That result passes when every prompt passes
+the two-way check against ``TOL_MAP``, or when the aggregate ``agg_sigma_ratio``
+is at most 1.0, or when ``agg_bc`` passes, so a case can pass on an aggregate
+score while a prompt is outside the two-way bounds. The test therefore also
+asserts ``PER_PROMPT_CHECKS``: for each prompt, the largest Neuron error
+against FP32 (L-inf and L2) must be below 1.5 times the largest error of the
+CPU BF16 reference for that prompt.
 """
 
 import os
@@ -94,6 +100,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # TP 8 on one trn2.48xlarge node. 32 query heads and 32 KV heads give 4 query
 # heads and 4 KV heads on each rank.
@@ -291,6 +302,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

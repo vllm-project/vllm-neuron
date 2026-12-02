@@ -679,6 +679,8 @@ class PhiDecoderLayer(nn.Module):
           all-gather of ln(x) feeds both the attention and the MLP. One
           reduce-scatter of the summed partial outputs returns to SP layout.
         - Decode: one all-reduce of the summed partial outputs.
+        - The dense and fc2 biases are added one time, to the reduced sum,
+          before the residual: ``h = x + ((sum + dense_b) + fc2_b)``.
     """
 
     def __init__(self, config: PhiConfig, layer_idx: int):
@@ -725,7 +727,13 @@ class PhiDecoderLayer(nn.Module):
             if self.world_size > 1:
                 partial = self.tp_group.reduce_scatter(partial, dim=0)
 
-        return residual + partial + self.self_attn.o_proj_bias + self.mlp.fc2_bias
+        # <-- MODEL-SPECIFIC: Add the two biases to the reduced branch sum
+        # first and the residual last, as HF does (``attn_out + mlp_out +
+        # residual``, each branch with its bias). In BF16 this rounds one sum
+        # at the magnitude of the residual stream in each layer;
+        # ``residual + partial + bias + bias`` would round three.
+        branch = (partial + self.self_attn.o_proj_bias) + self.mlp.fc2_bias
+        return residual + branch
 
 
 # =============================================================================

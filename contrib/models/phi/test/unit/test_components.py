@@ -17,6 +17,8 @@ Coverage:
 - The KV cache write sends a padding slot (-1) to the null block.
 - LayerNorm with bias, and the MLP (``NF.mlp`` with skip_gate, GELU tanh and
   the fc1 bias) at TP 2 through ``MPExecutor``.
+- The decoder layer adds the dense and fc2 biases to the branch sum before it
+  adds the residual, in prefill and in decode.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \\
@@ -337,6 +339,49 @@ def test_layernorm_matches_torch():
         x.float(), (hidden,), norm.weight.float(), norm.bias.float(), 1e-5
     )
     torch.testing.assert_close(norm(x).float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("decode", [True, False], ids=["decode", "prefill"])
+def test_decoder_layer_adds_biases_before_residual(monkeypatch, decode: bool):
+    """The layer adds the dense and fc2 biases to the branch sum, then the residual.
+
+    The order matters in BF16. At a residual of 256 (BF16 spacing 2), adding the
+    branch sum (0.75), the dense bias (0.75) and the fc2 bias (0.75) to the
+    residual one at a time leaves 256. The HF order, branch terms first, adds
+    2.25 to the residual and rounds 258.25 to 258.
+    """
+    patch_tp_group(monkeypatch, world_size=1, rank=0)
+    hidden_size, tokens = 320, 4
+    cfg = src_module("config").PhiConfig(
+        hidden_size=hidden_size, intermediate_size=128, num_attention_heads=4
+    )
+    dtype = cfg.torch_dtype
+    layer = src_module("model").PhiDecoderLayer(cfg, layer_idx=0)
+    with torch.no_grad():
+        layer.self_attn.o_proj_bias.fill_(0.75)
+        layer.mlp.fc2_bias.fill_(0.75)
+    attn_partial = torch.full((tokens, hidden_size), 0.5, dtype=dtype)
+    mlp_partial = torch.full((tokens, hidden_size), 0.25, dtype=dtype)
+    method = "forward_decode" if decode else "forward_prefill"
+    monkeypatch.setattr(layer.self_attn, method, lambda *args: attn_partial)
+    monkeypatch.setattr(layer.mlp, "forward", lambda normed: mlp_partial)
+    attn_metadata = {
+        "layers.0.self_attn": {
+            "max_query_len": 1 if decode else tokens,
+            "decode_token_threshold": 1,
+        }
+    }
+    residual = torch.full((tokens, hidden_size), 256.0, dtype=dtype)
+
+    out = layer(
+        residual,
+        positions=torch.arange(tokens),
+        position_embeddings=(None, None),
+        attn_metadata=attn_metadata,
+    )
+
+    assert out.dtype == dtype
+    assert torch.equal(out, torch.full_like(residual, 258.0))
 
 
 @pytest.mark.parametrize("num_tokens", [4, 128])
