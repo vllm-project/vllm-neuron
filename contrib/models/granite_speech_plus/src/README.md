@@ -94,13 +94,13 @@ optimization level, the model asks for `-O3` on the decode graph
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 16 at LNC 1 | Implemented; device results pending (`test/integration/test_model.py`, batch 1 and batch 4, 2048-token model length, prompts of 6 and 11 tokens) |
-| Contexts above the 27 tokens of the logit test | Untested by the logit test; model lengths above 2048 tokens are untested |
+| Text generation, BF16, TP 16 at LNC 1 on Trn2 | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each; both cases passed), and by a `vllm serve` smoke with the serve command of `README.md` (three short prompts) |
+| Contexts above the 27 tokens of the logit test | Untested for accuracy. A `vllm serve` smoke ran one 1,452-token prompt with 512 generated tokens and checked only the token counts. Model lengths above 2048 tokens are untested |
 | Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
 | FP32-output projections | Covered by `test/unit/test_fp32_projections.py` (torch paths, and kernel paths in the NKI simulator) |
 | Weight mappings and TP 16 shards | Covered by `test/unit/test_loading.py` |
 | Audio input | Not implemented |
-| Segmented (chunked) prefill | Implemented, untested on a device |
+| Segmented (chunked) prefill | Implemented, untested (the unit tests check only the prefill-step rule of the factory) |
 | Prompt embeddings | Implemented, untested |
-| Other TP degrees (1, 2, 4, 8), LNC 2 | Accepted, untested |
+| Other TP degrees (1, 2, 4, 8), LNC 2 | Accepted, untested on a device (TP 2 runs only in `test/unit/test_tiny_e2e.py`, on a tiny checkpoint) |
 | RoPE scaling (YaRN), bias, another activation or dtype, quantization, FP8 KV cache | Rejected |
