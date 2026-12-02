@@ -86,7 +86,7 @@ which is 1-D RoPE. The model does not implement vLLM Neuron's
 - With fewer KV heads than ranks, a group of ranks holds the same KV head.
   The TP degree must divide the Q heads, the intermediate size and the
   vocabulary, and must divide the KV heads or be a multiple of them. For
-  GLM-OCR that leaves TP 1, 2, 4, 8 and 16. Only TP 8 is tested.
+  GLM-OCR that leaves TP 1, 2, 4, 8 and 16. Only TP 8 ran on a device.
 
 ## Limits
 
@@ -103,15 +103,20 @@ decoding metadata, prompt embeddings and LoRA adapter ids.
 
 ## Feature status
 
+The rows below say which test covers each path. Every row that names the
+integration test or the serve smoke ran and passed on vLLM Neuron
+0.32.0.1.3.0, on one trn2.48xlarge at TP 8 and LNC 1; the validation report in
+the folder's `README.md` has the numbers.
+
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1) |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Supported; integration test (TP 8, LNC 1): passed |
+| One-step prefill (segmented prefill off) | Supported; integration test (the two short prompts): passed. The long-prompt serve smoke prefilled a 1,456-token prompt in one step and generated 512 tokens, with no logit check. CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 131072) | Untested |
-| On-device greedy sampling | Used by the integration test |
+| Batch decode | Supported; integration test `[4-2048]` (batch 4): passed. CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts, model length 2048 | Integration test: passed |
+| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 131072) | Logits untested beyond the two short prompts; no device run goes past 1,968 positions (the long-prompt serve smoke). Model lengths above 2048 are untested |
+| On-device greedy sampling | Integration test: passed |
 | Non-greedy on-device sampling | Untested |
 | Image and video input (the vision encoder) | Not implemented |
 | Multi-token prediction layer, speculative decoding | Not implemented (the forward raises an error for speculative decoding metadata) |
