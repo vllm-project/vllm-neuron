@@ -106,7 +106,7 @@ which test covers each path; the validation report in the folder's
 | TP 8 | Integration test (single node, LNC 1) |
 | Other TP sizes | Implemented, not run on device. CPU mode runs a tiny random-weight model at TP 4, and with `GLM4_CHECKPOINT_PATH` set the CPU unit tests load the real weights at TP 8. |
 | Segmented (chunked) prefill, 1024-token chunks | Integration test: each prompt prefills in one chunk. A prefill of more than one chunk runs only in the long-prompt serve smoke of the validation report (the request must complete; no logit check) |
-| Short prompts at a 2048-token model length | Integration test (prompts of 31 and 26 tokens plus 16 generated tokens) |
+| Short prompts at a 2048-token model length | Integration test (two short prompts plus 16 generated tokens) |
 | Longer prompts, model lengths above 2048 (up to 131072) | Implemented, untested |
 | Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Implemented, not run on device |
 | Fused decode attention kernel with QKV bias | Integration test |

@@ -71,7 +71,7 @@ vllm serve zai-org/glm-4-9b-chat-hf \
   below the checkpoint's `max_position_embeddings` (131072), so no
   `VLLM_ALLOW_LONG_MAX_MODEL_LEN` is needed. Model lengths above 2048 are
   untested. The logits are validated only for the two short prompts of the
-  integration test (31 and 26 tokens); accuracy at longer prompts is
+  integration test; accuracy at longer prompts is
   untested.
 - `--max-num-batched-tokens 1024` below `--max-model-len` turns on segmented
   (chunked) prefill: a prompt longer than 1024 tokens prefills in 1024-token
@@ -193,7 +193,7 @@ folder per pytest invocation, or pass `--import-mode=importlib`.
 
 Serves the model through vLLM on Neuron at TP 8 and LNC 1 on one node, with
 the offline `LLM(...)` API, and validates the raw logits of 16 decoded tokens
-for 2 short prompts (31 and 26 tokens) against a HuggingFace reference (an
+for 2 short prompts against a HuggingFace reference (an
 FP32 baseline and a BF16 pass teacher-forced along the FP32 tokens). It runs
 two cases, `[1-2048]` (batch 1) and `[4-2048]` (batch 4, four copies of each
 prompt), both at a 2048-token model length with a 1024-token prefill chunk;
@@ -275,7 +275,7 @@ compared with a reference.
   vLLM Neuron and Neuron SDK versions, and other checkpoints of the
   architecture.
 - Untested: logit accuracy for prompts longer than the two short prompts of
-  the integration test (31 and 26 tokens), including any prompt that
+  the integration test, including any prompt that
   prefills in more than one 1024-token chunk; model lengths above 2048 tokens
   (the checkpoint allows 131072); and the flash-attention prefill path
   (`max_num_batched_tokens >= max_model_len`).
