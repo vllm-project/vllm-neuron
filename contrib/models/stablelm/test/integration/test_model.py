@@ -79,12 +79,8 @@ from stablelm_test_utils import (
 
 # The two prompts of the logit validation, defined here.
 PROMPTS = [
-    "The Amazon rainforest is the largest tropical rainforest in the world, "
-    "spanning across nine countries and containing approximately ten percent "
-    "of all species on Earth.",
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "The color of the sky is",
+    "A short summary of the history of the printing press:",
 ]
 
 # Number of tokens to decode and validate per prompt.
