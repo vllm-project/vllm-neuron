@@ -105,14 +105,15 @@ step, so the factory rejects `max_num_batched_tokens` smaller than
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1); CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Supported; on Trn2 at TP 8 and LNC 1 with vLLM Neuron 0.32.0.1.3.0 (the integration test and the serve smokes); CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
+| One-step prefill (segmented prefill off) | Supported; used by the integration test (prompts of 6 and 11 tokens) and the two serve smokes (prompts of up to 1,447 tokens) on Trn2; CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
-| Padded vocabulary LM head | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` and `test/unit/test_engine_cpu.py` |
-| On-device greedy sampling | Used by the integration test |
+| Batch decode | Supported; covered by the batch-4 integration case on Trn2 (4 copies of each prompt); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts, model length 2048 | Covered by the integration test on Trn2 (batch 1 and 4, 16 generated tokens per prompt) |
+| Contexts longer than the test prompts | Logit accuracy untested; the long-prompt serve smoke ran one 1,447-token prompt with 512 generated tokens (1,959 positions) and checks only the lengths and the finish reason |
+| Model length beyond 2048 tokens (up to 32768) | Untested |
+| Padded vocabulary LM head | Supported; used by the integration test and the serve smokes on Trn2; CPU: `test/unit/test_tiny_model_cpu.py` and `test/unit/test_engine_cpu.py` |
+| On-device greedy sampling | Used by the integration test (`all_greedy`) |
 | Non-greedy on-device sampling | Untested |
 | Image input (OCR) | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
