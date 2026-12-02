@@ -124,7 +124,7 @@ results are pending (see the Validation report in the model folder's
 | Expert parallelism | EP 16 over the TP group: device test. EP 2: CPU tests only. |
 | Experts sharded by TP (no expert parallelism) | CPU tests only (TP 2 on the tiny model). |
 | Sequence parallelism (prefill) | Device test at TP 16. |
-| Context length | The integration test validates the logits of two short prompts (7 and 12 tokens with the BOS token, 16 generated tokens each) at a 2048-token model length. The accuracy of longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
+| Context length | The integration test validates the logits of two single-sentence prompts (25 and 28 tokens with the BOS token, 16 generated tokens each) at a 2048-token model length. The accuracy of longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
 | Single-step prefill (segmented prefill off) | Device test: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | CPU tests only (a 900-token prompt in two 512-token steps on the tiny model). |
 | Fused decode attention and MoE kernels | Device test. |

@@ -288,15 +288,17 @@ NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
 
 The test has two cases, `test_model_accuracy[1-2048]` and
 `test_model_accuracy[4-2048]`: batch 1 and batch 4 (each prompt in 4
-sequences) at a 2048-token model length. It has two short prompts, defined in
-the test file: `"The color of the sky is"` and
-`"A short summary of the history of the printing press:"`. The reference
-tokenizer is loaded with `add_bos_token=True`, so both prompts start with
-`<|startoftext|>` (7 and 12 tokens), the token ids that the `hunyuan_v1_moe`
-tokenizer mode gives a `/v1/completions` request. The engine gets these token
-ids directly, so the test does not run the tokenizer mode itself; the CPU
-unit tests do. Each prompt prefills in one step (`max_num_batched_tokens`
-2048, segmented prefill off).
+sequences) at a 2048-token model length. It has two single-sentence prompts,
+defined in the test file: `"The human genome contains approximately three
+billion base pairs of DNA, ..."` and `"The Sahara is the largest hot desert in
+the world, ..."`. The comment above `PROMPTS` in the test says why it does not
+use the sky and printing press prompts of the olmo2 and phi3 folders. The
+reference tokenizer is loaded with `add_bos_token=True`, so both prompts start
+with `<|startoftext|>` (25 and 28 tokens), the token ids that the
+`hunyuan_v1_moe` tokenizer mode gives a `/v1/completions` request. The engine
+gets these token ids directly, so the test does not run the tokenizer mode
+itself; the CPU unit tests do. Each prompt prefills in one step
+(`max_num_batched_tokens` 2048, segmented prefill off).
 
 The test validates the raw logits of 16 decoded tokens per prompt against the
 HuggingFace reference (`multi_prompt_logit_validation`, three-way: FP32 HF,
@@ -411,7 +413,7 @@ Device results pending.
 | Architecture class | `HunYuanMoEV1ForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | MoE decoder, BF16 with an FP32 router, adapted from the plugin's Qwen3 attention and BF16 GPT-OSS MoE block |
 | Parallelism | TP 16 with expert parallelism (EP 16) at LNC 2 on one `trn2.48xlarge`: 2 Q heads, 1 KV head and 4 of the 64 experts per rank, 16 of the 64 logical NeuronCores |
-| Context length | `--max-model-len 2048`; the integration test prompts have 7 and 12 tokens (with the BOS token), plus 16 generated tokens; longer contexts are untested |
+| Context length | `--max-model-len 2048`; the integration test prompts have 25 and 28 tokens (with the BOS token), plus 16 generated tokens; longer contexts are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Sampling | Greedy on-device sampling (`all_greedy`) |
 | Tokenizer | `--tokenizer-mode hunyuan_v1_moe` (adds the BOS token to plain-text prompts) |
@@ -424,8 +426,8 @@ Device results pending.
   tested setup. Other TP sizes (TP 2 runs only in the CPU unit tests), TP 16
   without expert parallelism, LNC 1 and more than one node are untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- Accuracy of prompts longer than the two short prompts of the integration
-  test (7 and 12 tokens, each with 16 generated tokens) is untested. Model
+- Accuracy of prompts longer than the two prompts of the integration test
+  (25 and 28 tokens, each with 16 generated tokens) is untested. Model
   lengths other than 2048, up to the 32768 positions of the config, are
   untested. The CPU RoPE test checks the tables to position 32767, but no
   Neuron run goes past 2048 positions.

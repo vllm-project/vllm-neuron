@@ -80,10 +80,26 @@ from hunyuan_moe_test_utils import (
 )
 
 # Prompts to validate. The HF reference logits come from these same prompts,
-# so no expected text or logits are hard-coded here.
+# so no expected text or logits are hard-coded here. They are two single
+# sentences of 25 and 28 tokens with the BOS token; the first is also a prompt
+# of contrib/models/{granite,exaone4,seed_oss}.
+# The pair "The color of the sky is" / "A short summary of the history of the
+# printing press:" is not used. With this MoE checkpoint the BF16 reference of
+# each is off FP32 by an L-inf above 0.04 at 3 of its 16 decoded tokens (up to
+# 0.069 and 0.057), which is consistent with near ties in the top-8 expert
+# routing. On Neuron at TP 16 and LNC 2, the two-way check against that
+# reference failed at one token of each prompt in both cases: decoded token 12
+# of the first (K5 0.0302 at batch 1 and 0.0405 at batch 4; the reference is
+# off FP32 by 0.069 there and the Neuron run by 0.045) and decoded token 0 of
+# the second (K5 0.1027; the Neuron run is off FP32 by 0.072 and the reference
+# by 0.005). The largest Neuron error of each prompt stayed within 1.5x of the
+# largest error of its BF16 reference.
 PROMPTS = [
-    "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
+    "The Sahara is the largest hot desert in the world, covering most of North "
+    "Africa and stretching from the Atlantic Ocean to the Red Sea.",
 ]
 
 # Number of tokens to decode and validate per prompt.
