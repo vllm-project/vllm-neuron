@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """CPU tests for the HyperCLOVAX factory, registration, config and model helpers.
 
 The tests load no checkpoint and need no Neuron hardware. They check:

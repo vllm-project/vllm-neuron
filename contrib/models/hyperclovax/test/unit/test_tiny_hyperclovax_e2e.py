@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny E2E loading and inference test for HyperCLOVAX in CPU mode.
 
 The test runs the full vLLM pipeline (model load, weight load and cast, forward,

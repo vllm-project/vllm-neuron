@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """O projection with a torch fallback for an fp32 input and a bf16 weight.
 
 The fallback is adapted from ``_torch_o_proj_impl`` in

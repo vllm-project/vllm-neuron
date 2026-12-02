@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """CPU loading checks against the released HyperCLOVAX-SEED-Think-14B checkpoint.
 
 The tests read the config, the weight index and the safetensors headers of the

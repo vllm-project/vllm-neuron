@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the HyperCLOVAX-SEED-Think-14B tests.
 
 This file travels with the model, so nothing outside

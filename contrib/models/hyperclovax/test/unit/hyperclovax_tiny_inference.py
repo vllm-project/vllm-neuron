@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Inference helper for the tiny HyperCLOVAX E2E tests.
 
 The tests run ``run_inference_child`` in a new spawned process. A spawned
