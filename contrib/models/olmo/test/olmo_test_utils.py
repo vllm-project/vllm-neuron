@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Shared helpers for the OLMo contrib tests.
 
 The CPU tests never need the 4.7 GB FP32 weights of ``allenai/OLMo-1B-hf``:

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """OLMo CPU component tests against independent reference math.
 
 - ``OlmoLayerNorm`` against HF ``OlmoLayerNorm`` and a direct mean/variance

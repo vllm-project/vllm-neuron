@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Pytest configuration for the OLMo contrib tests.
 
 Three things live here:
