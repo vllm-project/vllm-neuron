@@ -113,10 +113,10 @@ in the integration test.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism (TP) | Heads and MLP are sharded; the token embedding is sharded on the vocabulary, the LM head and the position table are replicated. TP 2 is the integration test setup (device results pending) and the setup of the CPU end-to-end tests |
+| Tensor parallelism (TP) | Heads and MLP are sharded; the token embedding is sharded on the vocabulary, the LM head and the position table are replicated. TP 2 ran on Trn2 in the integration test (both cases passed) and in the serve smoke, and it is the setup of the CPU end-to-end tests. TP 1 and TP 6 pass the factory checks but are untested |
 | Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin |
-| Context length | The integration test validates at most 27 positions (prompts of 6 and 11 tokens, 16 generated tokens) under a 1,024-token `max_model_len`. Longer contexts are untested. The factory rejects a `max_model_len` above the 1,024 positions |
-| Batch | Batch 1 and batch 4 in the integration test; batch 2 in the CPU end-to-end test |
+| Context length | The integration test validates the logits of at most 27 positions (prompts of 6 and 11 tokens, 16 generated tokens) under a 1,024-token `max_model_len`. The long-prompt serve smoke ran a 692-token prompt with 256 generated tokens (948 positions) and checks only the token counts and the finish reason. Logit accuracy past 27 positions is untested. The factory rejects a `max_model_len` above the 1,024 positions |
+| Batch | Batch 1 and batch 4 in the integration test on Trn2; one request of 3 prompts in the serve smoke (`--max-num-seqs 4`); batch 2 in the CPU end-to-end test |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention DP | Not supported |
 | Segmented (chunked) prefill | `NF.segmented_attention` when `kv_segment_size` is set. Untested. Without segmented prefill the factory rejects `max_num_batched_tokens` below `max_model_len` |
@@ -127,5 +127,5 @@ in the integration test.
 | Quantized weights | Not supported |
 | `inputs_embeds` | Passed to `NF.merge_prompt_embeds`; untested |
 | Pipeline parallelism | Not supported |
-| LNC | LNC 1 is the tested setup (device results pending); LNC 2 is untested |
+| LNC | LNC 1 is the tested setup on Trn2 (integration test and serve smoke); LNC 2 is untested |
 | Trn3 | Untested |
