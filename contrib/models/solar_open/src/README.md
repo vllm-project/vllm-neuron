@@ -6,7 +6,8 @@ This directory holds the native (`neuron_native`) implementation of
 `1f591439b14055004d1a5d1a975608953a022fea`). The implementation covers the
 BF16 checkpoint. Every row below was read out of the code in this directory or
 out of the tests in `../test/`. "Untested on device" means that the code path
-exists and no device run of this folder covers it yet.
+exists and the device run of this folder (vLLM Neuron 0.32.0.1.3.0, see the
+validation report in `../README.md`) does not cover it.
 
 ## Architecture
 
@@ -103,14 +104,15 @@ setup runs at LNC 2.
 
 | Feature | Status |
 |---|---|
-| BF16 weights, BF16 KV cache | Covered by the CPU unit tests (tiny checkpoint, full `load_weights` and forward against transformers). Device results pending. |
-| Tensor parallelism with expert parallelism | TP 32 / EP 32 is the layout of the integration test. The CPU unit tests run TP 2 / EP 2 on a tiny checkpoint with the per-rank head and expert counts of TP 32. Other degrees are untested. |
-| Sequence-parallel prefill | Covered by the CPU tiny-model test. The integration test runs it on device (results pending). |
-| Prefill in one step (`NF.flash_attention`) | Covered on CPU by the tiny-model test. The integration test runs it on device with two short one-sentence prompts at model length 2048 (results pending). |
+| BF16 weights, BF16 KV cache | Covered by the CPU unit tests (tiny checkpoint, full `load_weights` and forward against transformers). On device (vLLM Neuron 0.32.0.1.3.0, TP 32 / EP 32, LNC 2), the integration test and the serve smokes load the BF16 checkpoint and run the BF16 KV cache: 7.50 GiB of weights per rank. |
+| Tensor parallelism with expert parallelism | TP 32 / EP 32 at LNC 2 is covered on device by the integration test (both cases passed) and the serve smokes. The CPU unit tests run TP 2 / EP 2 on a tiny checkpoint with the per-rank head and expert counts of TP 32. Other degrees, and LNC 1, are untested on device. |
+| Sequence-parallel prefill | Covered by the CPU tiny-model test, and on device by the integration test (the 2048-token prefill graph at TP 32). |
+| Prefill in one step (`NF.flash_attention`) | Covered on CPU by the tiny-model test, and on device by the integration test, with two short prompts (6 and 11 tokens) at model length 2048. The long-prompt serve smoke also prefills a 1,460-token prompt in one step, with no logit check. |
 | Segmented (chunked) prefill (`NF.segmented_attention`) | Covered on CPU by the tiny-model test (two 128-token chunks). Untested on device. |
-| Context length | The integration test runs a 2048-token model length and validates the logits of two short one-sentence prompts. The long-prompt serve smoke sends one prompt of at most 1472 tokens and generates 512 tokens, with no logit check (results pending). Longer prompts and every model length above 2048, including positions past `original_max_position_embeddings` (65536) of the YaRN scaling, are untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
-| On-device sampling | The integration test runs greedy on-device sampling (`all_greedy`), results pending. Other sampling settings are untested. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test, results pending. |
+| Decode (`NF.attention_decode`, the PyTorch routed experts) | Covered on CPU by the tiny-model test (3 decode steps), and on device by the integration test (16 generated tokens per prompt, the first from the prefill, in the 1-sequence and the 4-sequence decode graph) and the serve smokes (up to 512 generated tokens). |
+| Context length | The integration test runs a 2048-token model length and validates the logits of the first 16 generated tokens of two short prompts (6 and 11 tokens). The long-prompt serve smoke sends one 1,460-token prompt and generates 512 tokens (1,972 positions), with no logit check. Longer prompts and every model length above 2048, including positions past `original_max_position_embeddings` (65536) of the YaRN scaling, are untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
+| On-device sampling | Greedy on-device sampling (`all_greedy`) is covered on device by the integration test. The serve smokes use `temperature` 0. Other sampling settings are untested. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test on device: all 196608 logits of every generated token. |
 | Prefix caching | Untested. It needs segmented prefill. |
 | Quantization, FP8 KV cache | Not supported. The factory rejects them. |
 | Speculative decoding | Not supported. `forward` rejects speculative decode metadata. |
