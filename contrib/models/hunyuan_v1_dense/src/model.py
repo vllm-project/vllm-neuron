@@ -18,8 +18,8 @@ Key differences from Qwen3:
     lm_head pads the vocab to a multiple of TP and masks the pad columns.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    HunYuan-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep it for another model.
+  # <-- MODEL-SPECIFIC: ...    HunYuan-specific. Change it for another model.
 """
 
 import logging

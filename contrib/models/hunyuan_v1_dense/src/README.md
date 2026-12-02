@@ -92,21 +92,23 @@ and either `num_key_value_heads % TP == 0` or `TP % num_key_value_heads == 0`
 ## Feature Status
 
 "Device test" means that the integration test of this folder runs the path
-on Neuron (TP 8 at LNC 1 on one `trn2.48xlarge`); its results are pending
-(see the Validation report in the model folder's `README.md`). "CPU tests
-only" means that only the CPU unit tests run it.
+on Neuron (TP 8 at LNC 1 on one `trn2.48xlarge`); it passed on vLLM Neuron
+0.32.0.1.3.0 (see the Validation report in the model folder's `README.md`).
+"Serve smoke" means that the `vllm serve` requests of that report run it, and
+they check only that the server answers, not the accuracy. "CPU tests only"
+means that only the CPU unit tests run it.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 8 at LNC 1: device test. TP 1 and TP 2: CPU tests only (tiny random-weight model, and the full-checkpoint load at TP 1). Other TP sizes are untested. |
+| Tensor parallelism | TP 8 at LNC 1: device test. TP 1 and TP 2: CPU tests only (the tiny random-weight model at TP 1 and TP 2, and the full-checkpoint load at TP 1, which also runs at TP 8 on CPU). Other TP sizes are untested. |
 | Sequence parallelism (prefill) | Device test at TP 8. |
-| Context length | The integration test validates the logits of two short prompts (7 and 12 tokens with the BOS token, 16 generated tokens each) at a 2048-token model length. The accuracy of longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
-| Single-step prefill (segmented prefill off) | Device test: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
+| Context length | The integration test validates the logits of two short prompts (7 and 12 tokens with the BOS token, 16 generated tokens each) at a 2048-token model length. Serve smoke: one 1,728-token prompt with 256 generated tokens (1,984 positions), with no accuracy check. The accuracy of longer prompts, and model lengths other than 2048 up to the 32768 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 32767. |
+| Single-step prefill (segmented prefill off) | Device test: each prompt prefills in one step, padded to the 2048-token prefill bucket. Serve smoke: the 1,728-token prompt prefills in one step as well. |
 | Chunked prefill with segmented prefill | CPU tests only (a 900-token prompt in two 512-token steps on the tiny model). |
 | Fused decode attention kernel | Device test (1 KV head per rank). The per-head block table path (more than 1 KV head per rank) runs in the CPU tests only. |
 | On-device sampling | Device test with greedy sampling (`all_greedy`). Other sampling settings are untested. |
 | Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. Other batch sizes, and batches of different prompts, are untested. |
-| `hunyuan_v1_dense` tokenizer mode | CPU tests only. The integration test feeds the token ids that the mode gives a completion request. |
+| `hunyuan_v1_dense` tokenizer mode | CPU tests, and the serve smoke (`--tokenizer-mode hunyuan_v1_dense`; the server counts the BOS token in every prompt). The integration test feeds the token ids that the mode gives a completion request. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint. |
 | FP8 KV cache | Untested. |
 | Prefix caching | Untested. The integration test and the serve command run with prefix caching off. |
