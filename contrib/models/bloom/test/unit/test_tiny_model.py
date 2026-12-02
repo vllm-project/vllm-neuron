@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Full-model tests of Bloom in CPU mode on a tiny random checkpoint.
 
 The checkpoint has the layout of the published Bloom checkpoints (2 layers,

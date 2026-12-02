@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the Bloom contrib model, served through vLLM on Neuron.
 
 The test serves ``bigscience/bloom-560m`` (pinned revision) with the

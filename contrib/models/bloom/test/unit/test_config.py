@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Registration, config and factory tests for Bloom in CPU mode.
 
 The tests check:

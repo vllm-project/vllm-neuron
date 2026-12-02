@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """ALiBi layout tests for Bloom in CPU mode (pure torch, random weights).
 
 The attention kernels have no ALiBi input, so ``src/model.py`` puts the bias
