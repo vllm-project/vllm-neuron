@@ -66,13 +66,28 @@ dicts. `test/unit/test_registration.py` checks the parse, with and without
 
 ## Feature status
 
+"Covered by" names the part of the device run in the validation report of the
+folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`, TP 4, LNC 1,
+a 2,048-token model length) that runs the path: the integration test
+`test_model_accuracy[1-2048]` and `[4-2048]` (two short prompts of 6 and 11
+tokens, logits of 16 generated tokens each, both passed), or the `vllm serve`
+smoke (three short prompts, and one 1,453-token prompt with 512 generated
+tokens that is checked for its lengths and finish reason only), or a CPU unit
+test.
+
 | Feature | Status | Covered by |
 |---------|--------|------------|
-| Text generation, TP 4, LNC 1 | Implemented; device results pending | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048); `test/unit/test_tiny_model_cpu.py` on CPU (TP 4) |
-| Prefill in one step (model length 2048) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 6 and 11 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,472-token prompt) checks only the token counts |
+| Text generation, TP 4, LNC 1 | Supported | `test_model_accuracy[1-2048]` and `[4-2048]` on Trn2; the serve smoke; `test/unit/test_tiny_model_cpu.py` on CPU (TP 4) |
+| BF16 (from the FP32 checkpoint) | Supported | `test_model_accuracy[1-2048]` and `[4-2048]`, and the serve smoke |
+| Prefill in one step (model length 2048) | Supported; logits validated on short prompts only | `test_model_accuracy[1-2048]` and `[4-2048]`, two prompts of 6 and 11 tokens in the 2048-token prefill bucket. The long-prompt serve smoke prefills one 1,453-token prompt in one step without a reference comparison |
+| Decode (`NF.attention_decode`) | Supported; logits validated for generated tokens 1 to 15 of each short prompt (token 0 comes from the prefill step) | `test_model_accuracy[1-2048]` and `[4-2048]`. The long-prompt serve smoke runs 511 decode steps after the 1,453-token prompt (1,965 of the 2,048 positions) without a reference comparison |
+| Batched decode (4 sequences) | Supported | `test_model_accuracy[4-2048]` |
+| On-device greedy sampling | Supported | `test_model_accuracy[1-2048]` and `[4-2048]` (`"all_greedy": true`). The serve smokes sent greedy (`temperature` 0) requests |
+| Plugin entry point and config class (`pip install -e`, no remote code) | Supported | The serve smoke: the server ran after the install and without `--trust-remote-code`, and resolved `HCXVisionForCausalLM`; `test/unit/test_registration.py` on CPU |
 | Segmented (chunked) prefill | Implemented, untested on a device | `test/unit/test_tiny_model_cpu.py` on CPU (two 512-token chunks) |
 | Model lengths above 2048 | Untested | None |
 | TP 1, 2 and 8 | Accepted, untested on a device | `test/unit/test_weight_mapping.py` (loaders) and `test/unit/test_config.py` (TP check) |
+| Asynchronous scheduling | Untested | None; the logit test and the serve smoke both turn it off |
 | Image input | Not implemented | None |
 | Quantization, FP8 KV cache, prefix caching, LoRA, speculative decoding | Not supported or untested | None |
 
