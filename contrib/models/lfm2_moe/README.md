@@ -219,15 +219,17 @@ untested.
 ### Optional: unit tests
 
 `test/unit/` needs no Neuron hardware and no LFM2-MoE weights. On the host CPU
-the suite gives 61 passed, 0 failed:
+the suite gives 65 passed, 0 failed:
 
-- `test_lfm2_moe_cpu.py` (35 tests): the entry point and the registration
+- `test_lfm2_moe_cpu.py` (37 tests): the entry point and the registration
   contract, the config mapping, the factory rejections and the prefill
   chunking check, the full model at TP 16 with EP 16 on the meta device for
   each of the 16 ranks (shapes, KV spec, and weight mappings against the 2,302
   tensors of the published checkpoint, with each expert tensor on one EP
   rank), the ShortConv, attention, dense MLP and expert weight loaders against
-  the HF math, and the decode block-table padding.
+  the HF math, a model build that leaves the nkilib attention and QKV modules
+  unchanged, one attention decode step (batch 1 and 4) against float64 math
+  with the cache writes, and the decode block-table padding.
 - `test_short_conv_cpu.py` (14 tests): the ShortConv entry points against a
   float64 reference, the conv-state write and read through the paged cache
   with padding slots (-1), a chunked prefill and decode that resume the conv
@@ -235,11 +237,11 @@ the suite gives 61 passed, 0 failed:
 - `test_router_cpu.py` (3 tests): the sigmoid router with the routing-only
   expert bias, the expert combine over the EP ranks, and the MoE math against
   the HF `Lfm2MoeSparseMoeBlock`.
-- `test_kernels_simulator.py` (6 tests): in the NKI CPU simulator at LNC 2,
-  the ShortConv prefill and decode kernels against their torch reference, and
-  the decode attention kernel at head size 64 with QK-norm, which fails
-  without the Q/K RMSNorm helper of `src/qk_rmsnorm_kernel.py` and matches the
-  torch fallback with it.
+- `test_kernels_simulator.py` (8 tests): in the NKI CPU simulator at LNC 2,
+  the ShortConv prefill and decode kernels against their torch reference; the
+  attention decode step (batch 1 and 4) on the `NF.qkv_proj` kernel and the
+  `NF.attention_decode` megakernel against its torch path and float64 math;
+  and the megakernel's own QK-norm, which rejects a head size of 64.
 - `test_tiny_lfm2_moe_e2e.py` (3 tests): a random-weight tiny LFM2-MoE
   checkpoint served through vLLM in CPU mode at TP 2 with EP 2 and LNC 2
   (model build, `load_weights`, prefill, decode, sampling), with the logits
