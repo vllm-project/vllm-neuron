@@ -223,13 +223,12 @@ unit tests need no checkpoint and no download.
 Serves the model through vLLM on Neuron at TP 16 and LNC 1 on one
 `trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length, with
 prefill in steps of 1024 tokens and segmented prefill. The two prompts are
-single sentences of 27 and 24 tokens, defined in the test ("The Amazon
-rainforest is the largest tropical rainforest in the world, ..." and "The
-human genome contains approximately three billion base pairs of DNA, ...").
-The comment above `PROMPTS` in the test says why it does not use the sky and
-printing press prompts of the olmo2 and phi3 folders. Each prompt fits in one
-prefill step, and
-the raw logits of 16 decoded tokens per prompt are validated against a
+single sentences of 27 and 24 tokens, defined in the test ("The Sahara is
+the largest hot desert in the world, ..." and "The human genome contains
+approximately three billion base pairs of DNA, ..."). The comment above
+`PROMPTS` in the test says why it does not use the sky and printing press
+prompts of the olmo2 and phi3 folders. Each prompt fits in one prefill step,
+and the raw logits of 16 decoded tokens per prompt are validated against a
 HuggingFace reference (`multi_prompt_logit_validation`, three-way: FP32 HF,
 BF16 HF, Neuron) with the template's BF16 tolerance map (K5 0.03, K50 0.05,
 K1000 0.08, All 0.09, atol 1e-5). Batch 4 runs four copies of each prompt. The

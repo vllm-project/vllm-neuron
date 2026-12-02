@@ -96,7 +96,7 @@ test are pending (see the README's validation report).
 
 | Feature | Status |
 | --- | --- |
-| Text generation | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py`. On device by `test/integration/test_model.py` (TP 16, LNC 1, two single-sentence prompts and 16 decoded tokens each, `max_model_len` 2,048, batch 1 and batch 4): results pending. |
+| Text generation | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py`. On device by `test/integration/test_model.py` (TP 16, LNC 1, two single-sentence prompts of 27 and 24 tokens and 16 decoded tokens each, `max_model_len` 2,048, batch 1 and batch 4): results pending. |
 | Image and video input | Not implemented. The class does not declare multimodal support to vLLM (covered by `test/unit/test_registration.py`), and `forward` rejects `inputs_embeds`. |
 | Registration through the plugin entry point | Covered by `test/unit/test_registration.py`. |
 | Config parsing and the factory checks | Covered by `test/unit/test_registration.py` (the pinned `config.json` through vLLM's `KimiVLConfig`, and 9 rejected settings). |

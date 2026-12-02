@@ -105,9 +105,10 @@ utils = _local_src.helper("kimi_vl_test_utils")
 
 # The prompts to validate. The HF reference logits are computed from these
 # same prompts, so no expected text or logits are hard-coded here. They are
-# the two single-sentence prompts of contrib/models/{granite,exaone4,seed_oss}
-# (27 and 24 tokens with the pinned tokenizer). The pair "The color of the sky
-# is" / "A short summary of the history of the printing press:" is not used.
+# two single sentences of 27 and 24 tokens with the pinned tokenizer; the
+# second is also a prompt of contrib/models/{granite,exaone4,seed_oss}. The
+# pair "The color of the sky is" / "A short summary of the history of the
+# printing press:" is not used.
 # With this checkpoint the FP32 greedy continuation of the first has near ties
 # at decoded tokens 1 and 3 (top-2 logit gaps 0.12 and 0.04, about two and
 # under one BF16 step), so a BF16 run takes either token there. The BF16
@@ -116,9 +117,8 @@ utils = _local_src.helper("kimi_vl_test_utils")
 # measured BF16 run of the model, on Neuron and in CPU emulations of the TP 16
 # numerics.
 PROMPTS = [
-    "The Amazon rainforest is the largest tropical rainforest in the world, "
-    "spanning across nine countries and containing approximately ten percent "
-    "of all species on Earth.",
+    "The Sahara is the largest hot desert in the world, covering most of North "
+    "Africa and stretching from the Atlantic Ocean to the Red Sea.",
     "The human genome contains approximately three billion base pairs of DNA, "
     "encoding the genetic instructions for building and maintaining a human "
     "organism.",
