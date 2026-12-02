@@ -15,7 +15,7 @@ Scope
 * A 4,096-token model length (``max_position_embeddings`` of the checkpoint),
   at batch 1 and batch 4. ``max_num_batched_tokens`` equals the model length,
   so each prompt prefills in one step.
-* Two short prompts. FlexOlmo
+* Two short prompts, of 24 and 11 tokens with the pinned tokenizer. FlexOlmo
   has full causal attention with RoPE, and no sliding window, ALiBi or chunked
   attention, so the test has no long-prompt case. Logit accuracy at longer
   prompts is untested.
@@ -106,7 +106,7 @@ OUTPUT_LENGTH = 16
 # The prompts to validate. The HF reference logits come from these same
 # prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
-    "The color of the sky is",
+    "The human genome contains approximately three billion base pairs of DNA, encoding the genetic instructions for building and maintaining a human organism.",
     "A short summary of the history of the printing press:",
 ]
 

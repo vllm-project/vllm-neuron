@@ -194,7 +194,7 @@ start method, so the test skips with an explanation when
 
 The test has two cases, `test_model_accuracy[1-4096]` and
 `test_model_accuracy[4-4096]` (batch 1 and batch 4, 4,096-token model length).
-Each case validates 16 decoded tokens for two short prompts, of 6 and 11
+Each case validates 16 decoded tokens for two short prompts, of 24 and 11
 tokens with the pinned tokenizer, with the template tolerance map (K5 0.03,
 K50 0.05, K1000 0.08, All 0.09, atol 1e-5). The test asserts `result.passed`:
 every prompt passes its two-way check against the tolerance map, or the
