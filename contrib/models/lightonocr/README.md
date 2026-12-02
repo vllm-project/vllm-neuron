@@ -304,7 +304,7 @@ Device results pending.
 | Architecture class | `LightOnOCRForConditionalGeneration` (the `architectures` field of the checkpoint) |
 | Implementation | Pixtral vision encoder, projector and Qwen3 text decoder, BF16 |
 | Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder TP 8 |
-| Context length | `--max-model-len 4096`; the integration test prompts have 2329 tokens (OCR) and 29 tokens (text), plus 16 generated tokens; contexts above 2,345 tokens are untested |
+| Context length | `--max-model-len 4096`; the integration test prompts have 2329 tokens (OCR) and a short text prompt, plus 16 generated tokens; contexts above 2,345 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One 12288-row attention block per image; images up to 1540 pixels on the longest edge |
 | Registration | `pip install -e contrib/models/lightonocr` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
