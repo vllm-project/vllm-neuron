@@ -205,9 +205,8 @@ TP 32 with expert parallelism and LNC 2, with the offline `LLM(...)` API, in
 the configuration of the serve example above (with `max_num_seqs` equal to the
 batch size): a 2048-token model length, one-step prefill (one 2048-token
 prefill graph), BF16 and on-device greedy sampling. The two prompts are
-defined in the test file: the one-sentence prompts "The Amazon rainforest is
-the largest tropical rainforest in the world, ..." and "The human genome
-contains approximately three billion base pairs of DNA, ...". The test
+defined in the test file: "The color of the sky is" and "A short summary of
+the history of the printing press:". The test
 validates the raw logits of 16 decoded tokens per prompt against a
 HuggingFace reference (FP32 baseline and BF16 teacher-forced pass), at batch
 1 and batch 4 (four copies of each prompt), cases `[1-2048]` and `[4-2048]`.
