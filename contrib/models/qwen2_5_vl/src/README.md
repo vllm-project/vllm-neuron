@@ -103,15 +103,16 @@ current step, so the factory rejects `max_num_batched_tokens` smaller than
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 4, LNC 1); CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Supported; on a `trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0 at TP 4 and LNC 1, both cases of the integration test passed and both serve smokes returned every requested token; CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
+| One-step prefill (segmented prefill off) | Supported; used by the integration test (prompts of 6 and 11 tokens) and by the serve smokes (prompts of up to 1,447 tokens) on the device; CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 128000) | Untested |
-| Tied LM head | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| Batch decode | Supported; covered by the batch-4 integration case on the device (passed); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts, model length 2048 | Covered by the integration test on the device (passed) |
+| Contexts longer than the test prompts, up to the 2048-token model length | Logits untested; the long-prompt serve smoke ran one 1,447-token prompt with 512 generated tokens and checks only the token counts |
+| Model length beyond 2048 tokens (up to 128000) | Untested |
+| Tied LM head | Supported; used by the integration test on the device (passed); CPU: `test/unit/test_tiny_model_cpu.py` |
 | Separate `lm_head.weight`; transformers 5.x key layout | Mapped; CPU mapping tests only (`test/unit/test_weight_mapping.py`), untested on a device |
-| On-device greedy sampling | Used by the integration test |
+| On-device greedy sampling | Used on the device by the integration test (`all_greedy`) and by the `temperature` 0 requests of the serve smokes |
 | Non-greedy on-device sampling | Untested |
 | Image or video input | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
