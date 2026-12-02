@@ -244,8 +244,9 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 `test_qwen2_moe_cpu.py` covers the registration contract (`src/plugin.py`,
-the `pyproject.toml` entry point and the resolution of the architecture
-through vLLM's `ModelRegistry`), the parse of the published `config.json`
+the `pyproject.toml` entry point, the resolution of the architecture
+through vLLM's `ModelRegistry`, and the check that vLLM's front end accepts
+the factory as a text generation model), the parse of the published `config.json`
 and the factory checks, the full 24-layer model built on the meta device for
 each of the 8 TP ranks (parameter shapes, KV spec, and weight mappings that
 cover exactly the 4,659 tensors of the published checkpoint), the expert and
@@ -254,7 +255,7 @@ padded-prefill KV write (slot -1 goes to the null block), the PyTorch router
 path against the HF router and shared-expert gate, and the prefill and decode
 paths of the sparse MoE block against HF `Qwen2MoeSparseMoeBlock` at TP 1.
 
-The CPU run on vLLM Neuron 0.32.0.1.3.0 gives 39 passed, 0 failed, 0
+The CPU run on vLLM Neuron 0.32.0.1.3.0 gives 40 passed, 0 failed, 0
 skipped.
 
 All test directories reach the implementation through `test/_local_src.py`,

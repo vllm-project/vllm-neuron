@@ -6,7 +6,8 @@ These tests need no Neuron device and no Qwen2-MoE weights. They check:
 
 1. Registration. ``pyproject.toml`` declares the ``vllm.general_plugins``
    entry point, ``src/plugin.py`` registers the lazy ``"module:Class"`` form,
-   and the architecture resolves to the factory in ``src/factory.py``.
+   the architecture resolves to the factory in ``src/factory.py``, and vLLM's
+   front end accepts that factory as a text generation model.
 2. Config. The published ``config.json`` maps to ``Qwen2MoeConfig``, and the
    factory rejects configurations that the implementation does not support.
 3. Construction at the device geometry. The full 24-layer model is built on
@@ -244,6 +245,34 @@ class TestRegistration:
             resolved = ModelRegistry._try_load_model_cls(ARCHITECTURE)
             assert resolved is Factory, f"Resolved class is {resolved!r}"
             assert Factory.__module__ == f"{_SRC}.factory"
+        finally:
+            if previous is not None:
+                ModelRegistry.models[ARCHITECTURE] = previous
+
+    def test_vllm_front_end_sees_a_text_generation_model(self):
+        """vLLM's front end accepts the registered factory for ``--runner generate``.
+
+        vLLM inspects the registered class before it starts the engine. Without
+        the ``vllm_config`` keyword, the ``input_ids`` / ``positions`` forward
+        arguments and the ``embed_input_ids`` / ``compute_logits`` methods, it
+        stops with "This model does not support `--runner generate`".
+        """
+        from vllm import ModelRegistry
+        from vllm.model_executor.models.interfaces_base import (
+            is_text_generation_model,
+            is_vllm_model,
+        )
+
+        Factory = _local_src.load().Qwen2MoeForCausalLM
+        assert is_vllm_model(Factory)
+        assert is_text_generation_model(Factory)
+
+        previous = ModelRegistry.models.get(ARCHITECTURE)
+        try:
+            ModelRegistry.register_model(ARCHITECTURE, Factory)
+            info = ModelRegistry.models[ARCHITECTURE].inspect_model_cls()
+            assert info.is_text_generation_model
+            assert not info.is_pooling_model
         finally:
             if previous is not None:
                 ModelRegistry.models[ARCHITECTURE] = previous

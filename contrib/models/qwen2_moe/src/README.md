@@ -150,7 +150,8 @@ which test covers each path; the validation report in the folder's
 The tests are in the folder above this one:
 
 - `test/unit/test_qwen2_moe_cpu.py`: CPU-mode registration contract, the
-  `pyproject.toml` entry point, config parse and factory checks, the full
+  `pyproject.toml` entry point, the check that vLLM's front end accepts the
+  factory as a text generation model, config parse and factory checks, the full
   model on the meta device for the 8 ranks of TP 8 against the checkpoint
   tensor list, the expert and QKV-bias loaders, the padded-prefill KV write,
   the router and shared-expert gate against HF, and the MoE block against HF

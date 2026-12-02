@@ -48,16 +48,42 @@ class Qwen2MoeForCausalLM(nn.Module):
     This class extends nn.Module to satisfy the vLLM ModelRegistry. The
     registry resolves ``Qwen2MoeForCausalLM`` to this class, and
     ``from_configs`` returns the BF16 implementation in ``model.py``.
+
+    vLLM's front end inspects the registered class before it starts the
+    engine. It accepts the class as a text generation model only when
+    ``__init__`` takes ``vllm_config``, ``forward`` takes ``input_ids`` and
+    ``positions``, and the class has ``embed_input_ids`` and
+    ``compute_logits``. Without them, vLLM stops with "This model does not
+    support `--runner generate`". The Neuron model loader builds the model
+    with ``from_configs``, so the two methods below are never called.
     """
 
     def __init__(
-        self, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
+        self,
+        hf_config: PretrainedConfig,
+        neuron_config: NeuronConfig | None,
+        *,
+        vllm_config=None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self._model = self._select_implementation(hf_config, neuron_config)
 
-    def forward(self, *args, **kwargs):
-        return self._model(*args, **kwargs)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *args,
+        **kwargs,
+    ):
+        """Delegate the forward pass to the selected implementation."""
+        return self._model(*args, input_ids=input_ids, positions=positions, **kwargs)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
 
     @classmethod
     def from_configs(
