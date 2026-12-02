@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test for Arcee in CPU mode.
 
 The test runs the full vLLM pipeline on CPU at TP 2 with a random-weight tiny

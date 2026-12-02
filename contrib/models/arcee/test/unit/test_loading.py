@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Arcee (AFM-4.5B) registration, configuration and loading tests (CPU).
 
 1. ``test_registration_contract``: the plugin entry point registers the

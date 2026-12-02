@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Arcee (AFM-4.5B) component tests in CPU mode (torch fallbacks and NKI simulator).
 
 The references come from the HF ``transformers.models.arcee`` modules. The

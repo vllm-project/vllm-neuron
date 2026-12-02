@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """Integration test for the Arcee contrib model, served through vLLM on Neuron.
 
 The test serves ``arcee-ai/AFM-4.5B`` with the implementation in

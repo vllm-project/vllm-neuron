@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
 """The MLP call of Arcee: ``down(relu(up(x)) ** 2)`` through the gated MLP.
 
 The nkilib MLP kernel has no squared ReLU, but it has the gated form
