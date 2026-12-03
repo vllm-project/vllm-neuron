@@ -224,111 +224,62 @@ plugin's worker pool at the end of the session.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 2 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `openai-community/gpt2` at revision
-`607a30d783dfa663caf39e06633721c8d4cfcd7e`. The tests read a local snapshot
-of that revision through `GPT2_CHECKPOINT`. The server read the Hub id with
-`--revision`; its weights come from the default branch, which points at the
-pinned revision.
-
-`neuron-ls` reports a logical NeuronCore config of 2 for the instance; the
-integration test and the server ran with `NEURON_LOGICAL_NC_CONFIG=1`,
-`VLLM_NEURON_BACKEND=neuron_native` and `VLLM_ENGINE_READY_TIMEOUT_S=3600`
-(pytest with `--timeout=14400`). Every worker logs `trn2, LNC 1`, 12.00 GiB of
-HBM per logical NeuronCore and 0.19 GiB of model weights per rank, and vLLM
-logs a KV cache of 192,928 tokens in both test cases and in the server. The
-HuggingFace references are transformers' `GPT2LMHeadModel` in FP32 and BF16
-on the host CPU.
+Checkpoint: `openai-community/gpt2` at the pinned revision
+`607a30d783dfa663caf39e06633721c8d4cfcd7e` (the server read the weights from
+the default branch, which points at that revision).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` backend | 34 passed, 0 failed, 0 skipped (62.46 s): 30 in `test_loading.py`, 4 in `test_e2e_cpu.py` |
-| `test_model_accuracy[1-1024]` | TP 2, LNC 1, BF16, batch 1, model length 1,024, one 1,024-token prefill bucket, one decode bucket of 1, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED (82.186 s), per-prompt two-way check 2/2 |
-| `test_model_accuracy[4-1024]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (99.846 s), per-prompt two-way check 2/2 |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/gpt2` | passed (3/3 prompts), 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server; one 692-token prompt (26 synthetic trade records and a question), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 692 prompt tokens, 256 completion tokens, `finish_reason` `length`, 1.3 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, default `neuron_native` backend | 34 passed, 0 failed, 0 skipped: 30 in `test_loading.py`, 4 in `test_e2e_cpu.py` |
+| `test_model_accuracy[1-1024]` | TP 2, LNC 1, BF16, batch 1, model length 1,024, one 1,024-token prefill bucket, one decode bucket of 1, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 |
+| `test_model_accuracy[4-1024]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, per-prompt two-way check 2/2 |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server; one 692-token prompt (26 synthetic trade records and a question), `max_tokens` 256, `temperature` 0, `ignore_eos` | passed: 692 prompt tokens, 256 completion tokens (948 of the 1,024 positions), `finish_reason` `length` |
 
 #### Logit validation
 
 | Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
 |---|---|---|---|---|---|---|---|
-| `[1-1024]` | 1/2, `The color of the sky is` (6 tokens) | PASSED | 0.0190 at token 13 (`' is'`) | 0.0186 at token 10 (`' of'`) | 0.0187 at token 10 | 0.0189 at token 10 | at token 0 (`' the'`), gap 0.1656, and at token 1 (`' color'`), gap 0.2709 |
-| `[1-1024]` | 2/2, `A short summary of the history of the printing press:` (11 tokens) | PASSED | 0.0102 at token 4 (`' press'`) | 0.0112 at token 4 | 0.0111 at token 4 | 0.0125 at token 4 | at token 6 (`' invented'`), gap 0.1317; at token 9 (`'87'`), gap 0.8756; at token 13 (`' inventor'`), gap 0.3345 |
-| `[4-1024]` | 1/2, `The color of the sky is` | PASSED | 0.0190 at token 13 | 0.0186 at token 10 | 0.0187 at token 10 | 0.0189 at token 10 | at tokens 0 and 1 in each of the 4 rows, gaps 0.1656 and 0.2709 |
-| `[4-1024]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0102 at token 4 | 0.0112 at token 4 | 0.0111 at token 4 | 0.0125 at token 4 | at tokens 6, 9 and 13 in each of the 4 rows, gaps 0.1317, 0.8756 and 0.3345 |
+| `[1-1024]` | 1/2, `The color of the sky is` (6 tokens) | PASSED | 0.0190 at token 13 (`' is'`) | 0.0186 at token 10 (`' of'`) | 0.0187 at token 10 | 0.0189 at token 10 | 0.1656 at token 0 (`' the'`), 0.2709 at token 1 (`' color'`) |
+| `[1-1024]` | 2/2, `A short summary of the history of the printing press:` (11 tokens) | PASSED | 0.0102 at token 4 (`' press'`) | 0.0112 at token 4 | 0.0111 at token 4 | 0.0125 at token 4 | 0.1317 at token 6 (`' invented'`), 0.8756 at token 9 (`'87'`), 0.3345 at token 13 (`' inventor'`) |
+| `[4-1024]` | 1/2, `The color of the sky is` | PASSED | 0.0190 at token 13 | 0.0186 at token 10 | 0.0187 at token 10 | 0.0189 at token 10 | 0.1656 at token 0, 0.2709 at token 1, in each of the 4 rows |
+| `[4-1024]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0102 at token 4 | 0.0112 at token 4 | 0.0111 at token 4 | 0.0125 at token 4 | 0.1317 at token 6, 0.8756 at token 9, 0.3345 at token 13, in each of the 4 rows |
 
-Neuron against the CPU BF16 reference, 16 generated tokens per prompt (token 0
-is the first); the text in brackets is the FP32 greedy token at that step.
-The Neuron greedy tokens equal the FP32 greedy tokens at all 16 positions of
-both prompts, in every row. Each of the 5 divergences is a token where the
-CPU BF16 reference, teacher-forced along the FP32 sequence, has a different
-argmax from both FP32 and Neuron. The gap is the difference between the
-Neuron logits of the Neuron greedy token and of the CPU BF16 argmax; each is
-within 1 BF16 ULP of the larger of the two.
-
-Both cases pass on the per-prompt two-way check, not on an aggregate score:
-the aggregate σ-ratio is 1.0138 (above 1.0) and `agg_bc` is FAIL (the
-cross-prompt Bhattacharyya coefficient is below 0.99 at all 16 generated
-tokens, lowest 0.1108 at token 9, highest 0.4699 at token 14).
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens). The log prints batch row 0 only; for row 0 the two cases give the
-same values:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-1024]`, `[4-1024]` | 1/2 | 0.0761 | 0.0748 | 0.98x | 0.1182 | 0.1204 | 1.02x |
-| `[1-1024]`, `[4-1024]` | 2/2 | 0.0845 | 0.0755 | 0.89x | 0.1126 | 0.1089 | 0.97x |
-
-Informational checks, not asserted, the same in both cases:
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2; `pp_tok_linf_1.5x` and
-`pp_tok_linf_2.0x` 1/2; `pp_tok_l2_1.5x`, `pp_tok_l2_2.0x`, `pp_static_0.03`
-and `pp_static_0.05` 0/2; `agg_linf_1.2x`, `agg_linf_1.5x`, `agg_l2_1.2x` and
-`agg_l2_1.5x` FAIL.
+Both cases pass on the per-prompt two-way check (2/2 prompts), not on an
+aggregate score: the aggregate σ-ratio is 1.0138 (above 1.0) and `agg_bc`
+failed. Each argmax divergence (token 0 is the first generated token; the text
+in parentheses is the FP32 greedy token) is a step where the CPU BF16
+reference, teacher-forced along the FP32 sequence, has a different argmax from
+both FP32 and Neuron; the Neuron greedy tokens equal the FP32 ones at all 16
+positions of both prompts, in every row.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-every request returned 32 completion tokens. One request with all 3 prompts at
-`max_tokens` 16 returned a prefix of each output. The smoke checks that each
-output is non-empty; it does not compare the text with a reference.
-
-| Prompt | First 60 characters of the output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' the capital of the French Republic, and the capital of the '` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` (the whole output) |
 | `def fibonacci(n):` | `'\n\nfor n in range(n):\n\nreturn fibonacci(n)\n\ndef fibonacci(n):'` |
 
-### Tested configuration
-
-TP 2 at LNC 1 on one trn2.48xlarge, BF16, `max_model_len` 1,024 with
-`max_num_batched_tokens` 1,024 (one 1,024-token prefill bucket), batch 1 and
-batch 4 (decode buckets 1 and 4), block size 32, on-device greedy sampling,
-prefix caching off and async scheduling off.
+The long-prompt smoke checks only the token counts and the finish reason, not
+the text.
 
 ### Exceptions
 
-- **Untested setups:** TP 1 and TP 6 (they pass the factory checks), LNC 2,
-  more than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
-- **Context and batch:** logit accuracy is validated up to 27 positions (the
-  11-token prompt and its 16 decoded tokens) and at batch 1 and 4 only. The
-  long-prompt serve smoke fills 948 of the 1,024 positions but checks only the
-  token counts and the finish reason. The learned position table has 1,024
-  rows, so the factory rejects a `max_model_len` above 1,024.
-- **Single-step prefill:** every test sets `max_num_batched_tokens` to
-  `max_model_len`. Without segmented prefill the factory rejects a smaller
-  `max_num_batched_tokens`; the segmented prefill path is in the code but
-  untested.
-- **Not supported:** quantized weights (BF16 compute from the float32
-  checkpoint only), an FP8 KV cache and pipeline parallelism.
-- **Not tested:** prefix caching, LoRA, speculative decoding, prompt
-  embeddings (`inputs_embeds`), non-greedy on-device sampling, asynchronous
-  scheduling, and generations longer than 16 tokens against the reference.
-- **The offline example was not run as written.** The integration test builds
-  `LLM(...)` with the same TP, LNC, model length, block size and prefill
-  bucket, but from a local snapshot, with its own registration, one decode
-  bucket per case and the logit arguments.
-- **No dataset evaluation** (for example LAMBADA or WikiText perplexity), and
-  no latency or throughput figures.
-- **Other checkpoints** of the architecture were not run.
+- **Not tested on device:** TP 1 and TP 6 (both pass the factory checks),
+  LNC 2, more than one node, Trn3, and vLLM Neuron versions other than
+  0.32.0.1.3.0.
+- **Context and batch:** logits are validated up to 27 positions and at batch 1
+  and 4 only; the factory rejects a `max_model_len` above the 1,024 positions.
+- **Not supported:** quantized weights, an FP8 KV cache and pipeline
+  parallelism.
+- **Not tested:** prefix caching, chunked and segmented prefill, LoRA,
+  speculative decoding, prompt embeddings, non-greedy sampling and async
+  scheduling.
+- **No dataset evaluation and no performance figures.** The serve outputs are
+  not compared with a reference.
+- **Not run:** other `GPT2LMHeadModel` checkpoints, and the offline `LLM(...)`
+  example as written (the integration test uses the same TP, LNC, model length,
+  block size and prefill bucket).
