@@ -24,7 +24,7 @@ the MiniMax-M2-specific paths of ``MiniMaxAI/MiniMax-M2.5``:
 * a float32 sigmoid router with a selection-only correction bias, top-8 over
   16 experts, 4 experts on each rank.
 
-Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
+Accuracy check: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing). For each step, the largest error of the vLLM logits over
 the whole vocabulary against FP32 must be at most 5x the BF16 reference
 error. The BF16 reference error has a floor of 1% of the largest FP32 logit,

@@ -336,8 +336,8 @@ class MiniMaxM2MoE(nn.Module):
             rank_id=rank_id,
             mask_unselected_experts=False,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-            # The kernel takes an NKI dtype, not a torch dtype. Use the default
-            # (None) to get the dtype of hidden_states (bfloat16).
+            # ``output_dtype`` stays at its default (None), the dtype of
+            # hidden_states: the kernel takes an NKI dtype, not a torch dtype.
             activation_fn=ActFnType.SiLU,
         )
 

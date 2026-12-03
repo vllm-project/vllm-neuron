@@ -1,74 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib MiniMax-M2 model on Neuron.
+"""Integration test for the MiniMax-M2 contrib model, served through vLLM on Neuron.
 
-The test serves ``MiniMaxAI/MiniMax-M2.5`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``MiniMaxAI/MiniMax-M2.5`` with the implementation in
+``contrib/models/minimax_m2/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Scope
------
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  cores). MiniMax-M2.5 has 48 Q heads and 8 KV heads. The model pads the 6 Q
-  heads of each KV group to 8 slots (64 slots), so TP 64 gives 1 Q slot (a
-  real head or a zero head) and 1 KV head per rank, and 4 of the 256 experts
-  per rank. The FP8 checkpoint becomes about 457 GB of BF16 weights, about
-  7.2 GB per rank, and LNC 2 gives each rank 24 GiB of HBM. The test sets
-  ``logical_nc_config`` to 2.
-* vLLM requires that the head count divides by the TP size, and 48 does not
-  divide by 64. ``HF_OVERRIDES`` gives vLLM the padded slot count (64) as the
-  head count and the real count (48) in ``unpadded_num_attention_heads``. It
-  also clears ``quantization_config``: the model converts the FP8 weights to
-  BF16 itself at load time.
-* A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
-  equals the model length, so each prompt prefills in one step.
-* Two short prompts. MiniMax-M2.5 has full causal attention with RoPE in every
-  layer, and no sliding window, ALiBi or chunked attention, so the test has no
-  long-prompt case. Logit accuracy at longer prompts is untested.
-* 16 decoded tokens for each prompt and the template tolerance map.
+Configuration
+-------------
+One trn2.48xlarge at TP 64 and LNC 2, a 2,048-token model length at batch 1
+and batch 4, and single-step prefill (``max_num_batched_tokens`` equals the
+model length). ``HF_OVERRIDES`` gives vLLM the padded Q slot count (64) as the
+head count, keeps the real count (48) in ``unpadded_num_attention_heads``, and
+clears ``quantization_config`` because the model converts the FP8 weights to
+BF16 itself.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes. Because ``result.passed`` can hold on
-an aggregate alone, the test then asserts the per-prompt FP32 checks
-``PER_PROMPT_CHECKS`` (``pp_max_linf_1.5x`` and ``pp_max_l2_1.5x``) for every
-prompt: the largest Neuron error against the FP32 reference is below 1.5x the
-largest CPU BF16 error against the FP32 reference, in L-inf and in L2.
+The test asserts ``result.passed``, which holds when every prompt passes its
+two-way check against ``TOL_MAP``, or on the aggregate sigma ratio or
+Bhattacharyya check. It then asserts ``PER_PROMPT_CHECKS`` for every prompt:
+the largest Neuron error against the FP32 reference is below 1.5x the largest
+CPU BF16 error, in L-inf and in L2.
 
 HF reference
 ------------
-The reference is the transformers ``MiniMaxM2ForCausalLM`` (not the remote code
-of the checkpoint), loaded on CPU. The checkpoint gives the RoPE width as
-``rotary_dim``, which the transformers config does not read, so
-``_reference_config`` writes ``partial_rotary_factor`` into
-``rope_parameters``. The transformers FP8 loader needs ``accelerate``, which
-the vLLM Neuron image does not install, so ``load_hf_fp8_reference`` (in
-``test/minimax_m2_test_utils.py``) loads the checkpoint without its
-``quantization_config`` and then applies each ``weight_scale_inv`` with the
-transformers ``Fp8Dequantize`` operation, which computes
-``(fp8.float() * scale).to(dtype)`` as the FP8 loader does.
-``_SingleLoadReference`` loads the model one time in FP32 and casts that copy
-in place to BF16 for the second pass. The cast gives the same BF16 weights as
-a BF16 load, and the FP32 load of the 230B-parameter checkpoint is done once.
-The FP32 copy needs about 920 GB of host memory.
+The reference is the transformers ``MiniMaxM2ForCausalLM`` on CPU.
+``_reference_config`` maps the checkpoint's ``rotary_dim`` to
+``partial_rotary_factor``. ``load_hf_fp8_reference`` dequantizes the FP8
+weights with the transformers ``Fp8Dequantize`` operation, without
+``accelerate``. ``_SingleLoadReference`` loads the model once in FP32 (about
+920 GB of host memory) and casts that copy to BF16 for the second pass.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own ``MiniMaxM2ForCausalLM``,
-so a spawned child would build vLLM's class instead. The test therefore skips
-unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+The test registers the factory from ``src/`` with ``ModelRegistry`` before it
+builds the engine (option 1 in ``contrib/README.md``). The engine core and the
+workers inherit the registration because they are forked from this process.
+vLLM ships its own ``MiniMaxM2ForCausalLM``, so a spawned child would build
+vLLM's class instead; the test skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is
+unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the HF
-reference on CPU and compiles the Neuron graphs, so raise the engine-start,
-compile and first-step time limits::
+The first run computes the HF reference and compiles the Neuron graphs, so
+raise the engine-start, compile and first-step time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \\
@@ -78,7 +53,7 @@ compile and first-step time limits::
 
 Set ``MINIMAX_M2_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, the test downloads the pinned revision from the Hugging Face Hub
-(about 230 GB of FP8 weights).
+(about 230 GB).
 """
 
 import importlib.util
@@ -121,8 +96,7 @@ REVISION = "36f171c15db66576b4b40a4011eb77fe9ac770c2"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "MINIMAX_M2_CHECKPOINT_DIR"
 
-# One trn2.48xlarge, TP 64 at LNC 2: 48 Q heads padded to 64 slots and 8 KV
-# heads, so each rank has 1 Q slot and 1 KV head (each KV head on 8 ranks).
+# One trn2.48xlarge, TP 64 at LNC 2: one Q slot and one KV head per rank.
 TENSOR_PARALLEL_SIZE = 64
 LOGICAL_NC_CONFIG = 2
 
@@ -148,9 +122,7 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The template tolerance map. The argmax (divergence) lower bound stays at the
-# strict 1e-5: a nonzero divergence is a real correctness bug and must not be
-# widened to hide it.
+# The template tolerance map.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -158,9 +130,7 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
+# Per-prompt FP32 checks asserted after ``result.passed``.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The golden cache key of this reference (transformers class, partial RoPE
@@ -184,10 +154,8 @@ def _checkpoint_path() -> str:
 def _require_fork_start_method() -> None:
     """Skip unless vLLM's child processes inherit this process's registry.
 
-    The registration below reaches the engine core and the workers only when
-    they are forks of this process. vLLM ships its own ``MiniMaxM2ForCausalLM``,
-    so a spawned child would resolve that class, which has no
-    ``from_configs``, and fail with an error that does not name the cause.
+    A spawned child would resolve vLLM's own ``MiniMaxM2ForCausalLM``, which has
+    no ``from_configs``, and fail with an error that does not name the cause.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -221,14 +189,12 @@ def _reference_config(model_path: str):
 
 
 class _SingleLoadReference:
-    """Load the HF model one time in FP32, then cast that copy for the BF16 pass.
+    """Load the HF model once in FP32, then cast that copy for the BF16 pass.
 
     ``get_cached_reference_goldens`` calls the loader once in FP32 and once in
-    the target dtype, and frees the FP32 model between the two calls. This
-    loader keeps the FP32 model, casts its parameters and persistent buffers in
-    place to the target dtype, and returns it for the second call. The
-    non-persistent buffers (the RoPE ``inv_freq``) stay in FP32, as in a BF16
-    load.
+    the target dtype. This loader keeps the FP32 model and casts its parameters
+    and persistent buffers in place for the second call. The non-persistent
+    buffers (the RoPE ``inv_freq``) stay in FP32, as in a BF16 load.
     """
 
     def __init__(self):
@@ -256,10 +222,7 @@ class _SingleLoadReference:
 
     @staticmethod
     def _load(model_checkpoint: str, dtype: torch.dtype, config):
-        # The transformers FP8 loader needs ``accelerate``, which the vLLM
-        # Neuron image does not install. This loader applies the block scales
-        # with the transformers ``Fp8Dequantize`` operation instead, which
-        # gives the weights of the transformers FP8 loader in ``dtype``.
+        # Applies the block scales with ``Fp8Dequantize`` (no ``accelerate``).
         return load_hf_fp8_reference(
             model_checkpoint, config, dtype, attn_implementation="sdpa"
         )
@@ -268,17 +231,13 @@ class _SingleLoadReference:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes:
 
-    * That helper requests ``tokenizer.vocab_size`` logprobs and sizes each
-      row from the largest id it gets back. The model scores 200,064 ids, which
-      can be more than the tokenizer reports, so a row could miss ids or change
-      width from one step to the next. This function requests all
-      ``vocab_size`` ids and builds every row with that width, the width of the
-      HF reference.
-    * The HF reference decodes exactly ``output_length`` tokens and does not
-      stop at the end-of-text token. This function sets ``ignore_eos=True``,
-      so that vLLM also returns ``output_length`` tokens for each prompt.
+    * It requests all ``vocab_size`` ids (200,064, more than the tokenizer
+      reports) and builds every row with that width, the width of the HF
+      reference.
+    * It sets ``ignore_eos=True``, so that vLLM returns ``output_length``
+      tokens for each prompt, as the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -360,13 +319,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     _require_fork_start_method()
 
-    # Register the contrib architecture before the engine builds the model.
-    # This replaces vLLM's own entry for the same architecture string.
-    #
-    # Pass the class object, not the ``"module:Class"`` string form: vLLM
-    # inspects a string registration by importing it in a fresh interpreter,
-    # which cannot import a module that ``_local_src`` loaded from a file
-    # location. A class object is inspected in this process instead.
+    # Replace vLLM's own entry for this architecture. Pass the class object:
+    # vLLM inspects a ``"module:Class"`` string in a fresh interpreter, which
+    # cannot import a module that ``_local_src`` loaded by file location.
     ModelRegistry.register_model(
         ARCHITECTURE, getattr(_local_src.src_package(), ARCHITECTURE)
     )
@@ -403,7 +358,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * async_scheduling=False keeps logprobs available. The async path returns
     #     before it computes logprobs, so generate_fn gets no logits.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic, so repeated runs compare the same token sequence.
     #
     # The two bucket lists pin compilation to the one shape this case uses.
     llm = LLM(

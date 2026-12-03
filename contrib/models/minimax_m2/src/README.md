@@ -34,8 +34,8 @@ does not load or use them.
 
 ## Parallelism
 
-The model uses tensor parallelism over one group. The device validation ran
-at TP 64 on one `trn2.48xlarge` at LNC 2, on vLLM Neuron 0.32.0.1.3.0.
+The model uses tensor parallelism over one group. Only TP 64 at LNC 2 on one
+`trn2.48xlarge` ran on a device.
 
 - Attention: the layout pads the 6 Q heads of each KV group to 8 slots, which
   gives 64 slots. A padded slot holds zero weights (Q, Q norm and O rows) and
@@ -51,16 +51,15 @@ at TP 64 on one `trn2.48xlarge` at LNC 2, on vLLM Neuron 0.32.0.1.3.0.
   head are sharded on the vocabulary.
 - A TP size must be a multiple of the 8 KV heads and must divide 64 (the
   slots), 256 (the experts) and 200064 (the vocabulary): 8, 16, 32 or 64. The
-  factory rejects any other size. Only TP 64 ran on a device.
+  factory rejects any other size.
 
 ### Padded head count and vLLM
 
 vLLM requires that the attention head count divides by the TP size. With the
 checkpoint config, vLLM 0.32.0 stops at TP 32 or TP 64 with
 `Total number of attention heads (48) must be divisible by tensor parallel size (64).`
-(`ModelConfig.verify_with_parallel_config`). The serve command therefore
-passes the padded slot count as the head count, and the real count in a key
-of its own:
+The serve command therefore passes the padded slot count as the head count,
+and the real count in a key of its own:
 
 ```bash
 --hf-overrides '{"quantization_config": {}, "num_attention_heads": 64, "unpadded_num_attention_heads": 48}'
@@ -69,13 +68,11 @@ of its own:
 `MiniMaxM2Config.from_configs` reads `unpadded_num_attention_heads` as the
 real head count and checks that `num_attention_heads` is then the padded slot
 count (8 for each KV head). The model builds its heads, its weight shards and
-its KV cache spec (`get_kv_spec`: one KV head of 128 channels on each rank)
-from the real count. In vLLM 0.32.0, the other readers of the head count are
-the attention backends of other platforms (the Neuron platform has its own),
-`get_head_size` when the config has no `head_dim` (MiniMax-M2.5 sets 128),
-and the optional FLOP counters in `vllm/v1/metrics/perf.py`, which then also
-count the 16 zero heads. The CPU tests run vLLM with the same override at
-TP 4 for a tiny checkpoint with 6 Q heads, and check vLLM's error without it.
+its KV cache spec (one KV head of 128 channels on each rank) from the real
+count. Elsewhere in vLLM 0.32.0 the padded count reaches only the attention
+backends of other platforms, `get_head_size` when the config has no
+`head_dim` (MiniMax-M2.5 sets 128), and the optional FLOP counters in
+`vllm/v1/metrics/perf.py`, which then also count the 16 zero heads.
 
 `"quantization_config": {}` keeps vLLM from setting up FP8 quantization; the
 model converts the weights itself (see below).
@@ -121,11 +118,10 @@ router kernel of this folder keeps that contract:
   score. Decode gives these indices to `NF.moe_tkg`, which uses only their
   shape in all-expert mode.
 
-The kernel and the torch router can differ by a small FP32 rounding error:
-the sigmoid runs on the Scalar Engine, the sum order is different, and the
-kernel multiplies by a reciprocal. An exact tie between two biased scores
-selects the lower expert index, as `torch.topk` does on CPU. The CPU tests run
-the torch path; the kernel runs only on the device.
+The kernel and the torch router can differ by FP32 rounding (the sigmoid
+runs on the Scalar Engine, the sum order differs, and the kernel multiplies by
+a reciprocal). An exact tie between two biased scores selects the lower expert
+index, as `torch.topk` does on CPU. The CPU tests run the torch path.
 
 The fused gate and up weights of the experts have the layout
 `[E_local, H, 2, I]` of the NKI MoE kernels.
@@ -141,7 +137,7 @@ run FP8 matrix operations. At load time, each loader:
 2. multiplies each element by the scale of its block, in FP32;
 3. casts the result to BF16.
 
-This is the operation of the transformers `Fp8Dequantize`. The CPU tests
+This is the operation of the transformers `Fp8Dequantize`; the CPU tests
 compare the two results bit for bit. The router weight and the correction
 bias stay in FP32.
 
@@ -163,11 +159,11 @@ prefill is off.
 
 | Feature | Status |
 |---|---|
-| BF16 inference from the FP8 checkpoint, text only | Supported. Ran on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed, and the serve smoke passed (see the validation report of the folder README) |
-| TP 64 at LNC 2 on one `trn2.48xlarge` | Tested on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed `result.passed` on the aggregate σ-ratio (0.8854 and 0.8963) and then the `PER_PROMPT_CHECKS` assertion (`pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2 in both cases), and the serve command of the folder README passed its smoke |
+| BF16 inference from the FP8 checkpoint, text only | Supported; validated on vLLM Neuron 0.32.0.1.3.0 (see the validation report in the folder README) |
+| TP 64 at LNC 2 on one `trn2.48xlarge` | Tested |
 | TP 8, 16 and 32 | In the code; untested on a device. TP 2 and TP 4 run in the CPU tests for a tiny checkpoint |
-| On-device greedy sampling | Used by the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0, and by the CPU tests |
-| Context up to 2,048 tokens | The logit test validates two short prompts (6 and 11 tokens) in a 2,048-token model length. The serve long-prompt smoke completed a 1,455-token prompt with 512 tokens (1,967 positions), without an accuracy check. Logit accuracy at longer prompts and model lengths above 2,048 are untested |
+| On-device greedy sampling | Tested |
+| Context up to 2,048 tokens | Logits validated for two short prompts only; a 1,455-token prompt completed in the serve smoke without an accuracy check. Model lengths above 2,048 are untested |
 | Segmented and chunked prefill, prefix caching | In the code (segmented attention); untested |
 | Quantized compute (FP8 matmuls) and the FP8 KV cache | Not supported |
 | Speculative decoding, decode context parallelism | Not supported; the factory rejects them |
