@@ -106,13 +106,15 @@ The text head dimension is 96. The fused RoPE of the decode kernel accepts
 
 | Feature | Status |
 |---|---|
-| Text prompts, BF16, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (two text prompts at batch 1 and 4); device results pending |
-| One image per prompt (13 crops, 1921 image tokens) | Covered by `test/integration/test_model.py` (the image prompt at batch 1 and 4); device results pending |
-| Image encoder, HD transform, projector against the checkpoint's `image_embedding_phi3_v.py` | Covered on CPU by `test/unit/test_tiny_model_cpu.py` (2 CLIP layers, TP 2) |
+| Text prompts, BF16, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (two text prompts of 7 and 12 tokens at batch 1 and 4, 16 generated tokens each); passed on vLLM Neuron 0.32.0.1.3.0 (README validation report) |
+| One image per prompt (13 crops, 1921 image tokens) | Covered by `test/integration/test_model.py` (the 1939-token image prompt at batch 1 and 4, through `LLM.generate`); passed on vLLM Neuron 0.32.0.1.3.0 (README validation report) |
+| Image encoder, HD transform, projector against the checkpoint's `image_embedding_phi3_v.py` | Covered on CPU by `test/unit/test_tiny_model_cpu.py` (a tiny checkpoint with 3 CLIP layers, of which the model runs 2; TP 2) |
 | Image prefill, decode with 2 KV heads per rank, padding slots | Covered on CPU by `test/unit/test_tiny_model_cpu.py` (tiny text decoder, TP 2) |
 | vLLM's placeholder expansion against the HF processor | Covered on CPU by `test/unit/test_config.py` |
 | LongRoPE short and long tables against `transformers` | Covered on CPU by `test/unit/test_config.py`. On the device, every tested position is below 4096 and uses the short factors; the long factors are untested on the device |
-| Contexts above the 1955 tokens of the image case | Untested |
+| `vllm serve`, text prompts on `/v1/completions` | Run by the serve smoke of the README validation report on vLLM Neuron 0.32.0.1.3.0: three short prompts at `max_tokens` 32, and one 1922-token prompt with 512 generated tokens. The short smoke checks that each text is not empty, and the long-prompt smoke checks the lengths; neither compares the text with a reference |
+| Images through `vllm serve` | Untested. The serve smoke sends text prompts only |
+| Contexts above the 1955 tokens of the image case | No accuracy check. The long-prompt serve smoke ran one 2434-token context (1922 prompt tokens and 512 generated tokens) and checks only the lengths. Contexts above 2434 tokens are untested |
 | `max_model_len` above 4096 | Untested |
 | More than one image per prompt | Untested |
 | Segmented (chunked) prefill | Implemented (`NF.segmented_attention`); untested |

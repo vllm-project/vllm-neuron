@@ -56,9 +56,11 @@ and 2 KV heads; the image encoder's 16 CLIP heads give each rank 1 head, which
 makes 16 the largest TP degree. The BF16 weights (about 8.3 GB) take about
 0.5 GB of the 12 GiB of HBM of each rank. The model length is 4096 tokens (the
 checkpoint's `max_position_embeddings` is 131072), and each prompt prefills
-in one step. The integration test reaches a context of 1,955 tokens (a
-1,939-token image prompt and 16 generated tokens). Longer contexts are
-untested.
+in one step. The integration test validates the logits up to a context of
+1,955 tokens (a 1,939-token image prompt and 16 generated tokens). The
+long-prompt serve smoke of the validation report runs one context of 2,434
+tokens (a 1,922-token text prompt and 512 generated tokens) and checks only
+the lengths. Longer contexts are untested.
 
 ### Serve with the OpenAI-compatible server
 
@@ -191,9 +193,9 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)        | 2.33 and earlier |
 | ---------------------- | -------------------------------------- | ---------------- |
 | Trn3                   | Not tested                             | Not tested       |
-| Trn2                   | Device results pending (TP 16, LNC 1)  | Not tested       |
+| Trn2                   | Working (TP 16, LNC 1)                 | Not tested       |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
@@ -233,23 +235,27 @@ TP 16 and LNC 1 and validates its logits against a reference on the host CPU
 (the `Phi3ForCausalLM` of `transformers` for the text decoder, with the
 checkpoint's own `image_embedding_phi3_v.py` for the image tokens), with three
 prompts at a 4096-token model length, batch 1 and batch 4: the text prompts
-`"The color of the sky is"` and
-`"A short summary of the history of the printing press:"`, and an image
-request with a 640 x 480 image drawn in the test (a 3 x 4 grid of crops,
-1,921 image tokens, 1,939 prompt tokens). Each prompt generates 16 greedy
-tokens. The test asserts `result.passed` of `multi_prompt_logit_validation`,
-and it checks that vLLM expands the image placeholder to the HF processor's
-token ids. It needs 16 NeuronCores of one `trn2.48xlarge`. The test registers
-the architecture in its own process and fails early unless
+`"The color of the sky is"` (7 tokens) and
+`"A short summary of the history of the printing press:"` (12 tokens), and an
+image request with a 640 x 480 image drawn in the test (a 3 x 4 grid of
+crops, 1,921 image tokens, 1,939 prompt tokens). Each prompt generates 16
+greedy tokens. Of the validation result, the test asserts only
+`result.passed` of `multi_prompt_logit_validation`. It also asserts the
+checkpoint's architecture, the crop grid and the image-token count of the HF
+processor, that the cached references hold these prompt ids, and that vLLM
+expands the image placeholder to the HF processor's token ids. It needs 16
+logical NeuronCores at LNC 1 of one `trn2.48xlarge`. The test registers the
+architecture in its own process and fails early unless
 `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`.
 
 vLLM forks the engine core from the test process, and a forked process hangs
 in its first multi-threaded torch op once its parent has run one (torch's CPU
 threads use GNU OpenMP, which does not survive a fork). The engine core runs
 such an op at startup, when it processes a dummy image of the largest size.
-So the test process runs torch on one thread with `OMP_NUM_THREADS=1`, and the
-reference runs in a forked child on all threads. Run the integration test in
-its own pytest process:
+So the test process runs torch on one thread with `OMP_NUM_THREADS=1`, and,
+when the golden cache has no entry for the prompts, the reference runs in a
+forked child on all threads. Run the integration test in its own pytest
+process:
 
 ```bash
 pytest contrib/models/phi3_v/test/integration/test_model.py \
@@ -287,7 +293,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/phi3_v/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 22 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0, on the host CPU of the `trn2.48xlarge` of the
+validation report: 22 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -297,23 +304,137 @@ kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
+
+Every result in this section comes from one run of the code and the tests of
+this folder on one `trn2.48xlarge`, at TP 16 and LNC 1: the CPU unit tests,
+the integration test, then the serve command under Usage with the requests
+described below.
 
 #### Environment
 
-Device results pending.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1` and `NEURON_LOGICAL_NC_CONFIG=1`) | 16 (text decoder and image encoder) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [microsoft/Phi-3-vision-128k-instruct](https://huggingface.co/microsoft/Phi-3-vision-128k-instruct/tree/ed2772fabe9dc9acd0caad54b62761d92520cc44)
+at revision `ed2772fabe9dc9acd0caad54b62761d92520cc44`, the revision that the
+tests pin. The unit tests and the integration test read a local snapshot of
+that revision through `PHI3V_CHECKPOINT_DIR`. The server read the Hub id
+with `--revision`; its weights come from the default branch of the Hub
+repository (see Usage), which is the pinned revision.
+
+`neuron-ls` reports a logical NeuronCore config of 2 for the instance. The
+test and the server set LNC 1, and the workers log `trn2, LNC 1`, 12.00 GiB
+of HBM per logical NeuronCore and 0.53 GiB of model weights per rank. TP 16
+uses 16 of the 128 logical NeuronCores of the instance. vLLM logs a KV cache
+of 108,512 tokens in both test cases and in the server. The integration test
+and the server ran with
+`VLLM_NEURON_BACKEND=neuron_native NEURON_LOGICAL_NC_CONFIG=1 VLLM_ENGINE_READY_TIMEOUT_S=5400 NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600`,
+and pytest with `--timeout=14400`. Both cases read the HuggingFace references
+from the golden cache (`VLLM_NEURON_GOLDEN_CACHE_DIR`), under the key of the
+three prompts, the SHA-256 of the test image and the test's `golden_variant`,
+so neither case called the test's `compute_fn` or its forked reference child
+(see Exceptions).
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance (`VLLM_NEURON_BACKEND` unset, which selects `neuron_native`) | 22 passed, 0 failed, 0 skipped (24.76 s) |
+| `test_model_accuracy[1-4096]` | TP 16, LNC 1, BF16, batch 1, model length 4,096, each prompt prefilled in one step (one 4,096-token prefill bucket), 3 prompts of 7, 12 and 1,939 tokens (the third with the 640 x 480 test image: 13 crops in one 20-crop encoder call, 1,921 image tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (131.102 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound at all 16 generated tokens, no argmax divergence. The aggregate σ-ratio 0.9906 ≤ 1.0 and `agg_bc` PASS would each also pass it. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 (not asserted) |
+| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (132.603 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound at all 64 generated tokens (16 in each of 4 rows), no argmax divergence. The aggregate σ-ratio 0.9906 ≤ 1.0 and `agg_bc` PASS would each also pass it. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 (not asserted) |
+| `vllm serve` smoke | The serve command under Usage, with the environment variables above, after `pip install --no-deps -e contrib/models/phi3_v` (the entry point `phi3_v_neuron.plugin:register` registers the model) | passed (3/3 prompts), with 14, 32 and 32 completion tokens. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,922-token text prompt (a synthetic ledger of 53 trade records and a request to summarize it), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,922 prompt tokens, 512 completion tokens, `finish_reason` `length`, 6.9 s |
+
+The long-prompt smoke checks the prompt length and the completion length
+only, and records the finish reason; the logit test is the accuracy check.
+Its context of 2,434 tokens stays below 4,096, so it uses the short LongRoPE
+factors. The first 60 characters of its completion are
+`' \nThe ledger above contains records of trade transactions fr'`. The
+completion begins with a summary of the ledger, depot by depot, and its last
+200 characters repeat one line,
+`'- On day 226, the depot counted 464 units of copper wire.'`.
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/3, `The color of the sky is` | PASSED | 0.0071 at token 12 | 0.0122 at token 13 | 0.0129 at token 13 | 0.0111 at token 13 | none |
+| `[1-4096]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0104 at token 7 | 0.0122 at token 0 | 0.0125 at token 1 | 0.0151 at token 1 | none |
+| `[1-4096]` | 3/3, the test image and `What shapes are in this image?` | PASSED | 0.0072 at token 15 | 0.0093 at token 5 | 0.0140 at token 15 | 0.0165 at token 15 | none |
+| `[4-4096]` | 1/3, `The color of the sky is` | PASSED | 0.0071 at token 12 | 0.0122 at token 13 | 0.0129 at token 13 | 0.0111 at token 13 | none in all 4 rows |
+| `[4-4096]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0104 at token 7 | 0.0122 at token 0 | 0.0125 at token 1 | 0.0151 at token 1 | none in all 4 rows |
+| `[4-4096]` | 3/3, the test image and `What shapes are in this image?` | PASSED | 0.0072 at token 15 | 0.0093 at token 5 | 0.0140 at token 15 | 0.0165 at token 15 | none in all 4 rows |
+
+Neuron against the CPU BF16 reference; token = generated token (0 is the
+first). Prompt 3 is the chat prompt
+`<|user|>\n<|image_1|>\nWhat shapes are in this image?<|end|>\n<|assistant|>\n`
+of the checkpoint with the test image. Every generated token of every prompt
+is within every bound: 16 per prompt in `[1-4096]` and 64 per prompt (16 in
+each of 4 batch rows) in `[4-4096]`. In `[4-4096]` the per-row maxima are the
+same in all 4 rows, and they equal the `[1-4096]` maxima. Before it compares,
+the validator removes a constant shift from the logits; the largest shift was
+0.064712, 0.067443 and 0.059888 (prompts 1 to 3) in `[1-4096]`, and
+0.064711, 0.067443 and 0.059888 in `[4-4096]`.
+
+No generated token of any batch row is an argmax divergence: the log marks no
+divergent token, and the largest divergence it prints is 0.0000 in every
+prompt. The validator follows the FP32 greedy sequence. The log shows one
+generate call for each text prompt and two for the image prompt, in both
+cases: the first image request ended before its 16 tokens (the requests set
+no `ignore_eos`), and the validator asked for the rest with the FP32 greedy
+tokens so far appended to the prompt.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 3/3 prompts). The aggregate σ-ratio is 0.9906 in both cases, at or
+below 1.0, and `agg_bc` is PASS (the cross-prompt Bhattacharyya coefficient
+is at least 0.99 at every generated token; lowest 0.9919 at token 7), so
+either aggregate rule alone would also pass them. Of the validation result,
+the test asserts only `result.passed`; the per-prompt FP32 checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x`, which the log prints for
+information, are 3/3 in both cases.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens; ratio of the two printed maxima). The log prints these metrics for
+batch row 0 only, so the `[4-4096]` rows are row 0:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/3 | 0.0087 | 0.0093 | 1.07x | 0.0160 | 0.0161 | 1.01x |
+| `[1-4096]` | 2/3 | 0.0191 | 0.0172 | 0.90x | 0.0153 | 0.0158 | 1.03x |
+| `[1-4096]` | 3/3 | 0.0179 | 0.0146 | 0.82x | 0.0158 | 0.0150 | 0.95x |
+| `[4-4096]` | 1/3 | 0.0087 | 0.0093 | 1.07x | 0.0160 | 0.0161 | 1.01x |
+| `[4-4096]` | 2/3 | 0.0191 | 0.0172 | 0.90x | 0.0153 | 0.0158 | 1.03x |
+| `[4-4096]` | 3/3 | 0.0179 | 0.0146 | 0.82x | 0.0158 | 0.0150 | 0.95x |
+
+`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
+CPU BF16 maximum, both taken over every batch row and generated token. It is
+3/3 for L-inf and for L2 in both cases. The largest ratio above is 1.07x.
+
+Token by token, the largest L-inf ratio is 1.42x and the largest L2 ratio
+1.52x, both at prompt 2, token 7, in both cases; the lowest per-prompt
+Bhattacharyya coefficient is 0.9432 at the same token. The other checks that
+the log prints for information, and that the test does not assert:
+`pp_tok_l2_1.5x` is 2/3 in both cases (prompt 2 at token 7);
+`pp_tok_linf_1.5x`, `pp_tok_linf_2.0x`, `pp_tok_l2_2.0x`, `pp_max_linf_2.0x`,
+`pp_max_l2_2.0x`, `pp_static_0.03` and `pp_static_0.05` are 3/3;
+`agg_linf_1.5x`, `agg_l2_1.2x` and `agg_l2_1.5x` are PASS; `agg_linf_1.2x` is
+FAIL (the largest cross-prompt L-inf ratio is 1.39x, at token 7).
 
 #### Serve smoke
 
-Device results pending.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+first 60 characters of each output as a Python string literal. The smoke
+checks that each request returns a non-empty text; it does not compare the
+text with a reference. The first request stopped after 14 tokens, before
+`max_tokens`.
+
+| Prompt | Output |
+|---|---|
+| `The capital of France is` | `' Paris.\n\n The capital of France is Paris.'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `'\n    if n <= 1:\n        return n\n    else:\n        return fi'` |
 
 ### Model configuration
 
@@ -322,7 +443,7 @@ Device results pending.
 | Architecture class | `Phi3VForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | CLIP image encoder, HD transform and projector, and a Phi-3 text decoder, BF16 |
 | Parallelism | TP 16 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 2 KV heads per rank); image encoder TP 16 (1 CLIP head per rank) |
-| Context length | `--max-model-len 4096`; the integration test prompts are a 1,939-token image prompt and two short text prompts, plus 16 generated tokens; contexts above 1,955 tokens are untested |
+| Context length | `--max-model-len 4096`; the integration test prompts are a 1,939-token image prompt and two short text prompts (7 and 12 tokens), plus 16 generated tokens; the long-prompt serve smoke runs one 1,922-token text prompt with 512 generated tokens and checks only the lengths; contexts above 1,955 tokens have no accuracy check, and contexts above 2,434 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Image encoder | One bucket of 20 crops per encoder call; images of up to 17 crops (the processor's `num_crops` 16) |
 | Registration | `pip install -e contrib/models/phi3_v` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -334,18 +455,28 @@ Device results pending.
   degrees, other encoder TP degrees, encoder data parallelism and LNC 2 are
   untested.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- Contexts above 1,955 tokens are untested: the longest test prompt is the
-  1,939-token image prompt, with 16 generated tokens. A `--max-model-len`
-  above 4096, up to the checkpoint's 131072, is untested; positions of 4096
-  and more use the long LongRoPE factors, which only the CPU unit tests
-  check.
+- Contexts above 1,955 tokens have no accuracy check: the longest prompt of
+  the logit test is the 1,939-token image prompt, with 16 generated tokens.
+  The long-prompt serve smoke ran one context of 2,434 tokens (a 1,922-token
+  text prompt and 512 generated tokens) and checks only the lengths. Contexts
+  above 2,434 tokens are untested. A `--max-model-len` above 4096, up to the
+  checkpoint's 131072, is untested; positions of 4096 and more use the long
+  LongRoPE factors, which only the CPU unit tests check.
+- The reported run found the HuggingFace references in the golden cache. With
+  an empty cache, the test computes them in a forked child of the test
+  process (`_run_in_forked_child`) before it builds the engine; that path did
+  not run on the device.
 - Encoder buckets other than 20 crops are untested. The integration test runs
   one image size (640 x 480, 13 crops); the CPU tests run the same image at
-  `num_crops` 4 (5 crops) with the tiny checkpoint.
+  `num_crops` 4 (5 crops) with the tiny checkpoint. vLLM Neuron 0.32.0.1.3.0
+  logs that `num_encoder_input_buckets` is deprecated and names
+  `encoder_graph_shapes` as its replacement; `encoder_graph_shapes` is
+  untested.
 - More than one image in one prompt is untested. Precomputed image embeddings
   and the disaggregated encoder roles are not supported.
-- The image request through `/v1/chat/completions` and the offline `LLM(...)`
-  example in Usage were not run as written. The integration test builds its
+- The serve smoke and the long-prompt smoke send text prompts only. The image
+  request through `/v1/chat/completions` and the offline `LLM(...)` example
+  in Usage were not run as written. The integration test builds its
   engine with the same TP, LNC, lengths, buckets and encoder config, plus the
   logit-validation arguments and its own registration, and sends the image
   through `LLM.generate`.
