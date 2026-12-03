@@ -54,7 +54,7 @@ Prompts and context length
 Two short prompts (7 and 12 tokens with the pinned tokenizer, BOS included),
 each followed by ``OUTPUT_LENGTH`` generated tokens. Every case configures the
 model's 2,048 positions as ``max_model_len``, but the longest sequence that the
-test validates is 25 + 16 = 41 tokens; logit accuracy at longer contexts is
+test validates is 12 + 16 = 28 tokens; logit accuracy at longer contexts is
 untested.
 """
 

@@ -106,10 +106,10 @@ TP 1 runs in the integration test.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded; the position table is replicated. TP 1 is the integration test target and runs in the CPU end-to-end tests; TP 1 and TP 2 run in the CPU full-model and component tests; TP 2 is untested on device |
+| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded; the position table is replicated. TP 1 passed the device integration test and the serve smoke on Trn2 (vLLM Neuron 0.32.0.1.3.0) and runs in the CPU end-to-end tests; TP 1 and TP 2 run in the CPU full-model and component tests; TP 2 is untested on device |
 | Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin |
-| Context length | `max_model_len` up to the 2,048 positions; the factory rejects more. The integration test validates logits up to 41 positions; a long-prompt serve smoke checks only the token counts. Logit accuracy past 41 positions is untested on device |
-| Batch | Batch 1 and 4 in the integration test, 3 prompts in one serve request, batch 2 in the CPU end-to-end test |
+| Context length | `max_model_len` up to the 2,048 positions; the factory rejects more. The device integration test validates logits up to 28 positions (a 12-token prompt and 16 generated tokens); the long-prompt serve smoke reaches 1,973 positions (1,717 + 256 tokens) and checks only the token counts. Logit accuracy past 28 positions is untested on device |
+| Batch | Batch 1 and 4 in the device integration test, 3 prompts in one serve request, batch 2 in the CPU end-to-end test |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention DP | Not supported |
 | Segmented (chunked) prefill | `NF.segmented_attention` when `kv_segment_size` is set. Untested. Without segmented prefill the factory rejects `max_num_batched_tokens` below `max_model_len` |
@@ -120,5 +120,5 @@ TP 1 runs in the integration test.
 | Quantized weights | Not supported |
 | `inputs_embeds` | Not supported; the model raises a ValueError |
 | Pipeline parallelism | Not supported |
-| LNC | LNC 1 is the integration test setting; LNC 2 is untested |
+| LNC | LNC 1 in the device integration test and the serve smoke; LNC 2 is untested |
 | Trn3 | Untested |
