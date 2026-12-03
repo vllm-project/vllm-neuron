@@ -16,13 +16,12 @@ which is tied to the token embedding. It is registered for the architecture
 
 The decoder classes in `model.py` and the config dataclass in `config.py` are
 adapted from the Qwen3-ASR text decoder of vLLM Neuron 0.32.0.1.3.0
-(`vllm_neuron/model/qwen3_asr/model_bf16.py` and `config.py`), which is the
-same dense Qwen3 stack. A contrib folder does not import another model's
-package, so the folder has its own copy without the audio embedding merge.
-The folder uses only the shared building blocks of the plugin
-(`vllm_neuron.functional`, `vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
+(`vllm_neuron/model/qwen3_asr/model_bf16.py` and `config.py`), the same dense
+Qwen3 stack, without the audio embedding merge. Otherwise the folder uses the
+shared building blocks of the plugin (`vllm_neuron.functional`,
+`vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
 `vllm_neuron.model.config_utils`, `vllm_neuron.model.neuron_config` and the
-weight-loading helpers), and copies no plugin helper.
+weight-loading helpers).
 
 ## Architecture
 
@@ -62,10 +61,8 @@ The audio tensors are not read.
 - MLP: `NF.mlp`. Prefill normalizes on the sequence-parallel shard before the
   gather; decode folds the post-attention RMSNorm and the attention residual
   add into the kernel.
-- KV cache writes of the model (prefill) map the write slots through
-  `paged_slot_indices` of `vllm_neuron.model.kv_cache`, so a padding slot (-1)
-  writes the null block. On decode, the model gives the write slots of the
-  step to `NF.attention_decode`, which writes the cache in place.
+- Prefill KV cache writes map the write slots through `paged_slot_indices` of
+  `vllm_neuron.model.kv_cache`, so a padding slot (-1) writes the null block.
 - The embedding, the final norm, the `lm_head` and the sampler use the
   shared `vllm_neuron.nn` modules.
 
@@ -82,32 +79,32 @@ The audio tensors are not read.
 
 ## Limits
 
-The config and the factory refuse a configuration that the model cannot run,
-rather than loading it and producing wrong output. They reject a model type
-other than `qwen3`, `use_sliding_window=True`, `attention_bias=True`, a
-`hidden_act` other than `silu`, a RoPE type other than `default`, a
-quantization other than BF16, an `encoder_neuron_config`, and a TP degree that
-does not fit the heads (see Parallelism). Without segmented prefill, the
-prefill attention sees only the tokens of the current step, so the factory
-rejects `max_num_batched_tokens` smaller than `max_model_len` in that case.
+The config and the factory reject a model type other than `qwen3`,
+`use_sliding_window=True`, `attention_bias=True`, a `hidden_act` other than
+`silu`, a RoPE type other than `default`, a quantization other than BF16, an
+`encoder_neuron_config`, and a TP degree that does not fit the heads (see
+Parallelism). Without segmented prefill, the prefill attention sees only the
+tokens of the current step, so the factory also rejects
+`max_num_batched_tokens` smaller than `max_model_len`.
 
 The audio path (the SenseVoice encoder, the adaptor and the audio placeholder
-merge) is not implemented. vLLM Neuron 0.32.0.1.3.0 reads the encoder budget
-and the encoder-cache layout of a model through its own model list
+merge) is not implemented: vLLM Neuron 0.32.0.1.3.0 reads the encoder budget
+and the encoder-cache layout of a model from its own model list
 (`vllm_neuron/model/registry.py`), which a contrib folder does not change.
 
 ## Feature status
 
+Device results for the integration test (TP 8, LNC 1, batch 1 and batch 4,
+model length 2048) are pending.
+
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1) |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
-| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 40960) | Untested |
+| BF16 text generation | Supported; integration test |
+| One-step prefill (segmented prefill off) | Supported; integration test and `test/unit/test_tiny_model_cpu.py` |
+| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`) |
+| Batch decode | Supported; batch-4 integration case, and batch 2 in `test/unit/test_tiny_model_cpu.py` |
 | On-device greedy sampling | Used by the integration test |
-| Non-greedy on-device sampling | Untested |
+| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 40960) | Untested |
+| Non-greedy on-device sampling, prefix caching, LoRA, speculative decoding | Untested |
 | Audio input, `/v1/audio/transcriptions` | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
-| Prefix caching, LoRA, speculative decoding | Untested |

@@ -1,47 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Fun-ASR-Nano text decoder contrib model on Neuron.
+"""Integration test for the Fun-ASR-Nano text decoder, served through vLLM on Neuron.
 
 The test serves ``allendou/Fun-ASR-Nano-2512-vllm`` (the text decoder and its
-tied ``lm_head``) through vLLM with the ``vllm-neuron`` plugin and compares
-the raw per-token logits with a HuggingFace golden reference, as
-``contrib/models/template`` does. The inputs are text prompts: the audio
-encoder is not implemented in this folder.
+tied ``lm_head``) with the implementation in ``contrib/models/fun_asr/src/``
+and compares the raw per-token logits with a HuggingFace golden reference, as
+the template in ``contrib/models/template/test/integration/test_model.py``
+does. The inputs are text prompts: the audio encoder is not implemented.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``FunASRForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``FunASRForConditionalGeneration``. It reaches the engine core and the workers
+because they are forked from this process; a spawned process would resolve
+vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test.
-
-Golden reference
+Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the HF ``Qwen3ForCausalLM`` built from the flat ``config.json`` of the
-checkpoint, with the ``llm.model.*`` tensors and the ``lm_head`` tied to the
-embedding (``test/fun_asr_reference.py``), because transformers has no class
-for ``FunASRForConditionalGeneration``. ``golden_variant`` keeps its cache key
-apart from a reference of the full model.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is
+a BF16 pass teacher-forced along the FP32 greedy sequence. transformers has no
+class for ``FunASRForConditionalGeneration``, so the reference is the HF
+``Qwen3ForCausalLM`` built from the checkpoint's flat ``config.json``, with the
+``llm.model.*`` tensors and the tied ``lm_head`` (``test/fun_asr_reference.py``).
+``golden_variant`` keeps its cache key apart from a reference of the full
+model. Each case prefills every prompt in one step, decodes ``OUTPUT_LENGTH``
+tokens and asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+Contexts longer than the two prompts are not validated by this test.
 
 Running
 -------
@@ -50,11 +38,11 @@ The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge:
     pytest contrib/models/fun_asr/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Set ``FUN_ASR_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, vLLM and the reference download the checkpoint (about 2 GB) from
-the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``FUN_ASR_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it, vLLM and the reference download the checkpoint (about 2 GB) from
+the HuggingFace Hub. A first run computes the references and compiles the
+graphs, which takes longer than the vLLM and compiler default timeouts, so the
+test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -98,12 +86,10 @@ MODEL_PATH = os.environ.get("FUN_ASR_CHECKPOINT_DIR", MODEL_ID)
 # Pin the Hub id to REVISION. A local snapshot has no Hub revision, so use None.
 _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 
-# 16 Q heads and 8 KV heads. TP 8 gives each rank 2 Q heads and 1 KV head.
+# 16 Q heads and 8 KV heads: TP 8 gives each rank 2 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 8
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder weights take about 0.2 GB per rank at TP 8.
+# Set explicitly: vLLM Neuron 0.32 defaults to LNC 1, but a Kubernetes device
+# plugin can set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -116,10 +102,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -148,10 +134,9 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``FunASRForConditionalGeneration`` class, which
-    has no ``from_configs``.
+    A spawned child does not inherit the in-process registration and resolves
+    vLLM's own ``FunASRForConditionalGeneration`` class, which has no
+    ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
