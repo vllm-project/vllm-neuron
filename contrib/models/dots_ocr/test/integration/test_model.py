@@ -26,7 +26,7 @@ Prompts
 -------
 Three prompts, all defined in this file and in ``test/dots_ocr_reference.py``:
 
-1. and 2. The two short text prompts of the merged contrib tests, ``PROMPTS``.
+1. and 2. Two short text prompts, ``PROMPTS``.
 3. An OCR request: a document page of 448 x 448 pixels, drawn in code, and
    the instruction ``OCR_QUESTION`` in the checkpoint's chat template. The
    processor keeps the size, so the vision tower runs 1024 patches (32 x 32)
