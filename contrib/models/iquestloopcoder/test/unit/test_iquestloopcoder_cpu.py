@@ -709,6 +709,7 @@ def test_integration_test_constants():
     assert module.MAX_MODEL_LEN == 2048
     assert set(module.TOL_MAP) == {"5", "50", "1000", "all"}
     assert all(atol == 1e-5 for atol, _ in module.TOL_MAP.values())
+    assert module.PER_PROMPT_CHECKS == ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
     # Both READMEs and the serve example pin the same revision.
     for readme in (_FOLDER / "README.md", _FOLDER / "src" / "README.md"):
         assert HF_REVISION in readme.read_text(), readme

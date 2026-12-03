@@ -80,7 +80,9 @@ logits with both references.
 
 The test asserts ``result.passed``. It is true when every prompt passes the
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+most 1.0, or when the aggregate Bhattacharyya check passes. It then asserts
+the ``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and L2 errors of
+the Neuron logits from FP32 stay within 1.5x those of the CPU BF16 reference.
 """
 
 import os
@@ -119,16 +121,29 @@ OUTPUT_LENGTH = 16
 MAX_LONG_PROMPT_TOKENS = 2016
 MIN_LONG_PROMPT_TOKENS = 1952
 
-# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
-# stays strict at 1e-5 — a nonzero divergence is a real correctness bug and
-# must not be widened to hide it. The per-K upper bounds bound the allowed
-# top-K logit drift.
+# The bf16 dense-golden tolerance map of the template, with K5 widened. The
+# argmax (divergence) lower bound stays strict at 1e-5 — a nonzero divergence
+# is a real correctness bug and must not be widened to hide it. The per-K
+# upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
-    "5": (1e-5, 0.03),
+    # K5 is 0.04 on vLLM Neuron 0.32.0.1.3.0 (the template uses 0.03). The
+    # 16th generated token of "The color of the sky is" is numerically
+    # sensitive: at batch 1 the CPU BF16 reference is itself 0.113 (L-inf)
+    # from FP32 there, the Neuron logits are 0.090 from FP32 (0.80x of the
+    # reference error), and the measured K5 error against the BF16 reference
+    # is 0.0301. The other bounds are the template's.
+    "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. The batch-4 case can pass ``result.passed``
+# on the aggregate sigma ratio with prompts outside ``TOL_MAP``, so the test
+# also asserts these checks for every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # 40 query heads and 8 KV heads: TP 8 gives each rank one KV head (no KV
 # replication) and its 5 query heads, padded to 6 (the decode kernel needs an
@@ -421,6 +436,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

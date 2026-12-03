@@ -269,11 +269,18 @@ on-device greedy sampling. It validates three prompts:
 The test validates the raw logits of 16 decoded tokens per prompt against the
 reference (FP32 baseline and BF16 teacher-forced pass), at batch 1 and
 batch 4 (four copies of each prompt), cases `[1-2048]` and `[4-2048]`. The
-tolerance map is the bf16 dense-golden map of the template (argmax bound
-1e-5; top-5 0.03, top-50 0.05, top-1000 0.08, all 0.09). The test asserts
-`result.passed`: every prompt passes the two-way check against the tolerance
-map, or the aggregate sigma ratio is at most 1.0, or the aggregate
-Bhattacharyya check passes.
+tolerance map is the bf16 dense-golden map of the template with top-5 at
+0.04 instead of 0.03 (argmax bound 1e-5; top-5 0.04, top-50 0.05, top-1000
+0.08, all 0.09). The 16th generated token of `"The color of the sky is"` is
+numerically sensitive: on vLLM Neuron 0.32.0.1.3.0 at batch 1 the CPU BF16
+reference is itself 0.113 (L-inf) from FP32 there, the Neuron logits are
+0.090 from FP32, and the top-5 error against the BF16 reference is 0.0301.
+The test asserts `result.passed` (every prompt passes the two-way check
+against the tolerance map, or the aggregate sigma ratio is at most 1.0, or
+the aggregate Bhattacharyya check passes) and then the two per-prompt checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt: the largest L-inf
+and L2 errors of the Neuron logits from FP32 stay under 1.5x those of the CPU
+BF16 reference.
 
 ```bash
 IQUESTLOOPCODER_CHECKPOINT_PATH=/path/to/IQuest-Coder-V1-40B-Loop-Instruct \
