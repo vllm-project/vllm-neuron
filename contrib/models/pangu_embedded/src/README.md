@@ -7,10 +7,10 @@ openPangu-Embedded for vLLM Neuron 0.32.0.1.3.0. The reference checkpoint is
 
 openPangu-Embedded is a dense, text-only decoder with the Llama layout and the
 Llama checkpoint tensor names, plus a bias on the Q, K, V and O projections.
-`model.py` is a copy of the BF16 path of the plugin's Llama model
-(`vllm_neuron/model/llama3/model.py`), with the classes renamed, the projection
-biases added, and only the BF16, TP and SP code that this checkpoint uses kept,
-so that the folder does not import another model's package. `config.py` reads
+`model.py` is adapted from the BF16 path of the plugin's Llama model
+(`vllm_neuron/model/llama3/model.py`): the classes are renamed, the projection
+biases are added, and only the BF16, TP and SP code that this checkpoint uses
+is kept, so that the folder does not import another model's package. `config.py` reads
 the PanguEmbedded config, `factory.py` refuses the settings that the code does
 not implement, and `weight_loaders.py` holds the fused Q/K/V bias loader.
 

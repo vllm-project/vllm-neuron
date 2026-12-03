@@ -9,50 +9,45 @@ per-token logits with a HuggingFace golden reference, as the template in
 
 Registering the model
 ---------------------
-The test registers the architecture with ``ModelRegistry.register_model``
-before it builds the engine (option 1 in ``contrib/README.md``), with the
-factory loaded from this folder through ``test/_local_src.py``. This replaces
-vLLM's own ``PanguEmbeddedForCausalLM`` entry. vLLM's engine-core and worker
-processes see the registration only because they are forked from this
-process, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` names
-another start method.
+The test registers the factory from ``test/_local_src.py`` with
+``ModelRegistry.register_model`` before it builds the engine (option 1 in
+``contrib/README.md``), in place of vLLM's own ``PanguEmbeddedForCausalLM``.
+The engine-core and worker processes see the registration only when they are
+forked from this process, so the test fails early when
+``VLLM_WORKER_MULTIPROC_METHOD`` names another start method.
 
 Checkpoint and reference
 ------------------------
 ``PANGU_EMBEDDED_CHECKPOINT_PATH`` points at a local copy of the pinned
 revision (``HF_REVISION`` in ``test/pangu_embedded_test_utils.py``); without
-it the test downloads that revision (about 16 GB). The config and tokenizer
-load with ``trust_remote_code=True``. The checkpoint's remote modeling code
-does not import on a CPU host (it imports ``torch_npu``), so the reference is
-the transformers ``LlamaForCausalLM`` with ``attention_bias=True`` on the same
-weights, with its own golden cache key. The unit test
-``test_llama_reference_matches_remote_code`` checks that the two decoder
-layers give the same outputs.
+it the test downloads that revision (about 16 GB). The checkpoint's remote
+modeling code imports ``torch_npu``, so the reference is the transformers
+``LlamaForCausalLM`` with ``attention_bias=True`` on the same weights, under
+its own golden cache key. ``test_llama_reference_matches_remote_code`` checks
+that the two decoder layers give the same outputs.
 
 Running
 -------
-TP 8 at LNC 1 on one trn2.48xlarge; the test sets ``logical_nc_config``
-itself:
+TP 8 at LNC 1 on one trn2.48xlarge; the test sets ``logical_nc_config``:
 
     pytest contrib/models/pangu_embedded/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
 A first run computes the HuggingFace references on the host CPU and compiles
-the 34-layer graphs. The test raises three timeouts for that
+the 34-layer graphs; the test raises three timeouts for that
 (``_COMPILE_TIMEOUTS``) unless they are already set.
 
 Logit validation
 ----------------
-Both prompts are short and prefill in one step at a 2048-token model length.
-openPangu-Embedded has no sliding window, ALiBi or chunked attention, so no
-position-dependent feature needs a longer prompt; logit accuracy for longer
-prompts is not tested here. ``get_cached_reference_goldens`` computes (and
-caches) the FP32 baseline and a BF16 pass teacher-forced along the FP32 greedy
-sequence, ``_greedy_generate_fn`` returns the dense Neuron logits, and
+Both prompts prefill in one step at a 2048-token model length. The model has
+no sliding window, ALiBi or chunked attention, so no position-dependent
+feature needs a longer prompt. ``get_cached_reference_goldens`` gives the FP32
+baseline and a BF16 pass teacher-forced along the FP32 greedy sequence,
+``_greedy_generate_fn`` returns the dense Neuron logits, and
 ``multi_prompt_logit_validation`` compares them. ``result.passed`` is true
-when every prompt passes the two-way check against ``TOL_MAP``, or when the
-aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes.
+when every prompt passes the two-way check against ``TOL_MAP``, or the
+aggregate sigma ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes.
 """
 
 import os
