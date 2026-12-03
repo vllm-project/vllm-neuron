@@ -2,11 +2,10 @@
 # Created by Neuron Agentic Development (NAD)
 """Load this contrib model's ``src/`` package and test helpers by file location.
 
-A contrib folder should keep working when it is copied into an application
-(``contrib/README.md``, "Modeling code must be self-contained"). A test that
-imports ``contrib.models.qwen3_moe.src`` works only while the repository root
-is on ``sys.path``, and a plain ``import src`` collides with every other
-contrib model. This helper loads the sibling ``src/`` directory from its own
+A contrib folder should keep working when it is copied into an application.
+A test that imports ``contrib.models.qwen3_moe.src`` works only while the
+repository root is on ``sys.path``, and a plain ``import src`` collides with
+every other contrib model. This helper loads the sibling ``src/`` directory from its own
 file location instead, under the module name :data:`SRC_PACKAGE`, which is
 unique to this model. It loads ``qwen3_moe_test_utils.py`` the same way.
 

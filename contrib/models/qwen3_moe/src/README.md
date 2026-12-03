@@ -66,38 +66,28 @@ Two pieces of `src/` are adapted from public modules of vLLM Neuron
 0.32.0.1.3.0:
 
 - The RMSNorm, the RoPE and the attention of `model.py` (sections 1 to 3) are
-  adapted from the Qwen3 dense model, `vllm_neuron/model/qwen3/model.py`.
-  Qwen3-MoE has the same attention as Qwen3 dense, and the contrib guide asks
-  a folder not to import another model's package, so `model.py` keeps its own
-  copy. The copy writes the KV cache through `paged_slot_indices` and
-  `scatter_new_kv` from `vllm_neuron.model.kv_cache`, as the original does.
-  One change: for more than one KV head per rank, the PyTorch fallback of
-  `NF.attention_decode` returns the new K with the batch and head axes merged,
-  and the copy reshapes it to the layout that `scatter_new_kv` takes.
-- `router.py` copies part of a shared module, for this reason: at
-  0.32.0.1.3.0, the `router_topk` kernel path of `NF.router` is turned off for
-  every caller (a compile issue on Trn3), so `NF.router` always runs its
-  PyTorch path. The copy keeps only the order that Qwen3-MoE uses, and calls
+  adapted from the Qwen3 dense model, `vllm_neuron/model/qwen3/model.py`,
+  which has the same attention. `model.py` keeps its own copy instead of
+  importing another model package. It writes the KV cache through
+  `paged_slot_indices` and `scatter_new_kv` from `vllm_neuron.model.kv_cache`,
+  as the original does. One change: for more than one KV head per rank, the
+  PyTorch fallback of `NF.attention_decode` returns the new K with the batch
+  and head axes merged, and the copy reshapes it to the layout that
+  `scatter_new_kv` takes.
+- `router.py` is adapted from the shared router because, at 0.32.0.1.3.0, the
+  `router_topk` kernel path of `NF.router` is off for every caller (a compile
+  issue on Trn3). The copy keeps only the order that Qwen3-MoE uses and calls
   the `router_topk` NKI kernel with `router_pre_norm=True` and
-  `norm_topk_prob=True` on Trn2 where the kernel limits allow (`top_k <= 8`,
-  at most 512 experts, a hidden size that divides by 128, and at most 128
-  tokens or a multiple of 128 up to 2048 tokens), with a PyTorch path of the
-  same math otherwise (CPU mode, other platforms, or shapes outside the kernel
-  limits). The kernel takes the BF16 hidden states and router weight,
-  accumulates their products in FP32, and computes the softmax, the top-k and
-  the renormalization in FP32. The copy makes the router weight contiguous
-  before the call, because the kernel loads it with a row-major DMA, and takes
-  the launch grid and the token sharding from the process LNC degree, as the
-  shared router does. At TP 16 with a 2048-token prefill bucket, each rank
-  routes 128 tokens, which is inside the kernel limits.
+  `norm_topk_prob=True` on Trn2 within the kernel limits (`top_k <= 8`, at
+  most 512 experts, a hidden size that divides by 128, and at most 128 tokens
+  or a multiple of 128 up to 2048 tokens). Otherwise (CPU mode, other
+  platforms, other shapes) it runs a PyTorch path of the same math. The kernel
+  accumulates the BF16 products in FP32 and computes the softmax, the top-k
+  and the renormalization in FP32. At TP 16 with a 2048-token prefill bucket,
+  each rank routes 128 tokens.
 
-Apart from those two adapted pieces, the code in `src/` imports only the
-shared building blocks of vLLM Neuron (`vllm_neuron.functional`,
-`vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
-`vllm_neuron.model.config_utils`, `vllm_neuron.model.neuron_config`, the
-parallel-state accessors, and the checkpoint, weight-loader, bucket,
-hardware-config and kernel utilities), the NKI library and vLLM's public APIs.
-It imports no other model package.
+Otherwise `src/` imports only the shared building blocks of vLLM Neuron, the
+NKI library and vLLM's public APIs, and no other model package.
 
 ## Parallelism
 
@@ -128,24 +118,22 @@ It imports no other model package.
 
 ## Feature status
 
-On vLLM Neuron 0.32.0.1.3.0, on one trn2.48xlarge at TP 16 with EP 16 and
-LNC 2, the unit tests, both cases of the integration test (`[1-2048]` and
-`[4-2048]`) and the two serve smokes passed. The validation report in the
-folder's `README.md` has the numbers. Each row names the test that covers
-the path.
+Each row names the test that covers the path. The validation report in the
+folder's `README.md` has the results (vLLM Neuron 0.32.0.1.3.0, one
+trn2.48xlarge, TP 16 with EP 16, LNC 2).
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Integration test and serve smokes (TP 16 with EP 16, LNC 2); CPU unit tests |
-| TP 16 with EP 16, one node, LNC 2 | Integration test and serve smokes (16 of the 64 logical NeuronCores, 3.61 GiB of model weights per rank) |
+| TP 16 with EP 16, one node, LNC 2 | Integration test and serve smokes |
 | TP 2 with EP 2 and without EP | CPU unit tests (tiny checkpoints) |
 | Other TP sizes, TP 16 without EP | Implemented, not run on device |
 | LNC 1 (PyTorch fallback of the MoE kernels) | Implemented in the plugin, untested |
 | Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test (prompts of 6 and 11 tokens plus 16 generated tokens) |
-| A 1,447-token prompt at a 2048-token model length, prefill in one step | Long-prompt serve smoke only: 512 generated tokens, `finish_reason` `length`; the output is not compared with a reference |
+| A 1,447-token prompt at a 2048-token model length, prefill in one step | Long-prompt serve smoke only; the output is not compared with a reference |
 | Logit accuracy for prompts longer than 11 tokens; model lengths above 2048 (up to 40960) | Implemented, untested |
 | Segmented (chunked) prefill | Implemented; CPU tiny-model test only, not run on device |
-| `router_topk` kernel in the prefill router (`router.py`) | Integration test and serve smokes (the compile logs of all 16 ranks guard on `router_topk_jit`); the CPU tests check its gate and call arguments only |
+| `router_topk` kernel in the prefill router (`router.py`) | Integration test and serve smokes; the CPU tests check its gate and call arguments only |
 | MoE prefill kernel (`moe_cte`) and MoE decode kernel (`moe_block_tkg`) | Integration test |
 | Fused decode attention kernel | Integration test |
 | Padding slots (-1) in the KV writes | CPU unit tests (prefill and decode) |
@@ -157,6 +145,8 @@ the path.
 | `inputs_embeds` | Not supported, pass `input_ids` |
 | Speculative decoding | Rejected by the model |
 | Data parallelism | Rejected by the model |
+| TP sizes that do not split the query heads, the KV heads or the vocabulary | Rejected by the factory |
+| An expert count or expert intermediate size that the EP or expert TP degree does not divide | Rejected by the model |
 | Quantized checkpoints, non-BF16 checkpoints | Rejected by the factory |
 | Dense MLP layers (`mlp_only_layers`, `decoder_sparse_step` > 1) | Rejected by the factory |
 | `norm_topk_prob: false` | Rejected by the factory |
@@ -176,8 +166,8 @@ The tests are in the folder above this one:
   against HF.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
   TP 16 with EP 16 and LNC 2 and compares the raw logits with a HuggingFace
-  golden reference, with the tolerance map of the template except a top-5
-  bound of 0.04 (the folder's `README.md` gives the measured reason).
+  golden reference, with a top-5 bound of 0.04 (see the validation report in
+  the folder's `README.md`).
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_qwen3_moe_src`.

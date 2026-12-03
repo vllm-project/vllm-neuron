@@ -11,9 +11,10 @@ the HF ``Qwen3MoeSparseMoeBlock`` of transformers in FP32 and BF16
 
 - Prefill: each rank gets its sequence-parallel shard of the normalized
   hidden states. The block runs the router of ``src/router.py`` (its PyTorch
-  path on CPU), all-gathers, builds the blockwise expert mapping, runs ``NF.moe_cte`` and reduce-scatters. The last
-  16 tokens are bucket padding at the last real position, as the vLLM Neuron
-  runner pads a prefill; only the real rows are compared.
+  path on CPU), all-gathers, builds the blockwise expert mapping, runs
+  ``NF.moe_cte`` and reduce-scatters. The last 16 tokens are bucket padding
+  at the last real position, as the vLLM Neuron runner pads a prefill; only
+  the real rows are compared.
 - Decode (batch 4): each rank gets the residual stream and the RMSNorm
   weight. ``NF.moe_block_tkg`` applies the RMSNorm, the router and the
   experts, and the ranks all-reduce.
