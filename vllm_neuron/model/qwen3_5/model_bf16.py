@@ -1351,6 +1351,28 @@ class Qwen3_5DeltaNet(nn.Module):
             full = torch.where(hit, new_conv_state[j : j + 1], full)
         self.conv_state.copy_(full)
 
+    def _read_decode_conv_state(self, slot_idx: torch.Tensor) -> torch.Tensor:
+        """Return the conv window of each decode row, [B, qkv_per_rank, kernel-1].
+
+        VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE also selects the read:
+        - "select" (the default): a torch.where of the full buffer for each batch
+          row, summed over the state rows. This uses no dynamic index. Only the
+          selected row is nonzero in the sum, so the read is exact.
+        - "scatter": a gather with slot_idx.
+
+        neuronx-cc 2.29 lowers the gather of the decode buckets of 4 and 8 to
+        about 185,000 GpSimd instructions on each core at TP=8, and a decode step
+        then takes 305 to 337 ms instead of 24 to 28 ms. The buckets of 1 and 32
+        are not affected.
+        """
+        if getattr(self, "_dn_conv_write", "select") == "scatter":
+            return self.conv_state[slot_idx]
+        rows = self.conv_state.shape[0]
+        row_ids = torch.arange(rows, device=slot_idx.device)
+        hit = slot_idx.long().reshape(-1, 1) == row_ids.reshape(1, rows)
+        full = self.conv_state.unsqueeze(0)
+        return torch.where(hit.reshape(-1, rows, 1, 1), full, 0).sum(dim=1)
+
     def _write_prefill_conv_state(
         self,
         slot_idx: torch.Tensor,
@@ -2133,7 +2155,7 @@ class Qwen3_5DeltaNet(nn.Module):
         else:
             # Decode: [B, qkv_per_rank, 1] — each request has 1 new token
             qkv_3d = qkv.unsqueeze(-1)  # [B, qkv_per_rank, 1]
-            conv_state = self.conv_state[slot_idx]  # [B, qkv_per_rank, kernel-1]
+            conv_state = self._read_decode_conv_state(slot_idx)
             conv_input = torch.cat(
                 [conv_state, qkv_3d], dim=-1
             )  # [B, qkv_per_rank, kernel]

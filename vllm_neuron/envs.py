@@ -660,7 +660,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the full buffer) or "scatter" (index_put_). The 2 writes give the same
     # tokens. At TP=4, the index_put_ of some decode buckets (7, 8, 10, 12 and 20)
     # compiles to about 415,000 GpSimd instructions, and a decode step then takes
-    # about 580 ms. With "select", these buckets take 48 to 60 ms.
+    # about 580 ms. With "select", these buckets take 48 to 60 ms. The value also
+    # selects how a decode step reads the windows: "select" (one torch.where of
+    # the full buffer for each batch row, summed over the rows) or "scatter" (a
+    # gather). With neuronx-cc 2.29 the gather of the decode buckets of 4 and 8
+    # compiles to GpSimd in the same way at TP=8.
     "VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE": lambda: os.getenv(
         "VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE", "select"
     ).lower(),

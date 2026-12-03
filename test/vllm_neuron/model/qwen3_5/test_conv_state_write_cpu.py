@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The 2 decode writes of the DeltaNet conv window must give the same buffer.
+"""The 2 decode writes and reads of the DeltaNet conv window must give the same bits.
 
-A decode step writes the new conv window of each batch row to the state row of
-its request. VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE selects the write:
-"select" (the default) or "scatter" (index_put_). "select" does not use a
-scatter, because the compiler lowers the scatter of some decode buckets to
-GpSimd.
+A decode step reads the conv window of each batch row from the state row of its
+request, and writes the new window back. VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE
+selects both: "select" (the default) or "scatter" (a gather and index_put_).
+"select" uses no dynamic index, because the compiler lowers the gather and the
+scatter of some decode buckets to GpSimd.
 
-The writes only move data, so these tests require equal bits:
+The reads and writes only move data, so these tests require equal bits:
+- each batch row reads the window of its state row,
 - each state row of a request gets the window of its batch row,
 - a state row that no batch row writes keeps its window,
 - the free row that the padded rows share gets the window of one of its writers,
@@ -121,6 +122,18 @@ def test_each_request_row_gets_the_window_of_its_batch_row(monkeypatch, write):
     assert any(torch.equal(got[5], new[j]) for j in (2, 3, 4))
     if write == "select":
         assert torch.equal(got[5], new[4]), "select uses the last writer"
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_each_batch_row_reads_the_window_of_its_state_row(monkeypatch, write):
+    layer = _layer(monkeypatch, write)
+    # 3 requests in rows 4, 0 and 2, and 2 padded rows that share the free row 5.
+    slot_idx = torch.tensor([4, 0, 2, 5, 5])
+    with torch.no_grad():
+        got = layer._read_decode_conv_state(slot_idx)
+    want = layer.conv_state.detach()[slot_idx]
+    assert got.dtype == want.dtype
+    assert torch.equal(got, want)
 
 
 def test_the_writes_give_equal_buffers(monkeypatch):
