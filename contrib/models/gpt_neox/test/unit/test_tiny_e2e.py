@@ -33,11 +33,10 @@ error has a floor of 1% of the largest FP32 logit, which is about one BF16 ULP
 at the logit scale.
 
 The test registers the contrib architecture with vLLM's ``ModelRegistry``
-before it builds the engine (contrib/README.md, option 1). vLLM 0.32 maps
-``GPTNeoXForCausalLM`` to its Transformers backend, so this replaces that
-entry. The engine core
-runs in this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``) and the TP workers
-are forked from it, so the registration is in effect where the model is built.
+before it builds the engine (contrib/README.md, option 1), replacing vLLM's
+Transformers-backend entry for ``GPTNeoXForCausalLM``. The engine core runs in
+this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``) and the TP workers are
+forked from it, so the registration is in effect where the model is built.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gpt_neox/test/unit/test_tiny_e2e.py -v
@@ -115,9 +114,9 @@ def _llm(model_dir: str):
 
     # vLLM maps GPTNeoXForCausalLM to its Transformers backend, so the contrib
     # class must replace it in the registry before the engine resolves the
-    # architecture. Pass the
-    # class object: vLLM inspects a "module:Class" string in a fresh
-    # interpreter, which cannot import the package that _local_src loaded.
+    # architecture. Pass the class object: vLLM inspects a "module:Class"
+    # string in a fresh interpreter, which cannot import the package that
+    # _local_src loaded.
     ModelRegistry.register_model(ARCHITECTURE, getattr(src_package(), ARCHITECTURE))
     llm = LLM(
         model=model_dir,

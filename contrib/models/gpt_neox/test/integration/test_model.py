@@ -12,25 +12,20 @@ Registering the model
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM 0.32 maps
-``GPTNeoXForCausalLM`` to its Transformers modeling backend; the registration
-replaces that entry with this implementation.
+straight out of this folder, through ``test/_local_src.py``, and replaces the
+Transformers-backend entry that vLLM 0.32 has for ``GPTNeoXForCausalLM``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early when
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. After
-``pip install -e contrib/models/gpt_neox`` the package's general-plugin entry
-point registers the same factory in every process, so either way works.
+The offline ``LLM(...)`` path forks vLLM's engine-core and worker processes,
+so they inherit this process's ``sys.modules`` and the populated
+``ModelRegistry``. ``_require_fork_start_method`` fails the test early when
+``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method.
 
 Checkpoint
 ----------
-The test reads ``GPT_NEOX_20B_CHECKPOINT`` when it is set (a local copy of the
-pinned revision). Otherwise it downloads ``MODEL_ID`` at the 40-character
-``HF_REVISION`` of ``test/gpt_neox_test_utils.py`` from the Hugging Face Hub
-(about 41 GB of FP16 safetensors files).
+``GPT_NEOX_20B_CHECKPOINT`` points at a local copy of the pinned revision.
+Otherwise the test downloads ``MODEL_ID`` at ``HF_REVISION`` of
+``test/gpt_neox_test_utils.py`` from the Hugging Face Hub (about 41 GB of FP16
+safetensors files).
 
 Running
 -------
@@ -42,39 +37,28 @@ uses 8 logical (and 8 physical) NeuronCores:
 
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. The reference model is the
-``GPTNeoXForCausalLM`` built into transformers.
-``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that it returns
-dense per-token logits, and ``multi_prompt_logit_validation`` compares the
-three. ``result.passed`` is true when every prompt passes the two-way check
-against ``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when
-the aggregate Bhattacharyya check passes. The test asserts ``result.passed``.
-Because that can pass on the aggregate alone, the test then asserts the
-per-prompt FP32 checks of ``PER_PROMPT_CHECKS`` for every prompt.
+``get_cached_reference_goldens`` computes (and caches) the HF reference logits
+with the ``GPTNeoXForCausalLM`` built into transformers: ``fp32_logits`` is the
+FP32 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the
+FP32 greedy sequence. ``create_offline_vllm_generate_fn`` wraps the vLLM
+``LLM`` so that it returns dense per-token logits, and
+``multi_prompt_logit_validation`` compares the three. ``result.passed`` can
+pass on an aggregate score alone, so after it the test asserts the per-prompt
+FP32 checks of ``PER_PROMPT_CHECKS`` for every prompt.
 
-Prompts and context length
---------------------------
-Two short prompts (6 and 11 tokens with the pinned tokenizer), each followed
-by ``OUTPUT_LENGTH`` generated tokens. Every case configures the model's
-2,048-token ``max_position_embeddings`` as ``max_model_len``, but the longest
-sequence that the test validates is 11 + 16 = 27 tokens. GPT-NeoX has no
-position-dependent feature (no sliding window, no ALiBi, no chunked or local
-attention) that a short prompt cannot reach, so the test has no long-prompt
-case; logit accuracy at longer contexts is untested.
+The two prompts are 6 and 11 tokens long with the pinned tokenizer, so the
+longest validated sequence is 11 + 16 = 27 tokens under the 2,048-token
+``max_model_len``; logit accuracy at longer contexts is untested.
 
 Padded vocabulary
 -----------------
 The model's vocabulary (50,432 rows) is larger than its tokenizer (50,254 base
 tokens and 23 added tokens): the rows from id 50,277 up have no token string.
-``generate_fn`` requests ``logprobs`` equal to ``get_tokenizer().vocab_size``,
-which would give per-step rows of different widths, none of them as wide as
-the HF reference. ``_ModelVocabLLM`` reports the model's vocabulary size
-instead, so ``generate_fn`` requests every logit and every row is 50,432 wide.
-The engine starts with ``skip_tokenizer_init=True``: the prompts reach it as
-token ids and the comparison reads only the logits, so the engine never needs
-a string for a padding id.
+``generate_fn`` requests ``get_tokenizer().vocab_size`` logprobs, which would
+give rows of different widths, none as wide as the HF reference.
+``_ModelVocabLLM`` reports the model's vocabulary size instead, so every row is
+50,432 wide. The engine starts with ``skip_tokenizer_init=True``: the prompts
+reach it as token ids and the comparison reads only the logits.
 """
 
 import os
@@ -115,16 +99,11 @@ TOL_MAP = {
 # BF16 error against FP32 for the same prompt (L-inf and L2).
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# The single-node tensor-parallel size. GPT-NeoX-20B has 64 Q heads and 64 KV
-# heads (multi-head attention), so TP 8 gives 8 Q heads and 8 KV heads per
-# rank.
+# The single-node tensor-parallel size: 8 Q heads and 8 KV heads per rank.
 TENSOR_PARALLEL_SIZE = TP
 
-# The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
-# test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 weights of one TP 8 rank (with the head
-# padding from 96 to 128 dims) take about 5.7 GB.
+# The Logical NeuronCore degree. LNC 1 is the default; the test sets it so
+# that an environment with NEURON_LOGICAL_NC_CONFIG=2 still runs at LNC 1.
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -169,9 +148,8 @@ class _ModelVocabLLM:
         return SimpleNamespace(vocab_size=self._vocab_size)
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 (through
-# replicate_to_batch_size) with the 2,048-token model length. Each pair
-# compiles its own graphs, so the list stays short.
+# Batch 1 and batch 4 (through replicate_to_batch_size) at the 2,048-token
+# model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
