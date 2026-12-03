@@ -146,16 +146,16 @@ error.
 
 | Feature | Status |
 |---|---|
-| OCR request (one image and the task prompt), BF16 | Supported; covered by the integration test (a 448 x 448 page, 1024 patches, 256 image tokens, a 269-token prompt), device results pending; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 448 x 448 and 448 x 308 images) |
-| Text prompt, model length 2048 | Covered by the integration test (6- and 11-token prompts), device results pending |
+| OCR request (one image and the task prompt), BF16 | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 at TP 8 and LNC 1 (a 448 x 448 page, 1024 patches, 256 image tokens, a 269-token prompt, sent through `LLM.generate`): within every two-way bound at batch 1 and batch 4; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 448 x 448 and 448 x 308 images). No image request went through the server |
+| Text prompt, model length 2048 | Covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (6- and 11-token prompts; the 6-token prompt is over K5 at one generated token in both cases and within the per-prompt FP32 checks); the serve smoke checks only that a completion comes back, and the 242-token long-prompt smoke only the token counts and the finish reason |
 | Contexts above 285 tokens (the OCR prompt plus 16 generated tokens), model length above 2048 | Untested |
 | Images larger than 1024 patches (`max_pixels` above 448 x 448) | Untested; needs a larger `encoder_attention_block_size` |
-| One-step prefill (segmented prefill off) | Used by the integration test, device results pending |
-| Batch decode | Covered by the batch-4 integration case, device results pending |
+| One-step prefill (segmented prefill off) | Used by the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0 |
+| Batch decode | Covered by the batch-4 integration case on vLLM Neuron 0.32.0.1.3.0 (each prompt in 4 rows); other batch sizes are untested in the logit test |
 | Segmented (chunked) prefill | In the code, untested |
 | More than one image in one prompt | Untested |
 | Encoder TP (`encoder_neuron_config.tp_size` > 1) | In the code, untested |
-| On-device greedy sampling | Used by the integration test |
+| On-device greedy sampling | Used by the integration test and the serve smoke |
 | Non-greedy on-device sampling | Untested |
 | Video input, disaggregated encoder | Not supported |
 | Quantization, FP8 KV cache | Not implemented |
