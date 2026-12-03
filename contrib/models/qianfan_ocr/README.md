@@ -215,27 +215,19 @@ the assembled decoder on the CPU fallback paths.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `baidu/Qianfan-OCR` at the pinned revision. The tests read a local
-snapshot of it through `QIANFAN_OCR_CHECKPOINT_DIR`; the server loaded it by
-its Hub id with `--revision`. The integration test and the server ran with
-`NEURON_LOGICAL_NC_CONFIG=1`, `VLLM_NEURON_BACKEND=neuron_native` and the
-three timeouts under Usage (`neuron-ls` reported a default
-`logical-neuroncore-config` of 2). Every worker logged
-`Neuron HBM: 1.03 GiB used, 10.97 GiB free (trn2, LNC 1)`, and the engine
-reported a KV cache of 192,928 tokens.
+Checkpoint: the pinned revision `623bf5d20d446abdb36606aa4547cd0c18886fe5`,
+which the tests read from a local snapshot (`QIANFAN_OCR_CHECKPOINT_DIR`) and
+the server by Hub id with `--revision`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, host CPU, `QIANFAN_OCR_CHECKPOINT_DIR` set | 24 passed, 0 failed, 0 skipped (102.35 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED (118.940 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (113.377 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/qianfan_ocr` (the package declares no dependencies) | passed (3/3 prompts), 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: prefilled in one step; 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 4.7 s |
-
-Graph compilation took 65.90 s and 64.06 s in the engine starts of the two
-integration cases and 64.96 s in the server start.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU, with `QIANFAN_OCR_CHECKPOINT_DIR` set | 24 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, per-prompt two-way check 2/2 |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/qianfan_ocr`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server: a 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: prefilled in one step; 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -246,83 +238,46 @@ integration cases and 64.96 s in the server start.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0231 at token 10 (`' Short'`) | 0.0231 at token 10 (`' Short'`) | 0.0324 at token 10 (`' Short'`) | 0.0366 at token 10 (`' Short'`) | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0074 at token 1 (`' '`) | 0.0097 at token 4 (`'5'`) | 0.0108 at token 13 (`','`) | 0.0147 at token 3 (`'4'`) | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference, over the 16 generated tokens of each
-prompt (token 0 is the first; its text is from the FP32 reference sequence).
-In `[4-2048]` all 4 batch rows have the same maxima. No generated token has
-an argmax divergence.
-
-Both cases pass on the per-prompt two-way check (2/2 prompts within every
-`TOL_MAP` bound); `[4-2048]` also passes on the aggregate σ-ratio, 0.9795 ≤
-1.0, while `[1-2048]` has 1.0633. `agg_bc` is FAIL in both (cross-prompt
-Bhattacharyya coefficient 0.9476 at token 4 and 0.9739 at token 14 in
-`[1-2048]`, 0.9772 at token 4 and 0.9888 at token 12 in `[4-2048]`).
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0. The informational checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
-(Neuron maximum below 1.5 × the CPU BF16 maximum) are 2/2 in both cases:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0236 | 0.0221 | 0.94x | 0.0347 | 0.0378 | 1.09x |
-| `[1-2048]` | 2/2 | 0.0108 | 0.0106 | 0.98x | 0.0307 | 0.0296 | 0.96x |
-| `[4-2048]` | 1/2 | 0.0236 | 0.0201 | 0.85x | 0.0347 | 0.0319 | 0.92x |
-| `[4-2048]` | 2/2 | 0.0108 | 0.0104 | 0.96x | 0.0307 | 0.0297 | 0.97x |
+Neuron against the CPU BF16 reference over the 16 generated tokens of each
+prompt (token 0 is the first, its text is from the FP32 reference sequence, and
+`[4-2048]` has the same maxima in all 4 rows). Both cases pass on the
+per-prompt two-way check (2/2 prompts within every `TOL_MAP` bound), with
+`agg_bc` FAIL (lowest 0.9476 and 0.9772, both at token 4), `pp_max_linf_1.5x`
+2/2 and `pp_max_l2_1.5x` 2/2; the aggregate σ-ratio is 1.0633 in `[1-2048]`
+(above 1.0) and 0.9795 in `[4-2048]` (≤ 1.0, which also passes that case).
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-first 60 characters of each output as a Python string literal. One request
-with all 3 prompts at `max_tokens` 16 returned a prefix of each output.
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' in Paris. Paris is located in the northwestern region of Fr'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `' \n    if n<=0: \n        return "Input should be a positive i'` |
 
-The long-prompt completion (a synthetic ledger of 46 trade records and a
-request for a report) starts
-`' \n\n**Quito Depot:**\n- Day 126: Weighed 955 units of tea. The'`. That
-smoke checks the prompt length, the completion length and the finish reason
-only; the logit test is the accuracy check.
+The long-prompt smoke checks lengths and the finish reason only; its
+completion starts `' \n\n**Quito Depot:**\n- Day 126: Weighed 955 units of tea. The'`.
 
 ### Model configuration
 
-| Item | Value |
-|---|---|
-| Architecture class | `QianfanOCRForConditionalGeneration` (the `architectures` field of the checkpoint) |
-| Implementation | Text decoder and LM head, BF16 |
-| Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (4 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 2048`, each prompt prefilled in one step (`--max-num-batched-tokens 2048`) |
-| Registration | `pip install -e contrib/models/qianfan_ocr` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
-| Model-specific serving args | `--no-enable-prefix-caching`, `--no-async-scheduling`, and `logical_nc_config`, `num_batched_tokens_buckets` and `num_seqs_buckets` in `--additional-config` |
+The architecture class is `QianfanOCRForConditionalGeneration` (the
+`architectures` field of the checkpoint): the text decoder and the LM head in
+BF16. TP 8 at LNC 1 gives each rank 4 Q heads and 1 KV head. The
+`vllm.general_plugins` entry point registers the model; it is not in
+`vllm_neuron/model/registry.py`.
 
 ### Exceptions
 
-- **No image input, so no OCR.** The vision tower and the projector of the
-  checkpoint are not part of this folder.
-- **One device configuration.** Only TP 8 at LNC 1 on one `trn2.48xlarge`
-  ran on a device. Other TP degrees (the model also accepts TP 1, 2, 4, 16
-  and 32), LNC 2, Trn3 and vLLM Neuron versions other than 0.32.0.1.3.0 are
-  untested.
-- **Short logit validation.** Logit accuracy is checked for the first 16
-  generated tokens of the two short prompts (sequences of at most 27 tokens)
-  at batch 1 and 4. The long-prompt serve smoke (1,959 positions) does not
-  compare text against a reference. Model lengths above 2048 tokens are
-  untested; the checkpoint's `max_position_embeddings` is 32768.
-- **Only `/v1/completions` ran.** The chat template of the checkpoint and
-  `/v1/chat/completions` are untested.
-- **Not tested:** quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill on a device, decode context-length buckets, LoRA,
-  speculative decoding, async scheduling, non-greedy on-device sampling, and
-  a dataset accuracy evaluation.
-- **Usage examples.** The offline `LLM(...)` example was not run as written.
-  The integration test builds its engine with the same TP, LNC and lengths,
-  from a local snapshot, with its own registration, the logit-validation
-  arguments and one decode batch bucket per case. The serve smoke sent the
-  `curl` request body with a Python HTTP client.
-- **Logit packing.** The integration test packs the logits with its own
-  `_full_vocab_generate_fn` instead of the plugin's
-  `create_offline_vllm_generate_fn`, because the model scores 153,678 ids and
-  the tokenizer has 151,643 base ids. The comparison and the tolerance map are
-  the plugin's.
+Not tested or not supported:
+
+- Image input, so OCR: the InternViT vision tower and the pixel-shuffle projector of the
+  checkpoint are not implemented.
+- TP other than 8 on Neuron (the model also accepts TP 1, 2, 4, 16 and 32), LNC 2, Trn3,
+  and vLLM Neuron other than 0.32.0.1.3.0.
+- Logit checks past 16 tokens of the two short prompts (at most 27 positions), batch sizes
+  other than 1 and 4, and `--max-model-len` above 2048 (`max_position_embeddings` 32768).
+- Refused: quantization and the FP8 KV cache. Untested: prefix caching, segmented (chunked)
+  prefill on a device, decode context-length buckets, LoRA and speculative decoding.
+- Async scheduling, non-greedy on-device sampling, a dataset evaluation, the chat template
+  and `/v1/chat/completions`, and the `curl` and offline `LLM(...)` examples as written.
+- The plugin's `create_offline_vllm_generate_fn`: the integration test packs the 153,678-wide
+  logits with its own `_full_vocab_generate_fn` (the tokenizer has 151,643 base ids).
