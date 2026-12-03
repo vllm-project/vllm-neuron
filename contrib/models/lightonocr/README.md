@@ -253,28 +253,19 @@ encoder, the image merge and the decoder on the CPU paths of the kernels.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 (vision encoder TP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `lightonai/LightOnOCR-1B-1025` at the pinned revision. The unit and
-integration tests read a local snapshot through `LIGHTONOCR_CHECKPOINT_DIR`;
-the server loaded the Hub id with `--revision` (weights from the default
-branch, see Usage). The integration test and the server ran with
-`VLLM_NEURON_BACKEND=neuron_native`, `NEURON_LOGICAL_NC_CONFIG=1` and the
-compile timeouts under Usage. Each worker logged `Neuron HBM: 0.33 GiB used,
-11.67 GiB free (trn2, LNC 1)`, and the KV cache budget line gives 12.00 GiB of
-HBM per logical NeuronCore, 0.28 GiB of model weights and 0.05 GiB of encoder
-cache per rank.
+The tests read a local snapshot of the pinned revision; the server loaded the
+Hub id with `--revision`, so its weights came from the default branch (see
+Usage).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, `LIGHTONOCR_CHECKPOINT_DIR` set | 30 passed, 0 failed, 0 skipped (50.36 s) |
-| `test_model_accuracy[1-4096]` | TP 8, LNC 1, batch 1, model length 4,096, one prefill step per prompt, 2 prompts × 16 greedy tokens | PASSED (519.239 s) |
-| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (242.411 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/lightonocr`; 3 text prompts, `max_tokens` 32 | passed (3/3 prompts) |
-| `vllm serve` long-prompt smoke | The same server; a 2,311-token text prompt, `max_tokens` 512, `ignore_eos` | passed: one prefill step, 512 completion tokens (2,823 of the 4,096 positions), `finish_reason` `length`, 5.5 s |
-
-Engine start, mostly graph compilation: 440.09 s (`[1-4096]`) and 106.53 s
-(`[4-4096]`) in the integration test, 110.05 s for the server.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance | 30 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-4096]` | TP 8, LNC 1, batch 1, model length 4,096, one prefill step per prompt, 2 prompts × 16 greedy tokens | PASSED; two-way check 2/2 prompts |
+| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED; two-way check 2/2 prompts |
+| `vllm serve` smoke | The serve command under Usage; 3 text prompts, `max_tokens` 32 | passed (3/3 prompts) |
+| `vllm serve` long-prompt smoke | The same server; a 2,311-token text prompt, `max_tokens` 512, `ignore_eos` | passed: one prefill step, 512 completion tokens (2,823 of the 4,096 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -285,39 +276,26 @@ Engine start, mostly graph compilation: 440.09 s (`[1-4096]`) and 106.53 s
 | `[4-4096]` | 1/2, the OCR request | PASSED | 0.0079 at token 10 | 0.0079 at token 10 | 0.0079 at token 10 | 0.0102 at token 10 | 0.0000 (none) |
 | `[4-4096]` | 2/2, `The color of the sky is` | PASSED | 0.0106 at token 0 | 0.0115 at token 5 | 0.0132 at token 0 | 0.0152 at token 3 | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference; token 0 is the first generated token.
-In `[4-4096]` all 4 rows give the same maxima. Both cases pass on the
-per-prompt two-way check (2/2 prompts); the informational aggregate checks
-fail in both: σ-ratio 1.1010 > 1.0, and `agg_bc` FAIL (lowest cross-prompt
-Bhattacharyya coefficient 0.9185, at token 9).
-
-Error against the FP32 reference, max over the 16 generated tokens (batch row
-0; the values are the same in both cases):
-
-| Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|
-| 1/2, OCR | 0.0093 | 0.0145 | 1.56x | 0.0118 | 0.0142 | 1.20x |
-| 2/2, text | 0.0115 | 0.0114 | 0.99x | 0.0081 | 0.0081 | 1.00x |
-
-The test does not assert these per-prompt FP32 checks: `pp_max_l2_1.5x` is
-2/2, and `pp_max_linf_1.5x` is 1/2 because the OCR prompt's ratio is 1.56x;
-`pp_max_linf_2.0x`, `pp_static_0.03` and `pp_static_0.05` are 2/2.
+Both cases pass on the per-prompt two-way check against the CPU BF16 reference
+(2/2 prompts; token 0 is the first generated token, and all 4 rows of
+`[4-4096]` give the same maxima). In both, the aggregate `agg_sigma_ratio` is
+1.1010 > 1.0 and `agg_bc` is FAIL (lowest cross-prompt Bhattacharyya
+coefficient 0.9185, at token 9), with `pp_max_linf_1.5x` 1/2 (on the OCR prompt,
+Neuron's L-inf error against FP32 is 1.56x that of CPU BF16) and
+`pp_max_l2_1.5x` 2/2.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, one request per prompt, text only; first
-60 characters of each output as a Python string literal. The smoke checks only
-that each request returns text.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, text only:
 
-| Prompt | `max_tokens` | Output |
-|---|---|---|
-| `The capital of France is` | 32 | `' Paris. The capital of France is Paris. The capital of Franc'` |
-| `1, 2, 3, 4, 5,` | 32 | `' 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5'` (the whole output) |
-| `def fibonacci(n):` | 32 | `' return n + 1 if n == 0: return n return 1 if n == 1: return'` |
-| 2,311-token synthetic ledger of 74 trade records and a request for a report (`ignore_eos`) | 512 | `' The ledger above provides a detailed record of trade record'` |
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris. The capital of France is Paris. The capital of Franc'` |
+| `1, 2, 3, 4, 5,` | `' 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5'` (the whole output) |
+| `def fibonacci(n):` | `' return n + 1 if n == 0: return n return 1 if n == 1: return'` |
 
-One request with the 3 short prompts at `max_tokens` 16 returned a prefix of
-each output.
+The long-prompt smoke (a synthetic ledger of 74 trade records and a request for
+a report) starts `' The ledger above provides a detailed record of trade record'`.
 
 ### Model configuration
 
@@ -330,27 +308,23 @@ each output.
 
 ### Exceptions
 
-- **Only TP 8 at LNC 1 ran on Neuron.** Other TP degrees, other encoder TP
-  degrees, encoder data parallelism and LNC 2 are untested. The CPU unit tests
-  run the model components at TP 2 and the tiny end-to-end request at TP 1.
-- **Context.** Logits are checked up to 2,345 positions (the 2,329-token OCR
-  prompt and 16 generated tokens), at batch 1 and 4. The long-prompt smoke
-  reached 2,823 positions with no reference comparison. Contexts above 2,823
-  tokens and a `--max-model-len` above 4096 are untested.
-- **Images.** More than one image per prompt, and encoder buckets and
-  attention blocks other than 12288, are untested; one image size
-  (1176 x 1540) ran on Neuron. Precomputed image embeddings and the
-  disaggregated encoder roles are not supported.
-- **No image request through `vllm serve`.** The serve smokes sent text only,
-  and the OCR chat request and the offline example in Usage were not run as
-  written. The integration test sends the image through `LLM.generate`, with
-  the same TP, LNC, lengths and encoder configuration.
-- **Own logit packing.** The integration test packs the logits with
-  `_full_vocab_generate_fn` instead of the plugin's
-  `create_offline_vllm_generate_fn`, because the model scores 151,936 ids and
-  the tokenizer has 151,643 base tokens. The comparison and the tolerance map
-  are the plugin's.
-- **Not tested:** quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill, decode context-length buckets, LoRA, speculative
-  decoding, non-greedy on-device sampling, a dataset accuracy evaluation (OCR
-  or text), Trn3, and any vLLM Neuron version other than 0.32.0.1.3.0.
+- **Parallelism and hardware.** TP 8 and encoder TP 8 at LNC 1 on Trn2 is the
+  only device setup; other TP and encoder TP degrees, encoder data parallelism,
+  LNC 2, Trn3 and plugin versions other than 0.32.0.1.3.0 are untested.
+- **Context.** Logits are checked up to 2,345 positions (2,329 + 16) at batch 1
+  and 4, and the long-prompt smoke reached 2,823; longer contexts and a
+  `--max-model-len` above 4096 are untested.
+- **Images.** One image size (1176 x 1540) ran on Neuron, through
+  `LLM.generate`; image requests through `vllm serve`, more than one image per
+  prompt and encoder blocks other than 12288 are untested. Precomputed image
+  embeddings and the disaggregated encoder roles are not supported.
+- **Logit packing.** The test packs the 151,936-id logits with
+  `_full_vocab_generate_fn` (the tokenizer has 151,643 base tokens) instead of
+  `create_offline_vllm_generate_fn`; the comparison and tolerances are the
+  plugin's.
+- **Features.** Untested: segmented (chunked) prefill, prefix caching, decode
+  context-length buckets, LoRA, speculative decoding and non-greedy on-device
+  sampling. Not implemented: quantization other than BF16, the FP8 KV cache.
+- **Evaluation.** No dataset accuracy evaluation (OCR or text) and no reference
+  check of the serve outputs; the OCR chat request and the offline example in
+  Usage were not run as written.
