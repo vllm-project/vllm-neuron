@@ -42,8 +42,9 @@ the ``DeepseekV3ForCausalLM`` class of transformers (``reference_loader`` in
 ``test/kimi_vl_test_utils.py``), because the checkpoint's remote modeling code
 does not import with transformers 5.17. ``_full_vocab_generate_fn`` wraps the
 vLLM ``LLM`` so that it returns dense per-token logits, and
-``multi_prompt_logit_validation`` compares the two. It flags any argmax
-divergence and any top-K logit error outside ``TOL_MAP``.
+``multi_prompt_logit_validation`` compares the two. A case passes when every
+prompt is within ``TOL_MAP`` and the 1-ULP argmax bound (the two-way check),
+or when the aggregate ``agg_sigma_ratio`` is at most 1.0 or ``agg_bc`` passes.
 """
 
 import importlib.util
