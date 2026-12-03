@@ -10,58 +10,39 @@ shape of the template test in
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``RForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+factory from this folder's ``src/`` through ``test/_local_src.py`` and
+registers it with vLLM's ``ModelRegistry`` before it builds the engine (option
+1 of ``contrib/README.md``, "How do I register a custom model with vLLM?").
+The registration replaces vLLM's own class for ``RForConditionalGeneration``.
+It reaches the engine core and the workers because they are forked from this
+process, so the test requires the ``fork`` start method.
 
 Prompts and lengths
 -------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
-
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: the chat-template text of one user turn with one image
-   and ``IMAGE_QUESTION``, and the 384 x 384 picture that
-   ``r_vl_reference.make_image`` draws in code. The anyres grid of the picture
-   is the base crop and 1 x 2 grid crops (3 crops of 384 x 384), and vLLM's
-   processor expands the one ``<image>`` of the prompt to the 1512 image
-   tokens. The vision tower runs each crop in one 768-row attention block,
-   and the prefill merges the 1512 image tokens into the prompt.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step and segmented prefill stays off. The
-text decoder has full causal attention on every layer (no sliding window, no
-ALiBi and no chunked or local attention), so the test has no long-prompt case.
-The longest prompt is the image prompt, 1529 tokens; logit accuracy at longer
-prompts is untested.
+The two text prompts of ``PROMPTS`` and an image prompt: the chat-template
+text of one user turn with ``IMAGE_QUESTION`` and the 384 x 384 picture that
+``r_vl_reference.make_image`` draws in code (the base crop and a 1 x 2 grid,
+3 crops, 1512 image tokens). Each prompt is followed by ``OUTPUT_LENGTH``
+generated tokens. Both cases use a 2048-token model length and
+``max_num_batched_tokens`` 2048, so each prompt prefills in one step. The text
+decoder has full causal attention on every layer, so the test has no
+long-prompt case; the longest prompt is the image prompt, 1529 tokens.
 
 Golden reference
 ----------------
-The checkpoint's model code is remote code (``modeling_r.py``), and it runs
-with the transformers of the image. ``get_cached_reference_goldens`` gets a
-``compute_fn`` of this file, which runs that model on the host CPU with the
-plugin's reference functions: ``fp32_logits`` is the FP32 greedy baseline, and
-``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
-The image inputs come from the checkpoint's processor, which vLLM's processor
-also runs. The cache key holds the SHA-256 of the picture pixels, and
-``golden_variant`` keeps the key apart from goldens of other reference code.
+``get_cached_reference_goldens`` gets a ``compute_fn`` that runs the
+checkpoint's own model code (``modeling_r.py``, remote code) on the host CPU
+with the plugin's reference functions: ``fp32_logits`` is the FP32 greedy
+baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32
+greedy sequence. The image inputs come from the checkpoint's processor, which
+vLLM's processor also runs. The cache key holds the SHA-256 of the picture
+pixels.
 
-CPU threads
------------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. When the engine core builds its scheduler,
-it processes a dummy image of the largest size through the HF processor to
-size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the test process
-runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for vLLM's own threads
-(``_single_cpu_thread``), and the reference runs in a forked child with the
-default thread count (``_run_in_forked_child``).
+vLLM forks the engine core from this process, and a forked child hangs in its
+first multi-threaded torch op once the parent has run one (torch's CPU
+threads use GNU OpenMP, which does not survive a fork). So this process runs
+torch on one thread (``_single_cpu_thread``), and the reference runs in a
+forked child on the default thread count (``_run_in_forked_child``).
 
 The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
 true when every prompt passes the two-way check against ``TOL_MAP``, or when
@@ -71,22 +52,17 @@ expands the image placeholder to the token ids of the reference prompt.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1, the default of
-vLLM Neuron 0.32) on one trn2.48xlarge: 16 of the 128 logical NeuronCores,
-which are 16 physical NeuronCores, with 12 GiB of HBM per rank. The vision
-tower runs at encoder TP 1 with encoder DP 16 on the same 16 ranks. Run the
-test in its own pytest process, so that no earlier test has run torch on
-several threads in the process that vLLM forks:
+The test runs at TP 16 and LNC 1 on one trn2.48xlarge (16 of the 128 logical
+NeuronCores, 12 GiB of HBM per rank), with the vision tower at encoder TP 1
+and encoder DP 16 on the same ranks. Run it in its own pytest process:
 
     pytest contrib/models/r_vl/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Set ``R_VL_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 9.6 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU (FP32
-and BF16 passes of the 4.8B model) and compiles the graphs, which takes longer
-than the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``R_VL_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+without it, the test downloads the pinned revision (about 9.6 GB). The test
+raises the vLLM and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are
+set.
 """
 
 import importlib.util
@@ -203,16 +179,13 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op when it builds
-    its scheduler: it processes a dummy image of the largest size to size its
-    encoder budget, on ``OMP_NUM_THREADS`` threads. vLLM's front end processes
-    each request image in this process on ``OMP_NUM_THREADS`` threads too, and
-    the Neuron platform sets the variable (to at most 8) when it is unset. So
-    the batch-4 engine would hang after the batch-1 requests unless the
-    variable is 1. The Neuron workers set it to 1 themselves. Both settings are
-    restored after the test.
+    The engine core that vLLM forks from this process processes a dummy image
+    of the largest size on ``OMP_NUM_THREADS`` threads to size its encoder
+    budget, and vLLM's front end processes each request image in this process
+    on as many threads. The Neuron platform sets the variable (to at most 8)
+    when it is unset, so the batch-4 engine would hang after the batch-1
+    requests unless it is 1. The Neuron workers set it to 1 themselves. Both
+    settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)

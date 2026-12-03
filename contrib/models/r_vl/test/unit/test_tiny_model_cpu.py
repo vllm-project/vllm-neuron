@@ -105,12 +105,8 @@ BUCKET = 64
 # The three-way check bins the 512 x 16 = 8192 absolute errors of each side
 # into 100 bins for the Bhattacharyya coefficient (BC). With 4 rows (2048
 # errors) the histograms are too sparse: two independent samples of one
-# half-normal distribution give a BC of 0.9871 on average (standard deviation
-# 0.0021), below the 0.99 floor. Measured on this tiny checkpoint, over 5
-# image seeds, 3 token draws and both encoder layouts (30 runs each), the
-# image prefill passed in 13 of 30 runs with 4 rows (BC 0.9809 to 0.9936)
-# and in 30 of 30 with 16 rows (BC 0.9950 to 0.9983, sigma ratio 0.91 to
-# 1.09). The bounds are the defaults.
+# half-normal distribution give a BC of 0.9871 on average, below the 0.99
+# floor. The bounds are the defaults.
 DECODE_STEPS = 15
 DECODE_TOKENS = torch.randint(
     IMAGE_TOKEN_ID + 1,
@@ -461,13 +457,12 @@ def test_image_tokens_match_reference(executor, hf_models):
         for dtype, model in hf_models.items()
     }
     assert [r.shape[0] for r in ref[torch.float32]] == [r.shape[0] for r in ours]
-    # The BC floor is 0.98, not the default 0.99. Measured on this tiny
-    # checkpoint, for both encoder layouts: BC 0.9896, sigma ratio 1.243, worst
-    # L-inf ratio 1.54x and worst L2 ratio 1.30x. The CPU paths of the tower
-    # round the patch matmul, the bias adds and the projector GELU to BF16 at
-    # other points than the HF modules, and the HF BF16 reference sets the
-    # baseline error. The L-inf and L2 guards keep their defaults (5x, 3x), and
-    # the prefill test below, which reads these tokens, passes the defaults.
+    # The BC floor is 0.98, not the default 0.99: on this tiny checkpoint the
+    # image tokens give BC 0.9896 (sigma ratio 1.243) at both encoder layouts,
+    # because the CPU paths of the tower round the patch matmul, the bias adds
+    # and the projector GELU to BF16 at other points than the HF modules. The
+    # L-inf and L2 guards keep their defaults (5x, 3x), and the prefill test
+    # below, which reads these tokens, passes the defaults.
     assert_close_three_way(
         ref[torch.float32],
         ref[torch.bfloat16],
