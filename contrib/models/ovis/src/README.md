@@ -38,10 +38,8 @@ are handled in this folder:
   stream keeps 896. Each kernel input is padded with zeros to 1024
   (`padded_hidden_size`, the next multiple of 256), and each kernel output is
   sliced back to 896. The padded weight rows and columns are zero. Both
-  RMSNorms of a layer run in torch on the 896 columns, before the padding.
-  The input norm is not fused into the QKV kernels: vLLM Neuron's Qwen3 BF16
-  model keeps it out of its decode kernel, because the fused norm perturbs
-  the BF16 decode logits.
+  RMSNorms of a layer run in torch on the 896 columns, before the padding,
+  so no kernel normalizes its input.
 
 ## Files
 
@@ -90,9 +88,9 @@ the vocabulary.
 
 ## Feature status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending. The rows below say
-which test covers each path; the validation report in the folder's
-`README.md` records which of those runs passed.
+The rows below name the test that covers each path. Device results for vLLM
+Neuron 0.32.0.1.3.0 are pending; the validation report in the folder's
+`README.md` records them.
 
 | Feature | Status |
 |---|---|

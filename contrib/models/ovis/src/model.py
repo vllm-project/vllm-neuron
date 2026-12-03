@@ -19,11 +19,6 @@ HIDDEN PADDING:
   zero. Both RMSNorms of a layer run in torch on the 896 columns, before the
   padding, so no kernel normalizes its input.
 
-INPUT NORM:
-  The input RMSNorm is not fused into the QKV kernels. vLLM Neuron's Qwen3
-  BF16 model also keeps it out of its decode kernel, because the fused norm
-  perturbs the BF16 decode logits.
-
 PARALLELISM:
   Tensor parallelism (TP) over the heads, the MLP intermediate dimension and
   the vocabulary, with sequence parallelism (SP) of the prefill residual

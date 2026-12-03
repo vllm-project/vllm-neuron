@@ -4,62 +4,48 @@
 
 The test serves ``AIDC-AI/Ovis2-1B`` (the Qwen2 text decoder of the
 checkpoint) through vLLM with the ``vllm-neuron`` plugin and compares the raw
-per-token logits with a HuggingFace golden reference, in the shape of the
-template test in ``contrib/models/template/test/integration/test_model.py``.
-The prompts are text only: this folder does not implement the visual
-tokenizer.
+per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. The prompts
+are text only: this folder does not implement the visual tokenizer.
+
+Both cases run the two short prompts of ``PROMPTS`` at a 2048-token model
+length, and each prompt prefills in one step. The decoder has full causal
+attention on every layer, so the test has no long-prompt case.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Ovis``; the registration replaces it. The
-registration reaches the engine core and the workers because they are forked
-from this process and inherit its registry. A spawned process would resolve
-vLLM's own class, so the test requires the ``fork`` start method.
-
-Prompts and lengths
--------------------
-Both cases run the two short prompts of ``PROMPTS`` (6 and 11 tokens with the
-checkpoint's tokenizer), each followed by ``OUTPUT_LENGTH`` generated tokens,
-at a 2048-token model length. ``max_num_batched_tokens`` is also 2048, so each
-prompt prefills in one step and segmented prefill stays off. The Qwen2 decoder
-of Ovis2-1B has full causal attention on every layer (``use_sliding_window`` is
-false, and there is no ALiBi and no chunked or local attention), so the test
-has no long-prompt case. Logit accuracy at longer prompts is untested.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own ``Ovis`` class.
+It reaches the engine core and the workers because they are forked from this
+process; a spawned child would resolve vLLM's class, so the test requires the
+``fork`` start method.
 
 Golden reference
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
 on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
 BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-``transformers``' ``Qwen2ForCausalLM`` built from the ``llm_config`` of the
-checkpoint, with its ``llm.*`` tensors (``test/ovis_reference.py``), because
-the checkpoint's own Ovis model code is remote code. ``golden_variant`` keeps
-the cache key apart from a reference of the full model.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes.
+``transformers``' ``Qwen2ForCausalLM`` built from the checkpoint's
+``llm_config`` with its ``llm.*`` tensors (``test/ovis_reference.py``), because
+the checkpoint's own model code is remote code. The test asserts
+``result.passed`` of ``multi_prompt_logit_validation``: every prompt passes the
+two-way check against ``TOL_MAP``, or the aggregate sigma ratio is at most 1.0,
+or the aggregate Bhattacharyya check passes.
 
 Running
 -------
-The test runs at TP 2 and LNC 1 (``logical_nc_config`` 1, the default of vLLM
-Neuron 0.32.0.1.3.0, set explicitly here). That is 2 logical NeuronCores, which
-are 2 physical NeuronCores of one trn2.48xlarge node:
+The test runs at TP 2 and LNC 1, on 2 physical NeuronCores of one
+trn2.48xlarge node:
 
     pytest contrib/models/ovis/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Set ``OVIS2_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, vLLM and the reference download the checkpoint (about 2.5 GB) from
-the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which can take longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``OVIS2_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it the checkpoint (about 2.5 GB) is downloaded from the HuggingFace
+Hub. The test raises the vLLM and compiler timeouts (``_COMPILE_TIMEOUTS``)
+unless they are set, because a first run compiles the graphs.
 """
 
 import importlib.util
@@ -105,10 +91,8 @@ _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 
 # 14 Q heads and 2 KV heads. TP 2 gives each rank 7 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 2
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# weights of the text decoder take less than 1 GB per rank at TP 2.
+# LNC 1, the vLLM Neuron 0.32 default, set explicitly because the environment
+# can set NEURON_LOGICAL_NC_CONFIG=2. Each rank has one physical NeuronCore.
 LOGICAL_NC_CONFIG = 1
 
 # Prompts to validate (6 and 11 tokens). The HF reference logits come from
@@ -121,10 +105,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -132,9 +116,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the graphs and computes the HF references, and
-# vLLM's defaults (600 s for the engine start, 600 s for the compile of one
-# graph, 300 s for one model execution) can be too short for that.
+# vLLM's defaults (600 s engine start, 600 s per graph compile, 300 s per model
+# execution) can be too short for a first run.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -166,14 +149,11 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
     That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from the largest id it gets back. The Ovis2 tokenizer has 151,643 base
-    tokens, and the model scores 151,936 ids, so each step would return a
-    different subset and rows of different lengths. This function requests all
-    ``vocab_size`` ids and builds each row with that length, the width of the
-    HF reference. It also sets ``ignore_eos``: the HF reference always decodes
-    ``output_length`` tokens, so vLLM must not stop early at an
-    end-of-sequence id. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do
-    not change.
+    from the largest id it gets back; the Ovis2 tokenizer has 151,643 base
+    tokens and the model scores 151,936 ids, so rows would differ in length.
+    This function requests all ``vocab_size`` ids and builds each row with that
+    length, the width of the HF reference. It also sets ``ignore_eos``, because
+    the HF reference always decodes ``output_length`` tokens.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -219,7 +199,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 # Batch 1 and batch 4 (four copies of each prompt, through
 # replicate_to_batch_size) at a 2048-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -270,7 +250,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
-    # even when MODEL_PATH points at a local snapshot.
+    # even when MODEL_PATH points at a local snapshot. ``golden_variant`` keeps
+    # the key apart from a reference of the full Ovis model.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint_dir,
