@@ -1,82 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Phi-3-Vision contrib model on Neuron.
+"""Integration test for the Phi-3-Vision contrib model, served through vLLM on Neuron.
 
-The test serves ``microsoft/Phi-3-vision-128k-instruct`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a
-HuggingFace golden reference, as ``contrib/models/template`` does.
+The test serves ``microsoft/Phi-3-vision-128k-instruct`` with the implementation
+in ``contrib/models/phi3_v/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Phi3VForCausalLM``; the registration replaces it.
-The registration reaches the engine core and the workers because they are
-forked from this process and inherit its registry. A spawned process would
-resolve vLLM's own class, so the test requires the ``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own
+``Phi3VForCausalLM``. It reaches the engine core and the workers because they
+are forked from this process; a spawned process would resolve vLLM's class, so
+the test requires the ``fork`` start method.
 
 Prompts
 -------
-Three prompts, all defined in this file and in ``test/phi3_v_reference.py``:
-
-1. ``"The color of the sky is"`` (text).
-2. ``"A short summary of the history of the printing press:"`` (text).
-3. An image request in the checkpoint's chat format: the 640 x 480 test image
-   of ``phi3_v_reference.make_test_image`` (three shapes drawn in code) and
-   the question ``IMAGE_QUESTION``. The checkpoint's processor resizes the
-   image to a 3 x 4 grid of 336-pixel crops, so the image encoder runs 13
-   crops in its 20-crop bucket and the prompt has 1921 image tokens and 1939
-   tokens in all.
-
-With the 16 generated tokens the image prompt reaches a context of 1955
-tokens at the model length of 4096. Longer contexts are untested. Each prompt
-prefills in one step: ``max_num_batched_tokens`` equals the model length, so
-segmented prefill is off.
+Two text prompts (``PROMPTS``) and one image request in the checkpoint's chat
+format: the 640 x 480 test image of ``phi3_v_reference.make_test_image`` and
+``IMAGE_QUESTION``. The processor resizes the image to a 3 x 4 grid of
+336-pixel crops, so the encoder runs 13 crops in its 20-crop bucket and the
+prompt has 1921 image tokens and 1939 tokens in all. With 16 generated tokens
+the longest context is 1955 tokens. Each prompt prefills in one step.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` caches the reference logits, which a
-``compute_fn`` of this file computes on the host CPU: the ``Phi3ForCausalLM``
-of ``transformers`` for the text decoder (the checkpoint's remote modeling
-code targets an older ``transformers``), with the checkpoint's own
-``image_embedding_phi3_v.py`` for the image tokens. ``fp32_logits`` is the
-FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along
-the FP32 greedy sequence. The cache key holds the SHA-256 of the image pixels,
-and ``golden_variant`` keeps the key apart from other references.
+``compute_fn`` computes the reference on the host CPU: the ``transformers``
+``Phi3ForCausalLM`` for the text decoder (the checkpoint's remote modeling code
+targets an older ``transformers``), with the checkpoint's own
+``image_embedding_phi3_v.py`` for the image tokens.
+``get_cached_reference_goldens`` caches it: ``fp32_logits`` is the FP32 greedy
+baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32
+greedy sequence. The cache key holds the SHA-256 of the image pixels.
+``multi_prompt_logit_validation`` flags any argmax divergence and any top-K
+logit error outside ``TOL_MAP``, and ``generate_fn`` asserts that vLLM expands
+the ``<|image_1|>`` placeholder to the HF processor's token ids.
 
-CPU threads
------------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. At startup the engine core processes a
-dummy image of the largest size to size its encoder budget, on
-``OMP_NUM_THREADS`` threads. So the test process runs torch on one thread and
-sets ``OMP_NUM_THREADS=1`` for vLLM's own threads (``_single_cpu_thread``),
-and the reference runs in a forked child with the default thread count
-(``_run_in_forked_child``).
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. Its
-``generate_fn`` also asserts that vLLM expands the ``<|image_1|>`` placeholder
-to the token ids of the HF processor.
+The test process runs torch on one thread and the reference runs in a forked
+child (``_single_cpu_thread``, ``_run_in_forked_child``), so that the engine
+core that vLLM forks later does not hang.
 
 Running
 -------
 The test needs 16 NeuronCores at LNC 1 on one trn2.48xlarge. Run it in its
-own pytest process, so that no earlier test has run torch on several threads
-in the process that vLLM forks:
+own pytest process:
 
     pytest contrib/models/phi3_v/test/integration/test_model.py \
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
-Set ``PHI3V_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 8.3 GB) from the
-HuggingFace Hub. A first run computes the reference on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``PHI3V_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it the test downloads that revision (about 8.3 GB) from the HuggingFace
+Hub. A first run compiles the graphs, so the test raises the vLLM and compiler
+timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -119,19 +97,15 @@ MODEL_ID = "microsoft/Phi-3-vision-128k-instruct"
 REVISION = "ed2772fabe9dc9acd0caad54b62761d92520cc44"
 assert REVISION == _reference.REVISION
 
-# Text decoder: 32 Q heads and 32 KV heads of dimension 96. TP 16 gives each
-# rank 2 Q heads and 2 KV heads. Image encoder: 16 CLIP heads, so encoder TP 16
-# gives each rank 1 head. 16 is the largest TP that the CLIP heads allow.
+# TP 16 gives each rank 2 of the 32 Q heads and 2 of the 32 KV heads of the
+# text decoder, and 1 of the 16 CLIP heads, so 16 is the largest TP degree.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# weights (about 8.3 GB) take about 0.5 GB per rank at TP 16.
+# Set explicitly, in case the environment sets NEURON_LOGICAL_NC_CONFIG=2. At
+# LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM.
 LOGICAL_NC_CONFIG = 1
 
-# The model length of both cases. It holds the 1939-token image prompt and the
-# generated tokens, and stays at original_max_position_embeddings (4096), so
-# every position uses the short LongRoPE factors.
+# The checkpoint's original_max_position_embeddings: every position uses the
+# short LongRoPE factors.
 MAX_MODEL_LEN = 4096
 # One prefill step holds a whole prompt, so segmented prefill stays off.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
@@ -149,7 +123,8 @@ PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
-# The question of the image prompt.
+# The image prompt: its question, and the crop grid and image-token count that
+# the processor gives the test image.
 IMAGE_QUESTION = "What shapes are in this image?"
 IMAGE_GRID = (3, 4)
 IMAGE_TOKENS = 1921
@@ -157,10 +132,10 @@ IMAGE_TOKENS = 1921
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the allowed top-K
+# logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -168,9 +143,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the graphs and computes the reference, and vLLM's
-# defaults (600 s for the engine start, 600 s for the compile of one graph,
-# 300 s for one model execution) are too short for that.
+# vLLM's defaults (600 s for the engine start, 600 s for the compile of one
+# graph, 300 s for one model execution) are too short for a first start.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -193,11 +167,10 @@ def _single_cpu_thread(monkeypatch):
     first multi-threaded torch op once the parent has run one (GNU OpenMP does
     not survive a fork), and the engine core runs such an op at startup: it
     processes a dummy image of the largest size on ``OMP_NUM_THREADS``
-    threads. vLLM's front end processes each request image in this process on
-    ``OMP_NUM_THREADS`` threads too, and the Neuron platform sets the variable
-    (to at most 8) when it is unset. So the batch-4 engine would hang after the
-    batch-1 requests unless the variable is 1. The Neuron workers set it to 1
-    themselves. Both settings are restored after the test.
+    threads. vLLM's front end also processes each request image in this
+    process on ``OMP_NUM_THREADS`` threads, and the Neuron platform sets the
+    variable (to at most 8) when it is unset, so it must be 1 here too. Both
+    settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -208,10 +181,9 @@ def _single_cpu_thread(monkeypatch):
 def _run_in_forked_child(fn):
     """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
 
-    The child starts its own OpenMP threads, and this process starts none, so
-    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
-    The child saves the result with ``torch.save`` to a temporary file, and
-    this process loads it.
+    The child starts its own OpenMP threads and this process starts none (see
+    ``_single_cpu_thread``). The child saves the result with ``torch.save`` to a
+    temporary file, and this process loads it.
 
     Raises:
         RuntimeError: If the child exits with an error. The child prints the
