@@ -299,7 +299,8 @@ Neuron against the CPU BF16 reference; token 0 is the first generated token.
 Both cases pass on the per-prompt two-way check (3/3 prompts), and `agg_bc`
 passes as well (lowest per-token Bhattacharyya coefficient 0.9920 in
 `[1-8192]` and 0.9917 in `[4-8192]`, above 0.99); the aggregate σ-ratio is
-0.9813 (≤ 1.0).
+0.9813 (≤ 1.0); `pp_max_linf_1.5x` is 3/3 and `pp_max_l2_1.5x` 3/3 in
+`[1-8192]`, and the same in `[4-8192]`.
 
 #### Serve smoke
 
