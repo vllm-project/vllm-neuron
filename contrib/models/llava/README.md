@@ -268,6 +268,15 @@ HuggingFace reference. It reads the checkpoint from `LLAVA_CHECKPOINT_PATH` (a
 local snapshot of the pinned revision). Without it, it downloads the pinned
 revision from the HuggingFace hub (about 14 GB).
 
+vLLM forks the engine core from the test process, and a forked process hangs
+in its first multi-threaded torch op once its parent has run one (torch's CPU
+threads use GNU OpenMP, which does not survive a fork). The engine core runs
+such an op when it builds its scheduler: it processes a dummy image of the
+largest size to size its encoder budget. So the test process runs torch on one
+thread with `OMP_NUM_THREADS=1`, and the HF reference runs in a forked child
+with the default thread count. Run the integration test in its own pytest
+process:
+
 ```bash
 LLAVA_CHECKPOINT_PATH=/path/to/llava-1.5-7b-hf VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/llava/test/integration/test_model.py \

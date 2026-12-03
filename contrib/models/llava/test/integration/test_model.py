@@ -35,10 +35,24 @@ Checkpoint
 it, the test downloads the pinned revision (``HF_REVISION``) from the
 HuggingFace hub, about 14 GB.
 
+CPU threads
+-----------
+vLLM forks the engine core from the test process. Torch runs its CPU threads
+on GNU OpenMP, which does not survive a fork: after the parent has run a torch
+op on more than one thread, a forked child that runs one waits forever for
+threads that the fork did not copy. When the engine core builds its scheduler,
+it processes a dummy image of the largest size through the HF processor to
+size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the test process
+runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for vLLM's own threads
+(``_single_cpu_thread``), and the reference runs in a forked child with the
+default thread count (``_run_in_forked_child``).
+
 Running
 -------
 The engine runs at TP 16 and LNC 1 (``logical_nc_config`` 1), so it uses 16
-logical NeuronCores, which are 16 physical NeuronCores, of one trn2.48xlarge:
+logical NeuronCores, which are 16 physical NeuronCores, of one trn2.48xlarge.
+Run the test in its own pytest process, so that no earlier test has run torch
+on several threads in the process that vLLM forks:
 
     VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/llava/test/integration/test_model.py \\
@@ -48,7 +62,10 @@ Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
+teacher-forced along the FP32 greedy sequence. Its ``compute_fn``
+(``_make_compute_fn``) runs the plugin's default
+``generate_three_way_reference_logits`` in a forked child, so the goldens and
+their cache key are those of the default path. ``_full_vocab_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits of every
 vocabulary id, and ``multi_prompt_logit_validation`` compares the three. The
 test asserts ``result.passed``, which is true when every prompt passes the
@@ -109,6 +126,91 @@ ENCODER_NEURON_CONFIG = {
 
 # Deterministic results across runs.
 torch.manual_seed(42)
+
+# The torch thread count of this process before ``_single_cpu_thread`` sets it
+# to 1. The reference runs on this many threads in a forked child.
+_REFERENCE_THREADS = torch.get_num_threads()
+
+
+@pytest.fixture
+def _single_cpu_thread(monkeypatch):
+    """Run torch on one thread in this process, and vLLM's threads too.
+
+    vLLM forks the engine core from this process. A forked child hangs in its
+    first multi-threaded torch op once the parent has run one (GNU OpenMP does
+    not survive a fork), and the engine core runs such an op when it builds
+    its scheduler: it processes a dummy image of the largest size to size its
+    encoder budget, on ``OMP_NUM_THREADS`` threads. The Neuron platform sets
+    the variable (to at most 8) when it is unset, and the logit comparison
+    runs torch ops in this process before the batch-4 engine forks its engine
+    core. The Neuron workers set the variable to 1 themselves. Both settings
+    are restored after the test.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(_REFERENCE_THREADS)
+
+
+def _run_in_forked_child(fn):
+    """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
+
+    The child starts its own OpenMP threads, and this process starts none, so
+    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
+    The child saves the result with ``torch.save`` to a temporary file, and
+    this process loads it.
+
+    Raises:
+        RuntimeError: If the child exits with an error. The child prints the
+            traceback.
+    """
+    import multiprocessing
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "result.pt")
+
+        def child():
+            torch.set_num_threads(_REFERENCE_THREADS)
+            torch.save(fn(), path)
+
+        process = multiprocessing.get_context("fork").Process(target=child)
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            raise RuntimeError(
+                "The reference failed in its child process (exit code "
+                f"{process.exitcode}). The traceback is above."
+            )
+        return torch.load(path)
+
+
+def _make_compute_fn(model_config):
+    """Return the ``compute_fn`` of ``get_cached_reference_goldens``.
+
+    It runs ``generate_three_way_reference_logits``, the function and the
+    arguments of the default path of ``get_cached_reference_goldens``, in a
+    forked child (``_run_in_forked_child``).
+
+    Args:
+        model_config: The HF config of the checkpoint, with ``torch_dtype``
+            BF16.
+    """
+    from vllm_neuron.accuracy import generate_three_way_reference_logits
+
+    def compute_fn(model_checkpoint, dtype, output_length, prompts, tokenizer):
+        return _run_in_forked_child(
+            lambda: generate_three_way_reference_logits(
+                model_checkpoint,
+                dtype,
+                output_length,
+                prompts,
+                tokenizer,
+                config=model_config,
+            )
+        )
+
+    return compute_fn
 
 
 def _require_fork_start_method() -> None:
@@ -214,6 +316,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 # length. Batch 4 runs each prompt as four sequences. Each pair compiles its
 # own graphs.
 @pytest.mark.integration
+@pytest.mark.usefixtures("_single_cpu_thread")
 @pytest.mark.parametrize(
     "batch_size, seq_len",
     [
@@ -257,7 +360,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tokenizer.pad_token = tokenizer.eos_token
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
     # the reference model loads from. ``golden_variant`` keys the cache on the
-    # pinned revision.
+    # pinned revision. ``compute_fn`` runs the default reference in a forked
+    # child, and it is not part of the cache key.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -265,6 +369,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tokenizer=tokenizer,
         prompts=PROMPTS,
         output_length=OUTPUT_LENGTH,
+        compute_fn=_make_compute_fn(model_config),
         golden_variant=f"rev-{HF_REVISION[:12]}",
     )
 
