@@ -116,7 +116,7 @@ What each model-specific argument does:
 
 This is the command of the serve smoke in the validation report. The
 2048-token model length is the tested one: the logit test validates two short
-prompts (6 and 11 tokens) and one prompt of 1,952 to 2,016 tokens, each with
+prompts (6 and 24 tokens) and one prompt of 1,952 to 2,016 tokens, each with
 16 generated tokens. The checkpoint config has 1048576 positions; every model
 length above 2048 is refused by the factory.
 
@@ -253,23 +253,28 @@ The test has two cases, `test_model_accuracy[1-2048]` and
 sequences) at a 2048-token model length, in the configuration of the serve
 example above (with `max_num_seqs` equal to the batch size), from the offline
 `LLM(...)` API. Three prompts run in each case. Two short ones are defined in
-the test file, `"The color of the sky is"` and
-`"A short summary of the history of the printing press:"` (6 and 11 tokens).
-The third is a log of weather-station readings built from fixed word lists in
-the test file, of 1,952 to 2,016 tokens. It crosses the 128-token sliding
-window and 15 complete 128-token windows of the HCA layers, which the short
-prompts do not reach. The tokenizer adds no BOS token (`add_bos_token: false`
-in the checkpoint), and the engine gets the token ids of the tokenizer
-directly.
+the test file, `"The color of the sky is"` and `"The human genome contains
+approximately three billion base pairs of DNA, encoding the genetic
+instructions for building and maintaining a human organism."` (6 and 24
+tokens). The third is a log of weather-station readings built from fixed word
+lists in the test file, of 1,952 to 2,016 tokens. It crosses the 128-token
+sliding window and 15 complete 128-token windows of the HCA layers, which the
+short prompts do not reach. The tokenizer adds no BOS token
+(`add_bos_token: false` in the checkpoint), and the engine gets the token ids
+of the tokenizer directly.
 
 The test validates the raw logits of 16 decoded tokens per prompt against the
 HuggingFace reference (`multi_prompt_logit_validation`, three-way: FP32 HF,
 BF16 HF and Neuron) with the template's BF16 tolerance map: top-K bounds 0.03
 (K=5), 0.05 (K=50), 0.08 (K=1000) and 0.09 (all), each with an atol of 1e-5.
-It asserts only `result.passed`, which is true when every prompt passes the
+It asserts `result.passed`, which is true when every prompt passes the
 two-way check against the tolerance map and the argmax bound, or when the
 aggregate sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes.
+check passes. It also asserts the per-prompt checks `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` for every prompt (`PER_PROMPT_CHECKS` in the test): the
+largest L∞ and the largest L2 error of the Neuron logits against FP32 stay
+under 1.5 times the largest error of the CPU BF16 reference against FP32 for
+the same prompt.
 
 The reference is the `DeepseekV4ForCausalLM` class of transformers 5.17.0
 with eager attention, loaded by `load_hf_reference` in
@@ -380,6 +385,10 @@ Device results pending.
 
 Device results pending.
 
+#### Error against FP32 (per prompt)
+
+Device results pending.
+
 #### Serve smoke
 
 Device results pending.
@@ -391,7 +400,7 @@ Device results pending.
 | Architecture class | `DeepseekV4ForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | Native PyTorch decoder in BF16 (no NKI kernels), with FP8 and FP4 weights dequantized at load time |
 | Parallelism | TP 64 with expert parallelism (EP 64) at LNC 2 on one `trn2.48xlarge`: 1 query head, the shared KV head and 4 of the 256 experts per rank, all 64 logical NeuronCores |
-| Context length | `--max-model-len 2048`; the integration test prompts have 6, 11 and 1,952 to 2,016 tokens, plus 16 generated tokens. Longer model lengths are refused |
+| Context length | `--max-model-len 2048`; the integration test prompts have 6, 24 and 1,952 to 2,016 tokens, plus 16 generated tokens. Longer model lengths are refused |
 | Prefill | One step per prompt (`--max-num-batched-tokens 2048`) |
 | Sampling | Greedy on-device sampling (`all_greedy`) |
 | Registration | `pip install -e contrib/models/deepseek_v4` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |

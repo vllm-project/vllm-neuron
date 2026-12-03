@@ -111,7 +111,7 @@ the outputs with the routing weights of the local experts.
 | Chunked prefill | The attention attends to the whole cached context of each request, so a prompt can prefill over several steps. Covered by the CPU tiny-model test (64-token steps). Untested on device. |
 | Decode | The integration test validates 16 generated tokens per prompt in the 1-sequence and the 4-sequence decode graph (device results pending); covered by the CPU tiny-model test (12 tokens). |
 | Sliding window, CSA and HCA attention | The integration test has a prompt of 1,952 to 2,016 tokens that crosses the 128-token sliding window and 15 HCA windows (device results pending). The CPU tiny-model test crosses its 16-token window and one 128-token HCA window. |
-| Context length | `max_model_len` up to 2048. The integration test runs 2048 with prompts of 6, 11 and 1,952 to 2,016 tokens plus 16 generated tokens (device results pending). Longer model lengths are refused by the factory. |
+| Context length | `max_model_len` up to 2048. The integration test runs 2048 with prompts of 6, 24 and 1,952 to 2,016 tokens plus 16 generated tokens (device results pending). Longer model lengths are refused by the factory. |
 | On-device sampling | Greedy on-device sampling (`all_greedy`) is the setting of the integration test and of the serve command (device results pending); covered by the CPU tiny-model test. Other sampling settings are untested. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test and the CPU tiny-model test. |
 | Prefix caching | Not supported. The factory rejects it. |

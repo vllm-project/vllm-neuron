@@ -34,11 +34,11 @@ checkpoint quantization.
 
 Prompts and model length
 ------------------------
-The two short prompts are the one-sentence prompts of the merged contrib
-tests, defined below. The third prompt is a long one of 1,952 to 2,016 tokens,
-built by ``_long_prompt`` from fixed word lists. It crosses the 128-token
-sliding window and 15 complete windows of the heavily compressed attention
-(ratio 128), which the short prompts do not reach. Both cases run at a
+The two short prompts, defined below, are neutral sentences of 6 and 24
+tokens. The third prompt is a long one of 1,952 to 2,016 tokens, built by
+``_long_prompt`` from fixed word lists. It crosses the 128-token sliding
+window and 15 complete windows of the heavily compressed attention (ratio
+128), which the short prompts do not reach. Both cases run at a
 2,048-token model length, the longest this implementation accepts (see the
 factory), with ``max_num_batched_tokens`` equal to it. Each case validates the
 logits of the first 16 generated tokens of each prompt.
@@ -69,7 +69,10 @@ wraps the vLLM ``LLM`` so that it returns dense per-token logits, and
 ``multi_prompt_logit_validation`` compares the three. ``result.passed`` is true
 when every prompt passes its two-way check against ``TOL_MAP``, or when the
 aggregate sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya check
-passes. The test asserts ``result.passed``.
+passes. The test asserts ``result.passed`` and the two per-prompt checks of
+``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and the largest L2
+error of the Neuron logits against FP32 stay under 1.5 times the largest error
+of the CPU BF16 reference against FP32 for the same prompt.
 """
 
 import importlib.util
@@ -112,7 +115,9 @@ HF_REVISION = utils.HF_REVISION
 # text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
 ]
 
 # The token range of the long prompt. MAX_LONG_PROMPT_TOKENS + OUTPUT_LENGTH
@@ -137,6 +142,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # One trn2.48xlarge node, single-node TP 64. 64 query heads and 1 shared KV
 # head: TP 64 gives each rank 1 query head and the KV head (replicated on all
@@ -366,6 +376,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
