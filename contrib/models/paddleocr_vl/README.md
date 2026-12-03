@@ -248,7 +248,15 @@ reference unties the LM head and resizes the position grid with
 `align_corners=False`, as the checkpoint's own code does (see
 `src/README.md`). The test needs 8 NeuronCores of one `trn2.48xlarge`. It
 registers the architecture in its own process and fails early unless
-`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
+`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`.
+
+vLLM forks the engine core from the test process, and a forked process hangs
+in its first multi-threaded torch op once its parent has run one (torch's CPU
+threads use GNU OpenMP, which does not survive a fork). The engine core runs
+such an op at startup, when it processes a dummy image of the largest size.
+So the test process runs torch on one thread with `OMP_NUM_THREADS=1`, and the
+HF reference runs in a forked child on all threads. Run the integration test
+in its own pytest process:
 
 ```bash
 pytest contrib/models/paddleocr_vl/test/integration/test_model.py \
