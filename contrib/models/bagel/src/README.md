@@ -121,6 +121,7 @@ smaller than `max_model_len` in that case.
 | Two short prompts (6 and 11 tokens) with 16 generated tokens, model length 2048 | Used by the integration test (logit validation) |
 | Logit accuracy for longer contexts; model length beyond 2048 tokens (up to 32768) | Untested |
 | On-device greedy sampling | Used by the integration test (`all_greedy`) |
+| Chat requests (`/v1/chat/completions`, the checkpoint's chat template) | Untested on a device; the checkpoint expects `<\|im_start\|>` ... `<\|im_end\|>` turns, and plain prompts get a degenerate greedy continuation |
 | Non-greedy on-device sampling, host sampling | Untested |
 | Image input, image generation | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |

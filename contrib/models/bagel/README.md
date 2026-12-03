@@ -90,18 +90,27 @@ The model-specific arguments:
   to serve the weights of the pinned revision, download that revision and pass
   its local directory as the model.
 
-Then send a request:
+Then send a chat request. `/v1/chat/completions` formats the messages with
+the chat template in the checkpoint's `tokenizer_config.json`, which frames
+each turn with `<|im_start|>` and `<|im_end|>`:
 
 ```bash
-curl http://127.0.0.1:8000/v1/completions \
+curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "ByteDance-Seed/BAGEL-7B-MoT",
-        "prompt": "The capital of France is",
+        "messages": [{"role": "user", "content": "The capital of France is"}],
         "max_tokens": 32,
         "temperature": 0
     }'
 ```
+
+BAGEL's own inference code frames every text input as an `<|im_start|>` ...
+`<|im_end|>` turn. A plain prompt without these markers, as a
+`/v1/completions` request sends it, gets a degenerate greedy continuation
+from this checkpoint: for the integration test prompt
+`The color of the sky is`, the HF FP32 reference of the test gives ` is`
+sixteen times.
 
 ### Offline inference with the Python API
 
@@ -128,7 +137,8 @@ llm = LLM(
 )
 
 sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
-for output in llm.generate(["The capital of France is"], sampling_params):
+messages = [{"role": "user", "content": "The capital of France is"}]
+for output in llm.chat(messages, sampling_params):
     print(output.outputs[0].text)
 ```
 
@@ -176,9 +186,12 @@ and LNC 1 and validates its logits against the HF reference of the language
 model (the HF `Qwen3ForCausalLM` with the QKV bias, a zero output projection
 bias and the understanding tensors), with two short prompts (6 and 11 tokens)
 and 16 generated tokens each at a 2048-token model length, batch 1 and batch
-4. It asserts `result.passed` of `multi_prompt_logit_validation` and needs 4
-NeuronCores of one `trn2.48xlarge`. The test registers the architecture in its
-own process, so `VLLM_WORKER_MULTIPROC_METHOD` must be unset or `fork`:
+4. It asserts `result.passed` of `multi_prompt_logit_validation` and, for
+every prompt, the per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
+(the largest L-inf and L2 errors against FP32 are below 1.5x those of the CPU
+BF16 reference). It needs 4 NeuronCores of one `trn2.48xlarge`. The test
+registers the architecture in its own process, so
+`VLLM_WORKER_MULTIPROC_METHOD` must be unset or `fork`:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \
@@ -255,8 +268,9 @@ are pending.
   2048-token model length, and model lengths above 2048 tokens (up to the
   checkpoint's `max_position_embeddings` of 32768), are untested.
 - Image input, image generation and the vision tower are not implemented.
-- Only `/v1/completions` is exercised. The chat template of the checkpoint and
-  `/v1/chat/completions` are untested.
+- The serve smoke sends plain `/v1/completions` prompts, which this
+  checkpoint continues degenerately (see Usage). `/v1/chat/completions` and
+  the chat template of the checkpoint are untested on a device.
 - Not tested: quantization, the FP8 KV cache, prefix caching, segmented
   (chunked) prefill on a device, decode context-length buckets, LoRA,
   speculative decoding, non-greedy on-device sampling, host sampling
