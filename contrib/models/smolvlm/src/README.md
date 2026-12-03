@@ -39,13 +39,12 @@ weight loaders fuse them into one `qkv_proj_weight` per rank and transpose each
 projection to `[in_features, out_features]`. The weight load casts each FP32
 checkpoint tensor to BF16.
 
-The KV cache helpers come from the plugin's shared `vllm_neuron.model.kv_cache`
-module: `paged_slot_indices` for the prefill KV write (it sends the `-1`
-padding slots to the null block), and `build_per_head_block_table` and
-`build_per_head_slot_mapping` for the decode kernel. The RoPE config of
-transformers 5 (`rope_parameters`) is read through
-`vllm_neuron.model.config_utils.hoist_rope_parameters`. Nothing is copied from
-another model package or from the plugin.
+The KV cache helpers come from the plugin's `vllm_neuron.model.kv_cache`:
+`paged_slot_indices` for the prefill KV write (it sends the `-1` padding slots
+to the null block), and `build_per_head_block_table` and
+`build_per_head_slot_mapping` for the decode kernel. The transformers 5 RoPE
+config (`rope_parameters`) is read through
+`vllm_neuron.model.config_utils.hoist_rope_parameters`.
 
 ## Parallelism
 
@@ -65,10 +64,7 @@ heads.
 - The decode graph compiles at `-O3` (`compiler_args_for`). Prefill keeps the
   base optimization level.
 
-The tested setup is TP 16 at LNC 1, the default LNC of vLLM Neuron
-0.32.0.1.3.0: 16 of the 128 logical NeuronCores of a `trn2.48xlarge`, with
-12 GiB of HBM per rank. In the validation run each worker logged 0.21 GiB of
-BF16 model weights.
+The tested setup is TP 16 at LNC 1 on one `trn2.48xlarge`.
 
 ## Prefill attention
 
@@ -95,17 +91,11 @@ without segmented prefill itself.
 ## Feature status
 
 "Exercised" means that the device integration test
-(`test/integration/test_model.py`: vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`,
-TP 16, LNC 1, batch 1 and 4, a 2048-token model length, two one-sentence
-prompts) runs the path; its results are in the validation report of the
-model folder's `README.md`. The same run also served the model with the
-Usage command, for three short prompts and one 1,450-token prompt with 512
-generated tokens; those serve smokes check that every token is returned, not
-the logits. "CPU-tested"
-means that a CPU-mode test in `test/unit/` covers it. "Implemented, not
-covered" means that the code path is here but no test covers it. "Not
-supported" means that the factory or the code refuses it, or that the code is
-not in this folder.
+(`test/integration/test_model.py`, results in the validation report of the
+model folder's `README.md`) runs the path. "CPU-tested" means that a CPU-mode
+test in `test/unit/` covers it. "Implemented, not covered" means that the code
+path is here but no test covers it. "Not supported" means that the factory or
+the code refuses it, or that the code is not in this folder.
 
 | Feature | Status |
 |---|---|
@@ -114,12 +104,12 @@ not in this folder.
 | More than one KV head per rank (the TP 16 decode branch) | Exercised (TP 16); CPU-tested at TP 2 with a tiny model that has 4 KV heads (2 per rank, NKI simulator) |
 | One KV head per rank (TP 32) | Implemented, not covered |
 | Other TP degrees | Implemented, not covered: only the TP 16 head split is CPU-tested |
-| Context length | Exercised at a 2048-token model length with two one-sentence prompts (6 and 11 tokens) and the logits of their first 16 generated tokens. The long-prompt serve smoke runs a 1,450-token prompt and 512 generated tokens (1,962 tokens in all) with no logit check. Accuracy past the short prompts, and model lengths above 2048 (up to the checkpoint's 8192 positions), are untested |
+| Context length | Exercised at a 2048-token model length with two one-sentence prompts (6 and 11 tokens) and their first 16 generated tokens. A 1,450-token prompt ran in a serve smoke with no logit check. Accuracy past the short prompts, and model lengths above 2048 (up to the checkpoint's 8192 positions), are untested |
 | Full prefill (`NF.flash_attention`), one step per prompt | Exercised; CPU-tested (the tiny end-to-end test) |
 | Padding slots (`-1`) in the prefill KV write | Exercised (6- and 11-token prompts in the 2,048-token prefill bucket); CPU-tested (the tiny end-to-end test pads a 60-token prompt to its 128-token bucket) |
 | Segmented prefill (a token budget below the model length) | Implemented, not covered |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Fused decode attention kernel | Exercised (16 tokens after prompts of 6 and 11 tokens, at a 2048-token model length); CPU-tested. The long-prompt serve smoke decodes 512 tokens after a 1,450-token prompt, with no logit check |
+| Fused decode attention kernel | Exercised (16 tokens after prompts of 6 and 11 tokens); CPU-tested |
 | Prefix caching | Not covered: every test disables prefix caching. The plugin allows it only with segmented prefill |
 | On-device greedy sampling | Exercised; CPU-tested |
 | Image input (vision encoder, connector) | Not supported (not implemented in this folder) |

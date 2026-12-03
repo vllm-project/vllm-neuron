@@ -119,11 +119,11 @@ class SmolVLMForConditionalGeneration(nn.Module):
         The implementation computes in BF16 only, so the served dtype must be
         BF16. The checkpoint stores FP32, and ``--dtype bfloat16`` selects it.
 
-        A chunked prefill must not run without segmented prefill. Without it, ``SmolVLMTextAttention.forward_prefill``
-        runs ``NF.flash_attention`` over the tokens of the step only. A prompt
-        that prefills in more than one step would then ignore the tokens of
-        its earlier steps, which are already in the KV cache. The model runner
-        of the plugin turns segmented prefill on by default when
+        A chunked prefill must not run without segmented prefill. Without it,
+        ``SmolVLMTextAttention.forward_prefill`` runs ``NF.flash_attention``
+        over the tokens of the step only, so a prompt that prefills in more
+        than one step would ignore the tokens of its earlier steps. The
+        plugin's model runner turns segmented prefill on by default when
         ``max_num_batched_tokens`` is below ``max_model_len`` and is a
         supported segment size, and it rejects prefix caching without
         segmented prefill. This check rejects the remaining chunked
