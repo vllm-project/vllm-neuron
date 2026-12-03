@@ -244,7 +244,8 @@ which reads the weights by Hub id, ran the same weights.
 The table compares Neuron with the CPU BF16 reference over the 16 generated
 tokens of each prompt (token 0 is the first): both cases pass on the per-prompt
 two-way check (2/2 prompts), while the aggregate σ-ratio is 1.0025 (above 1.0)
-and `agg_bc` is FAIL in both. Both argmax divergences have a gap of 0.0625,
+and `agg_bc` is FAIL in both, with `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x`
+2/2 in each case. Both argmax divergences have a gap of 0.0625,
 within one BF16 ULP at the larger of the two logits: at token 6 of prompt 1
 Neuron keeps the FP32 token `' almost'` where the CPU BF16 argmax differs, and
 at token 11 of prompt 2 the Neuron token differs from the FP32 token
