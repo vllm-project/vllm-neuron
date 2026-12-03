@@ -79,7 +79,14 @@ EFFECTIVE_PATCH = 28
 IMAGE_SIDE = 448
 MAX_PIXELS = IMAGE_SIDE * IMAGE_SIDE
 IMAGE_TOKENS = (IMAGE_SIDE // EFFECTIVE_PATCH) ** 2
-OCR_TEXT_LINES = ("THE QUICK BROWN", "FOX JUMPS 42")
+# Four lines of text, so that the transcription is longer than the 16 tokens
+# that the tests generate.
+OCR_TEXT_LINES = (
+    "THE QUICK BROWN FOX",
+    "JUMPS OVER THE LAZY",
+    "DOG NEAR THE RIVER",
+    "BANK AT 42 PAST 9",
+)
 # The instruction of the OCR prompt.
 OCR_INSTRUCTION = "Please output the text content from the image."
 
@@ -325,7 +332,7 @@ def hf_logits(
 
 
 def make_ocr_image():
-    """Draw the test page: two lines of black text on a white square.
+    """Draw the test page: four lines of black text on a white square.
 
     Pillow draws the text with its built-in font, so the pixels can differ
     between Pillow versions. ``image_digest`` keys the goldens to the pixels.
@@ -334,9 +341,9 @@ def make_ocr_image():
 
     image = Image.new("RGB", (IMAGE_SIDE, IMAGE_SIDE), "white")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=40)
+    font = ImageFont.load_default(size=32)
     for i, line in enumerate(OCR_TEXT_LINES):
-        draw.text((24, 120 + 110 * i), line, fill="black", font=font)
+        draw.text((24, 80 + 80 * i), line, fill="black", font=font)
     return image
 
 

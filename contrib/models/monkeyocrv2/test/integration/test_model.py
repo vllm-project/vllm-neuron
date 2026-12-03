@@ -19,7 +19,8 @@ test requires the ``fork`` start method.
 
 Prompts
 -------
-1. ``"The color of the sky is"`` (text, no chat template).
+1. ``"The human genome contains approximately three billion base pairs of
+   DNA, ..."`` (text, no chat template).
 2. ``"A short summary of the history of the printing press:"`` (text).
 3. An OCR request in the checkpoint's chat format: the 448 x 448 page of
    ``monkeyocrv2_reference.make_ocr_image`` and the instruction
@@ -134,7 +135,11 @@ ENCODER_NEURON_CONFIG = {
 }
 
 TEXT_PROMPTS = [
-    "The color of the sky is",
+    (
+        "The human genome contains approximately three billion base pairs of "
+        "DNA, encoding the genetic instructions for building and maintaining a "
+        "human organism."
+    ),
     "A short summary of the history of the printing press:",
 ]
 # The tokens of the OCR prompt: the chat template, 256 image tokens and the
@@ -297,7 +302,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     of the HF reference. It also sends the image of the OCR prompt: it
     collapses the image token run of the HF prompt ids to one token, vLLM
     expands it again, and the function checks that the expanded ids are the HF
-    ids.
+    ids. It sets ``ignore_eos``, so that every prompt generates
+    ``output_length`` tokens, as the HF reference does, and checks the count.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
@@ -323,7 +329,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
                     )
                 )
         sampling_params = SamplingParams(
-            temperature=0, max_tokens=output_length, logprobs=vocab_size
+            temperature=0,
+            max_tokens=output_length,
+            ignore_eos=True,
+            logprobs=vocab_size,
         )
         outputs = llm.generate(prompts, sampling_params)
 
@@ -335,6 +344,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
                 "image placeholder expansion."
             )
             completion = output.outputs[0]
+            assert len(completion.logprobs) == output_length, (
+                f"vLLM returned {len(completion.logprobs)} steps, expected "
+                f"{output_length}."
+            )
             rows = []
             for step, logprob_dict in enumerate(completion.logprobs):
                 assert len(logprob_dict) >= vocab_size, (
