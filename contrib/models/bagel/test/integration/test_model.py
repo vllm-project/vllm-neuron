@@ -4,49 +4,37 @@
 
 The test serves ``ByteDance-Seed/BAGEL-7B-MoT`` (the language model, text in
 and text out) through vLLM with the ``vllm-neuron`` plugin and compares the
-raw per-token logits with a HuggingFace golden reference, as
-``contrib/models/template`` does.
+raw per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``BagelForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``BagelForConditionalGeneration``. It reaches the engine core and the workers
+because they are forked from this process; a spawned process would resolve
+vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The language model has
-full causal attention on every layer (``use_sliding_window`` is false, and it
-has no ALiBi and no chunked or local attention), so the test has no
-long-prompt case. Contexts longer than these prompts are not validated by
-this test.
+Prompts and reference
+---------------------
+Each case prefills two short prompts in one step (``max_num_batched_tokens``
+equals the model length) and decodes ``OUTPUT_LENGTH`` tokens. The language
+model has full causal attention on every layer (no sliding window, ALiBi, or
+chunked or local attention), so the test has no long-prompt case.
 
-Golden reference
-----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. BF16 is the dtype of
-the checkpoint and the dtype that the engine serves. The installed
-transformers has no ``bagel`` model type, so the reference model is the HF
+on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is
+a BF16 pass teacher-forced along the FP32 greedy sequence. The installed
+transformers has no ``bagel`` model type, so the reference is the HF
 ``Qwen3ForCausalLM`` built from ``llm_config`` with the QKV bias, a zero output
 projection bias, and the understanding tensors of the language model and the
-LM head (``test/bagel_reference.py``). ``golden_variant`` keeps its cache key
-apart from goldens of other reference code. vLLM's BAGEL config class gives
-the target dtype.
+LM head (``test/bagel_reference.py``).
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: every
+prompt passes the two-way check against ``TOL_MAP``, or the aggregate sigma
+ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
 
 Running
 -------
@@ -58,9 +46,9 @@ The test needs 4 NeuronCores at LNC 1 on one trn2.48xlarge:
 Set ``BAGEL_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, the test downloads the configs, the tokenizer and
 ``ema.safetensors`` (about 29 GB) of the pinned revision from the HuggingFace
-Hub. A first run computes the HF references on the host CPU and compiles the
-graphs. The test raises the vLLM and compiler default timeouts for that
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Hub. The first run computes the HF references and compiles the graphs, so the
+test raises the vLLM and compiler default timeouts (``_COMPILE_TIMEOUTS``)
+unless they are set.
 """
 
 import importlib.util
@@ -99,18 +87,16 @@ ARCHITECTURE = "BagelForConditionalGeneration"
 MODEL_ID = "ByteDance-Seed/BAGEL-7B-MoT"
 # The HF revision that the tests and the README pin.
 REVISION = "5019f57d168e5816e8f3f701b17cc816bb7cf24b"
-# A local snapshot of REVISION. Without it, the test downloads REVISION and
-# serves the downloaded snapshot.
+# A local snapshot of REVISION. Without it, the test downloads REVISION.
 CHECKPOINT_ENV = "BAGEL_CHECKPOINT_DIR"
 assert REVISION == _reference.REVISION
 assert CHECKPOINT_ENV == _reference.CHECKPOINT_ENV
 
 # 28 Q heads and 4 KV heads. TP 4 gives each rank 7 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 4
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# language model and LM head weights take about 3.8 GB per rank at TP 4.
+# vLLM Neuron 0.32 defaults to LNC 1, but a Kubernetes device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly. The BF16 weights
+# take about 3.8 GB per rank at TP 4, of 12 GiB of HBM per core at LNC 1.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -123,7 +109,7 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
+# The bf16 dense-golden tolerance map of the template. The argmax
 # (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
 # real correctness bug and must not be widened to hide it. The per-K upper
 # bounds bound the allowed top-K logit drift.
@@ -140,7 +126,7 @@ GOLDEN_VARIANT = "bagel_text_qwen3_reference"
 
 # The first start compiles the 28-layer graphs and computes the HF references.
 # These values raise vLLM's defaults (600 s for the engine start, 600 s for the
-# compile of one graph, 300 s for one model execution) as a margin for that.
+# compile of one graph, 300 s for one model execution).
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -159,10 +145,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``BagelForConditionalGeneration`` class, which
-    has no ``from_configs``.
+    A spawned child resolves vLLM's own ``BagelForConditionalGeneration``
+    class, which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -178,10 +162,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has 151,643 base tokens, and the model scores
-    152,064 ids, so each step would return a different subset and rows of
-    different lengths. This function requests all ``vocab_size`` ids and
-    builds each row with that length, the width of the HF reference.
+    gets back. The tokenizer has 151,643 base tokens and the model scores
+    152,064 ids, so its rows would differ in length. This function requests all
+    ``vocab_size`` ids and builds each row at that width, the width of the HF
+    reference.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``

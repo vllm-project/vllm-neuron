@@ -16,13 +16,13 @@ and the LM head. It is registered for the architecture
 | `weight_loaders.py` | The fused QKV bias loader and the loader of one MLP chunk |
 | `linear_f32_out.py` | `linear_f32_out`: `x_t.T @ weight` with a float32 result (kernel or torch) |
 | `kernels/linear_f32_out.py` | NKI kernel: dense projection with float32 PSUM accumulation and a float32 output |
-| `mlp_f32.py` | `mlp_f32_out`: the SiLU-gated MLP on the nkilib CTE kernel with a float32 output, adapted from `mlp` in `vllm_neuron/functional/mlp.py` of vLLM Neuron 0.32.0.1.3.0 |
+| `mlp_f32.py` | `mlp_f32_out`: the SiLU-gated MLP on the nkilib CTE kernel with a float32 output |
 
-`mlp_f32.py` is a copy of part of a shared module, by design: `NF.mlp` of
-0.32.0.1.3.0 sends a small token count (decode) to the TKG kernel, which
-cannot give a float32 output with bf16 weights. The copy keeps the same nkilib
-kernel call and sends every call to the CTE kernel. It covers only the form
-that this model uses (no norm, no bias, no quantization).
+`mlp_f32.py` is adapted from `mlp` in `vllm_neuron/functional/mlp.py` of vLLM
+Neuron 0.32.0.1.3.0. `NF.mlp` sends a small token count (decode) to the TKG
+kernel, which cannot give a float32 output with bf16 weights; `mlp_f32_out`
+keeps the same nkilib kernel call, sends every call to the CTE kernel, and
+covers only the form that this model uses (no norm, no bias, no quantization).
 
 ## Architecture
 
