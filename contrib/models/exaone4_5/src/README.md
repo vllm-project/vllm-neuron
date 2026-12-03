@@ -73,26 +73,30 @@ loaded.
   The model moves the positions into that frame and passes the window start
   (`swa_start_pos_ids`) to the kernel.
 - At LNC 1 (the tested setup) a trimmed sliding-layer table is 132 blocks of
-  32 tokens (4224 tokens, a multiple of the kernel's 128-token tile). Other
-  LNC degrees are untested.
+  32 tokens (4224 tokens, a multiple of the kernel's 128-token tile). On
+  vLLM Neuron 0.32.0.1.3.0 the plugin logs that the decode attention reduces
+  its KV block length from 32 to 1 token at this 4224-token decode context,
+  which it says makes decode slower. Other LNC degrees are untested.
 
 ## Feature Status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending (see the validation
-report in `../README.md`). The rows below say what the code supports, what the
-integration test runs on the device, and what the CPU unit tests cover.
+The device rows below come from the vLLM Neuron 0.32.0.1.3.0 run in the
+validation report of `../README.md` (TP 8 and LNC 1 on one `trn2.48xlarge`):
+both integration cases, the 37 CPU unit tests and both serve smokes passed.
+The rows say what the code supports, what the integration test runs on the
+device, and what the CPU unit tests cover.
 
 | Feature | Status |
 |---|---|
-| Text generation | Supported. The integration test validates the logits at TP 8 and LNC 1 (device results pending). |
+| Text generation | Supported. The integration test validates the logits at TP 8 and LNC 1, and both of its cases pass on vLLM Neuron 0.32.0.1.3.0. The serve smokes run the same setup through `vllm serve`. |
 | Image and video input | Not supported. The vision tower is not implemented, and the factory does not declare vLLM's multimodal interface, so vLLM serves the checkpoint as a text model. |
 | Tensor parallelism | The code supports TP sizes that divide the 40 Q heads, are a divisor or a multiple of the 8 KV heads, and divide the 27392 MLP columns and the 153600-entry vocabulary (TP 1, 2, 4 and 8). The integration test runs TP 8. TP 2 runs in the CPU unit tests with a tiny model; TP 4 and TP 8 are only built there (on the meta device). |
-| Sliding-window attention | The integration test runs a prompt of 4,480 to 4,736 tokens across the 4096-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4. The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
-| Context length | The integration test validates the logits up to the long prompt plus 16 generated tokens, at an 8192-token model length. Longer prompts, and model lengths above 8192 up to 262144, are untested. |
+| Sliding-window attention | The integration test runs a 4,589-token prompt (the test accepts 4,480 to 4,736 tokens) across the 4096-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4. The long-prompt serve smoke (7,080 prompt tokens, 1,024 generated) also crosses the window but checks only that the request completes. The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
+| Context length | The integration test validates the logits up to 4,605 positions (the 4,589-token prompt plus 16 generated tokens), at an 8192-token model length. The long-prompt serve smoke reaches 8,104 of the 8,192 positions and checks only the token counts and the finish reason. Logit accuracy past 4,605 positions, and model lengths above 8192 up to 262144, are untested. |
 | Single-step prefill (segmented prefill off) | The integration test and the serve command use it: each prompt prefills in one step, padded to the 8192-token prefill bucket. |
 | Chunked prefill with segmented prefill | Runs in the CPU unit tests only (a 900-token prompt in two 512-token steps at TP 2), not on Neuron. |
-| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. The CPU unit tests also run a batch of two different prompts. Other batch sizes are untested. |
-| On-device sampling | The integration test uses greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
+| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. The CPU unit tests also run a batch of two different prompts, and the serve smoke sends one request with three different prompts (not compared with a reference). Other batch sizes are untested. |
+| On-device sampling | The integration test and the serve command use greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
 | Quantization | Not supported. The config refuses a dtype other than BF16, and the factory a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16. |
 | RoPE types | `llama3` and `default`. The config refuses any other type. |

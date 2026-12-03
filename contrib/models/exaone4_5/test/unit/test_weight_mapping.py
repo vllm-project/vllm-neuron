@@ -207,7 +207,7 @@ def test_tp4_mlp_chunks(monkeypatch):
 def single_process_group(tmp_path):
     """Give the pipelined checkpoint loader a one-rank gloo process group.
 
-    The group uses a file store in ``tmp_path``, so it opens no network port.
+    The group meets through a file store in ``tmp_path``, not a TCP store.
     """
     import torch.distributed as dist
 
