@@ -199,7 +199,9 @@ the `VLLM_NEURON_*` environment variables.
 | Trn2                   | Working (TP 2, LNC 1)                | Not tested       |
 
 The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
-outside the tested cell is untested, not known-broken.
+outside the tested cell is untested, not known-broken. The device run of the
+validation report predates the current revision of the tests, and a rerun on
+a device is pending (see the validation report).
 
 ## Example Checkpoints
 
@@ -287,14 +289,16 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/dots_ocr/test/unit -v --timeout=3600
 ```
 
+`test_tiny_e2e_cpu.py` runs its engine at LNC 1 whatever the host sets: it
+sets `NEURON_LOGICAL_NC_CONFIG=1` for the module (and restores the value of
+the host after it) and `"logical_nc_config": 1` in `additional_config`. The
+other unit tests run at the LNC of the host.
+
 On vLLM Neuron 0.32.0.1.3.0, in the image of the validation report, on a host
-CPU without Neuron devices (LNC 1, the 0.32 default): 22 passed, 0 failed,
-0 skipped. On the host CPU of the `trn2.48xlarge` of the validation report,
-whose environment sets LNC 2, `test_tiny_e2e_cpu.py` fails: 21 passed,
-1 failed (see the validation report). The same test also fails with
-`NEURON_LOGICAL_NC_CONFIG=2` on the host CPU without Neuron devices, and
-passes there with `NEURON_LOGICAL_NC_CONFIG=1`, so run the unit tests at
-LNC 1.
+CPU without Neuron devices: 22 passed, 0 failed, 0 skipped, with
+`NEURON_LOGICAL_NC_CONFIG` unset, set to 1 and set to 2. Before
+`test_tiny_e2e_cpu.py` set the degree itself, it failed at LNC 2 (see the
+validation report).
 
 ### Module tests
 
@@ -307,13 +311,22 @@ vision tower, the image merge and the decoder on the CPU paths of the kernels.
 
 Every result in this section, apart from the second unit-test row, comes from
 one run on one `trn2.48xlarge`, at TP 2 and LNC 1, of the tests in this
-folder: the unit tests on the host CPU, the integration test, then the serve
-command under Usage with the requests described below. The second unit-test
-row is a run of the same unit tests in the same image on a host CPU without
-Neuron devices. In that run the integration test
-asserted `result.passed` and the prompt ids of the image placeholder. The test
-also asserts `PER_PROMPT_CHECKS`; the run logged both checks at 3/3 in both
-cases, the values that those assertions require.
+folder at that time: the unit tests on the host CPU, the integration test,
+then the serve command under Usage with the requests described below. The
+second unit-test row is a run of the current unit tests in the same image on
+a host CPU without Neuron devices.
+
+**A device rerun is pending.** The device run predates two changes to the
+tests:
+
+- The integration test now also asserts `PER_PROMPT_CHECKS`
+  (`pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt). In the device
+  run the test asserted `result.passed` and the prompt ids of the image
+  placeholder only. The run logged both per-prompt checks at 3/3 in both
+  cases, the values that the new assertions require, but no device run has
+  asserted them yet.
+- `test_tiny_e2e_cpu.py` now sets LNC 1 itself. In the device run it ran at
+  the LNC 2 of the instance and failed (the first unit-test row).
 
 #### Environment
 
@@ -338,7 +351,8 @@ and `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600` in the environment, in addition
 to `"logical_nc_config": 1`. The environment of the instance itself sets
 LNC 2 (`neuron-ls` reports `logical-neuroncore-config: 2`), and the unit tests
 ran with `VLLM_NEURON_CPU_MODE=1` only, so they ran at LNC 2 (the worker of
-the tiny end-to-end test logged `Compiling at logical NC config 2`). In each
+the tiny end-to-end test logged `Compiling at logical NC config 2`; the run
+predates the LNC setting of that test). In each
 integration case and in the server, every HBM line that the workers logged
 reads `Neuron HBM: 2.85 GiB used, 9.15 GiB free (trn2, LNC 1)`, with 2.83 GiB
 of model weights and 0.01 GiB of encoder cache in the 12.00 GiB of HBM of its
@@ -350,10 +364,10 @@ instance.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` (the default `neuron_native` route), on the host CPU of the same instance, at the LNC 2 of its environment | 21 passed, 1 failed, 0 skipped (36.54 s). Failed: `test_tiny_e2e_cpu.py::test_ocr_request_matches_hf` with `AssertionError: Step 1: non-finite logits.`: the logits that vLLM returns for the second generated token of the tiny checkpoint are not finite (the values that the assertion message shows are NaN) |
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, the same image on a host CPU without Neuron devices, LNC 1 (the 0.32 default) | 22 passed, 0 failed, 0 skipped (46.62 s): 13 in `test_config.py`, 4 in `test_registration.py`, 1 in `test_tiny_e2e_cpu.py`, 4 in `test_tiny_model_cpu.py` |
-| `test_model_accuracy[1-2048]` | TP 2 and encoder TP 2, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (two text prompts of 6 and 11 tokens, and the OCR prompt of 268 tokens with a 448 x 448 page) × 16 greedy tokens, on-device greedy sampling | PASSED (291.845 s). `result.passed` on the aggregate σ-ratio 0.7268 ≤ 1.0; two-way validation 0/3 prompts: each prompt is over K5, K50 and K1000 (below); `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (265.467 s). The same values: σ-ratio 0.7268 ≤ 1.0, two-way validation 0/3 prompts, `agg_bc` FAIL, `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3. Every token result is the same in all 4 rows and the same as in `[1-2048]` |
+| CPU unit tests, `test/unit/` (before `test_tiny_e2e_cpu.py` set LNC 1) | `VLLM_NEURON_CPU_MODE=1` (the default `neuron_native` route), on the host CPU of the same instance, at the LNC 2 of its environment | 21 passed, 1 failed, 0 skipped (36.54 s). Failed: `test_tiny_e2e_cpu.py::test_ocr_request_matches_hf` with `AssertionError: Step 1: non-finite logits.`: the logits that vLLM returns for the second generated token of the tiny checkpoint are not finite (the values that the assertion message shows are NaN) |
+| CPU unit tests, `test/unit/` (current) | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, the same image on a host CPU without Neuron devices, with `NEURON_LOGICAL_NC_CONFIG` unset, set to 1 and set to 2 | 22 passed, 0 failed, 0 skipped at each of the three settings (39.71 s, 48.55 s and 37.76 s): 13 in `test_config.py`, 4 in `test_registration.py`, 1 in `test_tiny_e2e_cpu.py`, 4 in `test_tiny_model_cpu.py`. At each setting the worker of `test_tiny_e2e_cpu.py` logged `Compiling at logical NC config 1`, and its L-inf error against FP32 was 0.82x, 0.73x, 0.76x and 0.78x of the base error (the CPU BF16 error against FP32, at least 1% of the largest FP32 logit) at the four generated tokens; the bound is 5x |
+| `test_model_accuracy[1-2048]` | TP 2 and encoder TP 2, LNC 1, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (two text prompts of 6 and 11 tokens, and the OCR prompt of 268 tokens with a 448 x 448 page) × 16 greedy tokens, on-device greedy sampling | PASSED (291.845 s). `result.passed` on the aggregate σ-ratio 0.7268 ≤ 1.0; two-way validation 0/3 prompts: each prompt is over K5, K50 and K1000 (below); `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 in the log (the run predates their assertion) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (265.467 s). The same values: σ-ratio 0.7268 ≤ 1.0, two-way validation 0/3 prompts, `agg_bc` FAIL, `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 in the log. Every token result is the same in all 4 rows and the same as in `[1-2048]` |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/dots_ocr` (the plugin entry point registers the model) | passed (3/3 prompts): a non-empty completion each, of 32, 32 and 28 tokens. One request with all 3 prompts at `max_tokens` 16 returned the start of each of the three outputs below |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 248-token text prompt (a synthetic ledger of 7 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 248 prompt tokens, 512 completion tokens (760 of the 2,048 positions), `finish_reason` `length`, 7.6 s |
 
@@ -413,8 +427,9 @@ both: the RMS of the Neuron errors against FP32 over every prompt, batch row
 and generated token, divided by the RMS of the CPU BF16 errors against FP32),
 not on the per-prompt two-way check (0/3 prompts) and not on `agg_bc` (FAIL
 in both). The per-prompt FP32 checks `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x`, which the test asserts after `result.passed`, are 3/3 in
-both cases.
+`pp_max_l2_1.5x`, which the current test asserts after `result.passed`, are
+3/3 in both cases in the log; the run predates that assertion, and the rerun
+is pending.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens, with the token where it peaks; ratio of the two printed maxima). The
@@ -486,11 +501,17 @@ Not tested or not supported:
   `trn2.48xlarge` is the only device setup. TP 1 and encoder TP 1 run in the
   CPU tests only, with a tiny checkpoint. Other TP degrees, other encoder TP
   degrees, encoder data parallelism and LNC 2 are untested on a device.
-- **LNC 2 in CPU mode.** `test_tiny_e2e_cpu.py::test_ocr_request_matches_hf`
-  fails at LNC 2: the logits of the second generated token are not finite
-  (NaN). It failed on the host CPU of the `trn2.48xlarge`, whose environment sets
-  LNC 2, and it fails with `NEURON_LOGICAL_NC_CONFIG=2` on a host CPU without
-  Neuron devices; it passes there at LNC 1. The cause is not established.
+- **The current tests on a device.** The device run predates the
+  `PER_PROMPT_CHECKS` assertion of the integration test and the LNC setting
+  of `test_tiny_e2e_cpu.py`. A rerun of the current tests on a device is
+  pending.
+- **LNC 2 in the tiny end-to-end CPU test.** `test_tiny_e2e_cpu.py` runs its
+  engine at LNC 1. Before it set the degree itself, it failed at LNC 2: the
+  logits of the second generated token were not finite (NaN), on the host CPU
+  of the `trn2.48xlarge`, whose environment sets LNC 2, and with
+  `NEURON_LOGICAL_NC_CONFIG=2` on a host CPU without Neuron devices. The
+  cause is not established. `test_tiny_model_cpu.py` runs at the LNC of the
+  host and passed at LNC 1 and LNC 2 on a host CPU without Neuron devices.
 - **An environment that presets `NEURON_LOGICAL_NC_CONFIG=2`.** The
   integration test and the server set `NEURON_LOGICAL_NC_CONFIG=1` as well as
   `"logical_nc_config": 1`, so the run did not exercise

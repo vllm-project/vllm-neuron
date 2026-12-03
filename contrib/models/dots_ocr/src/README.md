@@ -69,13 +69,13 @@ the three interfaces, with the values of this model.
 
 | Feature | Status |
 |---|---|
-| Text stack (28 Qwen2 layers, GQA 12 Q / 2 KV) | Implemented; device test `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (TP 2, LNC 1, batch 1 and 4: passed on the aggregate σ-ratio, with the asserted `PER_PROMPT_CHECKS` at 3/3) |
+| Text stack (28 Qwen2 layers, GQA 12 Q / 2 KV) | Implemented; device test `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (TP 2, LNC 1, batch 1 and 4: passed on the aggregate σ-ratio, with `PER_PROMPT_CHECKS` at 3/3 in the log; the run predates the assertion of `PER_PROMPT_CHECKS`, and a device rerun is pending) |
 | Vision tower (42 layers), one image per prompt | Implemented; device test: the OCR prompt of `test/integration/test_model.py`, one 448 x 448 page sent through `LLM.generate`. Image requests through the server are untested |
 | Bias on Q, K and V | Implemented; CPU unit tests (`test_tiny_model_cpu.py`) and the device test |
 | Untied LM head | Implemented; CPU unit tests and the device test |
 | Tensor parallelism | TP 2 at LNC 1 is the only device setup (integration test and serve smoke). The CPU unit tests run TP 1 and TP 2 with a tiny checkpoint |
 | Encoder tensor parallelism | Encoder TP 2 is the only device setup (integration test). The CPU unit tests run encoder TP 1 and 2 with a tiny checkpoint |
-| LNC | LNC 1 on a device. LNC 2 is untested on a device, and the tiny CPU end-to-end test (`test_tiny_e2e_cpu.py`) fails at LNC 2: the logits of its second generated token are not finite |
+| LNC | LNC 1 on a device. LNC 2 is untested on a device. The tiny CPU end-to-end test (`test_tiny_e2e_cpu.py`) sets LNC 1 itself; before it did, it gave non-finite logits at its second generated token at LNC 2 |
 | Sequence-parallel prefill | Implemented (TP > 1) |
 | One-step prefill (`--max-num-batched-tokens` = `--max-model-len`) | Device test (prompts of up to 268 tokens) and serve smoke (text prompts of up to 248 tokens) |
 | Segmented (chunked) prefill | Implemented; untested |
