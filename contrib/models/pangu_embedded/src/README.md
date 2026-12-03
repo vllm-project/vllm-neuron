@@ -97,18 +97,20 @@ KV head on several ranks goes to each of them). The other tensors load through
 
 ## Feature Status
 
-Device results are pending (see the validation report in `../README.md`). The
-rows below say what the code supports and what the CPU unit tests cover.
+The integration test, the serve smoke and the CPU unit tests ran on vLLM
+Neuron 0.32.0.1.3.0 at TP 8 and LNC 1 on one `trn2.48xlarge` (see the
+validation report in `../README.md`). The rows below say what the code
+supports and which of those runs covers it.
 
 | Feature | Status |
 |---|---|
 | Tensor parallelism | TP sizes that divide the 32 Q heads, the 12800 MLP columns and the vocabulary and are a divisor or a multiple of the 8 KV heads (TP 1, 2, 4, 8, 16 and 32). The integration test runs TP 8 at LNC 1 (4 Q heads and 1 KV head per rank). TP 2 and TP 4 run in the CPU unit tests; TP 8 and TP 16 are only built there. |
 | Sequence parallelism (prefill) | Supported; runs in the CPU unit tests at TP 2 and TP 4. |
-| Q/K/V and O bias | Supported; the CPU unit tests check the shards, the load and the attention outputs against the HF Llama attention with `attention_bias=True`. |
-| Context length | The integration test validates two short prompts at a 2048-token model length. Longer prompts and other model lengths up to 32768 are untested. |
-| Single-step prefill | Used by the integration test and the serve command, padded to the 2048-token prefill bucket. |
+| Q/K/V and O bias | Supported; the integration test runs the biased projections on device, and the CPU unit tests check the shards, the load and the attention outputs against the HF Llama attention with `attention_bias=True`. |
+| Context length | The integration test validates the logits of two short prompts (7 and 12 tokens) at a 2048-token model length. The serve long-prompt smoke completes one 1,458-token prompt with 512 generated tokens, without a reference comparison. Logit accuracy for longer prompts and other model lengths up to 32768 is untested. |
+| Single-step prefill | Used by the integration test and the serve smoke (prompts of up to 1,458 tokens), padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | CPU unit tests only (NKI simulator and torch fallbacks). |
-| On-device sampling, batch size | The integration test uses greedy sampling (`all_greedy`) at batch 1 and 4, with the same prompt in every row. Other settings are untested. |
+| On-device sampling, batch size | The integration test uses greedy sampling (`all_greedy`) at batch 1 and 4, with the same prompt in every row, and the serve smoke sends at most 3 prompts in one request. Other settings are untested. |
 | Quantization, FP8 KV cache | Not supported; the factory refuses them. |
 | MLP bias, tied embeddings, RoPE scaling | Not supported; the factory refuses them. |
 | Other openPangu variants | Not supported; the factory refuses MLA attention, routed experts, attention sinks, sliding windows and `is_causal: false`. |
