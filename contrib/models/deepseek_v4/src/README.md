@@ -7,8 +7,8 @@ This directory holds the native (`neuron_native`) implementation of
 FP4 weights; the model dequantizes them once at load time and serves BF16.
 Every row below was read out of the code in this directory or out of the
 tests in `../test/`. "Untested on device" means that the code path exists and
-the device run of this folder does not cover it. The device results of vLLM
-Neuron 0.32.0.1.3.0 are pending (see the validation report in `../README.md`).
+the device run of this folder does not cover it. The device results are in
+the vLLM Neuron 0.32.0.1.3.0 validation report in `../README.md`.
 
 ## Architecture
 
@@ -104,15 +104,15 @@ the outputs with the routing weights of the local experts.
 
 | Feature | Status |
 |---|---|
-| FP8 / FP4 checkpoint, BF16 weights and KV cache | The dequantization is covered by the CPU unit tests (against an independent decode of the bits). The CPU tiny-model test loads a tiny random checkpoint in the same format through `LLM()` and compares the logits with transformers. Device results pending. |
-| Tensor parallelism with expert parallelism | TP 64 / EP 64 at LNC 2 is the configuration of the integration test (device results pending). The CPU unit tests build all 64 ranks of that layout on the meta device and check the weight mapping against the pinned checkpoint index, and run TP 4 / EP 4 on a tiny checkpoint with the per-rank head and expert counts of TP 64 / EP 64. Other degrees are untested on device. |
+| FP8 / FP4 checkpoint, BF16 weights and KV cache | The dequantization is covered by the CPU unit tests (against an independent decode of the bits). The CPU tiny-model test loads a tiny random checkpoint in the same format through `LLM()` and compares the logits with transformers. On Neuron, the integration test and the serve smoke load the pinned FP8 / FP4 checkpoint at TP 64 / EP 64. |
+| Tensor parallelism with expert parallelism | TP 64 / EP 64 at LNC 2 passed the integration test and the serve smoke on Neuron. The CPU unit tests build all 64 ranks of that layout on the meta device and check the weight mapping against the pinned checkpoint index, and run TP 4 / EP 4 on a tiny checkpoint with the per-rank head and expert counts of TP 64 / EP 64. Other degrees are untested on device. |
 | Tensor parallelism without expert parallelism | Covered by the CPU tiny-model test at TP 2. Untested on device. |
-| Prefill in one step | The integration test prefills each prompt in one 2048-token step (device results pending); covered by the CPU tiny-model test. |
+| Prefill in one step | The integration test prefills each prompt in one 2048-token step on Neuron; covered by the CPU tiny-model test. |
 | Chunked prefill | The attention attends to the whole cached context of each request, so a prompt can prefill over several steps. Covered by the CPU tiny-model test (64-token steps). Untested on device. |
-| Decode | The integration test validates 16 generated tokens per prompt in the 1-sequence and the 4-sequence decode graph (device results pending); covered by the CPU tiny-model test (12 tokens). |
-| Sliding window, CSA and HCA attention | The integration test has a prompt of 1,952 to 2,016 tokens that crosses the 128-token sliding window and 15 HCA windows (device results pending). The CPU tiny-model test crosses its 16-token window and one 128-token HCA window. |
-| Context length | `max_model_len` up to 2048. The integration test runs 2048 with prompts of 6, 24 and 1,952 to 2,016 tokens plus 16 generated tokens (device results pending). Longer model lengths are refused by the factory. |
-| On-device sampling | Greedy on-device sampling (`all_greedy`) is the setting of the integration test and of the serve command (device results pending); covered by the CPU tiny-model test. Other sampling settings are untested. |
+| Decode | The integration test validates 16 generated tokens per prompt in the 1-sequence and the 4-sequence decode graph on Neuron, and the serve smoke generates 32 and 128 tokens; covered by the CPU tiny-model test (12 tokens). |
+| Sliding window, CSA and HCA attention | The integration test has a 2,002-token prompt that crosses the 128-token sliding window and 15 HCA windows on Neuron. The CPU tiny-model test crosses its 16-token window and one 128-token HCA window. |
+| Context length | `max_model_len` up to 2048. The integration test runs 2048 with prompts of 6, 24 and 2,002 tokens plus 16 generated tokens, and the long-prompt serve smoke 1,837 prompt tokens plus 128 generated. Longer model lengths are refused by the factory. |
+| On-device sampling | Greedy on-device sampling (`all_greedy`) is the setting of the integration test and of the serve smoke on Neuron; covered by the CPU tiny-model test. Other sampling settings are untested. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test and the CPU tiny-model test. |
 | Prefix caching | Not supported. The factory rejects it. |
 | Lightning Indexer | Not run (exact up to 2048 tokens, see "Limits"). |
