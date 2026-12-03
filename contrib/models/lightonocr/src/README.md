@@ -86,8 +86,7 @@ scheduler's encoder cache budget. The factory declares none of these hooks.
   mode), the torch path of `NF.mlp` would normalize in BF16, which differs
   from the FP32 `Qwen3RMSNorm` of HF; the decode MLP then adds the residual
   and normalizes with `mlp_norm.py` (FP32, then cast back) before `NF.mlp`.
-  This is the only copied code: one function of 10 lines, so that the CPU
-  path matches HF without a change to the shared MLP.
+  This 10-line function is the only copied code.
 - Vision: `NF.qkv_proj`, the 2D rope in torch, `NF.flash_attention` with
   `bound_min` / `bound_max` per row (non-causal), `NF.o_proj` and `NF.mlp`.
   The patch embedding, the norms, the projector and the cache write are torch.
@@ -126,18 +125,18 @@ the image as pixel data.
 
 ## Feature status
 
+Device results are from vLLM Neuron 0.32.0.1.3.0 at TP 8 and LNC 1.
+
 | Feature | Status |
 |---|---|
-| OCR request (one image and an instruction), BF16 | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 at TP 8 and LNC 1, batch 1 and 4 (a 1176 x 1540 page, 9240 patches, 2310 image tokens, 16 generated tokens), through `LLM.generate`; not run through `vllm serve`. CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 392 x 504 image) |
-| Text prompt, model length 4096 | Covered by the integration test on 0.32.0.1.3.0 (`The color of the sky is`, 16 generated tokens); the serve smokes on 0.32.0.1.3.0 ran three short prompts and one 2,311-token prompt with no reference comparison |
-| Contexts above 2,345 tokens (the OCR prompt plus 16 generated tokens) | No logit check; the long-prompt serve smoke reached 2,823 positions with no reference comparison |
-| Contexts above 2,823 tokens, model length above 4096 | Untested |
-| One-step prefill (segmented prefill off) | Used by the integration test and the serve smokes on 0.32.0.1.3.0 (prompts of up to 2,329 tokens) |
-| Batch decode | Covered by the batch-4 integration case on 0.32.0.1.3.0 (decode graph for 4 sequences) |
+| OCR request (one image and an instruction), BF16 | Covered by the integration test at batch 1 and 4 (a 1176 x 1540 page, 2310 image tokens, 16 generated tokens), through `LLM.generate`; not run through `vllm serve`. CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 392 x 504 image) |
+| Text prompt | Covered by the integration test (`The color of the sky is`); the serve smokes ran three short prompts and one 2,311-token prompt with no reference comparison |
+| Context length | Logits checked up to 2,345 tokens; the long-prompt serve smoke reached 2,823 tokens with no reference comparison; contexts above 2,823 tokens and a model length above 4096 are untested |
+| One-step prefill (segmented prefill off) | Used by the integration test and the serve smokes |
+| Batch decode | Covered by the batch-4 integration case |
+| On-device greedy sampling | Used by the integration test and the serve smokes |
 | Segmented (chunked) prefill | In the code, untested |
-| More than one image in one prompt | Untested |
-| On-device greedy sampling | Used by the integration test and the serve smokes on 0.32.0.1.3.0 |
-| Non-greedy on-device sampling | Untested |
+| More than one image per prompt, non-greedy on-device sampling | Untested |
+| Prefix caching, LoRA, speculative decoding | Untested |
 | Precomputed image embeddings, disaggregated encoder | Not supported |
 | Quantization, FP8 KV cache | Not implemented |
-| Prefix caching, LoRA, speculative decoding | Untested |
