@@ -83,9 +83,9 @@ torch. The decode graph and the encoder graph compile at `-O3`
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 8 on device (results pending); TP 2 in the CPU tests | TP 8 gives each rank 5 Q heads and 1 KV head. The TP degree must divide the 40 Q heads and the 152064 vocabulary rows. |
+| Text TP | TP 8 at LNC 2 on device; TP 2 in the CPU tests | TP 8 gives each rank 5 Q heads and 1 KV head. The TP degree must divide the 40 Q heads and the 152064 vocabulary rows. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision encoder TP | Encoder TP 8 on device (results pending); encoder TP 2 in the CPU tests | The 25 heads pad to 32 at TP 8 (4 head slots per rank, 7 pad heads with zero weights). Set `"tp_size"` in `encoder_neuron_config`; without it the encoder runs at TP 1 with encoder DP over the ranks, and the model logs a warning. |
+| Vision encoder TP | Encoder TP 8 on device; encoder TP 2 in the CPU tests | The 25 heads pad to 32 at TP 8 (4 head slots per rank, 7 pad heads with zero weights). Set `"tp_size"` in `encoder_neuron_config`; without it the encoder runs at TP 1 with encoder DP over the ranks, and the model logs a warning. |
 | Vision encoder DP | Untested | The encoder scatters and gathers the tiles over the encoder DP group. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
 
@@ -110,13 +110,16 @@ torch. The decode graph and the encoder graph compile at `-O3`
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 tile per image | Device results pending | `test/integration/test_model.py` (TP 8, LNC 2; batch 1 and 4) |
-| Image merge, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
+| Text and image prompts, one 448 x 448 tile per image | Yes on device: logits within the bounds for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 (prompt ids without spaces, see the README serve smoke) | `test/integration/test_model.py` (TP 8, LNC 2) |
+| Image merge, prefill, decode | On device for the image prompt of the logit test; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Images of more than one tile | CPU only (a 2-tile image in the tiny encoder); untested on device | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
-| Context up to 2048 tokens | Device results pending: the logit test prompts have fewer than 300 tokens; the long-prompt serve check sends one 1,472-token prompt with 512 generated tokens | `test/integration/test_model.py`, README validation report |
+| Context up to 279 positions | Yes on device (logit test: the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
+| Context of 280 to 1,953 positions | Runs on device with no reference check: the long-prompt serve smoke, 1,441 prompt tokens and 512 generated tokens | README validation report (long-prompt serve smoke) |
+| Context of 1,954 to 2,048 positions | Untested | - |
 | Context above 2048 tokens | Untested | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
 | Non-greedy on-device sampling | Untested | - |
+| Served text with transformers 5.17.0 | Wrong: the tokenizer that transformers builds for the checkpoint drops the spaces of a prompt and leaves `Ġ` and `Ċ` in the output (not this folder's code) | README validation report (serve smoke) |
