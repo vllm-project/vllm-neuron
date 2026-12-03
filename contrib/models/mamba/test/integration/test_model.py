@@ -79,9 +79,7 @@ OUTPUT_LENGTH = 16
 # same prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "A short summary of the history of the printing press:",
 ]
 
 # The BF16 dense-golden tolerance map. The argmax (divergence) lower bound
