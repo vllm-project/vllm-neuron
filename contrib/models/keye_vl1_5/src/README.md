@@ -21,11 +21,10 @@ text decoder with a 3D M-RoPE, in BF16. It is registered for the architecture
 The text decoder, the generation wiring (`model.py`), the vision encoder
 forward with its cache write (`vision_encoder.py`) and the block packing
 (`vision_packing.py`) are adapted from the Qwen3-VL model of vLLM Neuron
-0.32.0.1.3.0 (`vllm_neuron/model/qwen3_vl/`). A contrib model cannot import
-another model's package, and the Keye-VL-1.5 layers differ (see below), so
-the folder holds its own copies. The shared building blocks (`NF.*` kernels,
-`vllm_neuron.nn`, the KV cache helpers, the weight loaders, the merge of the
-encoder cache into the prompt) come from the plugin.
+0.32.0.1.3.0 (`vllm_neuron/model/qwen3_vl/`), with the differences listed
+below. The shared building blocks (`NF.*` kernels, `vllm_neuron.nn`, the KV
+cache helpers, the weight loaders, the merge of the encoder cache into the
+prompt) come from the plugin.
 
 ## Architecture
 
@@ -93,16 +92,14 @@ encoder cache into the prompt) come from the plugin.
 
 The plugin finds the encoder hooks of a model (`SupportsSpatialMerge`,
 `SupportsEncoderBudget`, `SupportsEncoderCacheLayout`) through its own model
-registry, which does not hold contrib models. For this model it therefore uses
-its defaults: a merge factor of 1, so one encoder cache block holds
-`encoder_attention_block_size` rows (1024), no per-step encoder budget, and
-no request check of the image size against the encoder blocks.
-`embed_multimodal` handles the first two: an image fills its cache blocks
-densely and leaves the tail of its last block unused (`EncoderCacheBlocks`
-records the real rows of each block, and the readers skip the tail), and
-several images in one step run as several encoder runs. An image with more
-patches than the largest attention block raises a `ValueError` in the encoder
-step. The factory declares none of these hooks.
+registry, which does not hold contrib models, so it uses its defaults: a merge
+factor of 1 (one encoder cache block holds `encoder_attention_block_size`
+rows, 1024), no per-step encoder budget, and no request check of the image
+size. `embed_multimodal` handles the first two: an image fills its cache
+blocks densely and leaves the tail of its last block unused
+(`EncoderCacheBlocks` records the real rows of each block), and several images
+in one step run as several encoder runs. An image with more patches than the
+largest attention block raises a `ValueError` in the encoder step.
 
 ## Kernel paths
 
@@ -156,15 +153,13 @@ sampling stay in torch. The decode graph and the encoder graph compile at
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 image per prompt | Tested on device: PASSED at batch 1 and batch 4 on vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (TP 8, LNC 1; batch 1 and 4) |
+| Text and image prompts, one 448 x 448 image per prompt, prompts of fewer than 300 tokens | Tested on device (TP 8, LNC 1; batch 1 and 4) | `test/integration/test_model.py` |
 | Image merge, M-RoPE positions, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` (tiny checkpoint, TP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py::test_images_of_one_step_split_into_bucket_runs` |
-| Image tokens of images of different sizes against the reference | CPU only: passes on a host CPU without Neuron devices (BC 0.9907), fails on the host CPU of the `trn2.48xlarge` (BC 0.9898, below 0.99); see the README validation report | `test/unit/test_tiny_model_cpu.py::test_image_encoder_matches_reference` |
-| Images other than 448 x 448 | CPU only (tiny encoder; see the row above); untested on device | `test/unit/test_tiny_model_cpu.py`, `test/unit/test_vision_inputs.py` |
-| More than one image in one prompt | CPU only (tiny checkpoint); untested on device | `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` |
-| Logit accuracy for prompts of fewer than 300 tokens with 16 generated tokens, at `--max-model-len 2048` | Tested on device | `test/integration/test_model.py` |
-| Context up to 1,959 positions (a 1,447-token text prompt and 512 generated tokens) | Serve smoke on device: lengths and finish reason only, no reference comparison | README validation report (long-prompt serve smoke) |
-| Positions above 1,959, up to 2,048 and beyond | Untested | - |
+| Image tokens of images of different sizes against the reference | CPU only (see the README validation report) | `test/unit/test_tiny_model_cpu.py::test_image_encoder_matches_reference` |
+| Images other than 448 x 448, more than one image in one prompt | CPU only (tiny checkpoint); untested on device | `test/unit/test_tiny_model_cpu.py`, `test/unit/test_vision_inputs.py` |
+| Context up to 1,959 positions | Serve smoke on device: lengths and finish reason only | README validation report |
+| Positions above 1,959 | Untested | - |
 | Video | Not supported | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |

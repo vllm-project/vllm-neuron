@@ -1,81 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Keye-VL-1.5 contrib model on Neuron.
+"""Integration test for the Keye-VL-1.5 contrib model, served through vLLM on Neuron.
 
-The test serves ``Kwai-Keye/Keye-VL-1_5-8B`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU
-golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+The test serves ``Kwai-Keye/Keye-VL-1_5-8B`` with the implementation in
+``contrib/models/keye_vl1_5/src/`` and compares the raw per-token logits with a
+CPU golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``KeyeVL1_5ForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry.
-A spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine. The registration replaces vLLM's
+own ``KeyeVL1_5ForConditionalGeneration`` class. It reaches the engine core and
+the workers because they are forked from this process; a spawned process would
+resolve vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
-
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: the chat-template text of one user turn with one image
-   and ``IMAGE_QUESTION``, and the 448 x 448 picture that
-   ``keye_vl1_5_reference.make_image`` draws in code. The image processor
-   keeps the size (32 x 32 patches of 14 x 14 pixels), and vLLM's processor
-   expands the one ``<|image_pad|>`` of the prompt to the 256 image tokens.
-   The vision encoder runs the 1024 patches in one attention block, and the
-   prefill merges the 256 image tokens into the prompt, with their M-RoPE
-   (temporal, height, width) positions.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step and segmented prefill stays off. The
-text decoder has full causal attention on every layer (``use_sliding_window``
-is false, and there is no ALiBi and no chunked or local attention), so the
-test has no long-prompt case. The longest prompt has fewer than 300 tokens;
-logit accuracy at longer prompts is untested.
+Prompts
+-------
+The two text prompts of ``PROMPTS`` and one image prompt: the chat-template
+text of one user turn with ``IMAGE_QUESTION`` and the 448 x 448 picture that
+``keye_vl1_5_reference.make_image`` draws. vLLM's processor expands its
+``<|image_pad|>`` to 256 image tokens, and the vision encoder runs the 1024
+patches in one attention block. Each prompt prefills in one step at the
+2048-token model length and generates ``OUTPUT_LENGTH`` tokens.
 
 Golden reference
 ----------------
-The checkpoint's own model code is remote code, so
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-on the host CPU: ``test/keye_vl1_5_reference.py`` is an independent torch
-transcription of the checkpoint's vision encoder, projector and text decoder
-that reads the checkpoint tensors. The reference takes the image pixels from
-the checkpoint's image processor, the same pixels that vLLM's processor gives
-the model. ``fp32_logits`` is the FP32 greedy baseline, and ``dtype_logits`` is
-a BF16 pass (vision encoder and text decoder) teacher-forced along the FP32
-greedy sequence. The cache key holds the SHA-256 of the picture pixels, and
-``golden_variant`` keeps the key apart from goldens of other reference code.
+The checkpoint's model code is remote code, so ``compute_fn`` runs
+``test/keye_vl1_5_reference.py``, an independent torch transcription of the
+vision encoder, projector and text decoder that reads the checkpoint tensors
+and takes the pixels from the checkpoint's image processor. ``fp32_logits`` is
+the FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced
+along the FP32 greedy sequence. The cache key holds the SHA-256 of the picture
+pixels and ``golden_variant``.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. The full-vocabulary generate function also asserts that vLLM
-expands the image placeholder to the token ids of the reference prompt.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: every
+prompt passes the two-way check against ``TOL_MAP``, or an aggregate check
+passes. The generate function also asserts that vLLM expands the image
+placeholder to the token ids of the reference prompt.
 
 Running
 -------
-The test runs at TP 8 and LNC 1 (``logical_nc_config`` 1, the default of
-vLLM Neuron 0.32) on one trn2.48xlarge: 8 of the 128 logical NeuronCores,
-which are 8 physical NeuronCores, with 12 GiB of HBM per rank. The vision
-encoder runs at encoder TP 8 on the same 8 ranks:
+TP 8 and LNC 1 on one trn2.48xlarge, with the vision encoder at encoder TP 8 on
+the same ranks:
 
     pytest contrib/models/keye_vl1_5/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Set ``KEYE_VL1_5_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 17.4 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU (FP32
-and BF16 passes of the 8B model) and compiles the graphs, which takes longer
-than the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``KEYE_VL1_5_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+otherwise the test downloads it (about 17.4 GB). The first run computes the
+references on the host CPU and compiles the graphs, so the test raises the vLLM
+and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -113,18 +89,15 @@ _reference = _local_src.helper("keye_vl1_5_reference")
 ARCHITECTURE = "KeyeVL1_5ForConditionalGeneration"
 
 MODEL_ID = "Kwai-Keye/Keye-VL-1_5-8B"
-# The HF revision that the tests and the README pin. Without
-# KEYE_VL1_5_CHECKPOINT_PATH, the test downloads this revision and serves the
-# local snapshot.
+# The HF revision that the tests and the READMEs pin.
 REVISION = "b4d413e4f42a3999af1f5ba0e281c7d51d6b93de"
 assert (MODEL_ID, REVISION) == (_reference.MODEL_ID, _reference.REVISION)
 
 # Text decoder: 32 Q heads and 8 KV heads. TP 8 gives each rank 4 Q heads and
 # 1 KV head. Vision encoder: 16 heads at encoder TP 8, 2 on each rank.
 TENSOR_PARALLEL_SIZE = 8
-# The LNC degree, set explicitly because a Kubernetes device plugin can set
-# NEURON_LOGICAL_NC_CONFIG=2. vLLM Neuron 0.32 defaults to 1, where a rank has
-# 12 GiB of HBM. The BF16 weights are 17.4 GB, about 2.2 GB per rank at TP 8.
+# Set explicitly because a Kubernetes device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a rank has 12 GiB of HBM.
 LOGICAL_NC_CONFIG = 1
 
 # The model length of both cases.
@@ -153,10 +126,10 @@ IMAGE_QUESTION = "Describe the shapes in the picture."
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the allowed top-K
+# logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -164,10 +137,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 36-layer text graphs and the 27-layer encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# vLLM's defaults (600 s for the engine start, 600 s for the compile of one
+# graph, 300 s for one model execution) are too short for the first start.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -203,21 +174,18 @@ def _require_fork_start_method() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has fewer ids than the 151936 rows of the LM head,
-    so each step would return rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference. An id above the tokenizer has no token text, so
-    the request skips the detokenization (``detokenize=False``). The function
+    The plugin's ``create_offline_vllm_generate_fn`` sizes each row from the
+    largest id it gets back, and the tokenizer has fewer ids than the 151936
+    rows of the LM head. This function requests all ``vocab_size`` ids and
+    builds each row with that width, the width of the reference. It skips the
+    detokenization, because an id above the tokenizer has no token text, and
     always decodes ``output_length`` tokens (``ignore_eos``), as the reference
     does.
 
     For the image prompt it sends the prompt ids with the one
-    ``<|image_pad|>`` and the picture; vLLM expands the placeholder again, and
-    the function checks that the expanded ids are the reference ids. A
-    teacher-forced re-entry appends tokens after the prompt, and the function
-    sends them after the placeholder ids.
+    ``<|image_pad|>`` and the picture, and checks that vLLM's expanded ids are
+    the reference ids. Tokens that a teacher-forced re-entry appends go after
+    the placeholder ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
