@@ -48,9 +48,8 @@ to BF16 at load.
 | `model.py` | The model: LayerNorm, RoPE, attention, MLP, KV cache spec and binding, weight loading |
 | `plugin.py` | `register()`, the `vllm.general_plugins` entry point |
 
-The model imports the shared helpers that vLLM Neuron 0.32.0.1.3.0 ships
-(`paged_slot_indices`, `KVSpec` and `LayerSpec` from
-`vllm_neuron.model.kv_cache`). It copies no plugin code.
+The model imports `paged_slot_indices`, `KVSpec` and `LayerSpec` from
+`vllm_neuron.model.kv_cache` in vLLM Neuron 0.32.0.1.3.0.
 
 ## Parallelism
 
@@ -65,14 +64,13 @@ integration test runs TP 8 (2 Q heads and 2 KV heads per rank) at LNC 1.
   it. The prefill KV write maps a padding slot (`-1`) to the null block with
   `paged_slot_indices`.
 - Decode computes Q/K/V with `NF.qkv_proj` and applies the FP32 RoPE of the
-  prefill path. Then the fused attention kernel (`NF.attention_decode`) gets
-  `[q, k, v]` as its input with a 0/1 selection matrix as `W_qkv` and no
+  prefill path, because the kernel's own RoPE would round cos/sin and the
+  rotation to BF16. The fused attention kernel (`NF.attention_decode`) then
+  gets `[q, k, v]` as its input, a 0/1 selection matrix as `W_qkv` and no
   cos/sin, and does the attention, the output projection and the KV-cache
-  write; an all-reduce follows. The kernel's own RoPE would round cos/sin and
-  the rotation to BF16. The model passes the shared 2D block table and the
-  shared write slots. A rank holds more than one KV head, so for the NKI
-  kernel `NF.attention_decode` builds the per-head block table and the
-  per-head write slots itself; the torch fallback uses the shared forms.
+  write; an all-reduce follows. The model passes the shared 2D block table and
+  write slots; with more than one KV head per rank, `NF.attention_decode`
+  builds the per-head forms itself for the NKI kernel.
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 ## Engine checks
@@ -89,13 +87,11 @@ The factory reads vLLM's engine config when the engine builds the model:
 
 "Covered by CPU tests" means a test in `test/unit/` exercises the path.
 "Integration test (device)" means `test/integration/test_model.py` exercises
-it; both of its cases passed on one trn2.48xlarge with vLLM Neuron
-0.32.0.1.3.0 at TP 8 and LNC 1 (the validation report in the model README has
-the results). "Serve smoke (device)" means the `vllm serve` requests of that
-report exercise it: they check that each output is not empty and, for the long
-prompt, the prompt and completion lengths; they compare no logits.
-"Implemented, untested" means the code path is here but no test covers it.
-"Not supported" means the code refuses it.
+it at TP 8 and LNC 1 on vLLM Neuron 0.32.0.1.3.0 (see the validation report in
+the model README). "Serve smoke (device)" means the `vllm serve` requests of
+that report exercise it; they compare no logits. "Implemented, untested" means
+the code path is here but no test covers it. "Not supported" means the code
+refuses it.
 
 | Feature | Status |
 |---|---|
@@ -123,18 +119,5 @@ prompt, the prompt and completion lengths; they compare no logits.
 
 ## Tests
 
-The tests that ship with this model are in the folder above this one:
-
-- `test/unit/test_loading.py`: vLLM model protocol, plugin entry point, config
-  parse, factory and engine checks, TP checks, the prefill KV write of a
-  padding slot, checkpoint mapping coverage (from the safetensors header), TP 8
-  weight-loader shards, the pinned revision, and the token counts of the
-  integration prompts.
-- `test/unit/test_components.py`: LayerNorm and RoPE against HF.
-- `test/unit/test_tiny_e2e.py`: a random-weight tiny OLMo served through vLLM
-  at TP 2 in CPU mode, compared with HF.
-- `test/integration/test_model.py`: serves `allenai/OLMo-1B-hf` through vLLM
-  at TP 8 and compares the raw logits of two short prompts with a HuggingFace
-  golden reference, against the template's BF16 tolerance map with K5 at 0.04
-  instead of 0.03 (the Testing section of the model README gives the measured
-  reason).
+The tests are in `test/` beside this folder; the Testing section of the model
+README describes them and gives the commands.

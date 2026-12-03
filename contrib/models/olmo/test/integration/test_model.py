@@ -11,31 +11,18 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM 0.32 maps
-``OlmoForCausalLM`` to its Transformers modeling backend; the registration
-replaces that entry with this implementation.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early when
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. After
-``pip install -e contrib/models/olmo`` the package's general-plugin entry
-point registers the same factory in every process, so either way works.
-
-Checkpoint
-----------
-The test reads ``OLMO_CHECKPOINT_PATH`` when it is set (a local copy of the
-pinned revision). Otherwise it downloads ``MODEL_ID`` at the 40-character
-``HF_REVISION`` of ``test/olmo_test_utils.py`` from the Hugging Face Hub
-(about 4.7 GB of FP32 weights).
+it builds the engine (option 1 in ``contrib/README.md``), with the factory
+from ``test/_local_src.py``. This replaces vLLM 0.32's mapping of
+``OlmoForCausalLM`` to its Transformers backend. The offline ``LLM(...)`` path
+forks the engine-core and worker processes, so they inherit the registration;
+``_require_fork_start_method`` fails the test early when
+``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method.
 
 Running
 -------
-The configuration below runs TP 8 on one trn2.48xlarge node at LNC 1, which
-uses 8 logical (and 8 physical) NeuronCores:
+TP 8 on one trn2.48xlarge node at LNC 1 (8 NeuronCores). The test reads
+``OLMO_CHECKPOINT_PATH`` (a local copy of the pinned revision) when it is set,
+and otherwise downloads ``MODEL_ID`` at ``HF_REVISION`` (about 4.7 GB):
 
     pytest contrib/models/olmo/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
@@ -47,33 +34,16 @@ Logit validation
 teacher-forced along the FP32 greedy sequence.
 ``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that it returns
 dense per-token logits, and ``multi_prompt_logit_validation`` compares the
-three. ``result.passed`` is true when every prompt passes the two-way check
-against ``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when
-the aggregate Bhattacharyya check passes. So the test also asserts the
-per-prompt checks against the FP32 baseline in ``PER_PROMPT_CHECKS`` for every
-prompt.
-
-Prompts and context length
---------------------------
-Two short prompts (6 and 11 tokens with the pinned tokenizer), each followed
-by ``OUTPUT_LENGTH`` generated tokens. Every case configures the model's
-2,048-token ``max_position_embeddings`` as ``max_model_len``, but the longest
-sequence that the test validates is 11 + 16 = 27 tokens. OLMo has no
-position-dependent feature (no sliding window, no ALiBi, no chunked or local
-attention) that a short prompt cannot reach, so the test has no long-prompt
-case; logit accuracy at longer contexts is untested.
+three. ``result.passed`` also accepts an aggregate score, so the test asserts
+``PER_PROMPT_CHECKS`` for every prompt as well. The longest validated sequence
+is 11 + 16 = 27 tokens; logit accuracy at longer contexts is untested.
 
 Padded vocabulary
 -----------------
-The model's vocabulary (50,304 rows) is larger than its tokenizer (50,280
-tokens): ids 50,280 and up are padding rows with no token string.
-``generate_fn`` requests ``logprobs`` equal to ``get_tokenizer().vocab_size``,
-which would give per-step rows of different widths, none of them as wide as
-the HF reference. ``_ModelVocabLLM`` reports the model's vocabulary size
-instead, so ``generate_fn`` requests every logit and every row is 50,304 wide.
-The engine starts with ``skip_tokenizer_init=True``: the prompts reach it as
-token ids and the comparison reads only the logits, so the engine never needs
-a string for a padding id.
+The model has 50,304 vocabulary rows and the tokenizer 50,280 tokens.
+``_ModelVocabLLM`` reports the model's size, so ``generate_fn`` requests every
+logit and each row has the HF width. The engine starts with
+``skip_tokenizer_init=True``, because the padding ids have no token string.
 """
 
 import os
@@ -98,29 +68,20 @@ OUTPUT_LENGTH = 16
 # The model length of every case: the model's max_position_embeddings.
 MAX_MODEL_LEN = 2048
 
-# Prompts to validate. The HF reference logits come from
-# these same prompts, so no expected text or logits are hard-coded here.
+# Prompts to validate. The HF reference logits come from these same prompts,
+# so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
 
-# The BF16 dense-golden tolerance map of the template, with K5 at 0.04 instead
-# of 0.03 (the K5 bound of contrib/models/ernie4_5). The argmax (divergence)
-# lower bound stays strict at 1e-5: a nonzero divergence is a real correctness
-# bug and must not be widened to hide it. The per-K upper bounds bound the
-# allowed top-K logit drift.
+# The template's BF16 dense-golden tolerance map, with K5 at 0.04 instead of
+# 0.03: at generated token 12 of the second prompt the CPU BF16 reference is
+# itself 0.0606 (L-inf) from FP32, and the Neuron K5 error there is 0.0330.
+# The argmax (divergence) lower bound stays strict at 1e-5: a nonzero
+# divergence is a real correctness bug and must not be widened to hide it. The
+# per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
-    # K5 is 0.04 on vLLM Neuron 0.32.0.1.3.0 (trn2.48xlarge, TP 8, LNC 1). One
-    # generated token is numerically sensitive in BF16: token 12 (counting from
-    # 0) of the second prompt. There the CPU BF16 reference is itself 0.0606
-    # (L-inf) and 0.0634 (L2) from FP32, against 0.0035 to 0.0089 (L-inf) at
-    # the other 15 tokens of the prompt, and Neuron is 0.0793 and 0.0823 (1.31x
-    # and 1.30x the CPU BF16 error, inside the 1.5x PER_PROMPT_CHECKS below).
-    # The measured K5 error at that token is 0.0330, at batch 1 and at batch 4;
-    # the largest K5 error of the first prompt is 0.0089. K50, K1000 and All
-    # keep the template's bounds; the same run peaks at 0.0330, 0.0542 and
-    # 0.0729 for them.
     "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
@@ -135,9 +96,7 @@ PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
 # test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 weights of one TP 8 rank take about
-# 0.3 GB.
+# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -183,8 +142,8 @@ class _ModelVocabLLM:
 
 
 # The (batch_size, seq_len) pairs: batch 1 and batch 4 (through
-# replicate_to_batch_size) with the 2,048-token model length. Each pair
-# compiles its own graphs, so the list stays short.
+# replicate_to_batch_size) at the 2,048-token model length. Each pair compiles
+# its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -247,11 +206,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # TENSOR_PARALLEL_SIZE (olmo_test_utils.py) gives 2 Q heads and 2 KV heads
-    # per rank.
     # max_num_batched_tokens equals seq_len, so each prompt prefills in one
     # step. The two bucket lists pin compilation to the one shape this case
-    # uses. block_size 32 gives 64 blocks for a 2,048-token sequence.
+    # uses.
     llm = LLM(
         model=model_path,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,

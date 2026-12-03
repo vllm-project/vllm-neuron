@@ -18,9 +18,9 @@ slots.
 simulator (``NKI_SIMULATOR=1``, the device code path) and once through the
 torch fallback of the plugin (``NKI_SIMULATOR=0``).
 
-Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
-(teacher forcing). The error of vLLM against FP32 must be at most 5x the BF16
-reference error, the default ``max_linf_ratio`` of
+Accuracy check: the test feeds the vLLM tokens back into HF in FP32 and in
+BF16 (teacher forcing). The error of vLLM against FP32 must be at most 5x the
+BF16 reference error, the default ``max_linf_ratio`` of
 ``vllm_neuron.accuracy.testing.assert_close_three_way``. The BF16 reference
 error has a floor of 1% of the largest FP32 logit.
 
