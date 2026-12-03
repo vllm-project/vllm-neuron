@@ -12,44 +12,32 @@ Registering the model
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-``StableLmForCausalLM``, and the call replaces that entry.
+straight out of this folder, through ``test/_local_src.py``, and replaces the
+``StableLmForCausalLM`` that vLLM ships.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test fails early if ``VLLM_WORKER_MULTIPROC_METHOD`` selects
-another start method. If this folder is also installed
-(``pip install -e contrib/models/stablelm``), its plugin entry point registers
-the same implementation in every process.
+The registration reaches vLLM's engine-core and worker processes by
+inheritance: the offline ``LLM(...)`` path forks them (the default for a
+Python script), so they inherit this process's ``ModelRegistry``. The test
+fails early if ``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method.
 
 Checkpoint
 ----------
 Set ``STABLELM_CHECKPOINT_PATH`` to a local copy of the checkpoint at the
-pinned revision (``HF_REVISION``). Without it, the test downloads that
-revision (about 5.6 GB, BF16) from the HuggingFace Hub. The reference and vLLM
-load the same directory.
+pinned revision (``HF_REVISION``); otherwise the test downloads that revision
+(about 5.6 GB). The reference and vLLM load the same directory.
 
 Running
 -------
-The engine runs at TP 1 on one trn2.48xlarge, at LNC 1 (1 logical NeuronCore,
-which is 1 physical NeuronCore). The HF FP32 and BF16 references of the two
-prompts run on the host CPU first:
+The engine runs at TP 1 and LNC 1 on one trn2.48xlarge (1 NeuronCore). The HF
+references of the two prompts run on the host CPU first:
 
     pytest contrib/models/stablelm/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Context
--------
-Each case configures a 2,048-token model length. The two prompts are 6 and
-11 tokens long with the checkpoint's tokenizer, so with the 16 generated
-tokens no sequence is longer than 27 tokens. StableLM has no
-position-dependent feature other than RoPE (no sliding window, no ALiBi, no
-chunked attention), so the test uses short prompts only, and longer contexts
-are untested. ``max_num_batched_tokens`` equals the model length, so each
-prompt is prefilled in one step (``NF.flash_attention``; segmented prefill
-stays off).
+Each case configures a 2,048-token model length and prefills each prompt in
+one step (``max_num_batched_tokens`` equals the model length). The prompts are
+6 and 11 tokens long, so with the 16 generated tokens no sequence is longer
+than 27 tokens; longer contexts are untested.
 
 Logit validation
 ----------------
@@ -77,7 +65,8 @@ from stablelm_test_utils import (
     src_package,
 )
 
-# The two prompts of the logit validation, defined here.
+# Prompts to validate. The HF reference logits come from these same prompts,
+# so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
@@ -86,10 +75,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5 — a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5 — a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -97,15 +86,13 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt. ``result.passed`` can hold on the aggregate
-# score alone while a prompt is outside the static bounds, so the test also
-# asserts these for every prompt.
+# Per-prompt checks of the three-way validation: the largest error of a prompt
+# against FP32 must be below 1.5x that of the CPU BF16 reference.
+# ``result.passed`` can hold on the aggregate score alone while a prompt is
+# outside the static bounds, so the test also asserts these for every prompt.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# TP 1 on one trn2.48xlarge node. 32 query heads and 32 KV heads give 32 query
-# heads and 32 KV heads on the one rank.
+# TP 1 on one trn2.48xlarge node: all 32 query and 32 KV heads on one rank.
 TENSOR_PARALLEL_SIZE = TP_SIZE
 
 # Deterministic results across runs.
@@ -115,10 +102,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail unless the engine's child processes will inherit this registry.
 
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model"
-    above). Under ``spawn`` the architecture resolves to vLLM's own StableLM
-    class in those processes, which does not run on Neuron.
+    Under ``spawn`` the architecture resolves to vLLM's own StableLM class in
+    the engine core and the workers, which does not run on Neuron.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -166,12 +151,11 @@ def _map_missing_token_strings(llm) -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
-    That helper requests ``tokenizer.vocab_size`` logprobs (50,254 here) and
-    sizes each row from the largest id it gets back, so a row can miss ids and
-    two rows can have different lengths. This function requests all
-    ``vocab_size`` ids (``config.vocab_size``, 50,304) and gives every row
-    that length, the width of the HF reference.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with one change:
+    that helper requests ``tokenizer.vocab_size`` logprobs (50,254 here) and
+    sizes each row from the largest id it gets back. This function requests
+    all ``config.vocab_size`` ids (50,304), the width of the HF reference, and
+    gives every row that length.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -211,8 +195,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# The (batch_size, seq_len) pairs. Batch 1 and batch 4 run the same prompts
-# (batch 4 runs four copies of each prompt). Each pair compiles its own graphs.
+# The (batch_size, seq_len) pairs. Batch 4 runs four copies of each prompt.
+# Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -274,12 +258,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # logical_nc_config sets LNC 1 explicitly: on Kubernetes the Neuron device
-    # plugin sets NEURON_LOGICAL_NC_CONFIG, and vLLM Neuron keeps that value
-    # unless logical_nc_config is given. max_num_batched_tokens equals the
-    # model length, so a whole prompt is prefilled in one step. The two bucket
-    # lists pin compilation to the one prefill shape and the one decode batch
-    # that this case uses.
+    # logical_nc_config sets LNC 1 explicitly; otherwise vLLM Neuron keeps a
+    # NEURON_LOGICAL_NC_CONFIG from the environment (the Neuron device plugin
+    # sets one on Kubernetes). The two bucket lists pin compilation to the one
+    # prefill shape and the one decode batch that this case uses.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
