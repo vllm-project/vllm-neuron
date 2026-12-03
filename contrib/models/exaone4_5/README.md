@@ -290,9 +290,10 @@ same revision.
 Neuron against the CPU BF16 reference over the 16 generated tokens (token 0
 is the first); in `[4-8192]` all 4 batch rows give the same maxima. Both cases
 pass on the per-prompt two-way check (3/3 prompts), the aggregate σ-ratio is
-also ≤ 1.0 (0.7042 in `[1-8192]`, 0.6366 in `[4-8192]`), and `agg_bc` is FAIL
-in both (lowest cross-prompt Bhattacharyya coefficient 0.5635 and 0.6928,
-below 0.99).
+also ≤ 1.0 (0.7042 in `[1-8192]`, 0.6366 in `[4-8192]`), `pp_max_linf_1.5x`
+is 3/3 in both, `pp_max_l2_1.5x` is 2/3 in `[1-8192]` and 3/3 in `[4-8192]`,
+and `agg_bc` is FAIL in both (lowest cross-prompt Bhattacharyya coefficient
+0.5635 and 0.6928, below 0.99).
 
 #### Serve smoke
 
