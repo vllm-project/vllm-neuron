@@ -144,11 +144,13 @@ A prompt can hold one image in the tested setup (`--limit-mm-per-prompt
 
 | Feature | Status |
 |---|---|
-| Text prompts, image prompts (one image) | Covered by `test/integration/test_model.py` on device (results pending) and by `test/unit/test_tiny_e2e_cpu.py` on CPU |
+| Text prompts, image prompts (one image) | Covered by `test/integration/test_model.py` on Trn2 (vLLM Neuron 0.32.0.1.3.0, logit validation against HF) and by `test/unit/test_tiny_e2e_cpu.py` on CPU |
 | Anyres layout, unpad, `image_newline` | Covered by `test/unit/test_anyres.py` against transformers and by `test/unit/test_tiny_model_cpu.py` |
-| Batch 1 and batch 4 | Covered by the integration test |
-| Context up to 2,374 tokens at a 4096-token model length | Covered by the integration test (2,358-token image prompt and 16 generated tokens); longer contexts are untested |
-| TP 16, LNC 1, encoder TP 1 and encoder DP 16 | The integration test setup |
+| Batch 1 and batch 4 | Covered by the integration test on Trn2 |
+| `vllm serve` text completions | Serve smoke on Trn2: three short text prompts and one 2,330-token text prompt with 512 generated tokens, with no reference comparison. No image request went through the server |
+| Context up to 2,374 tokens at a 4096-token model length | Covered by the integration test on Trn2 (2,358-token image prompt and 16 generated tokens) |
+| Context up to 2,842 tokens | Reached only by the long-prompt serve smoke on Trn2 (2,330 prompt tokens and 512 generated tokens), with no reference comparison; longer contexts are untested |
+| TP 16, LNC 1, encoder TP 1 and encoder DP 16 | Ran on Trn2: the integration test and the serve smoke |
 | TP 2 with encoder DP 2, TP 1 | CPU unit tests only |
 | Other TP or encoder TP degrees, LNC 2, Trn3 | Untested |
 | More than one image per prompt | Untested |
