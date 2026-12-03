@@ -80,7 +80,7 @@ Llama3 model.
 Tensor parallelism shards the query heads, the KV heads, the MLP intermediate
 dimension and the vocabulary. The factory requires a TP size that divides the
 32 query heads and either divides the 8 KV heads or is a multiple of them
-(TP 1, 2, 4, 8, 16 or 32). The recorded runs use TP 8 at LNC 1.
+(TP 1, 2, 4, 8, 16 or 32). The device tests run TP 8 at LNC 1.
 
 - At TP 8 each rank has 4 query heads and 1 KV head (no KV replication),
   1792 MLP columns and 4000 vocabulary rows.
