@@ -1,8 +1,7 @@
 # Falcon (new decoder architecture): architecture and feature status
 
-This card describes the implementation in this folder. Everything in it was
-read out of `config.py`, `factory.py` and `model.py`, or out of the tests under
-`../test/`. Nothing here is a plan or an expectation.
+This card describes the implementation in this folder (`config.py`,
+`factory.py`, `model.py`) and the tests under `../test/` that cover it.
 
 ## Architecture
 
@@ -81,10 +80,8 @@ of that revision and loads them from their snapshot directory. The plugin's
 
 ## Feature status
 
-"Covered by" names a test in `../test/` that runs the feature. The CPU unit
-tests, the integration test and the serve smoke ran on vLLM Neuron
-0.32.0.1.3.0, on one `trn2.48xlarge` at TP 32 and LNC 1 (see the README's
-validation report).
+"Covered by" names a test in `../test/` that runs the feature. The README's
+validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
@@ -92,13 +89,13 @@ validation report).
 | Config parsing and the factory checks | Covered by `test/unit/test_registration.py` (the pinned `config.json` and 10 rejected settings). |
 | Grouped QKV loading at TP 32 and TP 4 | Covered by `test/unit/test_loading.py`, against the HF `_split_heads` of the Falcon-40B geometry. |
 | Checkpoint mappings | Covered by `test/unit/test_loading.py`: every parameter of the Falcon-40B model has a mapping, and every HF tensor name except the tied `lm_head.weight` is read. |
-| `load_weights` and the shards of every rank | Covered by `test/unit/test_tiny_model.py` on a tiny checkpoint at TP 4 on CPU (every shard against the HF layout), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_model.py` (TP 4, a 250-token prompt and 16 decode steps, three-way against HF) and by `test/unit/test_tiny_e2e.py` (the vLLM offline pipeline at TP 4, batch 2). On device by `test/integration/test_model.py` (TP 32, LNC 1, two short prompts of 6 and 11 tokens and 16 decoded tokens each at `max_model_len` 2,048, batch 1 and batch 4, full prefill in one step): passed on the per-prompt two-way check. |
-| Prompts longer than the two short prompts | Untested for accuracy, up to the 2,048-token model length. Falcon-40B has no sliding window and no ALiBi, so the integration test has no long-prompt case. The long-prompt serve smoke runs one 1,450-token prompt in one prefill step and 512 decoded tokens (1,962 of the 2,048 positions) on device, and checks only the token counts and the finish reason. |
+| `load_weights` and the shards of every rank | Covered by `test/unit/test_tiny_model.py` on a tiny checkpoint at TP 4 on CPU, and run by the model runner in `test/unit/test_tiny_e2e.py`. |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py` (TP 4, three-way against HF). On device by `test/integration/test_model.py` (TP 32, LNC 1, two short prompts, batch 1 and batch 4). |
+| Prompts longer than the two short prompts | Untested for accuracy, up to the 2,048-token model length. The long-prompt serve smoke runs one 1,450-token prompt and 512 decoded tokens on device and checks only the token counts and the finish reason. |
 | Padding slots in the prefill KV write | Covered by `test/unit/test_tiny_model.py`: the prefill pads to 256 tokens with slot -1, and the unused last cache block stays zero. |
 | Rejection of chunked prefill without segmented prefill | Covered by `test/unit/test_registration.py`. |
-| Revision of the weight files | Covered by `test/unit/test_registration.py`, with `snapshot_download` replaced by a stub. On device, the server loaded the pinned revision of `tiiuae/falcon-40b` by its Hub id with `--revision`. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py` (passed) and by the serve smoke (greedy, `temperature` 0). |
+| Revision of the weight files | Covered by `test/unit/test_registration.py`, with `snapshot_download` replaced by a stub. Used on device by the serve smoke (`--revision`). |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py` and the serve smoke. |
 | Segmented prefill (`NF.segmented_attention`) | Implemented, untested. No test sets `max_num_batched_tokens` below `max_model_len`. |
 | Prefix caching | Untested. The tested configurations turn it off; the plugin's model runner refuses it without segmented prefill. |
 | Speculative decoding | Implemented, untested. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`. |

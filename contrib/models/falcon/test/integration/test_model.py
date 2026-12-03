@@ -11,18 +11,15 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own ``FalconForCausalLM``, so the
-registration replaces the built-in entry.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
+``FalconForCausalLM``, so the registration replaces the built-in entry.
 
 The registration reaches vLLM's engine-core and worker processes by
 inheritance: the offline ``LLM(...)`` path starts them with the ``fork`` start
 method, so they inherit this process's ``sys.modules`` and the populated
 ``ModelRegistry``. ``_require_fork_start_method`` stops the test if
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another method. If this folder is also
-installed (``pip install -e contrib/models/falcon``), its plugin entry point
-registers the same implementation in every process.
+``VLLM_WORKER_MULTIPROC_METHOD`` selects another method.
 
 Checkpoint
 ----------
@@ -33,21 +30,15 @@ about 84 GB.
 
 Running
 -------
-The configuration runs on one trn2.48xlarge node: TP 32 at LNC 1 uses 32 of
-its 128 logical NeuronCores. The HF FP32 and BF16 references of the two
-prompts run on the host CPU first, which takes a while:
+TP 32 at LNC 1 runs on one trn2.48xlarge (32 of its 128 logical NeuronCores).
+The HF FP32 and BF16 references run on the host CPU first:
 
     pytest contrib/models/falcon/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Scope
------
-The two prompts are single sentences, so the logits are checked at the first
-few dozen positions only. The cases configure a 2048-token model length (the
-``max_position_embeddings`` of the checkpoint), but positions past the prompt
-and its 16 decoded tokens are not checked by this test. Falcon-40B uses RoPE
-with full causal attention (no sliding window, no ALiBi), so no position
-boundary needs a long prompt.
+The two prompts are single sentences, so the logits are checked only at the
+prompt positions and the 16 decoded tokens after them, not across the
+2048-token model length.
 
 Logit validation
 ----------------
