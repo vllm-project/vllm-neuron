@@ -86,14 +86,14 @@ refuses a checkpoint tensor that no parameter uses, except the RoPE
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP sizes that divide the 40 heads, the 15360 MLP columns and the 84608-entry vocabulary and leave at least 2 KV heads per rank (TP 1, 2, 4 and 8). TP 8 at LNC 1 is the device configuration of the tests (device results pending). TP 2 runs in the CPU unit tests; TP 4 and TP 8 are only built there. |
+| Tensor parallelism | TP sizes that divide the 40 heads, the 15360 MLP columns and the 84608-entry vocabulary and leave at least 2 KV heads per rank (TP 1, 2, 4 and 8). TP 8 at LNC 1 ran on Neuron with vLLM Neuron 0.32.0.1.3.0 (logit test and serve smokes). TP 2 runs in the CPU unit tests, and TP 4 is only built there; TP 1, 2 and 4 are untested on Neuron. |
 | Sequence parallelism (prefill) | Attention and MLP all-gather before and reduce-scatter after. |
-| Context length | 4096 (`max_position_embeddings`). The logit test runs a 4096-token model length with short prompts only; longer prompts are untested. |
-| Single-step prefill (segmented prefill off) | The device configuration of the tests: each prompt prefills in one step, padded to the 4096-token prefill bucket. |
+| Context length | 4096 (`max_position_embeddings`). The logit test runs a 4096-token model length with short prompts only. The long-prompt serve smoke ran a 3,001-token prompt and 1,024 generated tokens (4,025 positions) with no reference check; longer prompts are untested. |
+| Single-step prefill (segmented prefill off) | Ran on Neuron in the logit test and the serve smokes: each prompt prefills in one step, padded to the 4096-token prefill bucket. |
 | Chunked prefill with segmented prefill | CPU unit tests only (NKI kernels in the simulator and torch fallbacks). |
 | On-device sampling | Greedy (`all_greedy`) in the tests. Other sampling settings are untested. |
-| Batch size | Batch 1 and 4 in the logit test, with the same prompt in every row. |
-| `.bin` checkpoint shards | Implemented (`bin_checkpoint.py`); CPU unit tests. A `.safetensors` checkpoint is not read. |
+| Batch size | Batch 1 and 4 in the logit test, with the same prompt in every row. The serve smoke also sent one request with three different prompts, with no reference check. |
+| `.bin` checkpoint shards | Implemented (`bin_checkpoint.py`); CPU unit tests, and the Neuron runs load the two shards of the pinned checkpoint. A `.safetensors` checkpoint is not read. |
 | Quantization, FP8 KV cache | Not supported; the factory refuses them. |
 | Bias, tied embeddings, RoPE scaling, `pretraining_tp` > 1 | Not supported; the factory refuses them. |
 | Prefix caching | Untested; every configuration in the tests has it off. |

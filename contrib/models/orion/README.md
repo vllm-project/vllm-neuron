@@ -57,8 +57,9 @@ vllm serve OrionStarAI/Orion-14B-Base \
     --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [4096]}}'
 ```
 
-- The three timeouts (defaults 600 s, 600 s and 300 s) give the first start
-  time to compile the 40-layer graphs.
+- The three timeouts (defaults 600 s, 600 s and 300 s) leave headroom for
+  the first compile of the 40-layer graphs, which took about 100 s per engine
+  start in the validation run.
 - `--host 127.0.0.1` keeps the server local; it listens on port 8000.
 - TP 8 at LNC 1 puts 5 query heads and 5 KV heads on each rank and uses 8
   logical NeuronCores (8 physical cores) of the 128 logical cores that a
@@ -133,9 +134,9 @@ environment variables are listed in
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`) | Device results pending (TP 8, LNC 1) | Not tested |
+| Trn2 (`trn2.48xlarge`) | Working (TP 8, LNC 1) | Not tested |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only, on one
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only, on one
 `trn2.48xlarge`. Everything outside the tested cell is untested, not known to
 be broken.
 
@@ -231,30 +232,86 @@ pool at the end of the session.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
-Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC
-(`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`)
-on one `trn2.48xlarge` at LNC 1 and TP 8, with the checkpoint at the pinned
-revision. It runs the unit tests, the two integration test cases and a serve
-smoke: the serve command under Usage, the three prompts
-`The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):` to
-`/v1/completions` with `temperature` 0 and `max_tokens` 32, then one prompt of
-about 3,000 tokens with `max_tokens` 1024.
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `OrionStarAI/Orion-14B-Base` at revision `b988a511e9c880a465e704c57e3f297a3e7ef282`.
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU | 55 passed, 0 failed, 0 skipped (60.7 s) |
+| `test_model_accuracy[1-4096]` | TP 8, LNC 1, BF16, batch 1, model length 4,096, 2 short prompts × 16 greedy tokens, single-step prefill | PASSED in 227.6 s, on the per-prompt two-way check (2/2 prompts) |
+| `test_model_accuracy[4-4096]` | The same, batch 4 (each prompt in all 4 rows) | PASSED in 206.5 s, on the per-prompt two-way check (2/2 prompts) |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server; a 3,001-token prompt (a synthetic ledger of 104 trade records and a request for a report), `max_tokens` 1024, `temperature` 0, `ignore_eos` | Passed: 3,001 prompt tokens, 1,024 completion tokens (4,025 of the 4,096 positions), `finish_reason` `length`, 16.6 s |
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/2, `The color of the sky is` | PASSED | 0.0058 at token 15 | 0.0062 at token 0 | 0.0062 at token 0 | 0.0067 at token 15 | 0.0000 (none) |
+| `[1-4096]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0052 at token 8 | 0.0061 at token 7 | 0.0061 at token 7 | 0.0068 at token 7 | 0.0000 at token 7 (a tie) |
+| `[4-4096]` | 1/2, `The color of the sky is` | PASSED | 0.0057 at token 13 | 0.0062 at token 0 | 0.0062 at token 0 | 0.0065 at token 11 | 0.0000 (none) |
+| `[4-4096]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0074 at token 1 | 0.0074 at token 1 | 0.0078 at token 9 | 0.0078 at token 9 | 0.0000 at token 7 (a tie, in each row) |
+
+Neuron against the CPU BF16 reference; token 0 is the first generated token.
+At token 7 of prompt 2, Neuron's greedy token differs from the reference's,
+and the Neuron logits of the two tokens are equal (gap 0.0000, within the
+1-ULP bound); validation continues along the reference tokens. Every
+generated token is within the bounds (16 per prompt at batch 1, 64 at batch
+4), and in `[4-4096]` the per-row maxima are the same in all 4 rows. Both
+cases pass on the per-prompt two-way check (2/2 prompts). The aggregate
+σ-ratio is 0.7458 in `[1-4096]` and 0.9539 in `[4-4096]` (both ≤ 1.0), and
+`agg_bc` is FAIL in both.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens, batch row 0). The test asserts only `result.passed`; the reported
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/2 | 0.0060 | 0.0053 | 0.88x | 0.0100 | 0.0091 | 0.91x |
+| `[1-4096]` | 2/2 | 0.0055 | 0.0039 | 0.71x | 0.0085 | 0.0061 | 0.72x |
+| `[4-4096]` | 1/2 | 0.0060 | 0.0072 | 1.20x | 0.0100 | 0.0090 | 0.90x |
+| `[4-4096]` | 2/2 | 0.0055 | 0.0047 | 0.85x | 0.0085 | 0.0081 | 0.95x |
+
+#### Serve smoke
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris.\nThe capital of France is Paris.\nThe capital of Franc'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` |
+| `def fibonacci(n):` | `'\n if n <= 1:\n return n\n else:\n return fibonacci(n-1) + fibon'` |
+
+One more request with all three prompts (`max_tokens` 16) returned the start
+of each output above. The long-prompt completion starts
+`'\nThe ledger above contains a record of trade activity at var'`, and its
+last 200 characters list records in ledger order with the ledger's day
+numbers, but give each one as `inspected 193 units of timber`.
 
 ### Exceptions
 
-- TP sizes other than 8 on Neuron (TP 2 runs on CPU, TP 4 and TP 8 are only
-  built there), LNC 2, more than one node, Trn3, and other vLLM Neuron
-  versions.
-- Logit accuracy past the two short prompts and 16 generated tokens, at batch
-  sizes other than 1 and 4, and for batches of different prompts. Prompts
-  longer than the long-prompt serve smoke are untested.
-- Model lengths other than 4096 on Neuron, prefix caching, and chunked
-  prefill with segmented prefill (CPU unit tests only).
-- Not supported: quantization, the FP8 KV cache, LoRA, prompt embeddings,
-  pipeline parallelism and `.safetensors` checkpoints.
-- Untested: speculative decoding, non-greedy on-device sampling and
-  asynchronous scheduling.
-- Other checkpoints, the offline `LLM(...)` example as written, dataset
-  evaluation, latency and throughput.
+- **Untested on Neuron:** TP 1, 2 and 4 (TP 2 runs in the CPU unit tests, and
+  TP 4 is only built there), LNC 2, more than one node, Trn3, and vLLM Neuron
+  versions other than 0.32.0.1.3.0.
+- **Lengths and batches:** only a 4096-token model length on Neuron. Logit
+  accuracy covers two short prompts and 16 generated tokens at batch 1 and 4,
+  with the same prompt in every row; the 1,024-token long-prompt completion
+  and the three-prompt request have no reference check, and prompts longer
+  than 3,001 tokens are untested.
+- **Prefill:** single-step prefill only on Neuron; chunked prefill with
+  segmented prefill runs in the CPU unit tests only.
+- **Not supported:** quantization and the FP8 KV cache (both refused), LoRA,
+  prompt embeddings, pipeline parallelism and `.safetensors` checkpoints.
+- **Untested:** prefix caching, speculative decoding, non-greedy on-device
+  sampling and asynchronous scheduling.
+- **Not run:** the offline `LLM(...)` example as written (the integration test
+  builds its own), other checkpoints, dataset evaluation, latency and
+  throughput.
