@@ -9,57 +9,34 @@ per-token logits with a HuggingFace golden reference, as the template in
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM 0.32.0 has no
-``GritLM`` class of its own (its registry lists the architecture as supported
-only up to vLLM 0.28.0), so without the registration vLLM refuses the
-checkpoint.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. A spawned child re-imports from scratch and does not see the
-registration, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to a method other than ``fork``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, and vLLM 0.32.0
+has no ``GritLM`` class of its own, so the test registers the factory from
+``src/`` (loaded through ``test/_local_src.py``) with
+``ModelRegistry.register_model`` before it builds the engine (option 1 in
+``contrib/README.md``). The offline ``LLM(...)`` path forks vLLM's engine-core
+and worker processes from this one, so they inherit the registration. A
+spawned child would not, so the test fails early when
+``VLLM_WORKER_MULTIPROC_METHOD`` is set to a method other than ``fork``.
 
 Checkpoint and reference
 ------------------------
-The test pins the checkpoint revision ``HF_REVISION`` (40 hex characters,
-in ``test/gritlm_test_utils.py``). ``GRITLM_CHECKPOINT_PATH`` points at a
-local copy of that revision. Without it, the test downloads the pinned
-revision (about 15 GB of safetensors) from the HuggingFace hub. The checkpoint's ``auto_map`` points at
-remote modeling code written for transformers 4.37; the reference loads the
-built-in transformers ``MistralForCausalLM`` instead (``model_loader``), which
-reads the same weights. ``golden_variant`` ties the cached goldens to that
-loader and the pinned revision.
-
-Prompts and configuration
--------------------------
-The test validates the two short prompts in ``PROMPTS``. Every GritLM-7B layer
-has a 4096-token sliding window, and the factory refuses a ``max_model_len``
-above it, so in every accepted configuration all positions are inside the
-window and the attention is plain causal attention: there is no
-position-dependent feature for a longer prompt to reach. The engine runs a
-4096-token model length (the largest that the factory accepts) with
-4096-token prefill steps, so each prompt prefills in one step. Logit accuracy
-for longer prompts is not tested here.
+``GRITLM_CHECKPOINT_PATH`` points at a local copy of the pinned revision
+``HF_REVISION`` (in ``test/gritlm_test_utils.py``); without it the test
+downloads that revision (about 15 GB of safetensors). The checkpoint's remote
+modeling code targets transformers 4.37, so the reference is the built-in
+transformers ``MistralForCausalLM`` on the same weights (``model_loader``),
+and ``golden_variant`` ties the cached goldens to that loader and revision.
 
 Running
 -------
-The test runs TP 8 at LNC 1 on one trn2.48xlarge node: 8 of the 128 logical
-NeuronCores of the instance at LNC 1 (8 physical NeuronCores). It sets
-``logical_nc_config`` 1 itself (see ``LOGICAL_NC_CONFIG``):
+TP 8 at LNC 1 on one trn2.48xlarge node, one prefill step per prompt:
 
     pytest contrib/models/gritlm/test/integration/test_model.py \\
         -v -s --timeout=7200
 
 A first run computes the HuggingFace references on the host CPU and compiles
-the graphs. The test raises three vLLM and compiler timeouts as a margin for
-that (see ``_COMPILE_TIMEOUTS``) unless they are already set in the
-environment.
+the graphs; the test raises the timeouts in ``_COMPILE_TIMEOUTS`` unless they
+are already set.
 
 Logit validation
 ----------------
@@ -70,14 +47,11 @@ teacher-forced along the FP32 greedy sequence.
 dense per-token logits, and ``multi_prompt_logit_validation`` compares the
 Neuron logits with both references.
 
-The test asserts ``result.passed``. It is true when every prompt passes the
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes. On vLLM Neuron
-0.32.0.1.3.0 the second prompt is over the K5 and K50 bounds at one generated
-token, so both cases pass on the aggregate sigma ratio. The test therefore
-also asserts the per-prompt FP32 checks in ``PER_PROMPT_CHECKS`` for every
-prompt: the largest Neuron error against the FP32 reference must stay below
-1.5 times the largest CPU BF16 error, in L-inf and in L2.
+The test asserts ``result.passed``, then the per-prompt FP32 checks in
+``PER_PROMPT_CHECKS`` for every prompt. On vLLM Neuron 0.32.0.1.3.0 both cases
+pass ``result.passed`` on the aggregate sigma ratio: the second prompt is over
+the K5 and K50 bounds at one generated token, where the CPU BF16 reference is
+farther from FP32 than Neuron is.
 """
 
 import os
@@ -104,9 +78,8 @@ PROMPTS = [
 ]
 
 # Model length of both cases: the 4096-token sliding window, the largest
-# max_model_len that the factory accepts. Prefill runs in one step of up to
-# this many tokens (``max_num_batched_tokens`` is the same), so segmented
-# prefill is off.
+# max_model_len that the factory accepts. ``max_num_batched_tokens`` is the
+# same, so each prompt prefills in one step.
 MAX_MODEL_LEN = 4096
 
 # Number of tokens to decode and validate per prompt.
@@ -128,14 +101,12 @@ TOL_MAP = {
 # reference for the same prompt.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# 32 query heads and 8 KV heads: TP 8 gives each rank 4 query heads and one KV
-# head (no KV replication). The serve example in README.md uses the same TP 8.
+# TP 8 gives each rank 4 of the 32 query heads and 1 of the 8 KV heads.
 TENSOR_PARALLEL_SIZE = 8
 
-# Logical NeuronCore degree, the vLLM Neuron 0.32.0.1.3.0 default. A rank has
-# 12 GiB of HBM at LNC 1; the BF16 weights are about 14.5 GB, about 1.8 GB per
-# rank at TP 8. Set explicitly because a Kubernetes device plugin can set
-# another default. The serve example in README.md sets the same degree.
+# Logical NeuronCore degree, the vLLM Neuron 0.32.0.1.3.0 default, set
+# explicitly because a Kubernetes device plugin can set another default. At
+# TP 8 a rank holds about 1.8 GB of BF16 weights in 12 GiB of HBM.
 LOGICAL_NC_CONFIG = 1
 
 # Engine-start, per-graph compile and model-execution timeouts, set high as a
@@ -152,12 +123,7 @@ torch.manual_seed(42)
 
 
 def _require_fork_start_method() -> None:
-    """Fail unless the engine's child processes inherit this registration.
-
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model" in
-    the module docstring).
-    """
+    """Fail unless the engine's processes are forked, so they see the registration."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") or "fork"
     if method != "fork":
         pytest.fail(
@@ -176,9 +142,8 @@ def _register_model() -> None:
     ModelRegistry.register_model(ARCHITECTURE, getattr(src_package(), FACTORY_CLASS))
 
 
-# Batch 1 and batch 4 at the 4096-token model length. Batch 4 runs four copies
-# of each prompt and checks the batched decode graph. Each pair compiles its
-# own graphs.
+# Batch 1 and batch 4 (four copies of each prompt, the batched decode graph)
+# at the 4096-token model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -217,16 +182,13 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16. ``AutoConfig`` reads the checkpoint's config.json into the
-    # transformers MistralConfig (``model_type`` is ``mistral``). The reference
-    # runs on the host CPU: the FP32 model (about 29 GB) and then the BF16
-    # model, one at a time, with SDPA attention.
+    # is BF16. It runs on the host CPU: the FP32 model (about 29 GB) and then
+    # the BF16 model.
     model_config = AutoConfig.from_pretrained(checkpoint)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` ties the cached goldens
-    # to the built-in Mistral reference and to the pinned checkpoint revision.
+    # the reference model loads from.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
