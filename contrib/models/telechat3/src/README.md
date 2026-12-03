@@ -52,10 +52,8 @@ classes renamed and these changes:
 - **`checkpoint_mappings`.** The checkpoint key mapping of `load_weights` is a
   static method, so the tests check it against the checkpoint index.
 
-The folder imports no other model package: the Llama3 code it needs is in
-`model.py`. This is the one copy of shared plugin code in the folder; the
-Llama3 model is a model package, which a contrib folder may not import, and
-TeleChat3 needs its RoPE class changed.
+The folder imports no other model package; the Llama3 code it needs is in
+`model.py`.
 
 ## Files
 
@@ -105,42 +103,36 @@ example use TP 8 at LNC 2.
 
 ## Feature status
 
-The statuses come from the code in this folder and from what the tests in
-`test/` run. The device results are in the validation report of the model
-folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, one `trn2.48xlarge`, TP 8 at
-LNC 2, a 2048-token model length). "Device integration test" means that
-`test/integration/test_model.py` runs the feature on Neuron and validates its
-logits (two short prompts of 6 and 11 tokens, 16 validated tokens each, batch
-1 and 4). "Serve smoke" means the three short `/v1/completions` requests
-against the serve example of the model folder's `README.md`. "Serve
-long-prompt smoke" means one `/v1/completions` request against the same
-server with a 1,472-token prompt and 512 generated tokens (a sequence of 1,984
-of the 2,048 tokens); it checks the prompt and completion lengths, and
-compares no logits.
+"Device integration test" means `test/integration/test_model.py` runs the
+feature on Neuron and validates its logits (two short prompts of 6 and 11
+tokens, 16 tokens each, batch 1 and 4). "Serve smoke" means the three short
+`/v1/completions` requests of the validation report, and "serve long-prompt
+smoke" the 1,472-token prompt with 512 generated tokens, which checks only the
+token counts. All device results are from vLLM Neuron 0.32.0.1.3.0 on one
+`trn2.48xlarge`, TP 8 at LNC 2, with a 2048-token model length.
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Device integration test |
 | TP 8, LNC 2, single node | Device integration test; serve smoke |
-| TP 1, 2, 4, 16 | Valid head layouts, not validated on device. CPU mode covers TP 1 and TP 2 with a tiny random-weight model, and TP 2 with one tiny decoder layer. |
-| YaRN RoPE with the TeleChat3 attention factor | Device integration test (sequences of up to 27 tokens); serve long-prompt smoke (a sequence of 1,984 tokens, no logit check). The CPU tests check the cos/sin tables against the checkpoint's rule up to position 32767. |
-| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step); serve long-prompt smoke (the 1,472-token prompt in one step, no logit check) |
-| Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
-| Fused decode attention kernel | Device integration test (15 decode steps per prompt after the prefill); serve long-prompt smoke (511 decode steps after the 1,472-token prompt, no logit check) |
+| TP 1, 2, 4, 16 | Valid head layouts, not validated on device. CPU mode covers TP 1 and TP 2 with tiny random-weight models. |
+| YaRN RoPE with the TeleChat3 attention factor | Device integration test (up to 27 positions); serve long-prompt smoke (1,984 positions). The CPU tests check the cos/sin tables against the checkpoint's rule up to position 32767. |
+| Single-step (flash-attention) prefill | Device integration test; serve long-prompt smoke |
+| Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens. |
+| Fused decode attention kernel | Device integration test (15 decode steps per prompt); serve long-prompt smoke (511 decode steps) |
 | On-device greedy sampling | Device integration test; serve smoke |
-| Full-vocabulary raw logits (131072 ids) | Device integration test. Logprobs through the OpenAI server are untested |
-| Plugin entry point (`pip install -e`) | Serve smoke, after the install (the installed environment lists `telechat3_neuron.plugin:register` among the `vllm.general_plugins` entry points, and the server log shows the factory building `telechat3_neuron.model.TeleChat3ForCausalLM`); a CPU unit test calls `plugin.register()` |
-| Context up to 27 tokens (an 11-token prompt plus 16 generated tokens) | Device integration test |
-| Context up to 1,984 tokens (a 1,472-token prompt plus 512 generated tokens) | Serve long-prompt smoke only, no logit check |
-| Context beyond 1,984 tokens, up to the 2048-token model length | Untested |
-| Context beyond 2048 tokens (up to 32768) | Untested |
-| Decode batch sizes 1 and 4 | Device integration test; the server warms up one decode batch bucket (4), and one serve smoke request carried 3 prompts. Other batch sizes untested |
+| Full-vocabulary raw logits (131072 ids) | Device integration test. Logprobs through the OpenAI server are untested. |
+| Plugin entry point (`pip install -e`) | Serve smoke; a CPU unit test calls `plugin.register()` |
+| Context up to 27 tokens | Device integration test |
+| Context up to 1,984 tokens | Serve long-prompt smoke only, no logit check |
+| Context beyond 1,984 tokens (up to 32768) | Untested |
+| Decode batch sizes 1 and 4 | Device integration test. Other batch sizes untested |
 | Prefix caching | Untested (the tests and the serve example turn it off) |
 | FP8 KV cache (`--kv-cache-dtype`) | Kept from the Llama3 code, untested |
 | Data parallelism, decode context parallelism | Kept from the Llama3 code, untested |
 | Speculative decoding | Code path kept from the Llama3 code, untested |
-| Attention or MLP bias, RoPE types other than YaRN, partial rotary | Rejected by `config.py` (the pinned checkpoint uses none of them) |
-| Quantized checkpoints, non-BF16 checkpoints | Rejected by `config.py` (BF16 only) |
+| Attention or MLP bias, RoPE types other than YaRN, partial rotary | Rejected by `config.py` |
+| Quantized checkpoints, non-BF16 checkpoints | Rejected by `config.py` |
 | LoRA, structured outputs with async scheduling, multimodal input, pooling | Not implemented |
 | Trn3 | Untested |
 
@@ -148,26 +140,18 @@ compares no logits.
 
 The tests are in the folder above this one:
 
-- `test/unit/test_telechat3_cpu.py`: CPU-mode registration contract (the
-  plugin entry point, and the replacement of vLLM's own mapping of the
-  architecture), config parse from four forms and the rejected options, the
-  TeleChat3 attention factor, the RoPE tables against the checkpoint's
-  `telechat3-yarn` rule and the transformers YaRN RoPE, a tiny decoder layer
-  at TP 2 (prefill and decode through the KV cache, with the PyTorch
-  functionals and with the NKI kernels in the CPU simulator) against the HF
-  `LlamaDecoderLayer`, the pad-slot KV write, the factory's TP and prefill
-  checks, and the integration test's constants and prompt lengths.
+- `test/unit/test_telechat3_cpu.py`: registration, config parse and rejected
+  options, the attention factor, the RoPE tables, a tiny TP 2 decoder layer
+  against the HF `LlamaDecoderLayer`, the pad-slot KV write and the
+  factory's checks.
 - `test/unit/test_telechat3_weight_loading.py`: the weight mapping against
-  the checkpoint index, the TP 8 parameter shapes, the TP 8 loaders against
-  independent slices of random tensors and (with the full checkpoint) of the
-  checkpoint tensors, and the TP 8 rank-7 load of every parameter.
+  the checkpoint index and the TP 8 loaders.
 - `test/unit/test_tiny_telechat3_e2e.py`: the whole vLLM pipeline in CPU mode
-  at TP 2 and TP 1 on a random-weight tiny checkpoint with the TeleChat3 YaRN
-  RoPE, against HF, with single-step and segmented prefill.
-- `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and LNC 2 with a 2048-token model length, and compares the raw logits
-  of 16 generated tokens for two short prompts with a HuggingFace golden
-  reference at batch 1 and batch 4.
+  at TP 2 and TP 1 on a tiny random-weight checkpoint, with single-step and
+  segmented prefill.
+- `test/integration/test_model.py`: serves the model through vLLM on Neuron
+  at TP 8 and LNC 2 and compares the raw logits with a HuggingFace golden
+  reference.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_telechat3_src`.

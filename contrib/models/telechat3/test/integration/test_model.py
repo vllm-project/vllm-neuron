@@ -11,72 +11,49 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM maps
-``TeleChat3ForCausalLM`` to its own Llama class; the registration replaces
-that mapping with the Neuron implementation.
+it builds the engine (option 1 in ``contrib/README.md``), loading the factory
+from this folder through ``test/_local_src.py``. The registration replaces
+vLLM's own mapping of ``TeleChat3ForCausalLM`` to its Llama class.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. A spawned child re-imports from scratch and does not see the
-registration, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to a method other than ``fork``.
+The offline ``LLM(...)`` path starts the engine-core and worker processes with
+the ``fork`` start method, so they inherit the populated ``ModelRegistry``. A
+spawned child would not, so the test fails early when
+``VLLM_WORKER_MULTIPROC_METHOD`` is set to a method other than ``fork``.
 
-Checkpoint
-----------
+Checkpoint and reference
+------------------------
 ``TELECHAT3_CHECKPOINT_PATH`` points at a local copy of the pinned revision
-(``HF_REVISION``). Without it, the test downloads the pinned revision (about
-73 GB) from the HuggingFace hub. The checkpoint ships its own config and
-tokenizer code (``auto_map``), so the test loads both with
-``trust_remote_code=True``.
-
-HuggingFace reference
----------------------
-The remote modeling code of the checkpoint does not import with the installed
-transformers (5.17), so the reference is the transformers ``LlamaForCausalLM``
-on the same weights, with the TeleChat3 YaRN rope parameters
-(``model_loader=llama_reference_loader``), and its own golden cache key
-(``golden_variant``). ``test/telechat3_test_utils.py`` explains why, and the
-unit test ``test_rope_matches_remote_rule_and_hf`` checks on CPU that the
-reference RoPE tables equal the checkpoint's ``telechat3-yarn`` rule.
-
-Prompts and configuration
--------------------------
-The test validates the two short prompts in ``PROMPTS``. TeleChat3 has no
-sliding window, ALiBi or chunked attention; its YaRN RoPE changes the
-frequencies at every position, so the short prompts exercise it. The engine
-runs a 2048-token model length with 2048-token prefill steps, so each prompt
-prefills in one step. Logit accuracy for longer prompts is not tested here.
+(``HF_REVISION``); without it, the test downloads that revision (about 73 GB).
+The checkpoint ships its own config and tokenizer code, loaded with
+``trust_remote_code=True``. Its modeling code does not import with
+transformers 5.17, so the reference is the transformers ``LlamaForCausalLM``
+on the same weights with the TeleChat3 YaRN rope parameters
+(``llama_reference_loader``), under its own ``golden_variant``. The unit test
+``test_rope_matches_remote_rule_and_hf`` checks that its RoPE tables equal the
+checkpoint's ``telechat3-yarn`` rule.
 
 Running
 -------
-The test runs TP 8 at LNC 2 on one trn2.48xlarge node: 8 of the 64 logical
-NeuronCores of the instance at LNC 2 (16 physical NeuronCores). It sets
-``logical_nc_config`` 2 itself (see ``LOGICAL_NC_CONFIG``):
+The test runs TP 8 at LNC 2 on one trn2.48xlarge node and sets
+``logical_nc_config`` 2 itself:
 
     pytest contrib/models/telechat3/test/integration/test_model.py \\
         -v -s --timeout=14400
 
 A first run computes the HuggingFace references on the host CPU and compiles
-the 64-layer graphs. The test raises three vLLM and compiler timeouts as a
-margin for that compile (see ``_COMPILE_TIMEOUTS``) unless they are already
-set in the environment.
+the 64-layer graphs. The test raises three vLLM and compiler timeouts for that
+(``_COMPILE_TIMEOUTS``) unless they are already set.
 
 Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a same-dtype pass
 teacher-forced along the FP32 greedy sequence. ``create_offline_vllm_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits (the tokenizer
-and the model have the same 131072-id vocabulary), and
+wraps the vLLM ``LLM`` so that it returns dense per-token logits, and
 ``multi_prompt_logit_validation`` compares the Neuron logits with both
-references.
-
-The test asserts ``result.passed``. It is true when every prompt passes the
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+references. The test asserts ``result.passed``: every prompt passes the
+two-way check against ``TOL_MAP``, or the aggregate sigma ratio is at most
+1.0, or the aggregate Bhattacharyya check passes.
 """
 
 import os
@@ -96,8 +73,8 @@ from telechat3_test_utils import (
     resolve_checkpoint,
 )
 
-# The HF revision that the README results are produced at. Set
-# TELECHAT3_CHECKPOINT_PATH to a local copy of it to skip the download.
+# The pinned checkpoint revision. Set TELECHAT3_CHECKPOINT_PATH to a local
+# copy of it to skip the download.
 REVISION = HF_REVISION
 
 # Prompts to validate. The HF reference logits come from these same prompts,
@@ -126,18 +103,17 @@ TOL_MAP = {
 }
 
 # 48 query heads and 8 KV heads: TP 8 gives each rank 6 query heads and one KV
-# head (no KV replication). The serve example in README.md uses the same TP 8.
+# head (no KV replication).
 TENSOR_PARALLEL_SIZE = 8
 
 # Logical NeuronCore degree. vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1, where
 # a rank has 12 GiB of HBM. The BF16 weights are about 73 GB, about 9.1 GB per
 # rank at TP 8, which leaves little room for the KV cache. LNC 2 gives each
-# rank 24 GiB of HBM. The serve example in README.md sets the same degree.
+# rank 24 GiB of HBM.
 LOGICAL_NC_CONFIG = 2
 
-# Engine-start, per-graph compile and model-execution timeouts, set high as a
-# margin for the first compile of the 64-layer graphs. vLLM's defaults for the
-# first and the third are 600 s and 300 s.
+# Engine-start, per-graph compile and model-execution timeouts for the first
+# compile of the 64-layer graphs.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -211,10 +187,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16. The reference is the transformers Llama model with the
-    # TeleChat3 YaRN rope parameters on the checkpoint weights (see the module
-    # docstring). It runs on the host CPU: the FP32 model (about 145 GB) and
-    # then the BF16 model (about 73 GB), one at a time, with SDPA attention.
+    # is BF16. It runs on the host CPU: the FP32 model (about 145 GB) and then
+    # the BF16 model (about 73 GB), one at a time, with SDPA attention.
     reference_config = load_llama_reference_config(checkpoint)
     tokenizer = load_tokenizer(checkpoint)
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what

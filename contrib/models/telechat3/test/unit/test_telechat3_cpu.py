@@ -134,8 +134,7 @@ def test_registration_contract(monkeypatch):
 def test_registration_replaces_vllm_llama_mapping():
     """vLLM maps the architecture to its Llama class until the factory is registered.
 
-    The README states that the install replaces vLLM's class. This test
-    checks both halves: vLLM's own entry, and the factory after the
+    Checks both halves: vLLM's own entry, and the factory after the
     registration.
     """
     from vllm import ModelRegistry
