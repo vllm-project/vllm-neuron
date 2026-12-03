@@ -151,9 +151,9 @@ top-level `README.md` for the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3                   | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`) | Device results pending (TP 8, LNC 1) | Not tested |
+| Trn2 (`trn2.48xlarge`) | Working (TP 8, LNC 1) | Not tested |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only; everything
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only; everything
 outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
@@ -179,14 +179,11 @@ factors when `max_position_embeddings` is above
 
 ## Testing
 
-The tests load `src/` by file location through `test/_local_src.py`, under
-the module name `contrib_minicpm3_src`, so they need neither the repository
-root on `sys.path` nor the `pip install`. `test/minicpm3_test_utils.py` holds
-the shared constants, the HF reference loader, the random-weight checkpoints
-and the `MPExecutor` harnesses; `test/conftest.py` puts `test/` on `sys.path`
-and shuts down the `MPExecutor` worker pool when the session ends. Every
-contrib folder has a `test_model.py`, so run one model's tests per pytest
-invocation, or pass `--import-mode=importlib`.
+The tests load `src/` by file location through `test/_local_src.py`, so they
+need neither the repository root on `sys.path` nor the `pip install`;
+`test/minicpm3_test_utils.py` holds the shared helpers. Every contrib folder
+has a `test_model.py`, so run one model's tests per pytest invocation, or pass
+`--import-mode=importlib`.
 
 The reference of every test is the `MiniCPM3ForCausalLM` built into
 transformers, not the checkpoint's remote code.
@@ -199,10 +196,11 @@ and `[4-2048]` (batch 1 and 4, model length 2,048, each prompt prefilled in
 one step). Each case validates the raw logits of the two prompts
 `The color of the sky is` and
 `A short summary of the history of the printing press:`, 16 generated tokens
-each, against a HuggingFace reference (Neuron, CPU BF16 and CPU FP32) with the
-template tolerance map, and asserts `result.passed`. The model scores 73,448
-ids and the tokenizer reports a base vocabulary of 73,440, so the test
-requests the logits of all 73,448 ids itself. It needs 8 NeuronCores.
+each, three ways (Neuron against the CPU BF16 and CPU FP32 HuggingFace
+references) with the template tolerance map, and asserts `result.passed`. The
+model scores 73,448 ids and the tokenizer reports a base vocabulary of 73,440,
+so the test requests the logits of all 73,448 ids itself. It needs 8
+NeuronCores.
 
 The test reads the checkpoint from `MINICPM3_CHECKPOINT_PATH`, or downloads
 the pinned revision without it:
@@ -238,9 +236,8 @@ small random-weight checkpoints with the MiniCPM3-4B geometry, saved as
   against HF at TP 4, and a 2-layer model loaded through `load_weights` with
   its prefill and decode logits against HF at TP 8. All checks are three-way
   (FP32 HF, BF16 HF, this implementation). The single-layer checks run at
-  TP 4 because on CPU the collectives add the BF16 partial outputs of the
-  ranks in BF16, and at 8 ranks that rounding alone exceeds the three-way
-  bound for one layer.
+  TP 4: at 8 CPU ranks the BF16 rounding of the collectives alone exceeds the
+  three-way bound for one layer.
 - `test_tiny_e2e.py`: the full vLLM `LLM(...)` pipeline on a tiny random
   checkpoint at TP 1 and TP 2 (5 heads per rank, as at TP 8 on the real
   model); the first generated token must match the FP32 HF reference. The
@@ -266,16 +263,51 @@ This folder has no module tests.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
-Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC
-(`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`)
-on one `trn2.48xlarge` at LNC 1 and TP 8, with the checkpoint at the pinned
-revision. It runs the unit tests, the two integration test cases and a serve
-smoke: the serve command under Usage, the three prompts
-`The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):` to
-`/v1/completions` with `temperature` 0 and `max_tokens` 32, then one prompt of
-about 1,470 tokens with `max_tokens` 512.
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `openbmb/MiniCPM3-4B` at the pinned revision
+`d6b14ddaefdb11c624dd75c3c779549bc90b08cb`.
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `MINICPM3_CHECKPOINT_PATH` set | 38 passed, 0 failed, 0 skipped: 31 in `test_loading.py`, 5 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 7 and 12 tokens × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, per-prompt two-way check 2/2 |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server; one 1,453-token prompt (43 synthetic trade records and a question), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,453 prompt tokens, 512 completion tokens (1,965 of the 2,048 positions), `finish_reason` `length` |
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, `The color of the sky is` (7 tokens) | PASSED | 0.0112 at token 0 | 0.0152 at token 0 | 0.0171 at token 0 | 0.0211 at token 0 | 0.0000 |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` (12 tokens) | PASSED | 0.0092 at token 15 | 0.0135 at token 1 | 0.0154 at token 1 | 0.0195 at token 1 | 0.0000 |
+| `[4-2048]` | 1/2, `The color of the sky is`, each of the 4 rows | PASSED | 0.0112 at token 0 | 0.0152 at token 0 | 0.0171 at token 0 | 0.0211 at token 0 | 0.0000 |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:`, each of the 4 rows | PASSED | 0.0092 at token 15 | 0.0135 at token 1 | 0.0154 at token 1 | 0.0195 at token 1 | 0.0000 |
+
+Both cases pass on the per-prompt two-way check (2/2 prompts, no argmax
+divergence); the aggregate σ-ratio is 0.5273 (≤ 1.0), `agg_bc` failed, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in each case. Token 0 is the
+first generated token.
+
+#### Serve smoke
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris.\n\n- Paris, the capital of France, is a global city kn'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `'\n    if n <= 0:\n        return []\n    elif n == 1:\n        r'` |
+
+The long-prompt smoke checks only the token counts and the finish reason, not
+the text.
 
 ### Model configuration
 
@@ -288,20 +320,17 @@ KV cache. The residual stream stays in FP32.
 
 ### Exceptions
 
-- **Other parallel layouts:** TP degrees other than 8, LNC 2 and more than
-  one node are untested on device; TP 1, 2 and 4 run only in the CPU unit
-  tests.
-- **Trn3 and other plugin versions:** untested.
-- **Quantization and the FP8 KV cache:** not supported. The factory rejects
-  both.
-- **Prefix caching, chunked and segmented prefill:** untested on device. The
-  segmented-prefill path is in the code and runs in the CPU unit tests; every
-  device run sets `--max-num-batched-tokens` equal to `--max-model-len`.
+- **Not tested on device:** TP 1, 2 and 4 (CPU unit tests only), LNC 2, more
+  than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
 - **Context:** logits are validated for two short prompts at a 2,048-token
-  model length, and the long-prompt serve smoke stays within 2,048 positions.
-  Longer prompts and model lengths, up to the 32,768 positions of the
-  checkpoint, are untested.
-- **Speculative decoding, LoRA, sampled (non-greedy) on-device sampling and
-  async scheduling:** untested.
-- **No dataset evaluation and no performance figures.** The `LLM(...)` and
-  `curl` examples were not run as written.
+  model length; the long-prompt smoke reaches 1,965 positions without a logit
+  check. Longer model lengths, up to the checkpoint's 32,768, are untested.
+- **Not supported:** quantized or non-BF16 weights and the FP8 KV cache (the
+  factory rejects them), and `inputs_embeds`.
+- **Not tested:** prefix caching, chunked and segmented prefill (segmented
+  prefill runs only in the CPU unit tests), LoRA, speculative decoding,
+  non-greedy sampling and async scheduling.
+- **No dataset evaluation and no performance figures.** The serve outputs are
+  not compared with a reference.
+- **Not run:** other `MiniCPM3ForCausalLM` checkpoints, and the offline
+  `LLM(...)` example as written.

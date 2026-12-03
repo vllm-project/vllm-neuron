@@ -97,16 +97,16 @@ vocabulary rows.
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Implemented |
-| `pytorch_model*.bin` checkpoint (the published format) | Implemented (`bin_checkpoint.py`); unit tests |
-| TP 8, single node, LNC 1 | Implemented; the integration test configuration (device results pending) |
+| `pytorch_model*.bin` checkpoint (the published format) | Implemented (`bin_checkpoint.py`); unit tests, integration test and `vllm serve` smoke |
+| TP 8, single node, LNC 1 | Implemented; integration test and `vllm serve` smoke on vLLM Neuron 0.32.0.1.3.0 |
 | TP 1, 2, 4 | Implemented; CPU unit tests only |
-| Context length | 2,048 tokens (the integration test model length, with two short prompts); the checkpoint allows 32,768 positions, longer lengths untested |
-| One-step prefill with flash attention (NKI) | Implemented; the integration test configuration |
+| Context length | 2,048-token model length: logits validated for two short prompts (7 and 12 tokens, 16 generated tokens each); the long-prompt serve smoke (1,453 prompt and 512 generated tokens) has no logit check; the checkpoint allows 32,768 positions, longer lengths untested |
+| One-step prefill with flash attention (NKI) | Implemented; integration test and `vllm serve` smoke (prompts up to 1,453 tokens) |
 | Segmented prefill (NKI) over the KV cache of the earlier chunks | Implemented; CPU unit tests only (torch fallback), untested on device |
-| Fused decode attention kernel with in-kernel KV write | Implemented |
+| Fused decode attention kernel with in-kernel KV write | Implemented; integration test and `vllm serve` smoke |
 | Prefix caching | Uses the segmented-prefill attention; untested |
-| On-device greedy sampling | Implemented |
-| LongRoPE with equal long and short factors | Implemented (MiniCPM3-4B) |
+| On-device greedy sampling | Implemented; every device run |
+| LongRoPE with equal long and short factors | Implemented (MiniCPM3-4B); integration test and `vllm serve` smoke |
 | LongRoPE with different long and short factors past `original_max_position_embeddings` | Not supported (raises) |
 | `inputs_embeds` | Not supported — pass `input_ids` |
 | Checkpoint without `q_lora_rank`, with `attention_bias` or `mlp_bias`, or not BF16 | Not supported (the factory raises) |
