@@ -16,7 +16,8 @@ paths.
    put back together give the checkpoint tensors exactly.
 2. ``test_router_matches_reference_gate``: the router gives the top-k
    affinities of the reference gate (softmax over all experts, no
-   renormalization).
+   renormalization), bit for bit. The reference gate runs with the CPU
+   thread count of the ranks, so both sides make the same float32 GEMM.
 3. ``test_logits_match_reference``: the logits match the independent
    reference of ``test/deepseek_ocr_reference.py`` (FP32 and BF16,
    three-way) for:
@@ -34,6 +35,7 @@ Run with:
         pytest contrib/models/deepseek_ocr/test/unit -v
 """
 
+import contextlib
 import importlib.util
 import pathlib
 import sys
@@ -138,6 +140,8 @@ class _Harness(nn.Module):
         if kind == "route":
             layer, hidden = args
             return self.model.language_model.layers[layer].mlp.route(hidden)
+        if kind == "num_threads":
+            return torch.tensor(torch.get_num_threads())
         raise ValueError(f"Unknown kind {kind!r}")
 
 
@@ -188,6 +192,17 @@ def _run(executor, *args):
     for rank, out in enumerate(outputs[1:], start=1):
         assert torch.equal(out, outputs[0]), f"rank {rank} differs from rank 0"
     return outputs[0]
+
+
+@contextlib.contextmanager
+def _cpu_threads(num_threads: int):
+    """Run the block with ``num_threads`` intra-op CPU threads, then restore."""
+    previous = torch.get_num_threads()
+    torch.set_num_threads(num_threads)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
 
 
 @pytest.fixture(scope="module")
@@ -314,13 +329,27 @@ def test_weight_shards_reconstruct_checkpoint(tiny_checkpoint, executor):
 
 @pytest.mark.timeout(1800)
 def test_router_matches_reference_gate(tiny_checkpoint, executor):
-    """The router gives the dense top-k affinities of the reference gate."""
+    """The router gives the dense top-k affinities of the reference gate.
+
+    The comparison is exact, so both sides must sum the float32 gate logits
+    (a dot product over the 1280 hidden values) in the same order. The ranks
+    run with the intra-op thread count of the executor workers (one), and
+    this process runs with the default count of the host, which follows its
+    CPU count. The BLAS does not promise the same float32 GEMM bits at another
+    thread count: with many threads it can split the sum over the hidden dim
+    and add the partial sums in another order, which changes the last bits of
+    the affinities. Whether it does depends on the host CPU and its CPU count.
+    So the reference gate runs here with the thread count of the ranks, and
+    both sides make the same GEMM call on any host.
+    """
     torch.manual_seed(0)
     hidden = torch.randn(64, HIDDEN).to(torch.bfloat16)
     ref = _reference.load_text_reference(tiny_checkpoint, torch.bfloat16)
+    rank_threads = int(_run(executor, "num_threads"))
     for layer in range(TINY["first_k_dense_replace"], NUM_LAYERS):
         gate = ref.model.layers[layer].mlp.gate
-        topk_idx, topk_weight = gate(hidden)
+        with _cpu_threads(rank_threads):
+            topk_idx, topk_weight = gate(hidden)
         expected = torch.zeros(hidden.shape[0], TINY["n_routed_experts"])
         expected.scatter_(-1, topk_idx, topk_weight.float())
 

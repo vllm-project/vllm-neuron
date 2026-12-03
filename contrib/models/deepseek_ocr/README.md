@@ -223,10 +223,13 @@ pytest contrib/models/deepseek_ocr/test/integration/test_model.py \
   layout with the attention geometry of the checkpoint (3 layers, 8 routed
   experts) on 2 CPU ranks (TP 2). It checks that the shards of the production
   `load_weights` put back together give the checkpoint, that the router gives
-  the affinities of the reference gate, and that the logits match the
-  reference (FP32 and BF16, three-way) for a padded prefill (the padding
+  the affinities of the reference gate bit for bit, and that the logits match
+  the reference (FP32 and BF16, three-way) for a padded prefill (the padding
   slots of -1 do not reach the last KV block), a two-chunk segmented prefill
-  and batch-2 decode steps.
+  and batch-2 decode steps. The ranks run with one CPU thread each, so the
+  test runs the reference gate with the same thread count: the BLAS does not
+  promise the same float32 GEMM bits at another thread count, and on some
+  hosts the many-thread GEMM sums the gate logits in another order.
 - `test_engine_cpu.py`: the tiny checkpoint with the full 129,280-id
   vocabulary and the tokenizer of the pinned checkpoint, served by a vLLM
   `LLM(...)` engine in CPU mode at TP 2 with the logit-test arguments. It
