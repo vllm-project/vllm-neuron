@@ -27,7 +27,9 @@ the HF prompt ids.
 
 The image is the test page, resized to 224 x 280 pixels: 16 x 20 = 320
 patches in one 384-row encoder block, and 80 image tokens. The engine runs at
-TP 1.
+TP 1 and LNC 1. The test sets the LNC degree itself, in the environment and in
+``additional_config``, so the result does not depend on the
+``NEURON_LOGICAL_NC_CONFIG`` of the host.
 
 The test registers the architecture with vLLM's ``ModelRegistry`` before it
 builds the engine (option 1 in ``contrib/README.md``). The engine core runs in
@@ -79,16 +81,27 @@ pytestmark = [
     ),
 ]
 
+# The LNC degree of the engine: LNC 1, the degree of the device configuration
+# in the README. The environment of a trn2 instance can set
+# NEURON_LOGICAL_NC_CONFIG=2, and the NKI kernels then run in the simulator at a
+# launch grid of 2; this test does not cover that degree. The test sets the
+# degree in the environment, which the forked worker inherits, and in
+# additional_config, as the serve command does.
+LOGICAL_NC_CONFIG = 1
+
 # - VLLM_ENABLE_V1_MULTIPROCESSING=0: the engine core subprocess hangs in CPU
 #   mode. In-process mode prevents this. The TP worker still starts.
 # - VLLM_NEURON_MIN_KV_BUDGET_GIB=0: CPU mode has no real HBM.
 # - NKI_SIMULATOR=1 and NEURON_PLATFORM_TARGET_OVERRIDE=trn2: the CPU worker
 #   needs a concrete platform target.
+# - NEURON_LOGICAL_NC_CONFIG: LOGICAL_NC_CONFIG, whatever the host sets. The
+#   fixture restores the value of the host at teardown.
 _ENV_OVERRIDES = {
     "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": "0",
     "NKI_SIMULATOR": "1",
     "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
+    "NEURON_LOGICAL_NC_CONFIG": str(LOGICAL_NC_CONFIG),
 }
 
 TP = 1
@@ -156,6 +169,7 @@ def _generate(model_dir: str, prompt_ids: list[int], image):
         limit_mm_per_prompt={"image": 1},
         mm_processor_kwargs={"max_pixels": MAX_PIXELS},
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": [MAX_MODEL_LEN],
                 "num_seqs_buckets": [1],
