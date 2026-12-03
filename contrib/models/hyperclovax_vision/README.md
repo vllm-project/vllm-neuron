@@ -204,32 +204,19 @@ This folder has no module tests.
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1` and `NEURON_LOGICAL_NC_CONFIG=1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint revision `a78900bdac94cabc4648fe42c9ed31c3f4d522bd`. The tests read
-a local snapshot of it through `HCX_VISION_CHECKPOINT_DIR`; the server loaded
-the Hub id with `--revision` (see the `--revision` note under Usage). The
-workers logged `Neuron HBM: 1.68 GiB used, 10.32 GiB free (trn2, LNC 1)`.
+Checkpoint: the pinned revision `a78900bdac94cabc4648fe42c9ed31c3f4d522bd`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `HCX_VISION_CHECKPOINT_DIR` set | 35 passed, 0 failed, 0 skipped (57.52 s) |
-| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, token budget 2,048, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (173.165 s): 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. Aggregate σ-ratio 0.7766 ≤ 1.0; `agg_bc` FAIL |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (172.613 s): 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. Aggregate σ-ratio 0.7766 ≤ 1.0; `agg_bc` FAIL |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/hyperclovax_vision` | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,453-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,453 prompt tokens, 512 completion tokens (1,965 of the 2,048 positions), `finish_reason` `length`, 5.9 s |
-
-The integration test took 346.72 s for both cases, including the HuggingFace
-reference (65.19 s, computed once) and the compilation of each case (54.70 s
-for batch 1, 50.72 s for batch 4). The server ran without
-`--trust-remote-code`, logged `Resolved architecture: HCXVisionForCausalLM`,
-and compiled in 54.71 s.
-
-The long-prompt smoke checks the lengths and the finish reason only. Its
-completion (`' \nDepot in Quito: On day 126, the depot weighed 955 units of'`)
-continues the ledger instead of writing the requested report.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, with `HCX_VISION_CHECKPOINT_DIR` set | 35 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, token budget 2,048, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, per-prompt two-way check 2/2 |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/hyperclovax_vision`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server: a 1,453-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,453 prompt tokens, 512 completion tokens (1,965 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -240,56 +227,36 @@ continues the ledger instead of writing the requested report.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0113 at token 10 | 0.0113 at token 10 | 0.0130 at token 1 | 0.0130 at token 1 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0161 at token 0 | 0.0161 at token 0 | 0.0161 at token 0 | 0.0179 at token 0 | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference; token 0 is the first generated token.
-In `[4-2048]` all 4 batch rows have the same maxima. `agg_bc` (not asserted)
-fails because the cross-prompt Bhattacharyya coefficient is below 0.99 at
-generated tokens 0 to 14 (0.9619 to 0.9863) and 0.9929 at token 15.
-
-Error against the FP32 reference (max over the 16 generated tokens, batch
-row 0; the same in both cases):
-
-| Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|
-| 1/2 | 0.0111 | 0.0071 | 0.64x | 0.0142 | 0.0118 | 0.83x |
-| 2/2 | 0.0174 | 0.0108 | 0.62x | 0.0250 | 0.0194 | 0.78x |
-
-The other informational checks (`pp_max_*`, `pp_tok_*`, `pp_static_*`,
-`agg_linf_*`, `agg_l2_*`) all pass in both cases.
+Neuron against the CPU BF16 reference over the 16 generated tokens of each
+prompt (token 0 is the first; in `[4-2048]` all 4 rows have the same maxima).
+Both cases pass on the per-prompt two-way check (2/2 prompts); the aggregate
+σ-ratio, 0.7766 in both, is also ≤ 1.0, and `agg_bc` is FAIL in both.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-first 60 characters of each output as a Python string literal.
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris. Paris is a city of culture, art, and history. It is '` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
-| `def fibonacci(n):` | `' # 첫 n개 피보나치 수 반환\n    if n <= 0:\n        return []\n    elif '` |
+| `def fibonacci(n):` | `' # 첫 n개 피보나치 수 반환\n    if n <= 0:\n        return []\n    elif '` (the Korean comment reads "return the first n Fibonacci numbers") |
 
-The comment in the third output is Korean ("return the first n Fibonacci
-numbers").
+The long-prompt smoke checks the lengths and the finish reason only; its
+completion (`' \nDepot in Quito: On day 126, the depot weighed 955 units of'`)
+continues the ledger instead of writing the requested report.
 
 ### Exceptions
 
-- **Image input** is not implemented.
-- **Untested on a device:** TP 1, 2 and 8 (only the CPU loader tests build
-  them), more than one node, LNC 2, Trn3, and vLLM Neuron versions other than
-  0.32.0.1.3.0.
-- **Context.** The logit test covers prompts of 6 and 11 tokens with 16
-  generated tokens; logit accuracy for longer sequences is untested. The
-  long-prompt smoke reaches 1,965 of the 2,048 positions without a reference
-  comparison. Model lengths above 2,048, up to the checkpoint's 131,072
-  positions, are untested.
-- **Prefill.** Every device run prefills each prompt in one step. Segmented
-  prefill runs only in the CPU test; without it, the factory rejects
-  `max_num_batched_tokens` below `max_model_len`.
-- **Not exercised:** prefix caching, asynchronous scheduling, non-greedy
-  sampling, batch sizes other than 1 and 4, more than 4 concurrent
-  sequences, `/v1/chat/completions` with the chat template, LoRA,
-  speculative decoding, and dataset evaluation.
-- **Quantization.** BF16 only; the factory rejects an FP8 KV cache.
-- **The offline `LLM(...)` example** was not run as written. The integration
-  test builds `LLM(...)` with the same parallelism, length, prefill, dtype and
-  LNC arguments, from a local snapshot, with its own registration and the
-  logit-capture arguments.
+Not tested or not supported:
+
+- Image input: the SigLIP vision tower, the C-Abstractor projector and the
+  image newline embedding are not implemented.
+- TP 1, 2 and 8 on Neuron (only the CPU loader tests build them), LNC 2, more
+  than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
+- Logit checks beyond 16 tokens of two short prompts at batch 1 and 4, and
+  context beyond the long-prompt smoke's 1,965 positions (checkpoint: 131,072).
+- Segmented (chunked) prefill on Neuron (CPU test only; without it, the factory
+  rejects `max_num_batched_tokens` below `max_model_len`), and prefix caching.
+- Quantization (BF16 only), the FP8 KV cache (rejected), LoRA, speculative
+  decoding, non-greedy sampling, async scheduling, and dataset evaluation.
+- `/v1/chat/completions`, more than 4 concurrent sequences, and the offline
+  `LLM(...)` example as written (the test builds it with its own registration).
