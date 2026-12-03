@@ -107,7 +107,7 @@ runs in the CPU unit tests only.
 | Feature | Status |
 |---|---|
 | BF16 text generation | Supported. Device validation on Trn2 at TP 64, LNC 2 and EP 16 with vLLM Neuron 0.32.0.1.3.0 is pending. CPU: a tiny checkpoint through the vLLM engine at TP 8 and EP 2 in `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported. Used by the integration test (prompts of 6 and 11 tokens); device results pending. CPU: `test/unit/test_engine_cpu.py`, `test/unit/test_tiny_model.py` |
+| One-step prefill (segmented prefill off) | Supported. Used by the integration test (prompts of 6 and 24 tokens); device results pending. CPU: `test/unit/test_engine_cpu.py`, `test/unit/test_tiny_model.py` |
 | Segmented prefill | Supported. CPU only (a 700-token prompt in 512-token chunks in `test/unit/test_engine_cpu.py`); untested on a device |
 | Batch decode | Supported. Used by the batch-4 integration case (4 copies of each prompt); device results pending. CPU: batch 2 in `test/unit/test_engine_cpu.py` |
 | Expert parallelism (EP 16 at TP 64) | Used by the integration test; device results pending. CPU: EP 2 at TP 8 in `test/unit/test_engine_cpu.py` and `test/unit/test_components.py` |

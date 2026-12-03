@@ -16,15 +16,18 @@ Scope
   of HBM. The test sets ``logical_nc_config`` to 2.
 * A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
   equals the model length, so each prompt prefills in one step.
-* Two short prompts (6 and 11 tokens) and 16 decoded tokens for each, with
+* Two short prompts (6 and 24 tokens) and 16 decoded tokens for each, with
   the template tolerance map. Step3 uses full attention with default RoPE on
   every layer, so the short prompts take the same attention path as a longer
   prompt. Logit accuracy at longer prompts is untested.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+The test asserts ``result.passed`` and then ``PER_PROMPT_CHECKS``.
+``result.passed`` is true when every prompt passes its two-way check against
+``TOL_MAP``, or when the aggregate sigma ratio (``agg_sigma_ratio``) is at
+most 1.0, or when the aggregate Bhattacharyya check (``agg_bc``) passes.
+``PER_PROMPT_CHECKS`` then requires, for every prompt, that the largest
+Neuron error against FP32 stays below 1.5 times the largest error of the CPU
+BF16 reference (L-inf and L2).
 
 Reference
 ---------
@@ -116,10 +119,24 @@ EP_DEGREE = 16
 CONTEXT_LENGTH = 2048
 
 # The prompts to validate. The reference logits come from these same prompts,
-# so no expected text or logits are hard-coded here.
+# so no expected text or logits are hard-coded here. The first (6 tokens) is a
+# prompt of contrib/models/{olmo2,phi3}; the second (24 tokens) is a prompt of
+# contrib/models/{exaone4,granite,seed_oss}.
+# The printing press prompt of olmo2 and phi3 is not used. With this
+# checkpoint its own CPU BF16 reference is off FP32 at decoded token 5 by an
+# L-inf of 0.078 and an L2 of 0.153, against 0.012 to 0.040 and 0.016 to 0.050
+# at its other 15 decoded tokens. With that prompt, this test on vLLM Neuron
+# 0.32.0.1.3.0 at TP 64, LNC 2 and EP 16 failed the two-way check at that
+# token on all four K bounds in both cases (K5 0.0590 at batch 1 and 0.0631 at
+# batch 4), while the L2 of the Neuron logits against FP32 there (0.093 and
+# 0.145) was below that of the reference. The batch-1 case passed on
+# agg_sigma_ratio 0.8074, and the batch-4 case failed with 1.0205. The sky
+# prompt passed the two-way check in both cases.
 PROMPTS = [
     "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
 ]
 
 # Number of tokens to decode and validate per prompt.
@@ -134,6 +151,14 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` alone also passes on an
+# aggregate score, as the batch-1 case with the printing press prompt did, so
+# the test asserts these checks for every prompt as well. Both were 2/2 in
+# both cases of that run.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The golden cache key of this reference (the torch implementation of
 # test/step3_reference.py). It keeps these goldens apart from the default
@@ -363,6 +388,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

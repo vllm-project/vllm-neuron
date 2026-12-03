@@ -216,16 +216,33 @@ weights).
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP
 64, LNC 2 and EP 16 and validates its logits against a CPU reference, with
 two short text prompts and 16 generated tokens each at a 2048-token model
-length, batch 1 and batch 4. transformers 5.17 has no class for `step3_vl`,
-and an FP32 copy of the 321B parameters would need about 1.3 TB of host
-memory, so the reference is a torch implementation of the text forward of the
-checkpoint's `modeling_step3.py` in `test/step3_reference.py`, passed to
+length, batch 1 and batch 4. The prompts are `"The color of the sky is"` (6
+tokens, a prompt of the olmo2 and phi3 folders) and
+`"The human genome contains approximately three billion base pairs of DNA, ..."`
+(24 tokens, a prompt of the exaone4, granite and seed_oss folders). The
+comment above `PROMPTS` in the test says why it does not use the printing
+press prompt of olmo2 and phi3: with this checkpoint the CPU BF16 reference
+of that prompt is off FP32 at one decoded token by an L2 of 0.153, three to
+ten times its error at the other tokens.
+
+transformers 5.17 has no class for `step3_vl`, and an FP32 copy of the 321B
+parameters would need about 1.3 TB of host memory, so the reference is a
+torch implementation of the text forward of the checkpoint's
+`modeling_step3.py` in `test/step3_reference.py`, passed to
 `get_cached_reference_goldens` as its `compute_fn`. It keeps the BF16 weights
 (about 640 GB of host memory) and casts each weight to FP32 or BF16 when it
 uses it; the FP32 baseline runs greedily, and the BF16 pass is
-teacher-forced along the FP32 tokens. The test asserts `result.passed` of `multi_prompt_logit_validation`.
-It needs all 64 logical NeuronCores of one `trn2.48xlarge` at LNC 2. The
-test registers the architecture in its own process and fails early unless
+teacher-forced along the FP32 tokens.
+
+The test asserts `result.passed` of `multi_prompt_logit_validation` with the
+template tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5),
+and then the per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for
+every prompt: the largest Neuron error of each prompt against FP32 stays
+below 1.5 times the largest error of its CPU BF16 reference. `result.passed`
+is true when every prompt passes its two-way check against the tolerance
+map, or when `agg_sigma_ratio` is at most 1.0, or when `agg_bc` passes. The
+test needs all 64 logical NeuronCores of one `trn2.48xlarge` at LNC 2. It
+registers the architecture in its own process and fails early unless
 `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
 
 ```bash
@@ -338,7 +355,7 @@ validate logits.
   checkpoints.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
 - Logit accuracy beyond the first 16 generated tokens of the two short
-  prompts (sequences of at most 27 tokens), and batch sizes other than 1 and
+  prompts (sequences of at most 40 tokens), and batch sizes other than 1 and
   4 in the logit test, are untested. Model lengths above 2048 tokens (up to
   the 65,536 of the checkpoint config) are untested.
 - Image input is not implemented: the vision encoder and the projector of

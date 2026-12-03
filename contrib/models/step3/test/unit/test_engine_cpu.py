@@ -86,7 +86,9 @@ SEGMENTED_PROMPT_LEN = 700
 # tokenizer.
 PROMPTS = [
     "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
 ]
 
 
