@@ -51,9 +51,8 @@ total) in its 24 GiB of HBM.
 
 ### Serve with the OpenAI-compatible server
 
-The first start compiles the model graphs. The integration test raises vLLM's
-and the Neuron compiler's timeouts to these values unless they are set, and
-the server of the validation run used them too:
+The first start compiles the model graphs. The integration test and the
+validation run use these timeouts:
 
 ```bash
 export VLLM_ENGINE_READY_TIMEOUT_S=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600 \
@@ -79,9 +78,8 @@ The model-specific arguments:
   TP 4 x encoder DP 4. The factory rejects an engine without
   `num_encoder_input_buckets`, an attention block size other than 676, and a
   bucket smaller than one tile. vLLM Neuron 0.32 sizes the encoder-cache
-  blocks of this model at `encoder_attention_block_size` rows (676) and
-  ignores `encoder_cache_block_size`; the model fills the blocks of an image
-  in order, so a 5-tile image (845 tokens) takes 2 blocks.
+  blocks of this model at `encoder_attention_block_size` rows (676), so a
+  5-tile image (845 tokens) takes 2 blocks.
 - `--mm-processor-kwargs '{"size": {"longest_edge": 728}}'` resizes each image
   to a longest edge of 728 pixels, which gives at most 2 x 2 tiles plus one
   global tile (5 tiles, 845 image tokens) and fits the 8-tile bucket. The
@@ -187,12 +185,11 @@ dtype other than BF16 and `encoder_graph_shapes`.
 ## Testing
 
 The tests load this folder's code by file location through
-`test/_local_src.py`, so they need neither the repository root on `sys.path`
-nor a particular working directory. Every contrib model has a
-`test/integration/test_model.py`, so collect one model per pytest invocation
-or pass `--import-mode=importlib`. The tests read the checkpoint from
-`IDEFICS3_CHECKPOINT_DIR` (a local snapshot of the pinned revision) when it is
-set, and from the HuggingFace Hub otherwise.
+`test/_local_src.py`, so they need no particular working directory. Every
+contrib model has a `test/integration/test_model.py`, so collect one model per
+pytest invocation or pass `--import-mode=importlib`. The tests read the
+checkpoint from `IDEFICS3_CHECKPOINT_DIR` (a local snapshot of the pinned
+revision) when it is set, and from the HuggingFace Hub otherwise.
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 16
 and LNC 2 and validates its logits against the `transformers`
@@ -207,12 +204,10 @@ coordinates in FP32 (see `test/idefics3_reference.py`). The test asserts
 expands the image placeholder to the HF processor's token ids.
 
 The test registers the architecture in its own process, so it fails early
-unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`. A process forked
-after its parent has run a multi-threaded torch op hangs in GNU OpenMP, and
-the engine core runs one when it processes a dummy image to size its encoder
-budget. The test therefore runs torch on one thread (`OMP_NUM_THREADS=1`) and
-computes the HF reference in a forked child. Run it in its own pytest
-process:
+unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`. It runs torch on one
+thread (`OMP_NUM_THREADS=1`) and computes the HF reference in a forked child,
+because a process forked after a multi-threaded torch op hangs in GNU OpenMP.
+Run it in its own pytest process:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \
@@ -226,17 +221,14 @@ VLLM_NEURON_BACKEND=neuron_native \
 processor files of the checkpoint:
 
 - `test_registration.py`: the entry point, a lazy and repeatable `register()`,
-  a plugin import that loads no vLLM code, vLLM's view of the factory (a
-  multimodal text generation model with vLLM's Idefics3 processor), and the
+  a plugin import that loads no vLLM code, vLLM's view of the factory, and the
   pinned revision in the tests and this README.
 - `test_config.py`: the config parse, the `llama3` RoPE against
   `transformers` up to position 131071, the rejected configurations, the
-  prefill chunking and KV cache dtype checks, the encoder budget and cache
-  layout, the 676-row encoder-cache block that vLLM Neuron gives this model,
-  the image cache rows against the rows that the model runner reads at six
-  block sizes from 1 to 1000, and the expansion of the test image (5 full
-  tiles, and vLLM's `<image>` replacement gives the HF processor's token
-  ids).
+  encoder budget and cache layout (the 676-row block that vLLM Neuron gives
+  this model, and the image cache rows against the model runner's read at six
+  block sizes from 1 to 1000), and the expansion of the test image against
+  the HF processor's token ids.
 - `test_reference.py`: the reference's FP32 patch positions equal the
   `transformers` FP32 ones, and the `transformers` BF16 path moves the
   positions of a full tile.
@@ -244,8 +236,8 @@ processor files of the checkpoint:
   layers of the 364 x 364 tile geometry) on 4 CPU ranks (TP 4, encoder TP 2 x
   encoder DP 2), with the NKI kernels in the NKI CPU simulator. It checks that
   the weight shards reconstruct the checkpoint, and compares the image tokens
-  (in 676-row encoder-cache blocks, as the engine sizes them), an image
-  prefill and two decode steps at batch 3 with the FP32 and BF16 references.
+  (in 676-row cache blocks), an image prefill and two decode steps at batch 3
+  with the FP32 and BF16 references.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -274,9 +266,8 @@ read a local snapshot of that revision through `IDEFICS3_CHECKPOINT_DIR`; the
 server loaded the Hub id with `--revision`. The integration test and the
 server ran with `VLLM_NEURON_BACKEND=neuron_native`,
 `NEURON_LOGICAL_NC_CONFIG=2` and the timeouts under Usage. Each rank logged
-`Neuron HBM: 1.24 GiB used, 22.76 GiB free (trn2, LNC 2)`, with 1.21 GiB of
-model weights and 0.03 GiB of encoder cache. The engine sized the encoder
-cache at 5 blocks of 676 rows (4 blocks and 1 scratch block).
+`Neuron HBM: 1.24 GiB used, 22.76 GiB free (trn2, LNC 2)`; the encoder cache
+had 5 blocks of 676 rows (4 blocks and 1 scratch block, 0.03 GiB).
 
 #### Results
 
@@ -338,14 +329,12 @@ each output.
 
 | Item | Value |
 |---|---|
-| Architecture class | `Idefics3ForConditionalGeneration` (the `architectures` field of the checkpoint) |
-| Implementation | SigLIP vision encoder, pixel-shuffle connector, and a Llama 3 text decoder, BF16 |
+| Architecture class | `Idefics3ForConditionalGeneration` (the `architectures` field of the checkpoint), BF16 |
 | Parallelism | TP 16 at LNC 2 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder TP 4 x encoder DP 4 on the same 16 ranks (4 heads per rank) |
 | Context length | `--max-model-len 2048`; logits checked up to 920 positions (the 904-token image prompt and 16 generated tokens); the long-prompt serve smoke reached 1,966 positions with no logit check |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One bucket of 8 tiles (5408 patches) per encoder call, one tile per attention block; images resized to a longest edge of 728 pixels (at most 5 tiles) |
 | Registration | `pip install -e contrib/models/idefics3` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
-| Model-specific serving args | `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, `--no-async-scheduling`, `--limit-mm-per-prompt '{"image": 1}'`, `--mm-processor-kwargs '{"size": {"longest_edge": 728}}'`, and `logical_nc_config`, `on_device_sampling_config`, `num_batched_tokens_buckets`, `num_seqs_buckets` and `encoder_neuron_config` in `--additional-config` |
 
 ### Exceptions
 
@@ -362,10 +351,10 @@ each output.
   other than 728, are untested.
 - More than one image per prompt is untested. Precomputed image embeddings
   and the disaggregated encoder roles are not supported.
-- The offline `LLM(...)` example was not run as written; the integration test
-  builds its engine with the same TP, LNC, lengths, buckets, processor resize
-  and encoder config, plus its logit-validation arguments. Image requests
-  through `vllm serve` are untested; the serve smokes send text prompts.
+- Image requests through `vllm serve` are untested; the serve smokes send
+  text prompts. The offline `LLM(...)` example was not run as written; the
+  integration test builds its engine with the same TP, LNC, lengths, buckets,
+  processor resize and encoder config.
 - Not tested: quantization, the FP8 KV cache, prefix caching, segmented
   (chunked) prefill, LoRA, speculative decoding, non-greedy on-device
   sampling, and a dataset accuracy evaluation.

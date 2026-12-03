@@ -14,29 +14,24 @@ the factory from ``src/`` through ``test/_local_src.py`` and registers it with
 ``ModelRegistry`` before it builds the engine (option 1 in
 ``contrib/README.md``). The registration replaces vLLM's own
 ``Idefics3ForConditionalGeneration`` and reaches the engine core and the
-workers because they are forked from this process. A spawned process would
-resolve vLLM's class, so the test requires the ``fork`` start method.
+workers only because they are forked from this process.
 
 Prompts
 -------
 The two text prompts of ``PROMPTS`` (7 and 12 tokens) and one image prompt:
-the chat-template turn with ``IMAGE_QUESTION`` and the 728 x 728 picture that
-``idefics3_reference.make_image`` draws. The processor cuts the picture into
-2 x 2 tiles and one global tile (5 x 169 = 845 image tokens, 904 prompt
-tokens), and the vision encoder runs the 5 tiles in one 8-tile bucket. Each
-prompt generates ``OUTPUT_LENGTH`` tokens at a 2048-token model length and
-prefills in one step. The text decoder has full causal attention on every
-layer, so there is no long-prompt case; logit accuracy beyond 904 prompt
-tokens is untested.
+the chat-template turn with ``IMAGE_QUESTION`` and the 728 x 728 picture of
+``idefics3_reference.make_image`` (2 x 2 tiles and one global tile, 5 x 169 =
+845 image tokens, 904 prompt tokens). Each prompt generates ``OUTPUT_LENGTH``
+tokens at a 2048-token model length and prefills in one step. The text decoder
+has full causal attention on every layer, so there is no long-prompt case;
+logit accuracy beyond 904 prompt tokens is untested.
 
 Logit validation
 ----------------
 ``idefics3_reference.compute_goldens`` runs the transformers model of the
 pinned checkpoint: ``fp32_logits`` is the FP32 greedy baseline, and
-``dtype_logits`` a BF16 pass teacher-forced along the FP32 sequence. The image
-prompt gets the pixels of the checkpoint's processor, the same pixels that
-vLLM's processor gives the model, and both passes compute the vision patch
-position coordinates in FP32 (``idefics3_reference`` explains why). The test
+``dtype_logits`` a BF16 pass teacher-forced along the FP32 sequence. Both
+passes compute the vision patch position coordinates in FP32. The test
 asserts ``result.passed`` of ``multi_prompt_logit_validation``: every prompt
 passes the two-way check against ``TOL_MAP``, or the aggregate sigma ratio is
 at most 1.0, or the aggregate Bhattacharyya check passes.
@@ -58,9 +53,9 @@ its own pytest process:
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
 Set ``IDEFICS3_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
-otherwise the test downloads it (about 17 GB) from the HuggingFace Hub. A first
-run computes the references and compiles the graphs, so the test raises the
-vLLM and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
+otherwise the test downloads it (about 17 GB) from the HuggingFace Hub. The
+test raises the vLLM and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they
+are set.
 """
 
 import importlib.util
@@ -153,10 +148,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 32-layer text graphs and the 27-layer encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# Headroom over vLLM's defaults (600 s for the engine start, 600 s for the
+# compile of one graph, 300 s for one model execution) for the first start,
+# which compiles the 32-layer text graphs and the 27-layer encoder graph.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -227,10 +221,9 @@ def _run_in_forked_child(fn):
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``Idefics3ForConditionalGeneration`` class,
-    which has no ``from_configs``.
+    A spawned child does not inherit the in-process registration and resolves
+    vLLM's own ``Idefics3ForConditionalGeneration``, which has no
+    ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -252,10 +245,9 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     always decodes ``output_length`` tokens (``ignore_eos``), as the reference
     does.
 
-    The image prompt goes in with the one ``<image>`` and the picture, plus
-    any teacher-forced tokens after the expanded prompt; vLLM expands the
-    placeholder again, and the function checks the expanded ids against the
-    reference ids.
+    The image prompt goes in with the one ``<image>`` and the picture, plus any
+    teacher-forced tokens; vLLM expands the placeholder, and the function
+    checks the expanded ids against the reference ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,

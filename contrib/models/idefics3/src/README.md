@@ -95,7 +95,8 @@ is full.
   (`compiler_args_for`). Prefill keeps the base optimization level.
 
 The tested setup is TP 16 at LNC 2: 16 of the 64 logical NeuronCores of a
-`trn2.48xlarge` (32 physical NeuronCores), with 24 GiB of HBM per rank.
+`trn2.48xlarge` (32 of its 128 physical NeuronCores), with 24 GiB of HBM per
+rank.
 
 ## Kernel coverage
 
