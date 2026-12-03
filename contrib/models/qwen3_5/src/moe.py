@@ -59,6 +59,9 @@ FP8 = torch.float8_e4m3fn
 HITS_MAX_TOKENS = 128
 # Prefill runs every local expert over every token below this many local experts.
 DENSE_PREFILL_MAX_LOCAL_EXPERTS = 8
+# Decode through ``kernels/moe_decode_fused.py`` (norm + router + hit experts + shared
+# expert in one kernel) for FP8 experts up to this many tokens.
+FUSED_MAX_TOKENS = 16
 
 
 def _pack_first_permutation(keep: torch.Tensor) -> torch.Tensor:
@@ -376,6 +379,31 @@ class Qwen3_5SparseMoeBlock(nn.Module):
             torch.empty(self.num_experts, h, dtype=self.dtype)
         )
 
+        # The fused decode kernel's router copy: ``[H, E]`` with this rank's experts in
+        # the first ``num_local_experts`` columns (top-k does not care about the order),
+        # so the kernel takes the local affinities as a static slice. 4 MiB per layer.
+        self.fused_decode = (
+            self.fp8
+            and os.environ.get("QWEN3_5_DECODE_FUSED", "1") != "0"
+            and shared % (2 * self.world_size) == 0
+            and self.top_k <= 16
+        )
+        if self.fused_decode:
+            self.router_local_first_weight = nn.Parameter(
+                torch.empty(h, self.num_experts, dtype=self.dtype), requires_grad=False
+            )
+            first = self.ep_rank * self.num_local_experts
+            dtype = self.dtype
+
+            def rotate(slices: list, rank: int) -> torch.Tensor:
+                (source,) = slices
+                w = source[:]
+                return torch.cat([w[first:], w[:first]]).t().contiguous().to(dtype)
+
+            set_weight_loader(
+                self.router_local_first_weight, SafetensorsWeightLoader(transform=rotate)
+            )
+
         # Shared expert: an ordinary SwiGLU MLP, sharded like the dense one.
         s_r = self.shared_per_rank
         self.shared_gate_proj_weight = nn.Parameter(
@@ -610,6 +638,8 @@ class Qwen3_5SparseMoeBlock(nn.Module):
         rank: torch.Tensor | None,
     ) -> torch.Tensor:
         total_tokens = hidden_states.shape[0]
+        if self.fused_decode and total_tokens <= FUSED_MAX_TOKENS:
+            return self._forward_decode_fused(hidden_states, gamma)
         if self._use_hits(total_tokens):
             return self._forward_decode_hits(hidden_states, norm)
         # Selective loading: below the threshold the kernel DMAs only the experts
@@ -677,6 +707,34 @@ class Qwen3_5SparseMoeBlock(nn.Module):
         y = torch.matmul(act, down)  # [E_L, T, H]
         weights = affinities.to(torch.float32).transpose(0, 1).unsqueeze(-1)  # [E_L, T, 1]
         return (y.float() * weights).sum(dim=0).to(self.dtype)
+
+    def _forward_decode_fused(self, hidden_states: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+        """The whole decode block but the all-reduce in ``kernels/moe_decode_fused.py``.
+
+        ``QWEN3_5_DECODE_FUSED=0`` falls back to the torch router + hit kernels.
+        """
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        from .kernels.moe_decode_fused import moe_decode_fused
+
+        out = wrap_nki(moe_decode_fused)[get_logical_nc_config()](
+            hidden_states,
+            gamma.contiguous(),
+            self.router_local_first_weight,
+            self.experts_gate_up_weight,
+            self.experts_down_weight,
+            self.experts_gate_up_scale,
+            self.experts_down_scale,
+            self.shared_gate_proj_weight,
+            self.shared_up_proj_weight,
+            self.shared_down_proj_weight,
+            self.shared_expert_gate_weight,
+            top_k=self.top_k,
+            eps=self.eps,
+        )
+        return self._combine(out, is_prefill=False)
 
     def _use_hits(self, num_tokens: int) -> bool:
         """Hit kernels under EP, or for top-k above the fused router's limit.

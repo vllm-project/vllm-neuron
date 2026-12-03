@@ -51,6 +51,13 @@ keeps torch); the output gate and `o_proj` stay in torch.
 `NF.router`, `NF.build_blockwise_mapping` and `NF.moe_cte` in prefill, the
 fused `NF.moe_block_tkg` in decode, and `NF.moe_tkg` for top-k above 8. The
 shared expert runs in torch, because the kernels have no sigmoid gate.
+With FP8 experts (`convert_checkpoint.py`) decode batches up to 16 run the whole
+block but the all-reduce in `kernels/moe_decode_fused.py`: post-attention
+RMSNorm, router (top-k, renormalised softmax), the rank's routed experts that
+any token selected, and the gated shared expert (`QWEN3_5_DECODE_FUSED=0`
+falls back to the torch router and `kernels/moe_tkg_hits*.py`). On
+397B-A17B-FP8 (TP 64, EP 8) this took the decode step at 16 requests from
+38.5 to 24.7 ms and at 1 request from 16.5 to 12.9 ms.
 
 ## Parallelism
 

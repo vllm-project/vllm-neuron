@@ -1259,6 +1259,8 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                     "shared_down_proj_weight": "shared_expert.down_proj.weight",
                     "shared_expert_gate_weight": "shared_expert_gate.weight",
                 }
+                if layer.mlp.fused_decode:
+                    mlp["router_local_first_weight"] = "gate.weight"
                 if layer.mlp.fp8:
                     mlp["experts_gate_up_scale"] = "experts.gate_up_proj_scale"
                     mlp["experts_down_scale"] = "experts.down_proj_scale"
