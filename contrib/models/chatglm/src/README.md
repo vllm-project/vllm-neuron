@@ -1,10 +1,10 @@
 # ChatGLM on vLLM Neuron
 
-This directory holds the ChatGLM2 / ChatGLM3 implementation for the native
-route (`neuron_native`) of vLLM Neuron 0.32.0.1.3.0. The target checkpoint is
-`zai-org/chatglm3-6b`. The model is text only. The factory is registered for
-the architecture strings `ChatGLMModel` (the one in the checkpoint's
-`config.json`) and `ChatGLMForConditionalGeneration`.
+The ChatGLM2 / ChatGLM3 implementation for the native route
+(`neuron_native`) of vLLM Neuron 0.32.0.1.3.0, text only, for
+`zai-org/chatglm3-6b`. The factory is registered for `ChatGLMModel` (the
+architecture in the checkpoint's `config.json`) and
+`ChatGLMForConditionalGeneration`.
 
 | File | Content |
 |---|---|
@@ -87,13 +87,11 @@ load; `ChatGLMRotaryEmbedding` computes the RoPE tables.
 
 ## Feature status
 
-"CPU unit tests" means a test in `test/unit/` that ran in CPU mode
-(`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the torch
-fallbacks of the kernels. The NKI kernels, including `linear_fp32_acc_tkg`,
-do not run in CPU mode. "Device" means the vLLM Neuron 0.32.0.1.3.0 run on one
-`trn2.48xlarge` at TP 8 and LNC 1 that the validation report in
-[../README.md](../README.md) describes: the integration test
-(`test/integration/test_model.py`) and the serve smoke.
+"CPU unit tests" are the tests in `test/unit/`, which run in CPU mode
+(`VLLM_NEURON_CPU_MODE=1`) through the torch fallbacks of the kernels; the NKI
+kernels, including `linear_fp32_acc_tkg`, do not run there. "Device" is the
+integration test and the serve smoke on one `trn2.48xlarge` at TP 8 and LNC 1
+(see the validation report in [../README.md](../README.md)).
 
 | Feature | Status | Covered by |
 |---|---|---|

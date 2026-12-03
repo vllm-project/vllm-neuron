@@ -9,16 +9,14 @@ per-token logits with a CPU golden reference, as the template in
 
 Reference goldens
 -----------------
-The checkpoint's modeling and tokenizer code are remote code
-(``modeling_chatglm.py``, ``tokenization_chatglm.py``), which this test does
-not run. ``test/chatglm_reference.py`` is an independent torch transcription
-of the model, with the ``model_loader`` signature that
-``get_cached_reference_goldens`` expects. ``GOLDEN_VARIANT`` keeps these
-goldens apart from other cache entries. The prompts are tokenized with
-sentencepiece and the ``[gMASK] sop`` prefix of the checkpoint's tokenizer
-(``chatglm_test_utils.ChatGLMTokenizer``), and the engine gets token ids, so it
-runs with ``skip_tokenizer_init=True``. vLLM reads ``config.json`` with its own
-``ChatGLMConfig``, so the engine needs no remote code either.
+The checkpoint's modeling and tokenizer code are remote code, which this test
+does not run. ``test/chatglm_reference.py`` is an independent torch
+transcription of the model, with the ``model_loader`` signature that
+``get_cached_reference_goldens`` expects; ``GOLDEN_VARIANT`` keeps its goldens
+apart from other cache entries. The prompts are tokenized with sentencepiece
+and the ``[gMASK] sop`` prefix (``chatglm_test_utils.ChatGLMTokenizer``), so
+the engine gets token ids and runs with ``skip_tokenizer_init=True``. vLLM
+reads ``config.json`` with its own ``ChatGLMConfig``.
 
 Registering the model
 ---------------------
@@ -27,14 +25,11 @@ registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
 straight out of this folder, through ``test/_local_src.py``.
 
-The registration reaches vLLM's engine-core and worker processes by
-inheritance: the offline ``LLM(...)`` path starts those processes with the
-``fork`` start method, so they inherit this process's ``sys.modules`` and the
-populated ``ModelRegistry``. vLLM ships its own ChatGLM class for
-``ChatGLMModel``, so a process that misses the registration does not report an
-unknown architecture: it resolves vLLM's class and then fails on
-``from_configs``. The test therefore fails early, with an explanation, under
-``VLLM_WORKER_MULTIPROC_METHOD=spawn`` unless this folder is installed with
+The engine-core and worker processes inherit the registration because the
+offline ``LLM(...)`` path forks them. vLLM ships its own ChatGLM class, so a
+process that misses the registration resolves that class and fails on
+``from_configs``. Under ``VLLM_WORKER_MULTIPROC_METHOD=spawn`` the test
+therefore fails early unless this folder is installed with
 ``pip install -e contrib/models/chatglm``, whose entry point registers the
 model in every process.
 
