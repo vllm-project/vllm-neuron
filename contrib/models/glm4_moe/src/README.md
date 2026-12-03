@@ -104,24 +104,23 @@ vocabulary 151552: TP 8, 16 and 32 for GLM-4.5-Air.
 
 ## Feature Status
 
-"Device test" means that the integration test of this folder runs the path
-on Neuron (TP 32 at LNC 2 on one `trn2.48xlarge`), and both of its cases
-passed on vLLM Neuron 0.32.0.1.3.0. "Serve smoke" means the serve command
-and the smoke requests of the same run, which also passed (see the
-Validation report in the model folder's `README.md`). "CPU tests only" means
-that only the CPU unit tests run it.
+"Device test" means that the integration test runs the path on Neuron (TP 32
+at LNC 2 on one `trn2.48xlarge`) and passed on vLLM Neuron 0.32.0.1.3.0.
+"Serve smoke" means the serve command and smoke requests of the same run (see
+the Validation report in the model folder's `README.md`). "CPU tests only"
+means that only the CPU unit tests run it.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 32 at LNC 2: device test and serve smoke on 0.32.0.1.3.0. TP 8 runs end to end in the CPU tests only (tiny random-weight model through vLLM); TP 2 to 32 run per component in the CPU tests. TP 8 and 16 on Neuron are untested. |
-| LNC | LNC 2, the setting of the integration test and the serve command on 0.32.0.1.3.0. At TP 32 the workers log 6.55 GiB of model weights and 6.56 GiB of HBM in use of the 24 GiB of a rank. LNC 1, the 0.32.0.1.3.0 default with 12 GiB per rank, is untested. |
-| Sequence parallelism (prefill) | Device test and serve smoke at TP 32 (every prefill at TP > 1 uses it). |
-| Context length | The integration test validates the logits of two short prompts (6 and 11 tokens) with 16 generated tokens each at a 2048-token model length. The long-prompt serve smoke on 0.32.0.1.3.0 sent one 1,455-token prompt and generated 512 tokens (1,967 of the 2,048 positions); it checks the token counts and the finish reason only. The accuracy of longer prompts, and model lengths other than 2048 up to the 131,072 positions of the config, are untested. |
-| Single-step prefill (segmented prefill off) | Device test and serve smoke: each prompt prefills in one step, padded to the 2048-token prefill bucket; the long-prompt serve smoke prefills its 1,455 tokens in one step. |
+| Tensor parallelism | TP 32 at LNC 2: device test and serve smoke. TP 8 runs end to end in the CPU tests only (tiny random-weight model through vLLM); TP 2 to 32 run per component in the CPU tests. TP 8 and 16 on Neuron are untested. |
+| LNC | LNC 2 (24 GiB of HBM per rank): device test and serve smoke. LNC 1, the 0.32.0.1.3.0 default with 12 GiB per rank, is untested. |
+| Sequence parallelism (prefill) | Device test and serve smoke at TP 32. |
+| Context length | Logits validated for two short prompts (6 and 11 tokens) with 16 generated tokens each at a 2048-token model length. The long-prompt serve smoke (1,455 prompt tokens, 512 generated) checks the token counts and the finish reason only. Longer prompts and other model lengths, up to the 131,072 positions of the config, are untested. |
+| Single-step prefill (segmented prefill off) | Device test and serve smoke, padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | CPU tests only (the attention module over two prefill chunks on a paged cache). |
-| Paged decode attention (torch) | Device test at batch 1 and batch 4, and serve smoke in the batch-4 decode graph (the long-prompt smoke decodes up to a 1,967-token sequence, with no accuracy check). |
+| Paged decode attention (torch) | Device test at batch 1 and batch 4, and serve smoke in the batch-4 decode graph. |
 | On-device sampling | Device test and serve smoke with greedy sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch; the 4 rows pass every bound but do not give the same logits. The serve smoke sends one request with 3 different prompts, which is not compared with a reference. Other batch sizes, and the accuracy of batches of different prompts, are untested on Neuron; the CPU tiny test runs batch 2 with different prompts. |
+| Batch size | Device test at batch 1 and batch 4, with the same prompt in every row. Other batch sizes, and the accuracy of batches of different prompts, are untested on Neuron; the CPU tiny test runs batch 2 with different prompts. |
 | Quantization | Not supported. The factory refuses a quantized or non-BF16 checkpoint. |
 | FP8 KV cache | Untested. |
 | Prefix caching | Untested. The integration test and the serve command run with prefix caching off. |

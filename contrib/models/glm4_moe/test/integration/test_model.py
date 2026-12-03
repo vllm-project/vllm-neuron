@@ -2,48 +2,36 @@
 # Created by Neuron Agentic Development (NAD)
 """Integration test for the contrib GLM-4.5 MoE model on Neuron.
 
-The test serves ``zai-org/GLM-4.5-Air`` through vLLM with the ``vllm-neuron``
-plugin and compares the raw per-token logits against a HuggingFace golden
-reference, in the shape of the contrib template.
+The test serves ``zai-org/GLM-4.5-Air`` with the implementation in
+``contrib/models/glm4_moe/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Scope
------
-* One trn2.48xlarge, TP 32 at LNC 2 (32 of the 64 logical NeuronCores, 64
-  physical cores). GLM-4.5-Air has 96 Q heads and 8 KV heads. The model pads
-  the 12 Q heads of each KV group to 16 slots (128 slots), so TP 32 gives 4 Q
-  slots (4 real heads, or 4 zero heads on every fourth rank) and 1 KV head per
-  rank, with each KV head on 4 ranks. Each rank holds 4 of the 128 routed
-  experts and about 7.0 GB of BF16 weights, and LNC 2 gives each rank 24 GiB
-  of HBM. The test sets ``logical_nc_config`` to 2.
-* A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
-  equals the model length, so each prompt prefills in one step.
-* Two short prompts. GLM-4.5-Air has full causal attention with partial RoPE
-  in every layer, and no sliding window, ALiBi or chunked attention, so the
-  test has no long-prompt case. Logit accuracy at longer prompts is untested.
-* 16 decoded tokens for each prompt and the template tolerance map.
+Configuration
+-------------
+One trn2.48xlarge at TP 32 and LNC 2. The model pads the 12 Q heads of each
+KV group to 16 slots, so each rank holds 4 Q slots, 1 KV head and 4 of the 128
+routed experts. Both cases use a 2,048-token model length with
+``max_num_batched_tokens`` equal to it, so each prompt prefills in one step,
+and validate 16 decoded tokens of two short prompts against ``TOL_MAP``.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+The test asserts ``result.passed``, which is true when every prompt passes its
+two-way check against ``TOL_MAP``, when the aggregate sigma ratio is at most
+1.0, or when the aggregate Bhattacharyya check passes.
 
-HF reference
-------------
-``get_cached_reference_goldens`` loads the transformers ``Glm4MoeForCausalLM``
-(native in transformers, no remote code) on the host CPU, once in FP32 and
-once in BF16. The FP32 model (about 106B parameters) needs about 430 GB of
-host memory.
+The HF reference loads the transformers ``Glm4MoeForCausalLM`` on the host CPU
+in FP32 and in BF16. The FP32 model needs about 430 GB of host memory.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own ``Glm4MoeForCausalLM``,
-so a spawned child would build vLLM's class instead. The test therefore fails
-early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (Option 1 of
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM ships its own
+``Glm4MoeForCausalLM``, so a spawned child would build vLLM's class instead;
+the test fails early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
+``fork``.
 
 Running
 -------
@@ -100,8 +88,7 @@ REVISION = "a24ceef6ce4f3536971efe9b778bdaa1bab18daa"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "GLM4_MOE_CHECKPOINT_DIR"
 
-# One trn2.48xlarge, TP 32 at LNC 2: 96 Q heads padded to 128 slots and 8 KV
-# heads, so each rank has 4 Q slots and 1 KV head (each KV head on 4 ranks).
+# One trn2.48xlarge at TP 32 and LNC 2.
 TENSOR_PARALLEL_SIZE = 32
 LOGICAL_NC_CONFIG = 2
 
