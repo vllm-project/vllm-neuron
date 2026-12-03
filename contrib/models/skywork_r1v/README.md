@@ -26,10 +26,11 @@ pip install -e contrib/models/skywork_r1v
 
 The install adds a `vllm.general_plugins` entry point (`src/plugin.py`) that
 registers `SkyworkR1VChatModel`, the architecture in the checkpoint's
-`config.json`, in every vLLM process: the front end, the engine core and each
-Neuron worker. `vllm serve` and `LLM(...)` then find the architecture with no
+`config.json`, and the `skywork_r1v` tokenizer mode (`src/tokenizer.py`) in
+every vLLM process: the front end, the engine core and each Neuron worker.
+`vllm serve` and `LLM(...)` then find the architecture and the mode with no
 other setup. `pip uninstall vllm-neuron-contrib-skywork-r1v` removes the
-registration.
+registrations.
 
 vLLM has its own class for `SkyworkR1VChatModel`. This registration replaces
 it while the package is installed. The factory keeps vLLM's multimodal
@@ -80,6 +81,7 @@ vllm serve Skywork/Skywork-R1V-38B \
     --revision 363f7c8e12c537b1ef468193597f9e58f998eab9 \
     --host 127.0.0.1 \
     --trust-remote-code \
+    --tokenizer-mode skywork_r1v \
     --dtype bfloat16 \
     --tensor-parallel-size 8 \
     --max-model-len 2048 \
@@ -100,6 +102,23 @@ The model-specific arguments:
   `skywork_chat`) is remote code in the checkpoint. vLLM needs it to read
   `config.json`. The model code of this folder does not use the remote model
   code.
+- `--tokenizer-mode skywork_r1v`: the tokenizer of the checkpoint is the
+  byte-level BPE of its `tokenizer.json`, with the image tokens of
+  `added_tokens.json` after its ids, but its `tokenizer_config.json` names
+  `LlamaTokenizerFast`. transformers 5.17.0 of the 0.32.0.1.3.0 image loads
+  that class with a Metaspace pre-tokenizer and decoder in place of the
+  byte-level ones, with other ids for the added tokens and without the BOS
+  token that `tokenizer_config.json` asks for. With vLLM's default tokenizer
+  mode a prompt loses the spaces between its words, `<img>`, `</img>` and
+  `<IMG_CONTEXT>` get the ids 151643 to 151645 (the ids of
+  `<｜end▁of▁sentence｜>`, `<｜User｜>` and `<｜Assistant｜>` in
+  `tokenizer.json`) in place of 151665 to 151667, and the returned text keeps
+  the symbols `Ġ` (space) and `Ċ` (newline). The `skywork_r1v` mode
+  (`src/tokenizer.py`, registered by the install) loads `tokenizer.json` as it
+  is, appends the tokens of `added_tokens.json` after its ids and prepends
+  BOS. For the prompt `The color of the sky is` it gives the ids
+  `[151646, 785, 1894, 315, 279, 12884, 374]` (BOS, `The`, `Ġcolor`, `Ġof`,
+  `Ġthe`, `Ġsky`, `Ġis`).
 - `encoder_neuron_config` compiles the vision encoder for one 1024-patch
   attention block (one tile) at encoder TP 8. Without `"tp_size": 8` the
   encoder runs at TP 1 and every rank holds the whole vision tower (about
@@ -137,11 +156,6 @@ curl http://127.0.0.1:8000/v1/completions \
     }'
 ```
 
-With transformers 5.17.0, the version in the tested image, the server
-tokenizes this prompt without its spaces and returns text with the byte-level
-symbols `Ġ` and `Ċ` in place of spaces and newlines. The serve smoke under the
-validation report shows the output and the cause.
-
 An image request sends the image through `/v1/chat/completions`, here as a
 base64 data URL of a local file:
 
@@ -173,6 +187,7 @@ llm = LLM(
     model="Skywork/Skywork-R1V-38B",
     revision="363f7c8e12c537b1ef468193597f9e58f998eab9",
     trust_remote_code=True,
+    tokenizer_mode="skywork_r1v",
     dtype="bfloat16",
     tensor_parallel_size=8,
     max_model_len=2048,
@@ -212,12 +227,13 @@ for output in outputs:
 ```
 
 Without the install, copy `src/` into your application as a package and
-register the factory before you construct `LLM(...)`:
+register the factory and the tokenizer mode before you construct `LLM(...)`:
 `ModelRegistry.register_model("SkyworkR1VChatModel", SkyworkR1VChatModel)`
 (option 1 in [contrib/README.md](../../README.md), "How do I register a custom
-model with vLLM?"). That registration reaches vLLM's engine-core and worker
-processes only through the default `fork` start method. With
-`VLLM_WORKER_MULTIPROC_METHOD=spawn`, install the folder instead.
+model with vLLM?") and `register_tokenizer_mode("<package>.tokenizer")` of
+`plugin.py`, with the name of your package. These registrations reach vLLM's
+engine-core and worker processes only through the default `fork` start
+method. With `VLLM_WORKER_MULTIPROC_METHOD=spawn`, install the folder instead.
 
 To iterate without Neuron hardware, run in CPU mode by setting
 `VLLM_NEURON_CPU_MODE=1` in the environment. See the top-level `README.md` for
@@ -230,11 +246,10 @@ the `VLLM_NEURON_*` environment variables.
 | Trn3                   | Not tested                           | Not tested       |
 | Trn2                   | Working (TP 8, LNC 2)                | Not tested       |
 
-The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
-outside the tested cell is untested, not known-broken. In the tested image,
-the tokenizer that transformers 5.17.0 builds for this checkpoint drops the
-spaces of a prompt and leaves byte-level symbols in the output text (see
-[Serve smoke](#serve-smoke) under the validation report).
+The code in this folder is for vLLM Neuron 0.32.0.1.3.0 only. Everything
+outside the tested cell is untested, not known-broken. The Trn2 cell records
+the configuration of the device validation, whose results are pending (see
+Validation report).
 
 ## Example Checkpoints
 
@@ -276,19 +291,28 @@ weights, with the image tokens of a plain torch transcription of the
 checkpoint's vision encoder and `mlp1` (`test/skywork_r1v_reference.py`), in
 FP32 and in BF16. The test asserts `result.passed` of
 `multi_prompt_logit_validation` with the template's tolerance map (top-K
-bounds 0.03, 0.05, 0.08 and 0.09 with an atol of 1e-5), and it checks that
+bounds 0.03, 0.05, 0.08 and 0.09 with an atol of 1e-5): every prompt passes
+its two-way check against the tolerance map, or the aggregate sigma ratio is
+at most 1.0, or the aggregate Bhattacharyya check passes. It also checks that
 vLLM expands the image placeholder to the reference prompt ids. It reads the
 checkpoint from `SKYWORK_R1V_CHECKPOINT_PATH` (a local snapshot of the pinned
 revision) when it is set, and downloads the pinned revision (about 77 GB)
-otherwise. It registers the architecture in its own process and fails early
-unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`.
+otherwise. It registers the architecture and the `skywork_r1v` tokenizer mode
+in its own process and fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is
+unset or `fork`.
 
-The test tokenizes its prompts with `AutoTokenizer` on the checkpoint, the
-tokenizer that the server uses too. With transformers 5.17.0 that tokenizer
-drops the spaces and newlines of a text (see Serve smoke under the validation
-report). vLLM and the CPU reference get the same ids, so the test compares
-the two on the same input, but that input is the text of the prompts without
-their spaces.
+The reference tokenizes the prompts with `load_tokenizer` of
+`src/tokenizer.py` (the byte-level `tokenizer.json`, the image tokens of
+`added_tokens.json` after its ids, and BOS), and the engine runs the
+`skywork_r1v` tokenizer mode of the serve command. Before the reference runs,
+the test asserts that each text prompt is BOS followed by the ids that
+`tokenizer.json` alone gives (7 and 12 ids) and decodes back to the prompt,
+that BOS has its id of `tokenizer.json` (151646), that `<img>`, `</img>` and
+`<IMG_CONTEXT>` have the ids after the ids of `tokenizer.json` in the order
+of `added_tokens.json` (151665, 151666 and 151667), and that the image prompt
+starts with BOS and decodes back to its text. After the engine starts, it
+asserts that the engine's tokenizer gives the same ids for the text prompts
+and for BOS and the image tokens.
 
 vLLM forks the engine core from the test process, and a forked process hangs
 in its first multi-threaded torch op once its parent has run one (torch's CPU
@@ -320,7 +344,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 - `test_registration.py` (4 tests): the entry point, the lazy and repeatable
-  `register()`, vLLM's view of the factory (a multimodal text generation model
+  registration of the model by `register()`, vLLM's view of the factory (a multimodal text generation model
   with vLLM's InternVL-family processor of this architecture), and the pinned
   revision in the tests and this README.
 - `test_config.py` (22 tests): the config of the pinned `config.json` and of
@@ -344,8 +368,20 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   steps, give the logits of the transformers
   `Qwen2ForCausalLM` with the reference image tokens. The comparisons are
   three-way (FP32 reference, BF16 reference, the model).
+- `test_tokenizer.py` (7 tests): a tiny tokenizer in the file layout of the
+  checkpoint's tokenizer (byte-level BPE `tokenizer.json` with the NFC
+  normalizer and the split regex of the checkpoint, `added_tokens.json` and
+  `special_tokens_map.json` with the image tokens, `tokenizer_config.json`
+  with `LlamaTokenizerFast` and `add_bos_token`). `load_tokenizer` encodes
+  like `tokenizer.json` with BOS in front and decodes back to the text; BOS
+  and EOS keep their ids of `tokenizer.json` and the image tokens get the ids
+  after them in the order of `added_tokens.json`; BOS follows
+  `add_bos_token`; the `skywork_r1v` mode as vLLM loads it gives the same ids
+  with vLLM's HF renderer; vLLM's InternVL-family processor with that
+  tokenizer expands `<image>` to the ids of the reference image prompt; and
+  `register()` registers the mode by module path.
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 35 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 42 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -355,175 +391,31 @@ kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
+### vLLM Neuron 0.32.0.1.3.0
 
-Every result in this section comes from one run of the code and tests in this
-folder on one `trn2.48xlarge`, at TP 8 and LNC 2: the unit tests and the
-integration test with the commands under Testing, then the serve command under
-Usage with the requests described below. The unit tests ran with
-`VLLM_NEURON_CPU_MODE=1` alone (with `VLLM_NEURON_BACKEND` unset the plugin
-takes the same `neuron_native` route) and `--timeout=1800`. The integration
-test and the server ran with `NEURON_LOGICAL_NC_CONFIG=2` and the three
-timeouts under Usage in the environment.
+Device results pending. The device validation runs the unit tests and the
+integration test with the commands under Testing, then the serve command
+under Usage, on one `trn2.48xlarge` at TP 8 and LNC 2.
 
 #### Environment
 
-| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
-|---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 8 (encoder TP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
-
-Checkpoint: [Skywork/Skywork-R1V-38B](https://huggingface.co/Skywork/Skywork-R1V-38B)
-at revision `363f7c8e12c537b1ef468193597f9e58f998eab9`, the revision that the
-tests pin. The integration test read a local snapshot of that revision through
-`SKYWORK_R1V_CHECKPOINT_PATH`; the unit tests use the config of the revision
-that `test/skywork_r1v_reference.py` holds and tiny random checkpoints, not
-the weights. The server loaded the model by its Hub id with `--revision`. The
-weight loader reads the default branch of the Hub repository (see Usage), and
-that branch is at the pinned revision (its last commit is from 2025-08-12), so
-the server also ran the pinned weights.
-
-The test and the server set `"logical_nc_config": 2`, and the environment of
-the run also had `NEURON_LOGICAL_NC_CONFIG=2`, the same degree. `neuron-ls` on
-the instance printed `logical-neuroncore-config: 2`. After the weights load,
-the workers log `Neuron HBM: 9.11 GiB used, 14.89 GiB free (trn2, LNC 2)` and
-a KV cache budget from 24.00 GiB of HBM per logical NeuronCore, 9.07 GiB of
-model weights and 0.03 GiB of encoder cache. TP 8 uses 8 of the 64 logical
-NeuronCores of the instance at LNC 2 (16 physical NeuronCores).
+Device results pending.
 
 #### Results
 
-| Test | Configuration | Result |
-|---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, default `neuron_native` route | 35 passed, 0 failed, 0 skipped (102.88 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 2, encoder TP 8, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), the 2 text prompts (6 and 11 tokens) and the image prompt (263 tokens: one 448 x 448 tile, 256 image tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (281.767 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, no argmax divergence. The aggregate σ-ratio, 1.1277, is above 1.0, and `agg_bc` is FAIL, so neither aggregate rule passes the case. `pp_max_linf_1.5x` 1/3 and `pp_max_l2_1.5x` 2/3 (not asserted) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (206.607 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, no argmax divergence in any row. The aggregate σ-ratio, 1.0663, is above 1.0, and `agg_bc` is FAIL. `pp_max_linf_1.5x` 2/3 and `pp_max_l2_1.5x` 3/3 (not asserted) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/skywork_r1v` (the entry point `skywork_r1v_neuron.plugin:register` registers the model; the workers run `skywork_r1v_neuron.model`) | 3/3 prompts answered, 32 completion tokens each, but the text is not decoded correctly and the prompts lost their spaces: see Serve smoke. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,441-token prompt (a synthetic ledger of 44 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,441 prompt tokens, prefilled in one step, and 512 completion tokens (1,953 of the 2,048 positions), `finish_reason` `length`, 14.5 s |
-
-The prompt lengths of the logit test come from the progress lines of the log.
-The integration test took 489.29 s for both cases. Both cases read the CPU
-references from the golden cache (`VLLM_NEURON_GOLDEN_CACHE_DIR`; the log
-shows a disk hit under the test's `golden_variant`), so the FP32 and BF16
-reference passes did not run in this run; the test checks that the cached
-prompt ids are the ids of its prompts. The engine start took 227.34 s in
-`[1-2048]` (225.82 s of it compilation) and 119.85 s in `[4-2048]` (118.26 s).
-Both cases and the server warmed up one prefill graph, `bucket_size=2048,
-kv_segment_size=0`, one decode batch bucket (1 in `[1-2048]`, 4 in
-`[4-2048]` and in the server) and the encoder bucket of 1024 patches.
-
-The long-prompt smoke checks the prompt length, the completion length and the
-finish reason only; the logit test is the accuracy check. The server counted
-the prompt with the tokenizer described under Serve smoke, which drops the
-spaces. The first 60 characters of the completion are
-`'Okay,ĠsoĠIĠneedĠtoĠwriteĠaĠdetailedĠreportĠsummarizingĠtheĠl'`.
+Device results pending.
 
 #### Logit validation
 
-| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/3, `The color of the sky is` | PASSED | 0.0102 at token 14 | 0.0258 at token 15 | 0.0258 at token 15 | 0.0258 at token 15 | none (max 0.0000) |
-| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0143 at token 7 | 0.0143 at token 7 | 0.0203 at token 11 | 0.0203 at token 11 | none (max 0.0000) |
-| `[1-2048]` | 3/3, `<image>\nThe picture shows` with the test picture | PASSED | 0.0119 at token 7 | 0.0164 at token 4 | 0.0200 at token 0 | 0.0231 at token 0 | none (max 0.0000) |
-| `[4-2048]` | 1/3, `The color of the sky is` | PASSED | 0.0115 at token 15 | 0.0257 at token 15 | 0.0257 at token 15 | 0.0287 at token 15 | none in any of the 4 rows (max 0.0000) |
-| `[4-2048]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0097 at token 7 | 0.0097 at token 7 | 0.0155 at token 11 | 0.0155 at token 11 | none in any of the 4 rows (max 0.0000) |
-| `[4-2048]` | 3/3, `<image>\nThe picture shows` with the test picture | PASSED | 0.0123 at token 7 | 0.0160 at token 4 | 0.0200 at token 0 | 0.0231 at token 0 | none in any of the 4 rows (max 0.0000) |
-
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first). Every generated token of every prompt is within every bound: 16 per
-prompt in `[1-2048]` and 64 per prompt (16 in each of 4 batch rows) in
-`[4-2048]`. In `[4-2048]` the per-row maxima are the same in all 4 rows. The
-first generated token comes from a prefill graph of the same shape in both
-cases and has the same errors; the later tokens come from the batch-1 and the
-batch-4 decode graphs, and their errors differ. Before it compares, the
-validator removes a constant shift from the logits; the largest shift was
-0.023442, 0.031803 and 0.027598 (prompts 1 to 3) in `[1-2048]`, and 0.024365,
-0.030503 and 0.027598 in `[4-2048]`.
-
-No generated token of any prompt has an argmax divergence in either case:
-the Neuron greedy token equals the CPU BF16 argmax at every token. The
-validator follows the FP32 greedy sequence and prompts again after the first
-token where a Neuron greedy token differs from the FP32 token. The log shows
-one generate call per prompt in each case, so the Neuron greedy tokens equal
-the FP32 greedy tokens at generated tokens 0 to 14 in every batch row (a
-difference at the last token, 15, would not need a second call).
-
-Both cases passed `result.passed` on the per-prompt two-way check (two-way
-validation 3/3 prompts). The aggregate σ-ratio, the RMS of the Neuron error
-against FP32 over the RMS of the CPU BF16 error, is 1.1277 in `[1-2048]` and
-1.0663 in `[4-2048]`, above 1.0. `agg_bc` is FAIL in both: the cross-prompt
-Bhattacharyya coefficient is below 0.99 at generated tokens 10, 11 and 15 in
-`[1-2048]` (lowest 0.9756, token 10) and at token 15 in `[4-2048]` (0.9732).
-So neither aggregate rule passes either case. The test asserts
-`result.passed`, the expansion of the image placeholder to the reference
-prompt ids and the prompt ids of the cached references; it does not assert the
-per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`, which the log
-prints for information.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens; ratio of the two printed maxima). The log prints these metrics for
-batch row 0 only, so the `[4-2048]` rows are row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/3 | 0.0141 | 0.0223 | 1.58x | 0.0307 | 0.0397 | 1.29x |
-| `[1-2048]` | 2/3 | 0.0100 | 0.0219 | 2.19x | 0.0168 | 0.0327 | 1.95x |
-| `[1-2048]` | 3/3 | 0.0331 | 0.0253 | 0.76x | 0.0232 | 0.0230 | 0.99x |
-| `[4-2048]` | 1/3 | 0.0141 | 0.0261 | 1.85x | 0.0307 | 0.0430 | 1.40x |
-| `[4-2048]` | 2/3 | 0.0100 | 0.0139 | 1.39x | 0.0168 | 0.0215 | 1.28x |
-| `[4-2048]` | 3/3 | 0.0331 | 0.0265 | 0.80x | 0.0232 | 0.0234 | 1.01x |
-
-`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
-CPU BF16 maximum, both taken over every batch row and generated token. In
-`[1-2048]` it is 1/3 for L-inf (prompts 1 and 2 are over, at 1.58x and 2.19x)
-and 2/3 for L2 (prompt 2 is over, at 1.95x). In `[4-2048]` it is 2/3 for L-inf
-(prompt 1 is over, at 1.85x) and 3/3 for L2. The CPU BF16 maximum of each
-prompt is the same in both cases, because the reference is the same.
-
-Token by token, the largest L-inf ratio is 1.92x (prompt 1, token 15), 2.45x
-(prompt 2, token 10) and 1.61x (prompt 3, token 15) in `[1-2048]`, and 2.28x
-(prompt 1, token 15), 1.46x (prompt 2, token 15) and 1.48x (prompt 3, token
-11) in `[4-2048]`. The largest L2 ratio is 1.83x (prompt 1, token 15), 2.65x
-(prompt 2, token 10) and 1.33x (prompt 3, token 13) in `[1-2048]`, and 1.98x
-(prompt 1, token 15), 1.32x (prompt 2, token 10) and 1.36x (prompt 3, token
-13) in `[4-2048]`. The other checks that the log prints for information are
-`pp_tok_linf_1.5x` 0/3, `pp_tok_l2_1.5x` 1/3, `pp_tok_linf_2.0x` 2/3,
-`pp_tok_l2_2.0x` 2/3, `pp_max_linf_2.0x` 2/3 and `pp_max_l2_2.0x` 3/3 in
-`[1-2048]`; `pp_tok_linf_1.5x` 2/3, `pp_tok_l2_1.5x` 2/3, `pp_tok_linf_2.0x`
-2/3, `pp_tok_l2_2.0x` 3/3, `pp_max_linf_2.0x` 3/3 and `pp_max_l2_2.0x` 3/3 in
-`[4-2048]`; `pp_static_0.03` and `pp_static_0.05` 3/3, and `agg_linf_1.2x`,
-`agg_linf_1.5x`, `agg_l2_1.2x` and `agg_l2_1.5x` FAIL, in both cases. The test
-does not assert them.
+Device results pending.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-first 60 characters of each output as a Python string literal, as the server
-returned it, with the prompt token count of the response:
-
-| Prompt | Prompt tokens | Output |
-|---|---|---|
-| `The capital of France is` | 5 | `'Paris,whichisalsooneofthebiggestcitiesintheEuropeanUnion.Ċ</'` |
-| `1, 2, 3, 4, 5,` | 10 | `'6,7,8,9,10,11,12,13,14,15,16,17,'` (the whole output) |
-| `def fibonacci(n):` | 6 | `'ĠĊĠĠĠĠifĠnĠ<=Ġ1:ĠĊĠĠĠĠĠĠĠĠreturnĠnĠĊĠĠĠĠelse:ĠĊĠĠĠĠĠĠĠĠretur'` |
-
-The text is not decoded correctly, and the server tokenized the prompts
-without their spaces. The cause is the tokenizer that transformers builds for
-the checkpoint, not the model code of this folder. The checkpoint's
-`tokenizer_config.json` sets `"tokenizer_class": "LlamaTokenizerFast"`, and
-its `tokenizer.json` is a byte-level BPE tokenizer (a `ByteLevel`
-pre-tokenizer and decoder). For that class name transformers 5 builds its
-`LlamaTokenizer`, with a `Metaspace` pre-tokenizer and decoder in place of the
-byte-level ones of `tokenizer.json`. The encoder turns each space into `▁`,
-which the byte-level vocabulary does not hold, and drops it; the decoder
-leaves the byte-level symbols `Ġ` (U+0120, a space) and `Ċ` (U+010A, a
-newline) in the text. The prompt token counts of the server match this: 5, 10
-and 6 tokens, where `tokenizer.json` as written gives 5, 14 and 4 (the second
-prompt has a `'Ġ'` token before each digit after the first, and the third is
-`['def', 'Ġfibonacci', '(n', '):']`). The model continues two of the
-space-free prompts without spaces (`'Paris,whichisalso…'`, `'6,7,8,…'`); the
-later `Ġ` and `Ċ` are space and newline tokens that the decoder does not
-convert. The long-prompt completion shows the same symbols, and
-`/v1/chat/completions` uses the same tokenizer.
+Device results pending. The serve check sends the three prompts
+`The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):` to
+`/v1/completions` with `temperature` 0 and `max_tokens` 32, and one prompt of
+1,280 to 1,472 tokens with `max_tokens` 512, to the server of the Usage
+command.
 
 ### Model configuration
 
@@ -532,14 +424,20 @@ convert. The long-prompt completion shows the same symbols, and
 | Architecture class | `SkyworkR1VChatModel` (the `architectures` field of the checkpoint) |
 | Implementation | InternViT-style vision encoder, pixel shuffle, `mlp1` projector and Qwen2 text decoder, BF16 |
 | Parallelism | TP 8 at LNC 2 on one `trn2.48xlarge` (5 Q heads and 1 KV head per rank); vision encoder TP 8 (4 head slots per rank) |
-| Context length | `--max-model-len 2048`; the logit test reaches 279 positions (the 263-token image prompt and 16 generated tokens), the long-prompt serve smoke 1,953 (1,441 prompt tokens and 512 generated tokens, with no reference check); contexts above 2048 tokens are untested |
+| Context length | `--max-model-len 2048`; the logit test reaches 279 positions (the 263-token image prompt and 16 generated tokens); the long-prompt serve smoke runs a longer prompt with no reference check; contexts above 2048 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One 448 x 448 tile per image (`max_dynamic_patch` 1), one tile per 1024-patch attention block |
 | Registration | `pip install -e contrib/models/skywork_r1v` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
-| Model-specific serving args | `--trust-remote-code`, `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, `--no-async-scheduling`, `--limit-mm-per-prompt '{"image": 1}'`, `--mm-processor-kwargs '{"max_dynamic_patch": 1}'`, and `logical_nc_config`, `on_device_sampling_config`, `num_batched_tokens_buckets`, `num_seqs_buckets` and `encoder_neuron_config` in `--additional-config` |
+| Tokenizer | `--tokenizer-mode skywork_r1v` (`src/tokenizer.py`): the byte-level `tokenizer.json` of the checkpoint, the image tokens of `added_tokens.json` after its ids, and BOS |
+| Model-specific serving args | `--trust-remote-code`, `--tokenizer-mode skywork_r1v`, `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, `--no-async-scheduling`, `--limit-mm-per-prompt '{"image": 1}'`, `--mm-processor-kwargs '{"max_dynamic_patch": 1}'`, and `logical_nc_config`, `on_device_sampling_config`, `num_batched_tokens_buckets`, `num_seqs_buckets` and `encoder_neuron_config` in `--additional-config` |
 
 ### Exceptions
 
+- Tokenizer modes: the tests and the serve command use
+  `--tokenizer-mode skywork_r1v`. vLLM's default tokenizer mode loads the
+  tokenizer of the checkpoint without its byte-level pre-tokenizer and
+  decoder, with other ids for BOS and the image tokens, and without BOS (see
+  Usage), and is not supported.
 - Only TP 8 at LNC 2 on one `trn2.48xlarge` is the tested setup. Other TP
   degrees, LNC 1, other encoder TP degrees and encoder data parallelism are
   untested.
@@ -547,37 +445,30 @@ convert. The long-prompt completion shows the same symbols, and
 - Logit accuracy beyond the first 16 generated tokens of the three prompts
   (sequences of at most 279 tokens), and batch sizes other than 1 and 4 in the
   logit test. A longer context runs on Neuron only in the long-prompt serve
-  smoke (1,441 prompt tokens), whose 512-token completion is not checked
-  against a reference.
-- Context beyond the 1,953 positions that the long-prompt smoke reaches. The
-  test and the serve command use a 2,048-token model length; the checkpoint
-  allows 131072 positions.
-- Text tokenized with its spaces. With transformers 5.17.0, the version in
-  the tested image, the tokenizer of the checkpoint drops the spaces and
-  newlines of the input and leaves `Ġ` and `Ċ` in the output text (Serve
-  smoke), so the logit test, the serve smoke and the long-prompt smoke all
-  ran on space-free token ids. A tokenizer that follows `tokenizer.json` is
-  untested.
+  smoke, whose 512-token completion is not checked against a reference.
+- Context beyond the positions that the long-prompt smoke reaches. The test
+  and the serve command use a 2,048-token model length; the checkpoint allows
+  131072 positions.
 - Images of more than one tile (`max_dynamic_patch` above 1, with a larger
   encoder bucket), more than one image in one prompt, and encoder buckets
-  other than 1024 are untested on device. Only the logit test sent an image
-  (the one test picture); the server got no image request. Precomputed image
-  embeddings and the disaggregated encoder roles are not supported.
+  other than 1024 are untested on device. Only the logit test sends an image
+  (the one test picture); the serve check sends no image request.
+  Precomputed image embeddings and the disaggregated encoder roles are not
+  supported.
 - Segmented (chunked) prefill, prefix caching, quantization (refused), the
   FP8 KV cache (refused), LoRA, speculative decoding and pipeline parallelism
   are untested or not supported.
 - Non-greedy on-device sampling and asynchronous scheduling are untested.
-  Every smoke request set `temperature` 0. The server logs that the
-  checkpoint's `generation_config.json` sets its default sampling parameters
-  (`temperature` 0.6, `top_p` 0.95); a request that leaves them to the
-  default is untested.
-- `/v1/chat/completions` and the chat template of the checkpoint: only
-  `/v1/completions` was exercised. The image request through
-  `/v1/chat/completions` and the offline `LLM(...)` example in Usage were not
+  Every smoke request sets `temperature` 0. The checkpoint's
+  `generation_config.json` sets default sampling parameters (`temperature`
+  0.6, `top_p` 0.95); a request that leaves them to the default is untested.
+- `/v1/chat/completions` and the chat template of the checkpoint: the serve
+  check sends `/v1/completions` requests only. The image request through
+  `/v1/chat/completions` and the offline `LLM(...)` example in Usage are not
   run as written. The integration test builds its engine with the same TP,
-  LNC, lengths and encoder config (and, in its batch-4 case, the same
-  buckets), but from a local copy of the pinned revision, with its own
-  registration and the logit-validation arguments, and sends its prompts as
-  token ids.
+  LNC, lengths, tokenizer mode and encoder config (and, in its batch-4 case,
+  the same buckets), but from a local copy of the pinned revision, with its
+  own registration and the logit-validation arguments, and sends its prompts
+  as token ids.
 - Dataset evaluation (for example MMMU or MathVista) was not run.
 - Other checkpoints of the architecture are untested.

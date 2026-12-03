@@ -57,16 +57,28 @@ PACKAGE = "skywork_r1v_neuron"
 
 @pytest.fixture
 def restore_registry():
-    """Restore vLLM's registry entry of the architecture after a test."""
+    """Restore vLLM's registry entry of the architecture after a test.
+
+    ``register()`` also adds the tokenizer mode, so the tokenizer and renderer
+    registries are restored too.
+    """
     from vllm import ModelRegistry
+    from vllm.renderers.registry import RENDERER_REGISTRY
+    from vllm.tokenizers import TokenizerRegistry
 
     arch = _reference.ARCHITECTURE
     saved = ModelRegistry.models.get(arch)
+    tokenizers = dict(TokenizerRegistry.tokenizers)
+    renderers = dict(RENDERER_REGISTRY.renderers)
     yield arch
     if saved is None:
         ModelRegistry.models.pop(arch, None)
     else:
         ModelRegistry.models[arch] = saved
+    TokenizerRegistry.tokenizers.clear()
+    TokenizerRegistry.tokenizers.update(tokenizers)
+    RENDERER_REGISTRY.renderers.clear()
+    RENDERER_REGISTRY.renderers.update(renderers)
 
 
 def test_entry_point_in_pyproject():

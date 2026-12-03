@@ -9,7 +9,8 @@ architecture `SkyworkR1VChatModel`. The target checkpoint is
 
 | File | Contents |
 |---|---|
-| `plugin.py` | `register()`, the `vllm.general_plugins` entry point |
+| `plugin.py` | `register()`, the `vllm.general_plugins` entry point: the model and the `skywork_r1v` tokenizer mode |
+| `tokenizer.py` | `load_tokenizer` and `SkyworkR1VTokenizer`, the tokenizer of the `skywork_r1v` tokenizer mode |
 | `factory.py` | `SkyworkR1VChatModel`, the registered class: vLLM's multimodal interface and the InternVL-family processor of this architecture, the config and engine checks, then the build of the model |
 | `config.py` | `SkyworkR1VConfig` with the text (`llm_config`) and vision (`vision_config` plus the top-level image fields) sub-configs |
 | `model.py` | The text decoder, the `lm_head`, the image merge into the prompt, the KV cache wiring, the weight loading, and the encoder hooks of the model runner |
@@ -27,7 +28,8 @@ architecture `SkyworkR1VChatModel`. The target checkpoint is
 | Vision encoder | 45 pre-norm layers, hidden size 3200, 25 heads, head_dim 128, fused QKV without bias, RMSNorm over all 3200 dims on Q and on K, exact-GELU MLP with intermediate size 12800 and biases, layer scale, RMSNorm (eps 1e-6) |
 | Vision input | 448 x 448 tiles, 14 x 14 patches (1024 patches and a CLS token per tile), learned position embedding |
 | Projector | Pixel shuffle v2 with ratio 0.5 (256 tokens of 12800 dims per tile), then `mlp1`: LayerNorm, Linear 12800 to 5120, GELU, Linear 5120 to 5120 |
-| Image tokens | `<img>`, 256 `<IMG_CONTEXT>` per tile, `</img>`; vLLM's processor puts them in place of `<image>` |
+| Image tokens | `<img>` (151665), 256 `<IMG_CONTEXT>` (151667) per tile, `</img>` (151666); vLLM's processor puts them in place of `<image>` |
+| Tokenizer | Byte-level BPE `tokenizer.json` (151,643 BPE ids and 22 added tokens; BOS `<｜begin▁of▁sentence｜>` 151646, EOS `<｜end▁of▁sentence｜>` 151643), with the image tokens of `added_tokens.json` after its ids |
 | Dtype | BF16 |
 
 ## Image path
@@ -83,9 +85,9 @@ torch. The decode graph and the encoder graph compile at `-O3`
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 8 at LNC 2 on device; TP 2 in the CPU tests | TP 8 gives each rank 5 Q heads and 1 KV head. The TP degree must divide the 40 Q heads and the 152064 vocabulary rows. |
+| Text TP | TP 8 at LNC 2, the tested degree (`test/integration/test_model.py`); TP 2 in the CPU tests | TP 8 gives each rank 5 Q heads and 1 KV head. The TP degree must divide the 40 Q heads and the 152064 vocabulary rows. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision encoder TP | Encoder TP 8 on device; encoder TP 2 in the CPU tests | The 25 heads pad to 32 at TP 8 (4 head slots per rank, 7 pad heads with zero weights). Set `"tp_size"` in `encoder_neuron_config`; without it the encoder runs at TP 1 with encoder DP over the ranks, and the model logs a warning. |
+| Vision encoder TP | Encoder TP 8, the tested degree; encoder TP 2 in the CPU tests | The 25 heads pad to 32 at TP 8 (4 head slots per rank, 7 pad heads with zero weights). Set `"tp_size"` in `encoder_neuron_config`; without it the encoder runs at TP 1 with encoder DP over the ranks, and the model logs a warning. |
 | Vision encoder DP | Untested | The encoder scatters and gathers the tiles over the encoder DP group. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
 
@@ -106,20 +108,41 @@ torch. The decode graph and the encoder graph compile at `-O3`
   refuses `max_num_batched_tokens` below `max_model_len` when segmented
   prefill is off.
 
+## Tokenizer
+
+`tokenizer.py` loads the byte-level BPE `tokenizer.json` of the checkpoint as
+it is, with the generic fast tokenizer of transformers (`TokenizersBackend`).
+That tokenizer appends the image tokens of `added_tokens.json` (`<img>`,
+`</img>`, `<IMG_CONTEXT>` and six more) after the ids of `tokenizer.json`, in
+the order of the file, so `<img>` is 151665, `</img>` 151666 and
+`<IMG_CONTEXT>` 151667, and it prepends BOS as `tokenizer_config.json` sets
+(`add_bos_token`). `plugin.py` registers it as the vLLM tokenizer mode
+`skywork_r1v`, with vLLM's HF renderer; vLLM's InternVL-family processor then
+takes the image token ids from it.
+
+`tokenizer_config.json` names the class `LlamaTokenizerFast`. transformers
+5.17.0, the version in the vLLM Neuron 0.32.0.1.3.0 image, loads that class
+with a Metaspace pre-tokenizer and decoder in place of the byte-level ones,
+numbers the added tokens again from 151643 (`<img>` 151643, `</img>` 151644,
+`<IMG_CONTEXT>` 151645, BOS 151655, EOS 151652, ids that `tokenizer.json`
+gives to other tokens) and adds no BOS. vLLM's default tokenizer mode loads
+the tokenizer that way, so it is not supported: the serve command and the
+tests use `--tokenizer-mode skywork_r1v`.
+
 ## Feature status
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 tile per image | Yes on device: logits within the bounds for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 (prompt ids without spaces, see the README serve smoke) | `test/integration/test_model.py` (TP 8, LNC 2) |
-| Image merge, prefill, decode | On device for the image prompt of the logit test; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
+| Text and image prompts, one 448 x 448 tile per image | Tested by the logit test for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 (device results pending) | `test/integration/test_model.py` (TP 8, LNC 2) |
+| Tokenizer (`skywork_r1v` mode) | The logit test asserts the prompt ids against `tokenizer.json` and the engine's tokenizer; the CPU tests check the mode on a tiny tokenizer of the same layout | `test/integration/test_model.py`; `test/unit/test_tokenizer.py` |
+| vLLM's default tokenizer mode | Not supported (see Tokenizer) | - |
+| Image merge, prefill, decode | The image prompt of the logit test on device; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Images of more than one tile | CPU only (a 2-tile image in the tiny encoder); untested on device | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
-| Context up to 279 positions | Yes on device (logit test: the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
-| Context of 280 to 1,953 positions | Runs on device with no reference check: the long-prompt serve smoke, 1,441 prompt tokens and 512 generated tokens | README validation report (long-prompt serve smoke) |
-| Context of 1,954 to 2,048 positions | Untested | - |
+| Context up to 279 positions | Tested by the logit test (the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
+| Longer context, up to 2,048 positions | The long-prompt serve smoke runs one longer prompt with no reference check; logit accuracy is untested | README validation report (long-prompt serve smoke) |
 | Context above 2048 tokens | Untested | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
 | Non-greedy on-device sampling | Untested | - |
-| Served text with transformers 5.17.0 | Wrong: the tokenizer that transformers builds for the checkpoint drops the spaces of a prompt and leaves `Ġ` and `Ċ` in the output (not this folder's code) | README validation report (serve smoke) |
