@@ -47,18 +47,18 @@ mixture-of-experts FFN. The implementation covers the BF16 checkpoint.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 16 with EP 16 at LNC 2 is the target configuration of the integration test (`test/integration/test_model.py`), device results pending. The model needs one KV head per rank (a TP degree that is a multiple of the 8 KV heads) and rejects a degree that does not divide the Q heads, the hidden size or the vocabulary. TP 2 with EP 2 runs in the tiny CPU unit test only. Other degrees are untested. |
-| Expert parallelism | Pure EP (EP = TP) or no EP. TP 16 with EP 16 is the target. TP 16 without EP (intermediate shard 112) is untested. |
+| Tensor parallelism | TP 16 with EP 16 at LNC 2 is the configuration of the integration test (`test/integration/test_model.py`); device results pending. The model needs one KV head per rank (a TP degree that is a multiple of the 8 KV heads) and rejects a degree that does not divide the Q heads, the hidden size or the vocabulary. TP 2 with EP 2 runs in the tiny CPU unit test only. Other degrees are untested. |
+| Expert parallelism | Pure EP (EP = TP) or no EP. TP 16 without EP (intermediate shard 112) is untested. |
 | LNC | LNC 2. The BF16 `moe_cte` shard_on_block kernel of the MoE prefill needs 2 physical NeuronCores; at LNC 1 it takes its PyTorch fallback. LNC 1 is untested. |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the tiny CPU test run it. |
-| Context length | 2,048 is the model length of the integration test. The test validates the logits of two short prompts only; accuracy at longer prompts, up to 2,048 tokens, and any model length above 2,048 are untested. |
+| Context length | 2,048, the model length of the integration test, which validates two short prompts. Longer prompts and model lengths above 2,048 are untested. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test runs greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"`, and rejects a checkpoint with a `quantization_config` or a dtype other than BF16. |
 | FP8 KV cache | Untested. |
 | RoPE scaling | Not supported. The factory rejects a RoPE type other than `default`. |
 | Convolution bias | Not supported. The factory rejects `conv_bias=True`. |
 | Prefix caching | Untested. The tests run with prefix caching off. |
-| Chunked and segmented prefill | With segmented prefill on, the attention prefill uses `NF.segmented_attention` and the ShortConv prefill reads its state from the cache. Only the tiny CPU unit test runs it (a 600-token prompt in two 512-token steps); untested on device. With segmented prefill off, the factory rejects `max_num_batched_tokens < max_model_len`, because a later prefill step would not read the earlier tokens. |
+| Chunked and segmented prefill | With segmented prefill on, the attention prefill uses `NF.segmented_attention` and the ShortConv prefill reads its state from the cache. Only the tiny CPU unit test runs it (a 600-token prompt in two 512-token steps). With segmented prefill off, the factory rejects `max_num_batched_tokens < max_model_len`, because a later prefill step would not read the earlier tokens. |
 | Padding slots in the cache writes | The attention KV writes and the ShortConv state writes map slots through `paged_slot_indices`, which sends `PAD_SLOT_ID` (-1) to the null block. A unit test covers the ShortConv write with -1 slots. |
 | Speculative decoding | Not supported. The ShortConv decode rejects more than one token for each sequence. |
 | LoRA | Untested. |
@@ -102,15 +102,12 @@ No other code is copied.
 
 ## Decode attention
 
-The decode attention calls the plugin APIs directly and changes no plugin or
-nkilib code at run time. The pre-RoPE Q/K RMSNorm of the `NF.attention_decode`
-megakernel asserts a partition dimension of 128, so at a head size of 64 the
-kernel build stops with `partition dim must be 128, got 64`
-(`test/unit/test_kernels_simulator.py` shows it in the NKI simulator). The
-decode path therefore calls `NF.qkv_proj` with the per-head QK RMSNorm and
-RoPE, the same call as the prefill path, and passes `[q, k, v]` to the
-megakernel as its input, with a 0/1 selection matrix as its QKV weight and its
-own QK RMSNorm and RoPE off. The selection matrix returns `[q, k, v]`
-unchanged, and the megakernel runs the paged attention and the output
-projection. Prefill and decode thus write K values from the same computation
-to the cache.
+The pre-RoPE Q/K RMSNorm of the `NF.attention_decode` megakernel asserts a
+partition dimension of 128, so at a head size of 64 its kernel build stops
+with `partition dim must be 128, got 64` (`test/unit/test_kernels_simulator.py`
+shows it in the NKI simulator). The decode path therefore calls `NF.qkv_proj`
+with the per-head QK RMSNorm and RoPE, the same call as prefill, and passes
+`[q, k, v]` to the megakernel with a 0/1 selection matrix as its QKV weight and
+its own QK RMSNorm and RoPE off. The megakernel runs the paged attention and
+the output projection, and prefill and decode write K values from the same
+computation to the cache. No plugin or nkilib code changes at run time.

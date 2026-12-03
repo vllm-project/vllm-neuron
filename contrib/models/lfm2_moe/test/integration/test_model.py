@@ -1,26 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib LFM2-MoE model on Neuron.
+"""Integration test for the LFM2-MoE contrib model, served through vLLM on Neuron.
 
-The test serves ``LiquidAI/LFM2-8B-A1B`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``LiquidAI/LFM2-8B-A1B`` with the implementation in
+``contrib/models/lfm2_moe/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Scope
------
-* One trn2.48xlarge, TP 16 with expert parallelism (EP 16) at LNC 2: 16 of the
-  64 logical NeuronCores (32 physical NeuronCores). LFM2-8B-A1B has 32 Q heads
-  and 8 KV heads of 64, so TP 16 gives 2 Q heads and 1 KV head per rank (each
-  KV head on 2 ranks). EP 16 gives 2 of the 32 routed experts per rank. The
-  ShortConv channel shard is 128, so its conv state fits the 64-wide KV page of
-  the attention layers.
-* A model length of 2,048 tokens, at batch 1 and batch 4.
-  ``max_num_batched_tokens`` equals the model length, so each prompt prefills
-  in one step.
-* Two short prompts and 16 decoded tokens for each prompt, with the template
-  tolerance map. LFM2-MoE has full causal attention with RoPE and a 3-tap
-  causal convolution, and no sliding window, ALiBi or chunked attention, so the
-  test has no long-prompt case. Logit accuracy at longer prompts is untested.
+Configuration: one trn2.48xlarge (32 physical NeuronCores), TP 16 with expert
+parallelism (EP 16) at LNC 2, which gives each rank 2 Q heads, 1 KV head and 2
+of the 32 routed experts. Both cases (batch 1 and batch 4) use a 2,048-token
+model length and token budget, so each prompt prefills in one step. Each case
+validates 16 decoded tokens for each of two short prompts. Logit accuracy at
+longer prompts is untested.
 
 The test asserts ``result.passed``. It is true when every prompt passes its
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
@@ -32,18 +24,16 @@ Registering the model
 Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
 factory from this folder's ``src/`` through ``test/_local_src.py`` and
 registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM also ships an ``Lfm2MoeForCausalLM``,
-so a spawned child would build vLLM's class instead. The test therefore fails
-early with an explanation unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
-``fork``.
+(option 1 in ``contrib/README.md``). The engine core and the workers inherit
+the registration because they are forked from this process. vLLM also ships
+an ``Lfm2MoeForCausalLM``, so a spawned child would build vLLM's class
+instead; the test fails early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset
+or ``fork``.
 
 Running
 -------
-Serving the model needs Neuron hardware (32 physical NeuronCores). The first
-run compiles the Neuron graphs, so raise the engine-start and compile time
-limits::
+The first run compiles the Neuron graphs, so raise the engine-start and
+compile time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
@@ -110,9 +100,9 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The template tolerance map. The argmax (divergence) lower bound stays at the
-# strict 1e-5: a nonzero divergence is a real correctness bug and must not be
-# widened to hide it.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound stays
+# at the strict 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -137,10 +127,8 @@ def _checkpoint_path() -> str:
 def _require_fork_start_method() -> None:
     """Fail unless vLLM's child processes inherit this process's registry.
 
-    The registration below reaches the engine core and the workers only when
-    they are forks of this process. vLLM ships its own ``Lfm2MoeForCausalLM``,
-    so a spawned child would resolve vLLM's class, which has no
-    ``from_configs``, and fail with an error that does not name the cause.
+    A spawned child would resolve vLLM's own ``Lfm2MoeForCausalLM``, which has
+    no ``from_configs``, and fail with an error that does not name the cause.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -155,17 +143,15 @@ def _require_fork_start_method() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes:
 
-    * That helper requests ``tokenizer.vocab_size`` logprobs and sizes each
-      row from the largest id it gets back. The LM head of LFM2-8B-A1B scores
-      65,536 ids (``config.vocab_size``), the width of the HF reference. When
-      the tokenizer reports fewer ids, a row can miss ids or change width from
-      one step to the next. This function requests all ``vocab_size`` ids and
-      builds every row with that width.
-    * The HF reference decodes exactly ``output_length`` tokens and does not
-      stop at the end-of-text token. This function sets ``ignore_eos=True``,
-      so that vLLM also returns ``output_length`` tokens for each prompt.
+    * It requests all ``config.vocab_size`` (65,536) logprobs and builds every
+      row with that width, the width of the HF reference. The plugin helper
+      requests ``tokenizer.vocab_size`` and sizes each row from the largest id
+      it gets back; when the tokenizer reports fewer ids, a row can miss ids
+      or change width between steps.
+    * It sets ``ignore_eos=True``, so that vLLM returns exactly
+      ``output_length`` tokens for each prompt, as the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
