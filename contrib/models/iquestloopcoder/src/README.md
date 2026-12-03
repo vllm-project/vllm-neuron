@@ -1,10 +1,10 @@
 # IQuest Loop Coder (`IQuestLoopCoderForCausalLM`) on vLLM Neuron
 
 This directory holds the `IQuestLoopCoderForCausalLM` implementation for the
-native route (`neuron_native`, the default route of vLLM Neuron 0.32.0.1.3.0).
-The target checkpoint is `IQuestLab/IQuest-Coder-V1-40B-Loop-Instruct` at
-revision `61e8589747f6987ec7725e4ffe205f7a84561bd2`
-(`model_type: iquestloopcoder`). The model is text only.
+native route (`neuron_native`). The target checkpoint is
+`IQuestLab/IQuest-Coder-V1-40B-Loop-Instruct` at revision
+`61e8589747f6987ec7725e4ffe205f7a84561bd2` (`model_type: iquestloopcoder`).
+The model is text only.
 
 ## Architecture
 
@@ -36,27 +36,24 @@ The forward pass:
   - `out = local * (1 - g) + global * g`, then the output projection.
 - The final RMSNorm and the LM head run once, after loop 1.
 
-## Semantics against the HF remote code and vLLM's model
+## Semantics
 
 The semantics are those of vLLM's model for the architecture
 (`vllm/model_executor/models/iquest_loopcoder.py`). The checkpoint's remote
-modeling code is different for a call with more than one new token (a
-prefill):
+modeling code differs in a call with more than one new token (a prefill):
 
 1. **Head layout.** It reshapes the mixed loop-1 output
    `[batch, heads, tokens, head_dim]` to `[batch, tokens, heads * head_dim]`
    without a head transpose. This folder and vLLM keep the per-head layout.
 2. **Window.** Its loop-1 window keeps only the last 64 prompt tokens, so a
    prompt query at position `j` sees the keys in `[max(S - 64, 0), j]` (`S`
-   is the prompt length). This folder and vLLM use a sliding window: the keys
-   in `[t - 63, t]`, in prefill and in decode.
+   is the prompt length). This folder and vLLM use the keys in `[t - 63, t]`,
+   in prefill and in decode.
 
-With one new token per call, the remote code computes what vLLM's model
-computes, and the test reference (`test/loopcoder_reference.py`) matches it
-(`test_reference_matches_remote_code_token_by_token`).
+With one new token per call the two agree.
 
-The install replaces vLLM's `IQuestLoopCoderForCausalLM` (see the model
-README). The differences against vLLM's class are:
+The package install replaces vLLM's `IQuestLoopCoderForCausalLM`. The
+differences from vLLM's class are:
 
 | Area | vLLM's class | This folder |
 |---|---|---|
@@ -68,9 +65,6 @@ README). The differences against vLLM's class are:
 | `inputs_embeds` | Accepted by `forward` | Refused by the model |
 | Quantized checkpoints | Passed to the layers as vLLM's quantization config | Refused by the factory |
 
-This folder also refuses chunked prefill, prefix caching and speculative
-decoding (see the feature status below).
-
 ## Files
 
 | File | Purpose |
@@ -81,11 +75,8 @@ decoding (see the feature status below).
 | `config.py` | `IQuestLoopCoderConfig` dataclass. Reads the remote config class, a dictionary or `config.json`; `hoist_rope_parameters` from `vllm_neuron.model.config_utils` unpacks the transformers 5 `rope_parameters`. |
 | `model.py` | Padded head layout and its weight loaders, RMSNorm, RoPE, the loop-0 and loop-1 attention, MLP, decoder layer, backbone, LM head, KV spec, weight loading. |
 
-`model.py` is adapted from the Llama3 model of the plugin
-(`vllm_neuron/model/llama3/model.py`). It imports the shared building blocks
-of the plugin only (`vllm_neuron.functional`, `vllm_neuron.nn`,
-`vllm_neuron.model.kv_cache`, `vllm_neuron.model.neuron_config` and the
-checkpoint and weight-loader utilities), and no other model package.
+`model.py` is adapted from the plugin's Llama3 model
+(`vllm_neuron/model/llama3/model.py`).
 
 ## Kernel paths
 
@@ -117,16 +108,16 @@ query heads that have zero Q, gate and O-proj weights.
 |---|---|---|---|---|
 | 8 | 1 | 6 (5 + 1) | 3456 | 9600 |
 
-TP 8 is the only degree for this checkpoint: the TP degree must be a multiple
-of the 8 KV heads (`padded_head_layout` rejects the others), vLLM needs it to
-divide the 40 query heads, and the MLP size must divide by it.
+TP 8 is the only degree for this checkpoint: it must be a multiple of the 8 KV
+heads (`padded_head_layout` rejects the others), vLLM needs it to divide the
+40 query heads, and the MLP size must divide by it.
 
 - Prefill uses sequence parallelism: each rank holds `T / TP` of the tokens
   between the attention and MLP blocks, so the prefill bucket must divide by
   the TP size.
-- Prefill attention runs over the tokens of the step only. The factory
-  therefore rejects `max_num_batched_tokens` below `max_model_len` (chunked
-  prefill), prefix caching and segmented prefill.
+- Prefill attention runs over the tokens of the step only, so the factory
+  rejects `max_num_batched_tokens` below `max_model_len` (chunked prefill),
+  prefix caching and segmented prefill.
 - Decode runs one token per sequence through `NF.attention_decode`, then a TP
   all-reduce.
 
@@ -136,53 +127,47 @@ The weights, the KV caches, the matmuls and the activations between the
 operations are BF16. RMSNorm and softmax run in FP32 and round to BF16, as in
 the HF remote code. Three places sum or mix in FP32 and round to BF16 once:
 
-- The TP all-reduce and reduce-scatter take the BF16 partial sums, add them in
-  FP32 and round the result to BF16 (`_all_reduce_fp32`,
-  `_reduce_scatter_fp32`). A BF16 reduction would round once per rank.
-- The loop-1 gate: `sigmoid(q_rot . w_h + b_h)` in FP32.
-- The gated mix of the global and window attention outputs, in FP32, before
-  the BF16 output projection.
+- The TP all-reduce and reduce-scatter add the BF16 partial sums in FP32
+  (`_all_reduce_fp32`, `_reduce_scatter_fp32`).
+- The loop-1 gate: `sigmoid(q_rot . w_h + b_h)`.
+- The gated mix of the global and window attention outputs, before the BF16
+  output projection.
 
 ## Memory at TP 8
 
 | Item | Per rank |
 |---|---|
-| Weights (with the pad heads and the gate's Q projection) | 10.05 GiB (logged by every worker at TP 8 and LNC 2) |
+| Weights (with the pad heads and the gate's Q projection) | 10.05 GiB |
 | KV cache, both caches (2 x 80 layers, 1 KV head, BF16) | 80 KiB per token |
 
 The loop-1 decode gate needs the rotated Q, and the decode kernel does not
 return Q, so each layer also keeps the Q weight on its own (`q_proj_weight`,
 about 0.6 GB of the total at TP 8). At LNC 1 a rank has 12 GiB of HBM, which
-would leave less than 2 GiB for both KV caches and the runtime, so the serve
-example and the integration test use LNC 2 (24 GiB per rank). LNC 1 is
-untested. At LNC 2, vLLM sizes the KV cache to 86,816 tokens.
+leaves less than 2 GiB for both KV caches and the runtime, so the serve
+example and the integration test use LNC 2 (24 GiB per rank), where vLLM
+sizes the KV cache to 86,816 tokens.
 
 ## Feature status
 
-The statuses come from the code in this folder and from what the tests in
-`test/` run. "Device integration test" means that
-`test/integration/test_model.py` runs the feature on Neuron and compares its
-logits with the reference (TP 8 at LNC 2, a 2048-token model length, two short
-prompts of 6 and 11 tokens and one long prompt of 2,014 tokens, 16 validated
-tokens each, batch 1 and 4). "Serve smoke" means that the `vllm serve` run of
-the validation report exercises it without a reference comparison. Both ran on
-vLLM Neuron 0.32.0.1.3.0; the results are in the validation report of the
-model folder's `README.md`.
+"Device integration test" means `test/integration/test_model.py` runs the
+feature on Neuron and compares its logits with the reference; "serve smoke"
+means the `vllm serve` run of the validation report exercises it without a
+reference comparison. Both ran at TP 8 and LNC 2 on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Device integration test; serve smoke |
 | TP 8, LNC 2, single node | Device integration test; serve smoke |
-| TP 2 | CPU mode only, with tiny random-weight models (one decoder layer at TP 8 with the 40/8 head layout also runs in CPU mode) |
-| Loop-1 window in prefill (prompt longer than 64 tokens) | Device integration test, long prompt (2,014 tokens); serve smoke, 1,450-token prompt; CPU mode with tiny models |
-| Loop-1 window in decode (past position 64) | Device integration test, long prompt (16 generated tokens after the 2,014-token prompt); serve smoke, 512 tokens after a 1,450-token prompt; CPU mode with tiny models |
-| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step) |
-| Fused decode attention kernel | Device integration test (generated tokens 1 to 15 of each prompt); serve smoke |
+| TP 2 | CPU mode only, with tiny random-weight models |
+| Loop-1 window in prefill (prompt longer than 64 tokens) | Device integration test (2,014-token prompt); serve smoke (1,450-token prompt) |
+| Loop-1 window in decode (past position 64) | Device integration test; serve smoke (512 tokens after a 1,450-token prompt) |
+| Single-step (flash-attention) prefill | Device integration test |
+| Fused decode attention kernel | Device integration test; serve smoke |
 | On-device greedy sampling | Device integration test; serve smoke |
-| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False`; the tokenizer cannot decode the padding ids |
-| Context up to 2,030 positions (the 2,014-token prompt plus 16 generated tokens) | Device integration test |
+| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False` |
+| Context up to 2,030 positions | Device integration test |
 | Context beyond 2048 tokens (up to 131072) | Untested |
-| Decode batch sizes 1 and 4 | Device integration test, with the same prompt in every row; other batch sizes, and batches of different prompts, untested |
+| Decode batch sizes 1 and 4 | Device integration test, with the same prompt in every row |
 | Chunked prefill, segmented prefill, prefix caching | Rejected by the factory |
 | Speculative decoding, `inputs_embeds` | Rejected by the model |
 | Attention data parallelism, expert parallelism, `decode_context_length_buckets` | Rejected by the factory |
@@ -193,25 +178,17 @@ model folder's `README.md`.
 
 ## Tests
 
-The tests are in the folder above this one:
+The tests that ship with this model are in the folder above this one:
 
 - `test/unit/test_iquestloopcoder_cpu.py`: CPU-mode registration contract,
-  vLLM model resolution, config parse, the checkpoint keys of
-  `load_weights`, the rejected options, the padded head layout and weight
-  loaders at TP 8, the loop-1 window bounds and the prefill and decode
-  attention calls against the reference, the prefill KV write with padding
-  slots, the FP32 TP reductions, and the integration test's constants,
-  prompts and `generate_fn`.
+  config parse, checkpoint keys, rejected options, the padded head layout and
+  weight loaders, the loop-1 window and the attention calls against the
+  reference, the prefill KV write and the FP32 TP reductions.
 - `test/unit/test_reference.py`: the golden reference against the
-  checkpoint's remote modeling code (one token at a time), its prefill
-  against its cached steps, and its `model_loader` contract.
+  checkpoint's remote modeling code and its `model_loader` contract.
 - `test/unit/test_decoder_layer_tp8.py`: decoder layer 0 at TP 8 with the
-  40/8 head layout and the 64-token window, prefill and decode, against the
-  reference.
+  40/8 head layout, prefill and decode, against the reference.
 - `test/unit/test_tiny_iquestloopcoder_e2e.py`: the whole vLLM pipeline in
-  CPU mode at TP 2 on a random-weight tiny checkpoint with an 8-token window,
-  at batch 1 and batch 2, against the reference.
+  CPU mode at TP 2 on a tiny random-weight checkpoint.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron
-  at TP 8 and LNC 2 with a 2048-token model length, and compares the raw
-  logits of 16 generated tokens for two short prompts and one long prompt
-  with the reference goldens at batch 1 and batch 4.
+  and compares the raw logits with the reference goldens.

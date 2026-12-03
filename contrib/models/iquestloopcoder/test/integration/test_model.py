@@ -11,78 +11,50 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-``IQuestLoopCoderForCausalLM``; the registration replaces that entry.
+it builds the engine (option 1 in ``contrib/README.md``), loading the factory
+from this folder through ``test/_local_src.py``. The registration replaces
+vLLM's own ``IQuestLoopCoderForCausalLM``. The engine core and the workers
+inherit it only when they are forked from this process, so the test fails
+early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set to a method other than
+``fork``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. A spawned child re-imports from scratch and does not see the
-registration, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to a method other than ``fork``.
-
-Checkpoint
-----------
+Checkpoint and reference
+------------------------
 ``IQUESTLOOPCODER_CHECKPOINT_PATH`` points at a local copy of the pinned
-revision. Without it, the test downloads the pinned revision (about 80 GB) from
-the HuggingFace hub. The checkpoint ships its own config and tokenizer code
-(``auto_map``), so vLLM and the test load both with ``trust_remote_code=True``.
-
-Golden reference
-----------------
+revision; without it, the test downloads the pinned revision (about 80 GB).
 The goldens come from ``test/loopcoder_reference.py``, an independent torch
-transcription of the model with the semantics of the vLLM model
+transcription with the semantics of vLLM's model
 (``vllm/model_executor/models/iquest_loopcoder.py``), passed to
-``get_cached_reference_goldens`` as its ``model_loader``, with its own golden
-cache key (``golden_variant``). The HF remote modeling code of the checkpoint
-is not the reference: for a call with more than one new token (a prefill) it
-reshapes the mixed loop-1 output without a head transpose, and its loop-1
-window keeps only the last 64 prompt tokens. The unit test
-``test_reference_matches_remote_code_token_by_token`` checks on CPU that the
-reference gives the logits of the remote code when the remote code runs one
-token at a time, which reaches neither difference.
+``get_cached_reference_goldens`` as its ``model_loader``. The checkpoint's
+remote modeling code differs from it in a prefill; the unit test
+``test_reference_matches_remote_code_token_by_token`` checks the reference
+against the remote code run one token at a time.
 
-Prompts and configuration
--------------------------
-The test validates the two short prompts in ``PROMPTS`` and one long prompt of
-``MIN_LONG_PROMPT_TOKENS`` to ``MAX_LONG_PROMPT_TOKENS`` tokens
-(``_long_prompt``). The loop-1 local attention is a 64-token sliding window;
-the short prompts and their 16 decoded tokens stay inside it, and the long
-prompt crosses it in prefill and in decode. The engine runs a 2048-token model
-length with 2048-token prefill steps, so each prompt prefills in one step. The
-factory refuses a configuration that would prefill a prompt in more than one
-step, and prefix caching.
+Prompts
+-------
+Two short prompts (``PROMPTS``) stay inside the 64-token loop-1 window with
+their 16 decoded tokens; one long prompt (``_long_prompt``) crosses it in
+prefill and in decode. With 2048-token prefill steps, each prompt prefills in
+one step.
 
 Running
 -------
-The test runs TP 8 at LNC 2 on one trn2.48xlarge node: 8 of the 64 logical
-NeuronCores of the instance at LNC 2 (16 physical NeuronCores). It sets
-``logical_nc_config`` 2 itself (see ``LOGICAL_NC_CONFIG``):
+The test runs TP 8 at LNC 2 on one trn2.48xlarge node:
 
     pytest contrib/models/iquestloopcoder/test/integration/test_model.py \\
         -v -s --timeout=14400
 
 A first run computes the reference goldens on the host CPU and compiles the
-graphs of the 80 layers (two loops each). The test raises three vLLM and
-compiler timeouts as a margin for that compile (see ``_COMPILE_TIMEOUTS``)
-unless they are already set in the environment.
+graphs of both loops; the test raises three timeouts for that
+(``_COMPILE_TIMEOUTS``) unless they are already set.
 
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits over the whole
-model vocabulary, and ``multi_prompt_logit_validation`` compares the Neuron
-logits with both references.
-
-The test asserts ``result.passed``. It is true when every prompt passes the
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes. It then asserts
-the ``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and L2 errors of
-the Neuron logits from FP32 stay within 1.5x those of the CPU BF16 reference.
+``_full_vocab_generate_fn`` wraps the vLLM ``LLM`` so that it returns dense
+per-token logits over the whole model vocabulary, and
+``multi_prompt_logit_validation`` compares them with the FP32 baseline and the
+BF16 teacher-forced pass of the reference. The test asserts ``result.passed``
+and then ``PER_PROMPT_CHECKS`` for every prompt.
 """
 
 import os
@@ -100,9 +72,9 @@ from iquestloopcoder_test_utils import (
 )
 from loopcoder_reference import ReferenceConfig, loopcoder_reference_loader
 
-# Two short prompts, as in the merged contrib tests. The long prompt is built
-# by _long_prompt below from fixed word lists. The reference logits come from
-# these same prompts, so no expected text or logits are hard-coded here.
+# Two short prompts. The long prompt is built by _long_prompt below. The
+# reference logits come from these same prompts, so no expected text or logits
+# are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
@@ -115,52 +87,40 @@ MAX_MODEL_LEN = 2048
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The token range of the long prompt. MAX_LONG_PROMPT_TOKENS + OUTPUT_LENGTH
-# stays 16 tokens under the 2,048-token model length of the test cases, and
-# MIN_LONG_PROMPT_TOKENS is far past the 64-token loop-1 window.
+# The token range of the long prompt: it fits the model length with
+# OUTPUT_LENGTH generated tokens and is far past the 64-token loop-1 window.
 MAX_LONG_PROMPT_TOKENS = 2016
 MIN_LONG_PROMPT_TOKENS = 1952
 
-# The bf16 dense-golden tolerance map of the template, with K5 widened. The
-# argmax (divergence) lower bound stays strict at 1e-5 — a nonzero divergence
-# is a real correctness bug and must not be widened to hide it. The per-K
-# upper bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5 — a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
-    # K5 is 0.04 on vLLM Neuron 0.32.0.1.3.0 (the template uses 0.03). The
-    # 16th generated token of "The color of the sky is" is numerically
-    # sensitive: at batch 1 the CPU BF16 reference is itself 0.113 (L-inf)
-    # from FP32 there, the Neuron logits are 0.090 from FP32 (0.80x of the
-    # reference error), and the measured K5 error against the BF16 reference
-    # is 0.0301. The other bounds are the template's.
+    # K5 is 0.04, not 0.03: at generated token 15 of "The color of the sky
+    # is" the CPU BF16 reference is 0.113 (L-inf) from FP32, Neuron is 0.090,
+    # and the K5 error against the BF16 reference is 0.0301.
     "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt. The batch-4 case can pass ``result.passed``
-# on the aggregate sigma ratio with prompts outside ``TOL_MAP``, so the test
-# also asserts these checks for every prompt.
+# Asserted for every prompt: the largest Neuron error from FP32 stays under
+# 1.5x that of the CPU BF16 reference. ``result.passed`` can pass on the
+# aggregate sigma ratio with a prompt outside ``TOL_MAP``.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# 40 query heads and 8 KV heads: TP 8 gives each rank one KV head (no KV
-# replication) and its 5 query heads, padded to 6 (the decode kernel needs an
-# even head count on each rank). The serve example in README.md uses the same
-# TP 8.
+# 40 query heads and 8 KV heads: TP 8 gives each rank one KV head and its 5
+# query heads, padded to 6 (the decode kernel needs an even head count).
 TENSOR_PARALLEL_SIZE = 8
 
-# Logical NeuronCore degree. vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1, where
-# a rank has 12 GiB of HBM. The BF16 weights are about 80 GB, about 10.8 GB per
-# rank at TP 8 with the padded heads, which leaves too little room for the two
-# KV caches. LNC 2 gives each rank 24 GiB of HBM. The serve example in
-# README.md sets the same degree.
+# Logical NeuronCore degree. At the default LNC 1 a rank has 12 GiB of HBM,
+# too little for the TP 8 weights and the two KV caches; LNC 2 gives 24 GiB.
 LOGICAL_NC_CONFIG = 2
 
-# Engine-start, per-graph compile and model-execution timeouts, set high as a
-# margin for the first compile of the 80-layer, two-loop graphs. vLLM's
-# defaults for the first and the third are 600 s and 300 s.
+# Engine-start, per-graph compile and model-execution timeouts, raised for the
+# first compile of the 80-layer, two-loop graphs.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -259,18 +219,15 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with three
-    changes. That helper requests ``tokenizer.vocab_size`` logprobs and sizes
-    each row from the largest id it gets back. The checkpoint tokenizer
-    decodes fewer ids than the 76,800 that the model scores (the rest are
-    padding rows of the LM head), so each step would return a top-k subset and
-    rows of different lengths. This function requests all ``vocab_size`` ids
-    and builds each row with that length, the width of the reference. It sets
-    ``detokenize=False``: vLLM then does not turn the logprob ids into
-    strings, because the checkpoint tokenizer raises for a padding id. The
-    comparison reads only the logits. It also sets ``ignore_eos``: the
-    reference always decodes ``output_length`` tokens, so vLLM must not stop
-    early at an end-of-sequence id. ``multi_prompt_logit_validation`` and
-    ``TOL_MAP`` do not change.
+    changes, because the checkpoint tokenizer decodes fewer ids than the
+    76,800 that the model scores (the rest are padding rows of the LM head):
+
+    * it requests all ``vocab_size`` logprobs and builds each row with that
+      length, the width of the reference;
+    * it sets ``detokenize=False``, because the tokenizer raises for a
+      padding id;
+    * it sets ``ignore_eos``, because the reference always decodes
+      ``output_length`` tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -364,9 +321,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     assert MAX_LONG_PROMPT_TOKENS + OUTPUT_LENGTH <= seq_len
 
     # Compute (or load from cache) the reference logits for the prompts. The
-    # checkpoint stores BF16 weights, so the same-dtype pass is BF16. The
     # reference runs on the host CPU: the FP32 model (about 160 GB) and then
-    # the BF16 model (about 80 GB), one at a time (see the module docstring).
+    # the BF16 model (about 80 GB), one at a time.
     reference_config = ReferenceConfig.from_checkpoint(checkpoint)
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
     # the reference model loads from. ``golden_variant`` ties the cached goldens

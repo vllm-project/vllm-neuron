@@ -23,7 +23,7 @@ token): it reshapes the mixed loop-1 output without a head transpose, and its
 loop-1 window keeps only the last 64 prompt tokens. A call with one new token
 does not reach either difference, so the unit test
 ``test_reference_matches_remote_code_token_by_token`` checks this reference
-against the remote code one token at a time. See ``README.md``.
+against the remote code one token at a time. See ``src/README.md``.
 
 ``loopcoder_reference_loader`` is the ``model_loader`` that
 ``vllm_neuron.accuracy.get_cached_reference_goldens`` calls: it returns a
