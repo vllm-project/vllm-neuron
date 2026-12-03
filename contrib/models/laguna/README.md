@@ -25,36 +25,22 @@ process (API server, engine core and each tensor-parallel worker). It
 registers two things:
 
 - `LagunaNeuronHFConfig` (`src/hf_config.py`) for the model type `laguna` with
-  `transformers.AutoConfig`. It is the transformers 5.17 `LagunaConfig` with
-  one change: `sliding_window` can be `None`. Laguna-M.1 sets
-  `"sliding_window": 0`, vLLM 0.32.0 resets that to `None` in
-  `ModelConfig.__post_init__`, and the strict transformers class refuses it,
-  so without the install vLLM stops before it builds the model:
-
-  ```text
-  huggingface_hub.errors.StrictDataclassFieldValidationError: Validation error for field 'sliding_window':
-      TypeError: Field 'sliding_window' expected int, got NoneType (value: None)
-  ```
-
-  The serve command therefore needs no `--trust-remote-code`, and the remote
-  code of the checkpoint does not run.
+  `transformers.AutoConfig`: the transformers 5.17 `LagunaConfig` with a
+  `sliding_window` that can be `None`. Laguna-M.1 sets `"sliding_window": 0`,
+  vLLM 0.32.0 resets that to `None` in `ModelConfig.__post_init__`, and the
+  strict transformers class refuses it (`StrictDataclassFieldValidationError`),
+  so without the install vLLM stops before it builds the model. The serve
+  command needs no `--trust-remote-code`, and the checkpoint's code never runs.
 - The Neuron `LagunaForCausalLM` (`src/factory.py`) with vLLM's model
-  registry. vLLM 0.32.0 ships its own `LagunaForCausalLM`; the install
-  replaces that entry with the Neuron class.
+  registry, in place of the `LagunaForCausalLM` that vLLM 0.32.0 ships.
 
 `pip uninstall vllm-neuron-contrib-laguna` removes both registrations.
 
-The Neuron class differs from vLLM's `LagunaForCausalLM`:
-
-- It runs BF16 checkpoints with full attention in every layer and one head
-  count for all layers, as Laguna-M.1 has. It rejects the sliding-window
-  layers with attention sinks and the per-layer head counts that vLLM's class
-  also runs, quantized checkpoints and an FP8 KV cache.
-- It runs tensor parallelism on one node, with expert parallelism of the
-  routed experts over the same ranks. There is no pipeline parallelism, LoRA
-  or speculative decoding.
-- With segmented prefill off, it needs `--max-num-batched-tokens` of at least
-  `--max-model-len`, so that each prompt prefills in one step.
+Unlike vLLM's class, the Neuron class runs only BF16 checkpoints with full
+attention and one head count in every layer, as Laguna-M.1 has, with tensor
+parallelism on one node and expert parallelism of the routed experts over the
+same ranks. With segmented prefill off, it needs `--max-num-batched-tokens` of
+at least `--max-model-len`, so that each prompt prefills in one step.
 
 ### Serve with the OpenAI-compatible server
 
@@ -105,8 +91,7 @@ Model-specific serving arguments:
 - `--enable-expert-parallel` places 4 of the 256 routed experts of each MoE
   layer on each rank, at their full intermediate size of 1,024. Without it,
   each rank would hold a 16-column shard of every expert, below the minimum of
-  the prefill MoE kernel. The shared expert and the dense MLP of layers 0 to 2
-  are sharded over the TP ranks.
+  the prefill MoE kernel.
 - `"logical_nc_config": 2` gives each rank 24 GiB of HBM for about 7.3 GB of
   BF16 weights. LNC 1, the default of vLLM Neuron 0.32.0.1.3.0 (12 GiB per
   rank), is untested.
@@ -209,10 +194,9 @@ inherit them through the default `fork` start method. The test skips when
 
 The reference is the transformers `LagunaForCausalLM` with the transformers
 `LagunaConfig`, loaded on the host CPU by `NativeLagunaReference`
-(`test/laguna_test_utils.py`): a BF16 `from_pretrained` with SDPA attention,
-cast to FP32 for the FP32 baseline (about 0.9 TB of host memory). The plugin's
-default loader would load the checkpoint's own modeling file through
-`trust_remote_code=True`.
+(`test/laguna_test_utils.py`), not the checkpoint's own modeling file: a BF16
+`from_pretrained` with SDPA attention, cast to FP32 for the FP32 baseline
+(about 0.9 TB of host memory).
 
 The two cases, `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]`
 (batch 1 and batch 4, 2,048-token model length), validate 16 decoded tokens
@@ -220,10 +204,7 @@ for the prompts `"The color of the sky is"` and
 `"A short summary of the history of the printing press:"` (7 and 12 tokens
 with the BOS token). Laguna-M.1 has full attention in every layer, so there is
 no long-prompt case. The tolerance map is the template's with K5 0.04 instead
-of 0.03 (see Tolerance in the validation report); atol is 1e-5. The test
-asserts `result.passed`: every prompt passes its two-way check against the
-tolerance map, or the aggregate sigma ratio is at most 1.0, or the aggregate
-Bhattacharyya check passes.
+of 0.03 (see Tolerance in the validation report).
 
 ### Unit tests (CPU mode)
 
@@ -233,32 +214,23 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 The 49 tests need no Neuron hardware and no Laguna-M.1 weights. They write a
-seeded 3-layer BF16 checkpoint in the layout of the published one: one dense
-and two MoE layers with 8 experts, top-6 routing and a shared expert,
-head_dim 128, the per-element gate, the YaRN RoPE, and random RMSNorm weights
-and correction bias.
+seeded 3-layer BF16 checkpoint in the layout of the published one (one dense
+and two MoE layers with 8 experts, top-6 routing and a shared expert).
 
-- `test_loading.py` (34 tests): the entry point and both registrations; the
-  `sliding_window` reset; vLLM's `ModelConfig` for the pinned `config.json`;
-  the pins of the integration test and both READMEs; the config mapping; the
-  factory rejections and the chunked-prefill check; the mapping of every
-  tensor name of the pinned checkpoint index; the TP 64 / EP 64 layout of the
-  real geometry; the expert loaders; a TP 2 load of the tiny checkpoint with
-  and without EP; and the reference loader of the integration test.
-- `test_components.py` (11 tests): RMSNorm, YaRN RoPE, the router (FP32 and
-  BF16, with and without logit softcapping) and the per-element and per-head
-  gate against transformers, and the KV write of a padding slot (-1).
-- `test_tiny_model.py` (4 tests): the full model on 2 CPU ranks through
-  `load_weights` and its own `forward` (a prefill and 3 decode steps) against
-  the transformers model in FP32 and BF16: a one-step prefill with EP 2 and
-  without EP, a prefill in two segments (`NF.segmented_attention`), and two
-  sequences decoded together at batch 2.
+- `test_loading.py` (34 tests): the registrations and the `sliding_window`
+  reset, the pins of both READMEs, the config mapping, the factory rejections,
+  every tensor name of the pinned checkpoint index, the TP 64 / EP 64 layout,
+  a TP 2 load with and without EP, and the reference loader.
+- `test_components.py` (11 tests): RMSNorm, YaRN RoPE, the router and the
+  output gate against transformers, and the KV write of a padding slot (-1).
+- `test_tiny_model.py` (4 tests): the full model on 2 CPU ranks against the
+  transformers model in FP32 and BF16, with EP 2 and without EP, with a
+  prefill in two segments (`NF.segmented_attention`), and at batch 2.
 
 CPU mode runs the PyTorch fallbacks of the NF ops, so these tests check the
 model code, the checkpoint layout and the TP and EP collectives, not the NKI
 kernels. The tests load `src/` through `test/_local_src.py` under the module
-name `contrib_laguna_src`. `test/conftest.py` registers the `integration`
-marker and shuts down the plugin's worker pool at the end of the session.
+name `contrib_laguna_src`.
 
 ### Optional: module tests
 
@@ -274,28 +246,17 @@ This folder has no `test/module/` tests.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 64, with EP 64 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. The checkpoint is
-`poolside/Laguna-M.1` at revision `2bf8a4ab6d2e8e1e0d92a41318532a0fee1640d6`.
-The integration test and the server ran with the environment variables of the
-commands above. Every worker logged
-`Neuron HBM: 6.83 GiB used, 17.17 GiB free (trn2, LNC 2)`, and the engine
-sized the KV cache at 198,432 tokens.
+Checkpoint: `poolside/Laguna-M.1` at revision `2bf8a4ab6d2e8e1e0d92a41318532a0fee1640d6`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 49 passed, 0 failed, 0 skipped (115.82 s) |
-| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, batch 1, max model length 2,048, 2 prompts (7 and 12 tokens) × 16 tokens | PASSED (1847.415 s), on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same at batch 4 (each prompt in all 4 rows) | PASSED (1663.889 s), on the per-prompt two-way check (2/2 prompts) |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 49 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, batch 1, max model length 2,048, 2 prompts (7 and 12 tokens) × 16 tokens | PASSED, on the per-prompt two-way check (2/2 prompts) |
+| `test_model_accuracy[4-2048]` | The same at batch 4 (each prompt in all 4 rows) | PASSED, on the per-prompt two-way check (2/2 prompts) |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/laguna` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server; a 1,467-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens, `finish_reason` `length`, 23.9 s |
-
-The integration test took 3512.19 s for both cases. The engine's init step,
-graph compilation included, took 1472.77 s in `[1-2048]`, 1458.82 s in
-`[4-2048]` and 1938.41 s in the server. The HuggingFace reference took
-256.83 s in `[1-2048]`; `[4-2048]` read it from the disk cache.
+| `vllm serve` long-prompt smoke | The same server; a 1,467-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
@@ -306,16 +267,23 @@ graph compilation included, took 1472.77 s in `[1-2048]`, 1458.82 s in
 | `[4-2048]` | 1/2 | PASSED | 0.0191 at token 5 | 0.0201 at token 12 | 0.0201 at token 12 | 0.0253 at token 5 | none |
 | `[4-2048]` | 2/2 | PASSED | 0.0298 at token 12 | 0.0298 at token 12 | 0.0298 at token 12 | 0.0298 at token 12 | 1.0000 at token 0 (within 1 ULP) |
 
-Neuron against the CPU BF16 reference; tokens are generated tokens, counted
-from 0. In `[4-2048]` the maxima are the same in all 4 batch rows. The
-divergence value is the gap in the Neuron logits between Neuron's greedy token
-and the reference's; after a divergence the validation continues along the
-reference tokens. Both cases pass `result.passed` on the per-prompt two-way
-check (2/2 prompts within the tolerance map), not on the aggregate σ-ratio
-(2.0799 and 1.8050, > 1.0) or `agg_bc` (FAIL).
+Neuron against the CPU BF16 reference; tokens are generated tokens counted
+from 0, and the `[4-2048]` maxima are the same in all 4 batch rows. Both cases
+pass on the per-prompt two-way check (2/2 prompts); the aggregate σ-ratio is
+2.0799 and 1.8050 (> 1.0), `agg_bc` is FAIL, `pp_max_linf_1.5x` is 2/2 in both
+cases, and `pp_max_l2_1.5x` is 1/2 in `[1-2048]` (prompt 2, 1.83x) and 2/2 in
+`[4-2048]`.
 
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens; `[4-2048]` rows are batch row 0):
+**Tolerance.** K5 is 0.04 (template 0.03): at generated token 12 of prompt 2
+the K5 error is 0.0386 at batch 1 and 0.0298 at batch 4, where the L-inf error
+against FP32 is 0.0131 for the CPU BF16 reference and 0.0437 (batch 1) and
+0.0350 (batch 4) for Neuron.
+
+Prompt 2 diverges at generated token 0 by 1.0000 (within 1 ULP) in both cases,
+plus a 0.0000 tie at token 6 in `[1-2048]`; the validation then continues
+along the reference tokens.
+
+Error against FP32 per prompt (max over the 16 tokens; `[4-2048]`: row 0):
 
 | Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
 |---|---|---|---|---|---|---|---|
@@ -324,56 +292,35 @@ tokens; `[4-2048]` rows are batch row 0):
 | `[4-2048]` | 1/2 | 0.0425 | 0.0417 | 0.98x | 0.0382 | 0.0370 | 0.97x |
 | `[4-2048]` | 2/2 | 0.0316 | 0.0350 | 1.11x | 0.0251 | 0.0356 | 1.42x |
 
-Informational checks (not asserted): `pp_max_linf_1.5x` is 2/2 in both cases;
-`pp_max_l2_1.5x` is 1/2 in `[1-2048]` (prompt 2, 1.83x) and 2/2 in
-`[4-2048]`.
-
-**Tolerance.** K5 is 0.04 (template 0.03): at generated token 12 of prompt 2
-the K5 error is 0.0386 at batch 1 and 0.0298 at batch 4, where the L-inf error
-against FP32 is 0.0131 for the CPU BF16 reference and 0.0437 (batch 1) and
-0.0350 (batch 4) for Neuron.
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-first 60 characters of each output.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt:
 
-| Prompt | Output |
+| Prompt | Start of the completion (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris.\nThe user wants me to act as a Linux terminal and res'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` |
 | `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
 
-One request with all three prompts at `max_tokens` 16 returned
-`' Paris.\nThe user wants me to create a function that returns the capital of'`,
-`' 6, 7, 8, 9, 10,'` and `'\n    if n == 0:\n        return 0\n    elif'`.
-The long-prompt smoke (a synthetic ledger of 44 depot records and a request
-for a report) checks the prompt length, the completion length and the finish
-reason only. The smoke does not validate logits.
+The long-prompt smoke (a synthetic ledger of 44 depot records) checks the
+prompt length, the completion length and the finish reason only, not logits.
 
 ### Model configuration
 
-The architecture class is `LagunaForCausalLM` (`src/factory.py` validates the
-configs and builds `src/model.py`). At TP 64 each rank holds 1 Q head, 1 KV
-head and 4 routed experts, and the router runs on every rank. The model
-computes in BF16. `src/README.md` describes the layout.
+The class is `LagunaForCausalLM` (`src/factory.py` builds `src/model.py`; see
+`src/README.md`). At TP 64 each rank holds 1 Q head, 1 KV head and 4 routed
+experts, the router runs on every rank, and the model computes in BF16.
 
 ### Exceptions
 
-- **Parallel layouts:** TP sizes other than 64, LNC 1, TP without expert
-  parallelism and more than one node are untested on a device. TP 2 runs only
-  in the CPU unit tests, for a tiny checkpoint.
-- **Trn3 and other plugin versions:** untested.
-- **Quantization:** not supported. The factory rejects quantized checkpoints
-  and an FP8 KV cache.
-- **Prefix caching, chunked and segmented prefill:** untested on a device.
-  Every run sets `--max-num-batched-tokens` equal to `--max-model-len`. The
-  segmented prefill path runs only in the CPU unit tests; without it the
-  factory rejects a smaller token budget.
-- **Context:** the logits are validated for two prompts of 7 and 12 tokens at
-  a 2,048-token model length; the 1,467-token serve smoke checks only that the
-  request completes. Logit accuracy at longer prompts and model lengths above
-  2,048 (the checkpoint config allows 262,144) are untested.
-- **Speculative decoding, LoRA, pipeline parallelism:** not supported.
-- **Sampled (non-greedy) on-device sampling:** untested.
-- **No dataset evaluation and no performance figures.**
+- **Untested setups:** TP other than 64 (TP 2 only in the CPU unit tests),
+  LNC 1, TP without EP, more than one node, Trn3, other vLLM Neuron versions.
+- **Not supported:** quantized checkpoints and the FP8 KV cache (the factory
+  rejects both), LoRA, speculative decoding and pipeline parallelism.
+- **Other checkpoints:** not run; the factory rejects sliding-window layers
+  (as in Laguna-XS.2) and per-layer head counts.
+- **Prefill and caching:** prefix caching and chunked or segmented prefill are
+  untested on a device (segmented prefill runs in the CPU unit tests only).
+- **Context:** logits are validated only for 7- and 12-token prompts at model
+  length 2,048; longer prompts and lengths up to 262,144 are untested.
+- **Not run:** non-greedy sampling, a dataset evaluation, performance tests.
