@@ -61,23 +61,19 @@ vllm serve FreedomIntelligence/openPangu-Embedded-7B-V1.1 \
 
 - The three timeouts (engine start, graph compile, model execution; defaults
   600 s, 600 s and 300 s) give the first start time to compile the 34-layer
-  graphs. `--host 127.0.0.1` keeps the server on the local machine; it listens
-  on port 8000. `--revision` pins the weights, the remote code and the
-  tokenizer files (vLLM uses the model revision for the tokenizer when
-  `--tokenizer-revision` is not set).
+  graphs. `--host 127.0.0.1` keeps the server (port 8000) on the local machine.
+  `--revision` pins the weights, the remote code and the tokenizer files.
 - TP 8 with `"logical_nc_config": 1` uses 8 of the 128 logical NeuronCores of
   a `trn2.48xlarge` (12 GiB of HBM per rank). Each rank holds 4 of the 32 query
   heads, 1 of the 8 KV heads and about 2.0 GB of the 16.1 GB of BF16 weights.
-  LNC 1 is the default of vLLM Neuron 0.32.0.1.3.0; the key sets it explicitly
-  because a Kubernetes Neuron device plugin can set
-  `NEURON_LOGICAL_NC_CONFIG=2`.
+  LNC 1 is the plugin default; the key sets it because a Kubernetes Neuron
+  device plugin can set `NEURON_LOGICAL_NC_CONFIG=2`.
 - `--max-num-batched-tokens` equals `--max-model-len`, so every prompt
-  prefills in one step, padded to the one 2048-token prefill bucket, with
-  segmented prefill off. The factory refuses a smaller value unless
-  `kv_segment_size_buckets` turns segmented prefill on, and prefix caching
-  needs segmented prefill.
-- `--no-async-scheduling` and `all_greedy` match the integration test. With
-  `all_greedy` the server samples greedily for every request.
+  prefills in one step in the one 2048-token bucket, with segmented prefill
+  off. The factory refuses a smaller value unless `kv_segment_size_buckets`
+  turns segmented prefill on, and prefix caching needs segmented prefill.
+- `--no-async-scheduling` and `all_greedy` (greedy sampling for every request)
+  match the integration test.
 
 Then send a request:
 
@@ -205,8 +201,8 @@ a 2048-token model length. Its two prompts, `"The color of the sky is"` and
 `"A short summary of the history of the printing press:"` (7 and 12 tokens
 with the BOS token), each prefill in one step. `multi_prompt_logit_validation`
 compares the raw logits of 16 greedy tokens per prompt (FP32 HF, BF16 HF and
-Neuron) with top-K bounds of 0.03 (K=5), 0.051 (K=50, see "Tolerance" in the
-validation report), 0.08 (K=1000) and 0.09 (all), each with an atol of 1e-5.
+Neuron) with top-K bounds of 0.03 (K=5), 0.051 (K=50; the validation report
+gives the reason), 0.08 (K=1000) and 0.09 (all), each with an atol of 1e-5.
 The test asserts `result.passed`, which is true when every prompt passes the
 two-way check, or the aggregate sigma ratio is at most 1.0, or the aggregate
 Bhattacharyya check passes. It sets the three timeouts under Usage unless they
@@ -222,12 +218,11 @@ and RMSNorm give the outputs of the Llama ones. The test decodes with
 `ignore_eos`: the checkpoint's end-of-sequence id is the end-of-turn mark of
 its chat format, and the reference always decodes 16 tokens.
 
-The test does not need the `pip install`: it registers the factory before it
-builds the engine, and the engine-core and worker processes inherit the
-registration through the default `fork` start method (the test stops early
-when `VLLM_WORKER_MULTIPROC_METHOD` names another method). Every contrib
-folder has a `test_model.py`, so collect one model folder per pytest
-invocation, or pass `--import-mode=importlib`.
+The test needs no `pip install`: it registers the factory itself, and the
+engine-core and worker processes inherit the registration through the default
+`fork` start method (the test stops early under another
+`VLLM_WORKER_MULTIPROC_METHOD`). Every contrib folder has a `test_model.py`,
+so collect one folder per pytest invocation, or pass `--import-mode=importlib`.
 
 ### Unit tests (CPU mode)
 
@@ -261,13 +256,10 @@ when the L-inf error against FP32 is at most 5x that of the BF16 HF reference
 gives each rank 1 KV head and 1600 MLP columns, as openPangu-Embedded-7B-V1.1
 has at TP 8.
 
-All tests load `src/` through `test/_local_src.py`, by file location under the
-module name `contrib_pangu_embedded_src`, so no test needs the repository root
-on `sys.path` or the folder installed. `test/pangu_embedded_test_utils.py`
-holds the shared helpers, and `test/conftest.py` puts `test/` on `sys.path`
-and shuts down the plugin's `MPExecutor` worker pool at session end. The
-per-component comparisons are in `test/unit/test_components.py`; there is no
-`test/module/`.
+All tests load `src/` through `test/_local_src.py` (module name
+`contrib_pangu_embedded_src`), so no test needs the repository root on
+`sys.path` or the folder installed; `test/conftest.py` shuts down the plugin's
+`MPExecutor` worker pool at session end. There is no `test/module/`.
 
 ## Validation report
 
@@ -279,27 +271,19 @@ per-component comparisons are in `test/unit/test_components.py`; there is no
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. The integration test read a
-local snapshot of revision `67013c4c5cd7467546e72cbc254ceac03f333cf7` through
-`PANGU_EMBEDDED_CHECKPOINT_PATH`, and the server loaded it by its Hub id with
-`--revision`. The environment had `NEURON_LOGICAL_NC_CONFIG=2`; the plugin
-logged that `additional_config.logical_nc_config` set the LNC degree to 1.
-Every worker logged `Neuron HBM: 1.87 GiB used, 10.13 GiB free (trn2, LNC 1)`.
+Checkpoint revision `67013c4c5cd7467546e72cbc254ceac03f333cf7`: a local
+snapshot through `PANGU_EMBEDDED_CHECKPOINT_PATH` for the tests, and the Hub id
+with `--revision` for the server.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance (the default `neuron_native` backend) | 76 passed, 0 failed, 0 skipped (62.34 s): 63 in `test_loading.py`, 11 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts × 16 greedy tokens | PASSED (117.780 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (102.861 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/pangu_embedded` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, one 1,458-token prompt (a synthetic ledger of 57 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,458 prompt and 512 completion tokens (1,970 of the 2,048 positions), `finish_reason` `length`, 4.9 s |
-
-The HuggingFace reference logits came from the golden cache. Graph
-compilation and warmup took 71.76 s (`[1-2048]`), 54.01 s (`[4-2048]`) and
-58.25 s (server).
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, default `neuron_native` backend | 76 passed, 0 failed, 0 skipped: 63 in `test_loading.py`, 11 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts × 16 greedy tokens | PASSED, 2/2 prompts within every `TOL_MAP` bound |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within every `TOL_MAP` bound |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/pangu_embedded` | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, one 1,458-token prompt (a synthetic ledger of 57 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,458 prompt and 512 completion tokens (1,970 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -310,10 +294,17 @@ compilation and warmup took 71.76 s (`[1-2048]`), 54.01 s (`[4-2048]`) and
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0300 at token 0 | 0.0506 at token 2 | 0.0646 at token 0 | 0.0869 at token 3 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0194 at token 15 | 0.0378 at token 14 | 0.0484 at token 14 | 0.0679 at token 14 | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference; token is the generated token (0 is the
-first), and in `[4-2048]` all 4 rows have the same maxima. Both cases pass on
-the per-prompt two-way check (2/2 prompts); the aggregate σ-ratio is 1.1189
-(> 1.0) and `agg_bc` is FAIL in both.
+Both cases pass on the per-prompt two-way check: 2/2 prompts within every
+bound (Neuron against the CPU BF16 reference, token 0 the first generated
+token, the same maxima in all 4 rows of `[4-2048]`). The aggregate σ-ratio is
+1.1189 > 1.0 in both cases, `agg_bc` is FAIL in both, and `pp_max_linf_1.5x`
+and `pp_max_l2_1.5x` are 2/2 in both.
+
+K50 is 0.051, not the template's 0.05 (K5, K1000, All and the 1e-5 atol are
+the template's), because at generated token 2 of `The color of the sky is` the
+top-50 error against the CPU BF16 reference is 0.0506 in both cases, while the
+Neuron L-inf error from FP32 there is 0.0420 against 0.0323 for the CPU BF16
+reference (1.30x), with no argmax divergence.
 
 Error against the FP32 reference, max over the 16 generated tokens (the same
 in both cases):
@@ -323,56 +314,28 @@ in both cases):
 | 1/2 | 0.0618 | 0.0770 | 1.25x | 0.0766 | 0.0966 | 1.26x |
 | 2/2 | 0.0819 | 0.0800 | 0.98x | 0.0753 | 0.0731 | 0.97x |
 
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases (not
-asserted). Per token, the Neuron / CPU BF16 L-inf ratio is largest at tokens 0
-to 2 of prompt 1 (3.13x, 2.25x and 1.30x; Neuron 0.0747 against CPU BF16
-0.0239 at token 0) and at most 1.34x elsewhere.
-
-**Tolerance:** K50 is 0.051, not the template's 0.05: at generated token 2 of
-`The color of the sky is` the top-50 error of the Neuron logits against the
-CPU BF16 reference is 0.0506 in both cases (and in each batch-4 row), while
-the Neuron L-inf error from FP32 there is 0.0420 against 0.0323 for the CPU
-BF16 reference (1.30x), with no argmax divergence. The atol of 1e-5 and the
-K5, K1000 and All bounds are the template's.
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. First 60 characters of each output, as a Python string literal:
-
-| Prompt | Output |
+| Prompt | `/v1/completions`, `temperature` 0, `max_tokens` 32: first 60 characters |
 |---|---|
 | `The capital of France is` | `' Washington, D.C. The capital of the United States is the se'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9,8,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,'` |
 | `def fibonacci(n):` | `'  # 反转字符串\n    return n[::-1]\n\ndef remove_duplicates(s):\n    '` |
 
-The third output opens with a comment in Chinese ("reverse a string"). The
-long-prompt completion starts with
-`'  Write a table with the following columns: Depot, Total Tea'`. The smoke
-checks only that each completion is non-empty; no serve output is compared
-with a reference.
+The long-prompt smoke checks only the token counts and the finish reason; its
+completion starts `'  Write a table with the following columns: Depot, Total Tea'`.
 
 ### Exceptions
 
-- **Untested on Neuron:** TP sizes other than 8 (TP 2 and TP 4 run in the CPU
-  unit tests, and TP 8 and TP 16 are only built there), LNC 2, more than one
-  node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
-- **Context and batches:** logit accuracy covers only the two short prompts of
-  the integration test (7 and 12 tokens, 16 generated tokens each), at batch 1
-  and 4 with the same prompt in every row. The 1,458-token long-prompt serve
-  smoke checks only the lengths and the finish reason. Model lengths other
-  than 2048, up to 32768, are untested.
-- **Prefill:** chunked prefill with segmented prefill runs only in the CPU unit
-  tests; prefix caching is untested.
-- **Not supported:** quantization and the FP8 KV cache (refused), the other
-  openPangu variants that vLLM's own class handles (refused), LoRA, prompt
-  embeddings and pipeline parallelism.
-- **Untested:** speculative decoding, non-greedy on-device sampling,
-  asynchronous scheduling, chat-template prompts (the tests send plain text,
-  so the checkpoint's fast and slow thinking modes are not exercised), dataset
+- TP sizes other than 8 on Neuron (TP 2 and TP 4 run on CPU, TP 16 is only built
+  there), LNC 2, more than one node, Trn3, and other vLLM Neuron versions.
+- Logit accuracy past the two short prompts (7 and 12 tokens) and 16 generated
+  tokens, at batch sizes other than 1 and 4, and for batches of different prompts.
+- Model lengths other than 2048 (the config allows 32768), prefix caching, and
+  chunked prefill with segmented prefill (CPU unit tests only).
+- Not supported: quantization, the FP8 KV cache and the other openPangu variants
+  (refused), LoRA, prompt embeddings and pipeline parallelism.
+- Untested: speculative decoding, non-greedy on-device sampling, asynchronous
+  scheduling, chat-template prompts and the checkpoint's fast and slow thinking modes.
+- Other checkpoints, the offline `LLM(...)` example as written, dataset
   evaluation, latency and throughput.
-- **Offline example:** the `LLM(...)` example under Usage was not run as
-  written. The integration test builds `LLM(...)` with the same parallelism,
-  length, prefill and LNC arguments, plus its own registration and the logit
-  arguments.
