@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``nv_embed_neuron`` package and registers
+# NVEmbedModel with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/nv_embed
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-nv-embed"
+version = "0.1.0"
+description = "NVEmbedModel contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+nv_embed_neuron = "nv_embed_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"nv_embed_neuron" = "src"}
+packages = ["nv_embed_neuron", "nv_embed_neuron.kernels"]
