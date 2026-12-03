@@ -210,12 +210,11 @@ TELECHAT3_CHECKPOINT_PATH=/path/to/TeleChat3-36B-Thinking \
 ```
 
 A first run computes the references on the host CPU, the FP32 model (about
-145 GB of host memory) and then the BF16 model (about 73 GB), then compiles
-the graphs of each case. The test sets the three timeouts under Usage unless
-they are already set, and sets `logical_nc_config` 2.
-
-The test does not need the `pip install`: it registers the factory itself
-and fails early when `VLLM_WORKER_MULTIPROC_METHOD` is not `fork`.
+145 GB of host memory) and then the BF16 model (about 73 GB). The test sets
+the three timeouts under Usage unless they are already set, sets
+`logical_nc_config` 2, and registers the factory itself, so it does not need
+the `pip install`; it fails early when `VLLM_WORKER_MULTIPROC_METHOD` is not
+`fork`.
 
 ### Unit tests (CPU mode)
 
@@ -264,33 +263,20 @@ contrib model folder per pytest invocation, or pass `--import-mode=importlib`.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint revision `390dc4199efb24736b72204e32b831f7d1c23d38`: a local
+Checkpoint revision `390dc4199efb24736b72204e32b831f7d1c23d38` (a local
 snapshot through `TELECHAT3_CHECKPOINT_PATH` for the tests, the Hub id with
-`--revision` for the server. The test and the server set
-`"logical_nc_config": 2`, with `NEURON_LOGICAL_NC_CONFIG=2` in the
-environment; TP 8 uses 8 of the 64 logical NeuronCores of the instance (16
-physical NeuronCores). The workers log `Neuron HBM: 8.45 GiB used, 15.55 GiB
-free (trn2, LNC 2)` after the weights load, and a KV cache budget of 6.62 GiB
-from 24.00 GiB of HBM per logical NeuronCore and 8.44 GiB of model weights (a
-KV cache of 217,024 tokens), the same in both test cases and in the server.
+`--revision` for the server); TP 8 uses 8 of the 64 logical NeuronCores of
+the instance (16 physical NeuronCores).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, with `TELECHAT3_CHECKPOINT_PATH` set | 45 passed, 0 failed, 0 skipped (90.93 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 2, batch 1, model length 2,048, one 2,048-token prefill step, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED (268.089 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (276.215 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/telechat3` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, one 1,472-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: one prefill step, 512 completion tokens (1,984 of the 2,048 positions), `finish_reason` `length`, 12.2 s |
-
-The integration test took 545.19 s for both cases: the HuggingFace reference
-took 85.48 s (computed once, then read from the cache), and graph compilation
-103.36 s (`[1-2048]`) and 112.48 s (`[4-2048]`). The server compiled its
-graphs in 97.55 s and built `telechat3_neuron.model.TeleChat3ForCausalLM`
-from the installed package. The test and the server log the YaRN parameters
-of the checkpoint: theta 1000000, factor 4 and the attention factor
-1.0970406052783923 (`0.07 * ln(4) + 1`).
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, with `TELECHAT3_CHECKPOINT_PATH` set | 45 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 2, batch 1, model length 2,048, one 2,048-token prefill step, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED, 2/2 prompts within the bounds |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within the bounds |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/telechat3` | Passed, 3 of 3 prompts, 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, one 1,472-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: one prefill step, 512 completion tokens (1,984 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -301,54 +287,36 @@ of the checkpoint: theta 1000000, factor 4 and the attention factor
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0095 at token 4 | 0.0095 at token 4 | 0.0095 at token 4 | 0.0110 at token 4 | none |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0101 at token 12 | 0.0101 at token 12 | 0.0114 at token 6 | 0.0114 at token 6 | none |
 
-Neuron against the CPU BF16 reference (FP32 baseline), 16 generated tokens
-per prompt and batch row; token 0 is the first generated token. In
-`[4-2048]` the per-row maxima are the same in all 4 rows. No token has an
-argmax divergence, and the Neuron greedy tokens follow the FP32 greedy
-sequence for all 16 tokens of both prompts in every row. Both cases pass on
-the per-prompt two-way check. Aggregate σ-ratio 0.9985 (`[1-2048]`) and
-0.9346 (`[4-2048]`), both ≤ 1.0. Informational, not asserted:
-`pp_max_l2_1.5x` and `pp_max_linf_1.5x` 2/2 in both cases, `agg_bc` FAIL in
-both.
+Neuron against the CPU BF16 reference (FP32 baseline) over the 16 generated
+tokens (token 0 is the first); the `[4-2048]` maxima are the same in all 4
+batch rows. Both cases pass on the per-prompt two-way check (2/2 prompts);
+the aggregate σ-ratio is 0.9985 (`[1-2048]`) and 0.9346 (`[4-2048]`), both
+≤ 1.0, `agg_bc` is FAIL in both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
+are 2/2 in each case.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt.
-One request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output.
-
-| Prompt | Start of the completion (first 60 characters) |
+| Prompt | `/v1/completions`, `temperature` 0, `max_tokens` 32: first 60 characters |
 |---|---|
 | `The capital of France is` | `" Paris.\n\n\nOkay, let's see. The user wants me to convert the "` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n <= 0:\n        return []\n    elif n == 1:\n        r'` |
 
 The long-prompt smoke (a synthetic list of 45 trade records and a request for
-a report) checks the token counts and the finish reason only. Its completion
+a report) checks the token counts and the finish reason only; its completion
 starts `'\n\n**Detailed Depot Report**  \n\n**1. Quito**  \n- **Day 126**:'`.
 
 ### Exceptions
 
-- **Tested on device:** TP 8 at LNC 2 on one `trn2.48xlarge`, model length
-  2,048, batch 1 and 4. TP 1 and TP 2 run only in the CPU unit tests with
-  tiny models. TP 4 and TP 16, LNC 1, multiple nodes, Trn3 and other vLLM
-  Neuron versions are untested.
-- **Context length:** logit accuracy is checked on the first 16 generated
-  tokens of the two short prompts (at most 27 positions). The long-prompt
-  smoke reaches 1,984 positions with no reference check. Longer contexts,
-  including every position past the 8,192 original positions of the YaRN
-  scaling (the checkpoint has 32,768), are untested.
-- **Batches:** the logit test puts the same prompt in every batch row; other
-  batch sizes are untested.
-- **Segmented (chunked) prefill** runs only in the CPU unit tests. Without
-  it, the factory rejects `max_num_batched_tokens` below `max_model_len`.
-- **Not supported:** quantized checkpoints, LoRA, Eagle3 hidden-state capture
-  and split sampling for structured outputs.
-- **Untested:** the FP8 KV cache, prefix caching, data and context
-  parallelism, speculative decoding, non-greedy sampling, asynchronous
-  scheduling, the chat template and reasoning output, logprobs through the
-  OpenAI server, and dataset evaluation (for example GSM8K).
-- **Offline example:** not run as written. The integration test builds
-  `LLM(...)` with the same parallelism, length, prefill and LNC arguments,
-  plus its own registration, one decode batch bucket per case and the
-  logit-capture arguments.
+- **Untested on Neuron:** TP other than 8 (TP 1 and TP 2 run only in the CPU unit tests, with tiny
+  models), LNC 1, more than one node, Trn3, and other vLLM Neuron versions.
+- **Context and batch:** logits are validated up to 27 positions at batch 1 and 4; the long-prompt
+  smoke (1,984 positions) checks no logits; model lengths other than 2,048 (up to 32,768) are untested.
+- **Prefill and caching:** segmented (chunked) prefill runs only in the CPU unit tests (without it,
+  the factory rejects `max_num_batched_tokens` below `max_model_len`); prefix caching is untested.
+- **Not supported:** quantized checkpoints, LoRA, Eagle3 hidden-state capture and split sampling for
+  structured outputs.
+- **Not tested:** the FP8 KV cache, data and context parallelism, speculative decoding, non-greedy
+  sampling, async scheduling, the chat template and reasoning output, and OpenAI-server logprobs.
+- **Not run:** dataset evaluation (for example GSM8K), and the offline `LLM(...)` example as written
+  (the integration test uses the same parallelism, length, prefill and LNC arguments).
