@@ -973,8 +973,7 @@ class LlavaNextForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
         the runner then does not call this policy.
 
         LLaVA-NeXT compiles the decode graph and the vision-encoder graph at
-        ``-O3``, the same policy as the other encoder models. Prefill keeps the
-        base level.
+        ``-O3``. Prefill keeps the base level.
 
         Example:
             >>> model.compiler_args_for("decode", None, ["-O1"])
