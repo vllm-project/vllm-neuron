@@ -5,8 +5,9 @@ transformers references and a tiny random checkpoint.
 
 The references use the transformers ``Blip2ForConditionalGeneration`` (eager
 attention) and do not use the code in ``src/``. A BF16 load of that class
-keeps the Q-Former and the query tokens in FP32 (``_keep_in_fp32_modules``),
-as the model of ``src/`` does.
+runs every module in BF16, the Q-Former and the query tokens included (its
+``_keep_in_fp32_modules`` applies to FP16 loads only), as the model of
+``src/`` does.
 """
 
 from __future__ import annotations

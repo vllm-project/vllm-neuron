@@ -26,9 +26,9 @@ from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import EncoderNeuronConfig, NeuronConfig
 
 # The served dtype. The checkpoint stores FP32 weights (its text config says
-# fp16), and the weight loaders cast each tensor to this dtype. The Q-Former and
-# the query tokens are the exception: the transformers model keeps them in FP32
-# in every dtype (``_keep_in_fp32_modules``), and so does this implementation.
+# fp16), and the weight loaders cast each tensor to this dtype, the Q-Former and
+# the query tokens included. A BF16 load of the transformers model does the
+# same: its ``_keep_in_fp32_modules`` applies to FP16 loads only.
 COMPUTE_DTYPE = torch.bfloat16
 
 

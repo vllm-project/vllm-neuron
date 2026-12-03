@@ -144,10 +144,10 @@ ENCODER_NEURON_CONFIG = {
 
 # Text prompts to validate. The reference logits come from these same prompts,
 # so no expected text or logits are hard-coded here. The genome sentence
-# replaces "The color of the sky is" of the olmo2 and phi3 prompt set: on that
-# prompt the CPU BF16 reference of this checkpoint picks another token than the
-# FP32 reference at the fifth generated token, so the BF16 reference itself is
-# off FP32 there.
+# replaces the template prompt "The color of the sky is", on which the CPU BF16
+# reference of this checkpoint is itself off FP32: at the fifth generated token
+# FP32 scores "It" 16.4246 and "I" 16.4216, and BF16 (ULP 0.125 there) gives
+# both 16.375 and picks "I".
 PROMPTS = [
     (
         "The human genome contains approximately three billion base pairs of DNA, "
@@ -157,9 +157,10 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 # The question of the image prompt, in the BLIP-2 question-answer format. With
-# "What is shown in this image?" the CPU BF16 reference of this checkpoint
-# picks another token than the FP32 reference at the second generated token;
-# with this question the two agree on all 16 tokens.
+# "What is shown in this image?" the CPU BF16 reference of this checkpoint is
+# off FP32 at the second generated token: FP32 scores " square" 14.6734 and
+# " red" 14.6343, and BF16 (ULP 0.0625 there) gives both 14.625 and picks
+# " red". With this question the two references agree on all 16 tokens.
 IMAGE_QUESTION = "Question: What colors are in this image? Answer:"
 
 # Number of tokens to decode and validate per prompt.

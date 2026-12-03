@@ -256,10 +256,16 @@ tokens with BOS), and an image prompt, the question
 `"Question: What colors are in this image? Answer:"` with a 224 x 224 picture
 that the test draws in code (44 tokens: 32 image tokens, BOS and 11 text
 tokens). Each prompt generates 16 greedy tokens, and each prompt prefills in
-one step. The reference is the transformers `Blip2ForConditionalGeneration`
-(eager attention) at the pinned revision: its OPT language model for a text
-prompt and the whole model with the picture for the image prompt, in FP32 and
-in BF16 (`test/blip2_reference.py`). The test asserts `result.passed` of
+one step. The genome sentence replaces the template prompt
+`"The color of the sky is"`, and the question replaces
+`"Question: What is shown in this image? Answer:"`: on each of those the CPU
+BF16 reference of this checkpoint is itself off FP32 (at the fifth generated
+token FP32 scores `"It"` 16.4246 and `"I"` 16.4216, and BF16 gives both
+16.375; at the second, FP32 scores `" square"` 14.6734 and `" red"` 14.6343,
+and BF16 gives both 14.625). The reference is the transformers
+`Blip2ForConditionalGeneration` (eager attention) at the pinned revision: its
+OPT language model for a text prompt and the whole model with the picture for
+the image prompt, in FP32 and in BF16 (`test/blip2_reference.py`). The test asserts `result.passed` of
 `multi_prompt_logit_validation` with the template's tolerance map (top-K
 bounds 0.03, 0.05, 0.08 and 0.09 with an atol of 1e-5). `result.passed` is
 true when every prompt passes the two-way check against those bounds, or when
