@@ -34,9 +34,8 @@ architecture `SkyworkR1VChatModel`. The target checkpoint is
 
 ## Image path
 
-1. vLLM's InternVL-family processor (the processor of vLLM's own class for
-   this architecture, which the factory keeps) cuts an image into 448 x 448
-   tiles and expands the `<image>` placeholder of the prompt. With
+1. vLLM's InternVL-family processor, which the factory keeps, cuts an image
+   into 448 x 448 tiles and expands the `<image>` placeholder of the prompt. With
    `max_dynamic_patch` 1, the tested setting, an image is one tile.
 2. The model runner calls `embed_multimodal` with the tile pixels. The model
    splits the images of one call into encoder runs that fit the largest
@@ -133,17 +132,16 @@ tests use `--tokenizer-mode skywork_r1v`.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 tile per image | Yes on device: logits within every bound and no argmax divergence for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (TP 8, LNC 2) |
-| Tokenizer (`skywork_r1v` mode) | Yes on device: the logit test asserts the prompt ids against `tokenizer.json` and the engine's tokenizer, and the serve smoke ran with the mode; the CPU tests check the mode on a tiny tokenizer of the same layout | `test/integration/test_model.py`; README validation report (serve smoke); `test/unit/test_tokenizer.py` |
+| Text and image prompts, one 448 x 448 tile per image | Yes on device: 2 text prompts and 1 image prompt, batch 1 and 4 | `test/integration/test_model.py` (TP 8, LNC 2) |
+| Tokenizer (`skywork_r1v` mode) | Yes on device (logit test and serve smoke); on CPU with a tiny tokenizer of the same layout | `test/integration/test_model.py`; `test/unit/test_tokenizer.py` |
 | vLLM's default tokenizer mode | Not supported (see Tokenizer) | - |
 | Image merge, prefill, decode | On device for the image prompt of the logit test; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Images of more than one tile | CPU only (a 2-tile image in the tiny encoder); untested on device | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
 | Context up to 279 positions | Yes on device (logit test: the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
-| Context of 280 to 1,960 positions | Runs on device with no reference check: the long-prompt serve smoke, 1,448 prompt tokens and 512 generated tokens; logit accuracy is untested | README validation report (long-prompt serve smoke) |
-| Context of 1,961 to 2,048 positions | Untested | - |
-| Context above 2048 tokens | Untested | - |
+| Context up to 1,960 positions | Runs on device with no reference check (long-prompt serve smoke: 1,448 prompt tokens and 512 generated tokens) | README validation report |
+| Context above 1,960 positions | Untested | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
 | Non-greedy on-device sampling | Untested | - |

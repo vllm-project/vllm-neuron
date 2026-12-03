@@ -1,109 +1,71 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Skywork-R1V contrib model on Neuron.
+"""Integration test for the Skywork-R1V contrib model, served through vLLM on Neuron.
 
-The test serves ``Skywork/Skywork-R1V-38B`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU
-golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
-
-Tokenizer
----------
-``tokenizer_config.json`` of the checkpoint names ``LlamaTokenizerFast``, and
-the image's transformers loads that class without the byte-level
-pre-tokenizer and decoder of the checkpoint's ``tokenizer.json``, with other
-ids for BOS and the image tokens, and without BOS in front of a prompt (see
-``src/tokenizer.py``). The test tokenizes the prompts for the reference with
-``load_tokenizer`` of ``src/tokenizer.py``, which loads ``tokenizer.json`` as
-it is and prepends BOS as ``tokenizer_config.json`` sets. It builds the engine
-with the ``skywork_r1v`` tokenizer mode of the serve command. Before the logit
-check it asserts that each text prompt is BOS followed by the ids of
-``tokenizer.json`` and decodes back to the prompt, that the engine's tokenizer
-gives the same ids and the same image token ids, and that BOS and the image
-tokens have the ids that ``tokenizer.json`` and the order of
-``added_tokens.json`` give them. The golden cache key holds the prompt text,
-not the token ids, so ``GOLDEN_VARIANT`` also names this tokenization.
+The test serves ``Skywork/Skywork-R1V-38B`` with the implementation in
+``contrib/models/skywork_r1v/src/`` and compares the raw per-token logits with
+a CPU golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). It
-registers the ``skywork_r1v`` tokenizer mode the same way. vLLM ships its own
-class for ``SkyworkR1VChatModel``; the registration replaces it. The
-registrations reach the engine core and the workers because they are forked
-from this process and inherit its registries. A spawned process would resolve
-vLLM's own class, so the test requires the ``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers ``SkyworkR1VChatModel`` and the ``skywork_r1v`` tokenizer mode itself
+before it builds the engine (option 1 in ``contrib/README.md``). The
+registration replaces vLLM's own class for the architecture and reaches the
+engine core and the workers because they are forked from this process. A
+spawned process would resolve vLLM's class, so the test requires ``fork``.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
+Prompts
+-------
+The two text prompts of ``PROMPTS`` and ``IMAGE_PROMPT`` with a 448x448
+picture drawn in code (``skywork_r1v_reference.make_image``): one tile, which
+vLLM's processor expands to ``<img>``, 256 ``<IMG_CONTEXT>`` tokens and
+``</img>``. Each prompt is followed by ``OUTPUT_LENGTH`` generated tokens. The
+model length and ``max_num_batched_tokens`` are both 2048, so each prompt
+prefills in one step. The Qwen2 decoder has full causal attention on every
+layer, so the test has no long-prompt case.
 
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: ``IMAGE_PROMPT`` with one 448x448 picture that this file
-   draws in code (``skywork_r1v_reference.make_image``). The picture is one
-   tile, so vLLM's processor expands the ``<image>`` placeholder to ``<img>``,
-   256 ``<IMG_CONTEXT>`` tokens and ``</img>``. The vision encoder runs the
-   tile in one 1024-patch attention block, and the prefill merges the 256
-   image tokens into the prompt.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step and segmented prefill stays off. The
-Qwen2 decoder of the checkpoint has full causal attention on every layer
-(``use_sliding_window`` is false, and there is no ALiBi and no chunked or
-local attention), so the test has no long-prompt case. The longest prompt has
-fewer than 300 tokens; logit accuracy at longer prompts is untested.
+Tokenizer
+---------
+The checkpoint's ``tokenizer_config.json`` names ``LlamaTokenizerFast``, which
+transformers loads without the byte-level pipeline of ``tokenizer.json`` (see
+``src/tokenizer.py``). The reference tokenizes with ``load_tokenizer`` and the
+engine uses the ``skywork_r1v`` tokenizer mode. Before the logit check the test
+asserts the prompt ids against ``tokenizer.json`` and against the engine's
+tokenizer. The golden cache key holds the prompt text, not the ids, so
+``GOLDEN_VARIANT`` also names this tokenization.
 
 Golden reference
 ----------------
-The checkpoint's own model code is remote code, so
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-on the host CPU: the text reference is the transformers ``Qwen2ForCausalLM``
-with the ``language_model.*`` tensors of the checkpoint, and the image tokens
-come from a plain torch transcription of the checkpoint's vision encoder and
-``mlp1`` projector (``test/skywork_r1v_reference.py``). ``fp32_logits`` is the
-FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass (vision encoder and
-text decoder) teacher-forced along the FP32 greedy sequence. The cache key
-holds the SHA-256 of the picture pixels, and ``GOLDEN_VARIANT`` keeps the key
-apart from goldens of other reference code and of other tokenizations.
+The checkpoint's model code is remote code, so ``get_cached_reference_goldens``
+gets a ``compute_fn`` that runs on the host CPU: the transformers
+``Qwen2ForCausalLM`` with the checkpoint's ``language_model.*`` tensors, and a
+plain torch transcription of the vision encoder and ``mlp1``
+(``test/skywork_r1v_reference.py``) for the image tokens. ``fp32_logits`` is the
+FP32 greedy baseline, and ``dtype_logits`` a BF16 pass teacher-forced along the
+FP32 greedy sequence. ``multi_prompt_logit_validation`` compares the engine's
+logits with both against ``TOL_MAP``; the test asserts ``result.passed`` and
+that vLLM expands the image placeholder to the reference prompt ids.
 
 CPU threads
 -----------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. At startup the engine core processes a
-dummy image to size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the
-test process runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for
-vLLM's own threads (``_single_cpu_thread``), and the reference runs in a
-forked child with the default thread count (``_run_in_forked_child``).
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. It also asserts the prompt token ids (see Tokenizer) and that
-vLLM expands the image placeholder to the same token ids as the reference
-prompt.
+Torch's GNU OpenMP threads do not survive a fork: once the parent has run a
+multi-threaded torch op, a forked child that runs one hangs. The engine core
+runs such an op at startup, so the test process runs torch on one thread
+(``_single_cpu_thread``) and the reference runs in a forked child
+(``_run_in_forked_child``).
 
 Running
 -------
-The test runs at TP 8 and LNC 2 (``logical_nc_config`` 2) on one
-trn2.48xlarge: 8 of the 64 logical NeuronCores, which are 16 physical
-NeuronCores, with 24 GiB of HBM per rank. Run it in its own pytest process,
-so that no earlier test has run torch on several threads in the process that
-vLLM forks:
+TP 8 at LNC 2 on one trn2.48xlarge. Run the test in its own pytest process:
 
     pytest contrib/models/skywork_r1v/test/integration/test_model.py \
         -v -s --timeout=21600 > /tmp/test_output.txt 2>&1
 
-Set ``SKYWORK_R1V_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 77 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU (FP32
-and BF16 passes of the 38B model) and compiles the graphs, which takes longer
-than the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``SKYWORK_R1V_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+otherwise the test downloads it (about 77 GB). The test raises the vLLM and
+compiler default timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -142,15 +104,13 @@ ARCHITECTURE = "SkyworkR1VChatModel"
 
 MODEL_ID = "Skywork/Skywork-R1V-38B"
 # The HF revision that the tests and the README pin. Without
-# SKYWORK_R1V_CHECKPOINT_PATH, the test downloads this revision and serves the
-# local snapshot.
+# SKYWORK_R1V_CHECKPOINT_PATH, the test downloads this revision.
 REVISION = "363f7c8e12c537b1ef468193597f9e58f998eab9"
 assert REVISION == _reference.REVISION
 
-# The golden cache namespace of the CPU reference, with the prompts tokenized
-# by ``load_tokenizer`` (the byte-level ``tokenizer.json`` and BOS). The cache
-# key holds the prompt text, not the token ids, so the tokenization is part of
-# this name.
+# The golden cache namespace. The cache key holds the prompt text, not the
+# token ids, so the tokenization (``load_tokenizer``: the byte-level
+# ``tokenizer.json`` and BOS) is part of this name.
 GOLDEN_VARIANT = "skywork_r1v_qwen2_text_and_vision_reference_bytelevel_bos"
 
 # The vLLM tokenizer mode of src/tokenizer.py, as in the serve command.
@@ -160,10 +120,9 @@ TOKENIZER_MODE = "skywork_r1v"
 # 1 KV head. Vision encoder: 25 heads, padded to 32 at encoder TP 8, so each
 # rank holds 4 head slots.
 TENSOR_PARALLEL_SIZE = 8
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 weights are about 77 GB, about 9.6 GB per rank at TP 8 with
-# the encoder sharded, which leaves little room at LNC 1, so the test sets
-# LNC 2 (24 GiB of HBM per rank).
+# LNC 2 gives each rank 24 GiB of HBM. At the default LNC 1 (12 GiB), the
+# BF16 weights (about 9.7 GB per rank at TP 8) leave little room for the KV
+# and encoder caches.
 LOGICAL_NC_CONFIG = 2
 
 # The model length of both cases.
@@ -171,8 +130,7 @@ MAX_MODEL_LEN = 2048
 # One prefill step holds a whole prompt, so segmented prefill stays off.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
 
-# The vision encoder runs one 448x448 tile (32 x 32 patches) in one attention
-# block, and one tile per request.
+# One 448x448 tile (32 x 32 patches) per image, in one attention block.
 ENCODER_NEURON_CONFIG = {
     "tp_size": TENSOR_PARALLEL_SIZE,
     "num_encoder_input_buckets": [1024],
@@ -186,16 +144,14 @@ PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
-# The image prompt. ``<image>`` marks the picture of make_image().
+# ``<image>`` marks the picture of make_image().
 IMAGE_PROMPT = "<image>\nThe picture shows"
 
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The template's BF16 tolerance map. The argmax (divergence) lower bound stays
+# strict at 1e-5; the per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -204,9 +160,8 @@ TOL_MAP = {
 }
 
 # The first start compiles the 64-layer text graphs and the 45-layer encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# graph after the references run. vLLM's defaults (600 s for the engine start,
+# 600 s for one graph compile, 300 s for one model execution) are too short.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "10800",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -223,17 +178,14 @@ _REFERENCE_THREADS = torch.get_num_threads()
 
 @pytest.fixture
 def _single_cpu_thread(monkeypatch):
-    """Run torch on one thread in this process, and vLLM's threads too.
+    """Run torch on one thread in this process and set ``OMP_NUM_THREADS=1``.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op at startup: it
-    processes a dummy image to size its encoder budget, on ``OMP_NUM_THREADS``
-    threads. vLLM's front end processes each request image in this process on
-    ``OMP_NUM_THREADS`` threads too, and the Neuron platform sets the variable
-    (to at most 8) when it is unset. So the batch-4 engine would hang after the
-    batch-1 requests unless the variable is 1. The Neuron workers set it to 1
-    themselves. Both settings are restored after the test.
+    vLLM forks the engine core from this process, and a forked child hangs in
+    its first multi-threaded torch op once the parent has run one. The engine
+    core processes a dummy image at startup to size its encoder budget, and the
+    front end processes each request image in this process, both on
+    ``OMP_NUM_THREADS`` threads (the Neuron platform sets it to at most 8 when
+    unset). Both settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -249,10 +201,8 @@ def _single_cpu_thread(monkeypatch):
 def _run_in_forked_child(fn):
     """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
 
-    The child starts its own OpenMP threads, and this process starts none, so
-    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
-    The child saves the result with ``torch.save`` to a temporary file, and
-    this process loads it.
+    This process starts no OpenMP threads, so the engine core that vLLM forks
+    later does not hang. The result comes back through a ``torch.save`` file.
 
     Raises:
         RuntimeError: If the child exits with an error. The child prints the
@@ -346,10 +296,8 @@ def _make_compute_fn(config: dict, items: list[dict]):
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``SkyworkR1VChatModel`` class, which has no
-    ``from_configs``.
+    A spawned child does not inherit the in-process registration and resolves
+    vLLM's own ``SkyworkR1VChatModel`` class, which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -444,21 +392,16 @@ def _check_engine_token_ids(tokenizer, engine_tokenizer, items: list[dict]) -> N
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has fewer ids than the 152064 rows of the LM head,
-    so each step would return rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference. An id above the tokenizer has no token text, so
-    the request skips the detokenization (``detokenize=False``). The function
-    always decodes ``output_length`` tokens (``ignore_eos``), as the reference
-    does.
+    The plugin's ``create_offline_vllm_generate_fn`` sizes each row from the
+    largest returned id, and the tokenizer has fewer ids than the 152064 rows
+    of the LM head. This function requests all ``vocab_size`` logprobs and
+    builds rows of that width, without detokenization (ids above the tokenizer
+    have no text), and always decodes ``output_length`` tokens (``ignore_eos``).
 
-    For the image prompt it sends the prompt ids with the one ``<image>``
-    placeholder and the picture; vLLM expands the placeholder again, and the
-    function checks that the expanded ids are the reference ids. A teacher
-    forced re-entry appends tokens after the prompt, and the function sends
-    them after the placeholder ids.
+    For the image prompt it sends the ids with the one ``<image>`` placeholder
+    and the picture, and tokens appended by a teacher-forced re-entry after
+    them; vLLM expands the placeholder, and the function checks the expanded
+    ids against the reference ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
@@ -524,7 +467,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 at the 2048-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.usefixtures("_single_cpu_thread")
 @pytest.mark.parametrize(
@@ -567,13 +510,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     model_path = _reference.resolve_checkpoint_dir()
     config = _reference.read_config(model_path)
     assert config["architectures"] == [ARCHITECTURE]
-    # The goldens take their target dtype from this config. The checkpoint's
-    # config.json sets bfloat16, the dtype that the engine serves.
+    # The goldens take their target dtype from this config: bfloat16, the
+    # dtype that the engine serves.
     model_config = SimpleNamespace(torch_dtype=getattr(torch, config["torch_dtype"]))
     assert model_config.torch_dtype == torch.bfloat16
     vocab_size = config["llm_config"]["vocab_size"]
-    # The byte-level tokenizer.json with BOS, not AutoTokenizer (see the
-    # module docstring).
+    # The byte-level tokenizer.json with BOS, not AutoTokenizer.
     tokenizer = _local_src.load("tokenizer").load_tokenizer(model_path)
 
     image = _reference.make_image()
@@ -615,7 +557,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * async_scheduling=False keeps logprobs available. The async path returns
     #     before it computes logprobs, so generate_fn gets no logits.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic.
     #
     # The bucket lists pin compilation to the shapes this case uses: one
     # 2048-token prefill, one decode batch size, and one 1024-patch vision
