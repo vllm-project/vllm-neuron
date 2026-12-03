@@ -148,10 +148,10 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
 | ---------------------- | ------------------------------------- | ---------------- |
 | Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 4, LNC 1)  | Not tested       |
+| Trn2                   | Working (TP 4, LNC 1)                 | Not tested       |
 
-The code in this folder has run on 0.32.0.1.3.0 only (CPU mode so far).
-Everything outside the tested cell is untested, not known-broken.
+The code in this folder has run on 0.32.0.1.3.0 only. Everything outside the
+tested cell is untested, not known-broken.
 
 ## Example Checkpoints
 
@@ -251,17 +251,147 @@ assembled decoder on the CPU fallback paths.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
-Device results pending: the integration test, the CPU unit tests on the
-device host and the serve smoke (the serve command under Usage, three
-`/v1/completions` requests at `temperature` 0 and `max_tokens` 32, and one
-long-prompt request) have not run on a `trn2.48xlarge` yet. This section
-will hold the environment, the results, the per-prompt logit validation and
-the serve outputs of that run.
+Every result in this section comes from one run of this folder at this
+revision on one `trn2.48xlarge`, at TP 4 and LNC 1: the CPU unit tests, the
+integration test, then the serve command under Usage with the requests
+described below.
 
-CPU mode on vLLM Neuron 0.32.0.1.3.0 (vLLM 0.32.0, transformers 5.17.0,
-Python 3.14): `test/unit/` gives 16 passed, 0 failed, 0 skipped.
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [llava-hf/llava-onevision-qwen2-7b-ov-hf](https://huggingface.co/llava-hf/llava-onevision-qwen2-7b-ov-hf)
+at revision `0d50680527681998e456c7b78950205bedd8a068`, the revision that the
+tests pin. The unit tests and the integration test read a local snapshot of
+that revision through `LLAVA_ONEVISION_CHECKPOINT_PATH`. The server read the
+Hub id with `--revision 0d50680527681998e456c7b78950205bedd8a068`.
+
+`neuron-ls` reports a logical NeuronCore config of 2 for the instance. The
+integration test and the server ran with `NEURON_LOGICAL_NC_CONFIG=1` in the
+environment and `"logical_nc_config": 1` in `additional_config`. Every worker
+logs `trn2, LNC 1`, 12.00 GiB of HBM per logical NeuronCore and 3.62 GiB of
+model weights per rank. TP 4 uses 4 of the 128 logical NeuronCores of the
+instance. vLLM logs a KV cache of 248,032 tokens. The integration test and
+the server ran with `VLLM_NEURON_BACKEND=neuron_native` and the three
+timeouts under Usage, and pytest with `--timeout=14400`. The first case
+computed the HuggingFace references on the host CPU, and the second case read
+them back from the golden cache.
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU of the instance | 16 passed, 0 failed, 0 skipped (73.29 s) |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, each prompt prefilled in one step (one 2,048-token prefill bucket), 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (155.075 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence. The aggregate σ-ratio is 1.1939, above 1.0, so the σ-ratio rule does not pass the case; `agg_bc` FAIL. `pp_max_l2_1.5x` 2/2 and `pp_max_linf_1.5x` 1/2 (not asserted) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (270.156 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence in any row. The aggregate σ-ratio is 1.1939, above 1.0; `agg_bc` FAIL. `pp_max_l2_1.5x` 2/2 and `pp_max_linf_1.5x` 1/2 (not asserted) |
+| `vllm serve` smoke | The serve command under Usage, with `VLLM_NEURON_BACKEND=neuron_native`, after `pip install --no-deps -e contrib/models/llava_onevision` (the entry point `llava_onevision_neuron.plugin:register` registers the model) | passed (3/3 prompts): 3, 32 and 32 completion tokens |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,447-token prompt (a synthetic ledger of 46 trade records and a question), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens, `finish_reason` `length`, 17.1 s |
+
+The long-prompt smoke checks the prompt length, the completion length and the
+finish reason only; the logit test is the accuracy check. The prompt is plain
+text, without the chat template. The first 60 characters of the completion
+are `'\nassistant\nThe ledger contains a series of trade records fro'`. The
+completion then lists records under a `**Depot in Quito:**` heading and goes
+on to the 512-token limit (the request sets `ignore_eos`); the smoke does not
+check the content.
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0237 at token 6 | 0.0237 at token 6 | 0.0237 at token 6 | 0.0237 at token 6 | none (max 0.0000) |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0076 at token 9 | 0.0100 at token 3 | 0.0100 at token 3 | 0.0121 at token 11 | none (max 0.0000) |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0237 at token 6 | 0.0237 at token 6 | 0.0237 at token 6 | 0.0237 at token 6 | none in any of the 4 rows (max 0.0000) |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0076 at token 9 | 0.0100 at token 3 | 0.0100 at token 3 | 0.0121 at token 11 | none in any of the 4 rows (max 0.0000) |
+
+Neuron against the CPU BF16 reference; token = generated token (0 is the
+first). Every generated token of every prompt is within every bound: 16 per
+prompt in `[1-2048]` and 64 per prompt (16 in each of 4 batch rows) in
+`[4-2048]`. In `[4-2048]` the per-row maxima are the same in all 4 rows, and
+they equal the `[1-2048]` maxima. Before it compares, the validator removes a
+constant shift from the logits; the largest shift was 0.101205 (prompt 1) and
+0.171662 (prompt 2) in both cases. The FP32 reference continues the prompts
+with
+`' blue.<|im_end|>\n<|im_start|>assistant\nThe sky is blue.<|im_end|>\n<|im_start|>assistant'`
+and `' The printing press was invented by Johannes Gutenberg in the 15th century.'`.
+
+No generated token of either prompt has an argmax divergence in either case:
+the Neuron greedy token equals the CPU BF16 argmax at every token. The
+validator follows the FP32 greedy sequence and prompts again after the first
+token where the Neuron greedy token differs from the FP32 token. The log shows
+one generate call for prompt 2 in both cases, so there the Neuron greedy
+tokens equal the FP32 tokens at all 16 positions, in every batch row. For
+prompt 1 it shows two generate calls in both cases. The input rate of the
+second call (0.97 tokens/s over 15.45 s in `[1-2048]`, 1.06 tokens/s over
+56.38 s for the 4 rows of `[4-2048]`) gives 15 input tokens per row: the 6
+prompt tokens and the first 9 FP32 tokens. So at generated token 8, after
+`'The'`, the Neuron greedy token is not the FP32 token `' sky'`, while it
+equals the CPU BF16 argmax there: the BF16 reference and Neuron both differ
+from FP32 at that token. From token 9 on, the Neuron greedy tokens equal the
+FP32 tokens. The log does not record the logits of the two candidate tokens
+at token 8.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 2/2 prompts). The aggregate σ-ratio, the RMS of the Neuron error
+against FP32 over the RMS of the CPU BF16 error, is 1.1939 in both cases. It
+is above 1.0, so the σ-ratio rule does not pass either case. `agg_bc` is FAIL
+in both: the cross-prompt Bhattacharyya coefficient is below 0.99 at 9 of the
+16 generated tokens (tokens 1 to 6, 8, 11 and 15; lowest 0.8963, token 15).
+The test asserts only `result.passed`; the per-prompt FP32 checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x`, which the log prints for
+information, are 1/2 and 2/2 in both cases.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens, with the token where it peaks; ratio of the two printed maxima). The
+log prints these metrics for batch row 0 only, so the `[4-2048]` rows are row
+0; they equal the `[1-2048]` rows:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | 0.0154 (token 8) | 0.0309 (token 6) | 2.01x | 0.0696 (token 1) | 0.0751 (token 1) | 1.08x |
+| `[1-2048]` | 2/2 | 0.0128 (token 0) | 0.0124 (token 0) | 0.97x | 0.0258 (token 13) | 0.0250 (token 13) | 0.97x |
+| `[4-2048]` | 1/2 | 0.0154 (token 8) | 0.0309 (token 6) | 2.01x | 0.0696 (token 1) | 0.0751 (token 1) | 1.08x |
+| `[4-2048]` | 2/2 | 0.0128 (token 0) | 0.0124 (token 0) | 0.97x | 0.0258 (token 13) | 0.0250 (token 13) | 0.97x |
+
+`pp_max_*_1.5x` holds for a prompt when the Neuron maximum is below 1.5 × the
+CPU BF16 maximum, both taken over every batch row and generated token. For L2
+it holds for both prompts (1.08x and 0.97x). For L-inf it holds for prompt 2
+(0.97x) and not for prompt 1 (2.01x), and `pp_max_linf_2.0x` is also 1/2.
+
+Token by token, in both cases, the Neuron error is above 1.5 × the CPU BF16
+error at tokens 4, 5 and 6 (L-inf) and 4 and 11 (L2) of prompt 1, and at
+tokens 2, 8 and 9 (L-inf) and 3, 8 and 15 (L2) of prompt 2. The largest L-inf
+ratio is 4.30x (prompt 1, token 6: 0.0309 against 0.0072) and the largest L2
+ratio is 2.48x (prompt 1, token 4: 0.0292 against 0.0118). The per-token
+checks that the log prints for information are `pp_tok_linf_1.5x` 0/2,
+`pp_tok_l2_1.5x` 0/2, `pp_tok_linf_2.0x` 1/2 and `pp_tok_l2_2.0x` 0/2, and
+the static checks are `pp_static_0.03` 1/2 and `pp_static_0.05` 2/2. The test
+does not assert them.
+
+#### Serve smoke
+
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+first 60 characters of each output as a Python string literal. The smoke
+checks that each request returns a non-empty output; it does not compare the
+text with a reference.
+
+| Prompt | Completion tokens | Output |
+|---|---|---|
+| `The capital of France is` | 3 | `' Paris.'` (the whole output) |
+| `1, 2, 3, 4, 5,` | 32 | `' 6, 7, 8, 9, 10 11, 12, 13, 14, '` (the whole output) |
+| `def fibonacci(n):` | 32 | `' \n    if n <= 0: \n        return 0\n    elif n == 1: \n       '` |
+
+The output of the second prompt has no comma after `10`. The run has no
+reference output for these prompts, so it does not show whether the
+HuggingFace model gives the same text.
+
+One more request sent all 3 prompts at `max_tokens` 16. For each prompt it
+returned the output above or a prefix of it: `' Paris.'`,
+`' 6, 7, 8, 9, 10 '` and `' \n    if n <= 0: \n        return 0\n    elif'`.
 
 ### Model configuration
 
@@ -270,7 +400,7 @@ Python 3.14): `test/unit/` gives 16 passed, 0 failed, 0 skipped.
 | Architecture class | `LlavaOnevisionForConditionalGeneration` (the `architectures` field of the checkpoint) |
 | Implementation | Qwen2 text decoder and untied LM head, BF16; text input only |
 | Parallelism | TP 4 at LNC 1 on one `trn2.48xlarge` (7 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 2048`; the integration test prompts are short (two sentences) plus 16 generated tokens |
+| Context length | `--max-model-len 2048`; the logit test prompts are 6 and 11 tokens plus 16 generated tokens; the long-prompt serve smoke runs one 1,447-token prompt with 512 generated tokens and checks only the token counts |
 | Prefill | One step per prompt (`--max-num-batched-tokens 2048`) |
 | Registration | `pip install -e contrib/models/llava_onevision` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
 | Model-specific serving args | `--dtype bfloat16`, `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, `--no-async-scheduling`, and `logical_nc_config`, `on_device_sampling_config`, `num_batched_tokens_buckets` and `num_seqs_buckets` in `--additional-config` |
@@ -284,16 +414,23 @@ Not tested or not supported:
 - TP degrees other than 4 on Neuron (the CPU unit tests run TP 4 only), LNC 2,
   more than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
 - Accuracy of prompts longer than the two short prompts of the integration
-  test (each with 16 generated tokens). Contexts longer than those prompts are
-  untested by the logit test, and model lengths above 2048 tokens are
-  untested.
-- Batch sizes other than 1 and 4, and batches that hold different prompts:
-  the logit test puts the same prompt in every batch row.
+  test (6 and 11 tokens, each with 16 generated tokens). The long-prompt serve
+  smoke (one 1,447-token prompt, 512 generated tokens) checks only the token
+  counts and the finish reason, not the logits or the text. Model lengths
+  above 2048 tokens, up to the 32768 positions of the config, are untested.
+- Batch sizes other than 1 and 4 in the logit test, and batches that hold
+  different prompts: the logit test puts the same prompt in every batch row,
+  and the 3-prompt serve request is not compared with a reference.
 - Endpoints other than `/v1/completions`. The chat template of the checkpoint
   and `/v1/chat/completions` are untested.
 - Quantization, the FP8 KV cache, prefix caching, segmented (chunked)
   prefill on a device, prompt embeddings, decode context-length buckets, LoRA,
   speculative decoding, pipeline parallelism, non-greedy on-device sampling
   and asynchronous scheduling.
+- The offline `LLM(...)` example under Usage was not run as written. The
+  `[4-2048]` case of the integration test builds `LLM(...)` with the same
+  parallelism, length, batch and LNC arguments and the same buckets, but from
+  a local snapshot of the pinned revision, with its own registration and the
+  logit arguments (`max_logprobs=-1`, `logprobs_mode="raw_logits"`).
 - Dataset evaluation (for example GSM8K or MMLU), latency and throughput.
 - Other `LlavaOnevisionForConditionalGeneration` checkpoints.
