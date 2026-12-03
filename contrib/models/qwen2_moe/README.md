@@ -234,35 +234,25 @@ pool at the end of the session.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-All results come from one run on one `trn2.48xlarge`: the unit tests, the
-integration test, then the serve command under Usage.
-
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2` and `NEURON_LOGICAL_NC_CONFIG=2`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The checkpoint is `Qwen/Qwen1.5-MoE-A2.7B` at revision
-`1a758c50ecb6350748b9ce0a99d2352fd9fc11c9`: the integration test read a local
-snapshot through `QWEN2_MOE_CHECKPOINT_PATH`, and the server loaded it by its
-Hub id with `--revision`. The workers log `Compiling at logical NC config 2`,
-24.00 GiB of HBM per logical NeuronCore and 3.34 GiB of model weights per rank.
-No log has an `[lnc1-fallback]` warning, and each integration case logs the
-`shard_on_block` spec of the `moe_cte` kernel.
+The checkpoint is `Qwen/Qwen1.5-MoE-A2.7B` at the pinned revision
+`1a758c50ecb6350748b9ce0a99d2352fd9fc11c9`, and no log has an
+`[lnc1-fallback]` warning.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 40 passed, 0 failed, 0 skipped (34.70 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 2, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED (257.523 s): 2/2 prompts within every `TOL_MAP` bound, no argmax divergence |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (358.624 s): 2/2 prompts within every `TOL_MAP` bound, no argmax divergence in any row |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 40 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 2, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence in any row |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/qwen2_moe` | Passed, 3 of 3 prompts: 15, 32 and 32 completion tokens |
-| `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 7.1 s |
-
-The integration test took 617.04 s for both cases, including the graph
-compilation and warmup of each case (178.85 s and 148.62 s).
+| `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -273,39 +263,16 @@ compilation and warmup of each case (178.85 s and 148.62 s).
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0247 at token 7 | 0.0264 at token 10 | 0.0400 at token 7 | 0.0428 at token 7 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0119 at token 8 | 0.0145 at token 8 | 0.0166 at token 8 | 0.0244 at token 8 | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference; token is the generated token (0 is the
-first). Every generated token passed, in all 4 rows of `[4-2048]`, whose
-per-row maxima are the same in all 4 rows.
-
-Both cases pass `result.passed` on the per-prompt two-way check. The aggregate
-σ-ratio is 0.9749 in `[1-2048]` and 1.0308 in `[4-2048]`, so `[4-2048]` passes
-on the per-prompt check alone; `agg_bc` is FAIL in both cases.
-
-Error against the FP32 reference, max over the 16 generated tokens (the log
-prints batch row 0, so the `[4-2048]` rows are row 0):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0292 | 0.0386 | 1.32x | 0.0475 | 0.0534 | 1.12x |
-| `[1-2048]` | 2/2 | 0.0443 | 0.0248 | 0.56x | 0.1085 | 0.0910 | 0.84x |
-| `[4-2048]` | 1/2 | 0.0292 | 0.0425 | 1.46x | 0.0475 | 0.0560 | 1.18x |
-| `[4-2048]` | 2/2 | 0.0443 | 0.0287 | 0.65x | 0.1085 | 0.0940 | 0.87x |
-
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` (the Neuron maximum below 1.5 × the
-CPU BF16 maximum, over every batch row and generated token) are 2/2 in both
-cases. The largest Neuron errors of prompt 1, at generated tokens 7 and 2, are
-4.07x to 7.13x the CPU BF16 error there (L-inf 0.0060 and 0.0089, close to
-FP32); those tokens stay within every `TOL_MAP` bound. Informational checks:
-`pp_tok_linf_1.5x` and `pp_tok_l2_1.5x` 0/2 in `[1-2048]` and 1/2 in
-`[4-2048]`; `pp_static_0.03` 1/2 in both cases; `agg_l2_1.2x`, `agg_l2_1.5x`,
-`agg_linf_1.2x` and `agg_linf_1.5x` FAIL in both cases.
+Both cases pass on the per-prompt two-way check against the CPU BF16 reference,
+2/2 prompts (token is the generated token, 0 is the first; the `[4-2048]`
+maxima are the same in all 4 rows). The aggregate σ-ratio is 0.9749 in
+`[1-2048]` (≤ 1.0) and 1.0308 in `[4-2048]` (above 1.0); `agg_bc` is FAIL in
+both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both.
 
 #### Serve smoke
 
 `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output (the whole output for the first prompt). First 60 characters of each
-output, as a Python string literal:
+first 60 characters of each output, as a Python string literal:
 
 | Prompt | Output |
 |---|---|
@@ -313,31 +280,21 @@ output, as a Python string literal:
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `' \n    if n == 0: \n        return 0\n    elif n == 1: \n       '` |
 
-The long-prompt smoke checks only the prompt length, the completion length and
-the finish reason; its output, which starts
-`' The ledger above shows the trade records of a network of de'`, is not
-compared with a reference.
+The long-prompt smoke checks only the lengths and the finish reason; its output,
+which starts `' The ledger above shows the trade records of a network of de'`,
+is not compared with a reference.
 
 ### Exceptions
 
-- **Parallel layouts:** only TP 8 at LNC 2 on one node ran on device. TP 1
-  runs only in the CPU unit tests of the MoE block. Other TP sizes, LNC 1 and
-  multi-node are untested. Expert parallelism and pipeline parallelism are not
-  implemented.
-- **Context:** every run used a 2,048-token model length; the checkpoint
-  allows 8,192. Logits are validated only for the two short prompts (6 and 11
-  tokens); accuracy at longer prompts and model lengths above 2,048 are
-  untested.
-- **Prefix caching, chunked and segmented prefill:** untested.
-- **Batch sizes:** the logit test runs batch 1 and batch 4 only.
+- **Parallelism:** only TP 8 at LNC 2 on one node ran on device; other TP
+  degrees, LNC 1 and multi-node are untested. No expert or pipeline parallelism.
+- **Context and batch:** logits are validated only for two short prompts at
+  batch 1 and 4, model length 2,048; model lengths up to 8,192 are untested.
 - **Quantization:** quantized weights are rejected. The FP8 KV cache path is in
   the code and untested.
-- **Sampling and scheduling:** non-greedy on-device sampling and asynchronous
-  scheduling are untested.
+- **Untested features:** prefix caching, chunked and segmented prefill,
+  non-greedy on-device sampling and async scheduling.
 - **Not implemented:** LoRA, speculative decoding, sliding-window attention
   (rejected) and `inputs_embeds`.
-- **Offline example:** the `LLM(...)` example under Usage was not run as
-  written. The integration test uses the same parallelism, length, prefill and
-  LNC arguments, with its own registration and logit-capture settings.
-- **Other checkpoints, Trn3, other SDK and plugin versions:** untested.
-- **No dataset evaluation and no performance figures.**
+- **Not run:** the `LLM(...)` example as written, other checkpoints, Trn3 and
+  other plugin versions. No dataset evaluation and no performance figures.
