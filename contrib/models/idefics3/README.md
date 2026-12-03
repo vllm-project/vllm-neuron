@@ -281,7 +281,8 @@ and the server loaded the Hub id with that `--revision`.
 
 Neuron against the CPU BF16 reference; token 0 is the first generated token.
 Both cases pass on the per-prompt two-way check (3/3 prompts); `agg_bc` fails,
-and the aggregate σ-ratio is 0.9832 (≤ 1.0).
+`pp_max_linf_1.5x` is 3/3 and `pp_max_l2_1.5x` 2/3 in each case, and the
+aggregate σ-ratio is 0.9832 (≤ 1.0).
 
 #### Serve smoke
 
