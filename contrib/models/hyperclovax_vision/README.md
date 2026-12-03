@@ -230,7 +230,8 @@ Checkpoint: the pinned revision `a78900bdac94cabc4648fe42c9ed31c3f4d522bd`.
 Neuron against the CPU BF16 reference over the 16 generated tokens of each
 prompt (token 0 is the first; in `[4-2048]` all 4 rows have the same maxima).
 Both cases pass on the per-prompt two-way check (2/2 prompts); the aggregate
-σ-ratio, 0.7766 in both, is also ≤ 1.0, and `agg_bc` is FAIL in both.
+σ-ratio, 0.7766 in both, is also ≤ 1.0, `agg_bc` is FAIL in both, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both.
 
 #### Serve smoke
 
