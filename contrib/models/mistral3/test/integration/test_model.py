@@ -10,24 +10,19 @@ logits with a CPU golden reference, in the shape of the template test in
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Mistral3ForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+factory from this folder's ``src/`` through ``test/_local_src.py`` and
+registers it with vLLM's ``ModelRegistry`` before it builds the engine (option 1
+in ``contrib/README.md``), replacing vLLM's own
+``Mistral3ForConditionalGeneration``. The engine core and the workers inherit
+the registration because they are forked from this process; a spawned process
+would resolve vLLM's class, so the test requires the ``fork`` start method.
 
 Prompts and lengths
 -------------------
 The two short prompts of ``PROMPTS``, each followed by ``OUTPUT_LENGTH``
 generated tokens, in a 2048-token model length. ``max_num_batched_tokens`` is
-also 2048, so each prompt prefills in one step. The text decoder has full
-causal attention on every layer (``sliding_window`` is null, and there is no
-ALiBi and no chunked or local attention), so the test has no long-prompt case.
-Logit accuracy at longer contexts is untested.
+also 2048, so each prompt prefills in one step. Logit accuracy at longer
+contexts is untested.
 
 Golden reference
 ----------------
@@ -45,9 +40,8 @@ check passes.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1, the default of vLLM
-Neuron 0.32) on one trn2.48xlarge: 16 of the 128 logical NeuronCores, with
-12 GiB of HBM per rank:
+The test runs at TP 16 and LNC 1 on one trn2.48xlarge (16 of the 128 logical
+NeuronCores, 12 GiB of HBM per rank):
 
     pytest contrib/models/mistral3/test/integration/test_model.py \
         -v -s --timeout=18000 > /tmp/test_output.txt 2>&1
@@ -104,9 +98,8 @@ assert REVISION == _reference.REVISION
 # (each KV head on 2 ranks).
 TENSOR_PARALLEL_SIZE = 16
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 text weights are about 3 GB per rank at TP 16, so LNC 1 fits.
-# The test sets the degree explicitly, so that a different environment default
-# does not change the setup.
+# HBM, enough for the about 3 GB of BF16 text weights per rank at TP 16. Set
+# explicitly so that a different environment default does not change the setup.
 LOGICAL_NC_CONFIG = 1
 
 # Prompts to validate. The reference logits come from these same prompts, so

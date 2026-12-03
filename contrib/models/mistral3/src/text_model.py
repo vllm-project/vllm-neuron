@@ -5,10 +5,9 @@
 The Mistral decoder of Mistral-Small-3.1 has the layer structure of Llama, so
 these classes are adapted from ``LlamaRMSNorm``, ``LlamaRotaryEmbedding``,
 ``LlamaAttention``, ``LlamaMLP`` and ``LlamaDecoderLayer`` of
-``vllm_neuron/model/llama3/model.py`` at vLLM Neuron 0.32.0.1.3.0. A contrib
-folder must not import another model package, so the pieces are here, cut
-down to the BF16 path with tensor parallelism (TP) and sequence parallelism
-(SP) and a prefill in one step.
+``vllm_neuron/model/llama3/model.py`` at vLLM Neuron 0.32.0.1.3.0, cut down to
+the BF16 path with tensor parallelism (TP) and sequence parallelism (SP) and a
+prefill in one step.
 
 Left out from the source module: quantization, LoRA, attention DP, MLP DP,
 embedding DP, decode context parallelism, the FP8 KV cache, segmented prefill,

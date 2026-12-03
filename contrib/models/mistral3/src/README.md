@@ -42,17 +42,12 @@ tensor, so those are not read.
 | `factory.py` | The registered class; the quantization, parallelism, prefill, KV cache dtype, speculative decoding, LoRA and decode context parallel checks |
 | `plugin.py` | `register()` for the `vllm.general_plugins` entry point |
 
-The model imports the shared building blocks that vLLM Neuron 0.32.0.1.3.0
-ships (`vllm_neuron.functional`, `vllm_neuron.nn`, `paged_slot_indices`,
-`KVSpec` and `LayerSpec` from `vllm_neuron.model.kv_cache`, the weight loaders
-of `vllm_neuron.utils.weight_loader`, and `SafetensorsCheckpoint` of
-`vllm_neuron.utils.checkpoints`). It imports no other model package. The
-decoder layers of `text_model.py` are adapted from the Llama reference
-decoder of the same release, because the Mistral decoder has the same layer
-structure; they keep the BF16 path with tensor parallelism and a prefill in
-one step, and leave out quantization, LoRA, component data parallelism,
-decode context parallelism, the FP8 KV cache, segmented prefill and the
-speculative-decoding hooks.
+The model uses the shared building blocks of vLLM Neuron 0.32.0.1.3.0
+(`vllm_neuron.functional`, `vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
+`vllm_neuron.utils.weight_loader` and `vllm_neuron.utils.checkpoints`) and
+imports no other model package. The Mistral decoder has the layer structure
+of Llama, so `text_model.py` adapts the Llama decoder of the same release,
+cut down to the BF16 path with tensor parallelism and a prefill in one step.
 
 ## Checkpoint files
 
@@ -65,8 +60,7 @@ it gets. `hf_shard_dir` in `checkpoint.py` gives it a directory with the index
 shards only, through the public loader API: a temporary directory of symbolic
 links for a local checkpoint that also has `consolidated.safetensors`, and a
 download of the index shards at the engine's `--revision` for a Hub id. The
-loader then reads about 48 GB instead of about 96 GB. `test/unit/test_weights.py`
-checks the selection.
+loader then reads about 48 GB instead of about 96 GB.
 
 ## Kernel paths
 
@@ -89,8 +83,7 @@ checks the selection.
 
 | Feature | Status | Covered by |
 |---------|--------|------------|
-| Text generation, TP 16, LNC 1 | Working on Trn2 with vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (batch 1 and batch 4, model length 2048, both PASSED) and the serve smoke of the README validation report |
-| Prefill in one step (model length 2048) | Working; logit accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 7 and 12 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,444-token prompt and 512 generated tokens) checks only the token counts and the finish reason |
+| Text generation, TP 16, LNC 1, model length 2048 | Working on Trn2 with vLLM Neuron 0.32.0.1.3.0; logit accuracy checked on short prompts only | `test/integration/test_model.py` (batch 1 and batch 4) and the serve smoke of the README validation report |
 | Decoder on CPU (TP 4, the per-rank geometry of TP 16) | Implemented | `test/unit/test_tiny_model_cpu.py` (padded prefill and two decode steps against HF) |
 | vLLM pipeline on CPU (TP 2) | Implemented | `test/unit/test_tiny_e2e_cpu.py` (two text requests against HF) |
 | Model lengths above 2048 | Untested | None |
@@ -119,11 +112,9 @@ context parallelism are not implemented, and the factory rejects them.
 vLLM Neuron 0.32.0.1.3.0 reads the encoder hooks of a model
 (`SupportsSpatialMerge`, `SupportsEncoderBudget`,
 `SupportsEncoderCacheLayout`) through its own model registry
-(`vllm_neuron.utils.mm_utils`), which does not hold contrib models. For a
-contrib vision model it therefore uses a merge factor of 1, so one block of
-the on-device encoder cache holds `encoder_attention_block_size` rows, and
-each image takes at least one whole block. The scheduler's encoder cache
-manager admits and keeps images by their token count. With Pixtral images of
-a few hundred tokens and 1024-row blocks, the device cache runs out of blocks
-while the scheduler still has room, and the model step then stops with
-"Encoder cache full". This folder therefore serves the text path only.
+(`vllm_neuron.utils.mm_utils`), which does not hold contrib models. A contrib
+vision model therefore gets a merge factor of 1, and each image takes at least
+one whole 1024-row block of the on-device encoder cache, while the scheduler
+admits images by their token count. With Pixtral images of a few hundred
+tokens, the device cache runs out of blocks while the scheduler still has
+room, and the model step stops with "Encoder cache full".
