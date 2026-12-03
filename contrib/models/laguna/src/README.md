@@ -39,11 +39,11 @@ Laguna-M.1 sets `"sliding_window": 0`. vLLM 0.32.0 resets a sliding window of
 `LagunaConfig`, a strict dataclass with `sliding_window: int`, refuses that
 assignment (`StrictDataclassFieldValidationError`). `LagunaNeuronHFConfig`
 subclasses the transformers class and declares only that field as
-`int | None`; every other field and every other validation stays the one of
-transformers. `plugin.register()` registers it for the model type `laguna`
-with `transformers.AutoConfig`, so vLLM parses the checkpoint config with it.
-The tests check both the failure with the transformers class and the vLLM
-model config with this class.
+`int | None`; every other field and validation is the transformers one.
+`plugin.register()` registers it for the model type `laguna` with
+`transformers.AutoConfig`, so vLLM parses the checkpoint config with it. The
+unit tests check the failure with the transformers class and the vLLM model
+config with this class.
 
 ## Precision
 

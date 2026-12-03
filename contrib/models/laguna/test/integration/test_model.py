@@ -1,68 +1,59 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib Laguna model on Neuron.
+"""Integration test for the Laguna contrib model, served through vLLM on Neuron.
 
-The test serves ``poolside/Laguna-M.1`` through vLLM with the ``vllm-neuron``
-plugin and compares the raw per-token logits against a HuggingFace golden
-reference, in the shape of the contrib template.
+The test serves ``poolside/Laguna-M.1`` with the implementation in ``src/``
+and compares the raw per-token logits with a HuggingFace golden reference, in
+the shape of ``contrib/models/template/test/integration/test_model.py``.
 
 Scope
 -----
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  NeuronCores), with expert parallelism over the same 64 ranks. Laguna-M.1
-  has 64 Q heads and 8 KV heads, so each rank has 1 Q head and 1 KV head
-  (each KV head on 8 ranks), and 4 of the 256 routed experts. The BF16
-  checkpoint is about 452 GB, about 7.3 GB per rank, and LNC 2 gives each
-  rank 24 GiB of HBM. The test sets ``logical_nc_config`` to 2.
+* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores), with expert
+  parallelism over the same ranks. Laguna-M.1 has 64 Q heads and 8 KV heads,
+  so each rank has 1 Q head, 1 KV head and 4 of the 256 routed experts, about
+  7.3 GB of BF16 weights in the 24 GiB of HBM of a rank at LNC 2.
 * A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
   equals the model length, so each prompt prefills in one step.
-* The two short template prompts (7 and 12 tokens with the BOS token) and 16
-  decoded tokens for each prompt. Laguna-M.1 has full attention in every
-  layer, so the test has no long-prompt case. Logit accuracy at longer
-  prompts is untested.
+* The two template prompts (7 and 12 tokens with the BOS token) and 16 decoded
+  tokens for each. Laguna-M.1 has full attention in every layer, so the test
+  has no long-prompt case.
 * The template tolerance map with a K5 bound of 0.04 instead of 0.03. The
   comment on ``TOL_MAP`` gives the measured errors.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+The test asserts ``result.passed``: every prompt passes its two-way check
+against ``TOL_MAP``, or the aggregate sigma ratio (``agg_sigma_ratio``) is at
+most 1.0, or the aggregate Bhattacharyya check (``agg_bc``) passes.
 
 HF reference
 ------------
-The reference is the transformers ``LagunaForCausalLM`` with the transformers
-``LagunaConfig`` (not the remote code of the checkpoint), loaded on CPU by
-``NativeLagunaReference`` in ``test/laguna_test_utils.py``: a BF16
-``from_pretrained`` with SDPA attention, cast to FP32 for the FP32 baseline,
-as the plugin's default loader does. The default loader goes through
-``AutoModelForCausalLM`` with ``trust_remote_code=True``, which would load
-the checkpoint's own modeling file.
+The transformers ``LagunaForCausalLM`` with the transformers ``LagunaConfig``,
+loaded on CPU by ``NativeLagunaReference`` (``test/laguna_test_utils.py``): a
+BF16 ``from_pretrained`` with SDPA attention, cast to FP32 for the FP32
+baseline. The plugin's default loader would load the checkpoint's own modeling
+file through ``trust_remote_code=True``.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads
-this folder's ``src/`` through ``test/_local_src.py`` and registers two classes
-before it builds the engine (Option 1 of ``contrib/README.md``, "How do I
-register a custom model with vLLM?"), as ``src/plugin.py`` does for an
-installed folder:
+Contrib models are not in ``vllm_neuron/model/registry.py``. Before it builds
+the engine, the test loads ``src/`` through ``test/_local_src.py`` and
+registers two classes, as ``src/plugin.py`` does for an installed folder
+(Option 1 of ``contrib/README.md``):
 
 * the config class of ``src/hf_config.py`` for the model type ``laguna`` with
   ``transformers.AutoConfig``. vLLM 0.32.0 resets the ``sliding_window`` of 0
-  of the checkpoint to ``None``, and the transformers ``LagunaConfig`` refuses
-  that value. See ``src/hf_config.py``.
+  of the checkpoint to ``None``, which the transformers ``LagunaConfig``
+  refuses.
 * the factory class for ``LagunaForCausalLM`` with vLLM's ``ModelRegistry``.
 
 The engine core and the workers inherit the registrations because they are
 forked from this process. vLLM ships its own ``LagunaForCausalLM``, so a
-spawned child would build vLLM's class instead. The test therefore skips
-unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+spawned child would build vLLM's class instead; the test skips unless
+``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the HF
-reference on CPU (about 0.9 TB of host memory for the FP32 copy) and compiles
-the Neuron graphs, so raise the engine-start, compile and first-step time
-limits::
+The first run computes the HF reference on CPU (about 0.9 TB of host memory
+for the FP32 copy) and compiles the Neuron graphs, so raise the time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \\
