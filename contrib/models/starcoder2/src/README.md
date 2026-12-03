@@ -1,9 +1,7 @@
 # StarCoder2: architecture and feature status
 
-This card describes the implementation in this folder. Everything in it comes
-from `config.py`, `factory.py`, `model.py` and `mlp_limits.py`, or from the
-tests in `../test/`. The model folder's `README.md` has the usage, the test
-commands and the validation report.
+This card describes the implementation in this folder. The model folder's
+`README.md` has the usage, the test commands and the validation report.
 
 ## Architecture
 
@@ -27,7 +25,7 @@ the compute dtype is always BF16, and the loader casts each tensor.
 | `config.py` | `Starcoder2Config` dataclass and `from_configs`. |
 | `factory.py` | The `Starcoder2ForCausalLM` factory that vLLM builds. It validates the HF config and the engine config, then builds the implementation. |
 | `model.py` | The fused QKV bias loader, LayerNorm, rotary embedding, attention (prefill, segmented prefill, decode), MLP, decoder layer, backbone, and the `ForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `checkpoint_mappings` and `load_weights`. |
-| `mlp_limits.py` | `max_cte_intermediate_size()`: the largest intermediate size (4,096) that one prefill call of `NF.mlp` takes with a bias. `vllm_neuron/functional/mlp.py` checks this bound in `_cte_i_tiles_fit` but exports no function for it, so this file computes it from that module's two PSUM constants. `test_max_cte_intermediate_size` checks it against `_cte_i_tiles_fit`. |
+| `mlp_limits.py` | `max_cte_intermediate_size()`: the largest intermediate size (4,096) that one prefill call of `NF.mlp` takes with a bias, computed from the two PSUM constants that `_cte_i_tiles_fit` in `vllm_neuron/functional/mlp.py` checks. |
 | `plugin.py` | The `vllm.general_plugins` entry point that registers the factory with vLLM in every process. |
 
 Attention shards the heads across the tensor-parallel ranks; with fewer KV
