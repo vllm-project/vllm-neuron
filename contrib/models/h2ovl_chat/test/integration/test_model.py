@@ -3,80 +3,69 @@
 """Integration test for the H2OVL-Mississippi contrib model on Neuron.
 
 The test serves ``h2oai/h2ovl-mississippi-2b`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU
-golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+``vllm-neuron`` plugin and compares the raw per-token logits with a CPU golden
+reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``H2OVLChatModel``; the registration replaces it. The
-registration reaches the engine core and the workers because they are forked
-from this process and inherit its registry. A spawned process would resolve
-vLLM's own class, so the test requires the ``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own
+``H2OVLChatModel`` class and reaches the engine core and the workers because
+they are forked from this process. A spawned process would resolve vLLM's
+class, so the test requires the ``fork`` start method.
 
 Prompts and lengths
 -------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
+The two text prompts of ``PROMPTS``, and ``IMAGE_PROMPT`` (the checkpoint's
+``h2ogpt2`` chat format) with a 448x448 picture that
+``h2ovl_chat_reference.make_image`` draws in code. vLLM's H2OVL processor cuts
+the picture with the checkpoint's multi-scale adaptive cropping (``use_msac``)
+into 5 tiles (the 4 crops of a 2x2 grid and a thumbnail) and expands the
+``<image>`` placeholder to ``<img>``, 1280 ``<IMG_CONTEXT>`` tokens and
+``</img>``. The vision encoder runs the 5 tiles in its 16-tile graph (4 tiles
+on each of the 4 encoder DP ranks), and the prefill merges the 1280 image
+tokens into the prompt. Each prompt generates ``OUTPUT_LENGTH`` tokens.
 
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: ``IMAGE_PROMPT`` (the checkpoint's ``h2ogpt2`` chat
-   format) with one 448x448 picture that ``h2ovl_chat_reference.make_image``
-   draws in code. vLLM's H2OVL processor cuts the picture with the
-   checkpoint's default multi-scale adaptive cropping (``use_msac``) into 5
-   tiles (the 4 crops of a 2x2 grid and a thumbnail) and expands the ``<image>``
-   placeholder to ``<img>``, 1280 ``<IMG_CONTEXT>`` tokens and ``</img>``.
-   The vision encoder runs the 5 tiles in its 16-tile graph (encoder DP 4, so
-   4 tiles on each DP rank), and the prefill merges the 1280 image tokens into
-   the prompt.
-
-Both cases use a 4096-token model length. ``max_num_batched_tokens`` is also
-4096, so each prompt prefills in one step and segmented prefill stays off.
-The Mistral decoder of the checkpoint has full causal attention on every layer
-(``sliding_window`` is null, and there is no ALiBi and no chunked or local
-attention), so the test has no long-prompt case. The longest prompt (the
-image prompt) has about 1,300 tokens; logit accuracy at longer prompts is
-untested. The test prints the length of each prompt.
+Both cases use a 4096-token model length and ``max_num_batched_tokens`` 4096,
+so each prompt prefills in one step. The decoder has full causal attention on
+every layer (``sliding_window`` is null; no ALiBi, chunked or local attention),
+so the test has no long-prompt case. The longest prompt (the image prompt) has
+about 1,300 tokens; logit accuracy at longer prompts is untested.
 
 Golden reference
 ----------------
-The checkpoint's own model code is remote code, so
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-on the host CPU: the text reference is the transformers ``MistralForCausalLM``
-with the ``language_model.*`` tensors of the checkpoint, and the image tokens
-come from a plain torch transcription of the checkpoint's InternViT encoder,
-the pixel shuffle and the ``mlp1`` projector
-(``test/h2ovl_chat_reference.py``). The tiles come from the same vLLM H2OVL
-image function that the engine's processor runs. ``fp32_logits`` is the FP32
-greedy baseline, and ``dtype_logits`` is a BF16 pass (vision encoder and text
-decoder) teacher-forced along the FP32 greedy sequence. The cache key holds the
-SHA-256 of the picture pixels, and ``golden_variant`` keeps the key apart from
-goldens of other reference code.
+The checkpoint's model code is remote code, so ``get_cached_reference_goldens``
+gets a ``compute_fn`` that runs on the host CPU: the transformers
+``MistralForCausalLM`` with the checkpoint's ``language_model.*`` tensors, and
+image tokens from a plain torch transcription of the InternViT encoder, the
+pixel shuffle and ``mlp1`` (``test/h2ovl_chat_reference.py``). The tiles come
+from the same vLLM H2OVL image function that the engine's processor runs.
+``fp32_logits`` is the FP32 greedy baseline, and ``dtype_logits`` a BF16 pass
+teacher-forced along the FP32 greedy sequence. The cache key holds the SHA-256
+of the picture pixels, and ``golden_variant`` keeps it apart from goldens of
+other reference code.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. Its ``generate_fn`` also asserts that vLLM expands the image
-placeholder to the same token ids as the reference prompt.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: true
+when every prompt passes the two-way check against ``TOL_MAP``, when the
+aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya check
+passes. Its ``generate_fn`` also asserts that vLLM expands the image
+placeholder to the reference prompt ids.
 
 Running
 -------
-The test runs at TP 16 and LNC 2 (``logical_nc_config`` 2) on one
-trn2.48xlarge: 16 of the 64 logical NeuronCores, which are 32 physical
-NeuronCores, with 24 GiB of HBM per rank:
+TP 16 at LNC 2 on one trn2.48xlarge:
 
     pytest contrib/models/h2ovl_chat/test/integration/test_model.py \
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
-Set ``H2OVL_CHAT_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 4.3 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU and
-compiles the graphs, which can take longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``H2OVL_CHAT_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+without it the test downloads that revision (about 4.3 GB). A first run
+computes the references and compiles the graphs, which can exceed the vLLM and
+compiler default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``)
+unless they are set.
 """
 
 import importlib.util
@@ -124,14 +113,12 @@ assert REVISION == _reference.REVISION
 # 1 KV head, which two ranks share. Vision encoder: 16 heads at encoder TP 4
 # (4 heads on each rank) and encoder DP 4.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree, set explicitly (vLLM Neuron 0.32 defaults to 1). At encoder
-# TP 4 x DP 4, each encoder DP group holds ranks 4 apart ([0, 4, 8, 12], ...).
-# At LNC 1 a Trn2 device holds 8 logical cores, and vLLM Neuron refuses a group
-# with a rank stride of 4 that spans devices: the runtime cannot build its
-# collective. At LNC 2 a device holds 4 logical cores, and the stride of 4
-# puts one rank of the group on each of 4 devices, a shape that it accepts.
-# A rank has 24 GiB of HBM at LNC 2; the BF16 weights are about 4.3 GB, under
-# 0.5 GB per rank at TP 16.
+# LNC 2, set explicitly (vLLM Neuron 0.32 defaults to 1). Each encoder DP
+# group holds ranks 4 apart ([0, 4, 8, 12], ...). At LNC 1 a Trn2 device holds
+# 8 logical cores, so the group spans devices, and vLLM Neuron refuses it (the
+# runtime cannot build its collective). At LNC 2 a device holds 4 logical
+# cores, and the group has one rank on each of 4 devices. A rank has 24 GiB of
+# HBM at LNC 2; the BF16 weights are about 4.3 GB.
 LOGICAL_NC_CONFIG = 2
 
 # The model length of both cases.
@@ -161,10 +148,9 @@ IMAGE_PROMPT = "<|prompt|><image>\nDescribe the picture.<|end|><|answer|>"
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -172,10 +158,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the text graphs and the encoder graph, and the
-# references run first. vLLM's defaults (600 s for the engine start, 600 s for
-# the compile of one graph, 300 s for one model execution) can be too short
-# for that.
+# The references run first, then the first start compiles the text and encoder
+# graphs. vLLM's defaults (600 s for the engine start, 600 s for the compile of
+# one graph, 300 s for one model execution) can be too short for that.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -253,9 +238,7 @@ def _make_compute_fn(config: dict, items: list[dict]):
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``H2OVLChatModel`` class, which has no
+    A spawned child resolves vLLM's own ``H2OVLChatModel`` class, which has no
     ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
@@ -271,19 +254,16 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. ``tokenizer.vocab_size`` (32000) leaves out the 10 added tokens
-    of the 32010 rows of the LM head, so the rows would be narrower than the
-    reference. This function requests all ``vocab_size`` ids and builds each
-    row with that length, the width of the reference. The request skips the
-    detokenization (``detokenize=False``). The function always decodes
+    ``tokenizer.vocab_size`` (32000) logprobs and sizes each row from the
+    largest id it gets back, which leaves out the 10 added tokens of the
+    32010-row LM head. This function requests all ``vocab_size`` ids and builds
+    rows of the reference's width. It skips detokenization and always decodes
     ``output_length`` tokens (``ignore_eos``), as the reference does.
 
     For the image prompt it sends the prompt ids with the one ``<image>``
-    placeholder and the picture; vLLM expands the placeholder again, and the
-    function checks that the expanded ids are the reference ids. A teacher
-    forced re-entry appends tokens after the prompt, and the function sends
-    them after the placeholder ids.
+    placeholder and the picture, and checks that vLLM's expanded ids are the
+    reference ids. A teacher-forced re-entry appends tokens after the prompt,
+    which the function sends after the placeholder ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,

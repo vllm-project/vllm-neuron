@@ -52,16 +52,15 @@ the architecture `H2OVLChatModel`. The target checkpoint is
   the padded shards.
 - **fp32 MLP partials.** At TP > 1 each rank's down projection is a partial
   sum. The model keeps the partial in fp32, reduces in fp32, and casts the sum
-  to BF16 once, instead of a BF16 partial on each rank. `mlp_fp32_out.py` has
-  this MLP. It is the part of `vllm_neuron/functional/mlp.py` that this call
-  needs, adapted: the `mlp` function of vLLM Neuron 0.32.0.1.3.0 gives the
-  nkilib kernel a `torch.dtype` for `output_dtype`, where the kernel takes an
-  NKI dtype, and its decode (TKG) path cannot write an fp32 output for a BF16
-  input. `mlp_fp32_out` runs the prefill (CTE) kernel with the fp32 NKI dtype
-  at every token count (with zero rows added to a multiple of the LNC degree
-  and removed after the call), and the torch path otherwise. It imports the
-  kernel wrapper and the PSUM tiling check of `vllm_neuron/functional/mlp.py`
-  instead of copying them.
+  to BF16 once. `mlp_fp32_out.py` adapts the part of
+  `vllm_neuron/functional/mlp.py` that this call needs: in vLLM Neuron
+  0.32.0.1.3.0, `mlp` gives the nkilib kernel a `torch.dtype` for
+  `output_dtype` where the kernel takes an NKI dtype, and its decode (TKG) path
+  cannot write an fp32 output for a BF16 input. `mlp_fp32_out` runs the
+  prefill (CTE) kernel with the fp32 NKI dtype at every token count (with zero
+  rows added up to a multiple of the LNC degree and removed after the call),
+  and the torch path otherwise. It imports the kernel wrapper and the
+  PSUM tiling check of `vllm_neuron/functional/mlp.py`.
 
 ## Image path
 
@@ -119,12 +118,16 @@ the base level.
 
 ## Feature status
 
+"Integration test" is `test/integration/test_model.py` at TP 16 and LNC 2; its
+device results are pending (see the Validation report in the folder's
+`README.md`).
+
 | Feature | Status |
 |---|---|
-| Text prompts, image prompts with one image | Implemented; covered by `test/integration/test_model.py` at TP 16 and LNC 2 (device results pending) and by `test/unit/test_tiny_model_cpu.py` on CPU |
-| Batch 1 and batch 4 | Covered by the integration test (device results pending) |
-| Prompts up to about 1,300 tokens at a 4096-token model length | Covered by the integration test (device results pending); longer prompts are untested |
-| Images of 5 tiles (multi-scale adaptive cropping of a 448 x 448 picture) | Covered by the integration test (device results pending); other tile counts run only in the CPU unit tests |
+| Text prompts, image prompts with one image | Implemented; covered by the integration test and by `test/unit/test_tiny_model_cpu.py` on CPU |
+| Batch 1 and batch 4 | Covered by the integration test |
+| Prompts up to about 1,300 tokens at a 4096-token model length | Covered by the integration test; longer prompts are untested |
+| Images of 5 tiles (multi-scale adaptive cropping of a 448 x 448 picture) | Covered by the integration test; other tile counts run only in the CPU unit tests |
 | Several images in one call (encoder runs) | CPU unit tests only |
 | Segmented (chunked) prefill | Implemented (`NF.segmented_attention`); untested |
 | Encoder TP and DP other than TP 4 x DP 4 | CPU unit tests only (encoder TP 2 x DP 2) |
