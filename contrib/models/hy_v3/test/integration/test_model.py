@@ -1,57 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib HY-V3 model on Neuron.
+"""Integration test for the HY-V3 contrib model, served through vLLM on Neuron.
 
-The test serves ``tencent/Hy3-preview-Base`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``tencent/Hy3-preview-Base`` with the implementation in
+``contrib/models/hy_v3/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Scope
------
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  NeuronCores), with expert parallelism over the TP group (EP 64).
-  Hy3-preview-Base has 64 Q heads and 8 KV heads, so TP 64 gives 1 Q head and
-  1 KV head per rank, and each KV head is on 8 ranks. EP 64 puts 3 of the 192
-  routed experts on each rank. The BF16 weights are about 598 GB, about 9.3 GB
-  per rank. LNC 2 gives each rank 24 GiB of HBM, so the test sets
-  ``logical_nc_config`` to 2.
-* A model length of 2,048 tokens, at batch 1 and batch 4.
-  ``max_num_batched_tokens`` equals the model length, so each prompt
-  prefills in one step.
-* Two short prompts and 16 decoded tokens for each prompt, with the template
-  tolerance map. HY-V3 has full causal attention with RoPE and no sliding
-  window, ALiBi or chunked attention, so the test has no long-prompt case.
-  Logit accuracy at longer prompts is untested.
-
-The test asserts ``result.passed``. It is true when every prompt passes its
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
-(``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
-check (``agg_bc``) passes. Because ``result.passed`` can hold on an aggregate
-alone, the test then asserts the per-prompt FP32 checks ``PER_PROMPT_CHECKS``
-(``pp_max_linf_1.5x`` and ``pp_max_l2_1.5x``) for every prompt: the largest
-Neuron error against the FP32 reference is below 1.5x the largest CPU BF16
-error against the FP32 reference, in L-inf and in L2.
+It runs on one trn2.48xlarge at TP 64 and LNC 2, with expert parallelism over
+the TP group (EP 64), at a 2,048-token model length with single-step prefill,
+for batch 1 and batch 4. Each case validates 16 decoded tokens for two short
+prompts. Besides ``result.passed``, which can hold on an aggregate score alone,
+the test asserts the per-prompt FP32 checks in ``PER_PROMPT_CHECKS`` for every
+prompt.
 
 The HF reference runs on the host CPU: the FP32 model needs about 1.2 TB of
-host memory, and the BF16 pass about 600 GB, one after the other. The golden
-cache (``VLLM_NEURON_GOLDEN_CACHE_DIR``) keeps the result for a rerun.
+host memory, and the BF16 pass about 600 GB, one after the other. Set
+``VLLM_NEURON_GOLDEN_CACHE_DIR`` to keep the reference logits between runs.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM also ships a ``HYV3ForCausalLM``, so
-a spawned child would build vLLM's class instead. The test therefore fails
-early with an explanation unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
-``fork``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the architecture itself with ``ModelRegistry.register_model`` before
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. The engine core
+and the workers inherit the registration because they are forked from this
+process. vLLM also ships a ``HYV3ForCausalLM``, so a spawned child would build
+vLLM's class instead; the test fails early unless
+``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run compiles the Neuron
-graphs, so raise the engine-start and compile time limits::
+The first run compiles the Neuron graphs, so raise the engine-start and
+compile time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \
@@ -91,19 +72,17 @@ def _load_local_src():
 
 _local_src = _load_local_src()
 
-# The architecture string in the checkpoint's config.json. vLLM resolves the
-# model class through this string.
+# The architecture string in the checkpoint's config.json.
 ARCHITECTURE = "HYV3ForCausalLM"
 
 MODEL_ID = "tencent/Hy3-preview-Base"
-# The HF revision that the tests and the README pin.
+# The pinned HF revision.
 REVISION = "54a62bb00a50195423bffb6b55e91aa28b6a8ce2"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "HY_V3_CHECKPOINT_PATH"
 
-# One trn2.48xlarge, TP 64 at LNC 2: 64 Q heads and 8 KV heads, so each rank
-# has 1 Q head and 1 KV head (each KV head on 8 ranks). Expert parallelism
-# over the TP group (EP 64) gives each rank 3 of the 192 routed experts.
+# One trn2.48xlarge at LNC 2: 1 Q head and 1 KV head per rank, and with EP 64
+# over the TP group, 3 of the 192 routed experts per rank.
 TENSOR_PARALLEL_SIZE = 64
 LOGICAL_NC_CONFIG = 2
 
@@ -121,8 +100,7 @@ PROMPTS = [
 ]
 
 # The template tolerance map. The argmax (divergence) lower bound stays at the
-# strict 1e-5: a nonzero divergence is a real correctness bug and must not be
-# widened to hide it.
+# strict 1e-5; the per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -130,9 +108,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
+# Asserted for every prompt after ``result.passed``: the largest Neuron error
+# against FP32 is below 1.5x the largest CPU BF16 error, in L-inf and in L2.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Deterministic results across runs.
@@ -170,17 +147,14 @@ def _require_fork_start_method() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes:
 
-    * That helper requests ``tokenizer.vocab_size`` logprobs and sizes each
-      row from the largest id it gets back. When the tokenizer has fewer ids
-      than the 120,832 that the model scores, a row can miss ids or change
-      width from one step to the next. This function requests all
-      ``vocab_size`` ids and builds every row with that width, the width of
-      the HF reference.
-    * The HF reference decodes exactly ``output_length`` tokens and does not
-      stop at the end-of-text token. This function sets ``ignore_eos=True``,
-      so that vLLM also returns ``output_length`` tokens for each prompt.
+    * It requests all ``vocab_size`` (120,832) ids and builds every row with
+      that width, the width of the HF reference. The plugin helper requests
+      ``tokenizer.vocab_size`` logprobs, which can leave ids out of a row when
+      the tokenizer has fewer ids than the model scores.
+    * It sets ``ignore_eos=True``, so that vLLM returns ``output_length``
+      tokens for each prompt, as the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -232,8 +206,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# TP 64 at LNC 2 with the 2,048-token model length, at batch 1 and at batch 4.
-# Each pair compiles its own graphs, so the list stays short.
+# Batch 1 and batch 4 at a 2,048-token model length. Each pair compiles its
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -262,13 +236,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     _require_fork_start_method()
 
-    # Register the contrib architecture before the engine builds the model.
-    # This replaces vLLM's own entry for the same architecture string.
-    #
-    # Pass the class object, not the ``"module:Class"`` string form: vLLM
-    # inspects a string registration by importing it in a fresh interpreter,
-    # which cannot import a module that ``_local_src`` loaded from a file
-    # location. A class object is inspected in this process instead.
+    # Register the class object, which replaces vLLM's own entry for the same
+    # architecture string. A ``"module:Class"`` string would be inspected in a
+    # fresh interpreter, which cannot import a module that ``_local_src``
+    # loaded from a file location.
     ModelRegistry.register_model(ARCHITECTURE, getattr(_local_src.load(), ARCHITECTURE))
 
     model_path = _checkpoint_path()

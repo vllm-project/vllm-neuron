@@ -50,12 +50,12 @@ BF16 checkpoint.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 64 at LNC 2 ran on device with vLLM Neuron 0.32.0.1.3.0 (`test/integration/test_model.py` and the serve smoke in the README validation report). The factory rejects a degree that does not divide the 64 Q heads, or that neither divides the 8 KV heads nor is a multiple of them; the model rejects a degree that does not divide the MLP intermediate sizes. Other degrees run only in the CPU unit tests (TP 1, 2 and 4) and are untested on device. |
-| LNC | LNC 2. In the device run, each of the 64 ranks logs 8.84 GiB of model weights and 24.00 GiB of HBM per logical NeuronCore, and no log has an `[lnc1-fallback]` warning. LNC 1 is untested. |
+| Tensor parallelism | TP 64 ran on device (see the README validation report). The factory rejects a degree that does not divide the 64 Q heads, or that neither divides the 8 KV heads nor is a multiple of them; the model rejects a degree that does not divide the MLP intermediate sizes. TP 1, 2 and 4 run only in the CPU unit tests. |
+| LNC | LNC 2 ran on device: each of the 64 ranks holds 8.84 GiB of model weights, with 24.00 GiB of HBM per logical NeuronCore. LNC 1 is untested. |
 | Expert parallelism | EP 64 over the TP group (`--enable-expert-parallel` with the default `ep_degree`) ran on device, in the integration test and the serve smoke. Other EP degrees run only in the CPU unit tests. |
-| Data parallelism with EP | The code can span EP over data-parallel replicas (`wide_ep_group` collectives only). It runs only in the CPU unit tests (`test_hy_v3_modules.py`), and is untested on device. |
+| Data parallelism with EP | The code can span EP over data-parallel replicas (`wide_ep_group` collectives only). It runs only in the CPU unit tests (`test_hy_v3_modules.py`). |
 | Sequence parallelism (prefill) | Supported by the code (the prefill exchanges SP shards). The integration test and the serve smoke run it on device, and the tiny CPU test runs it on CPU. |
-| Context length | The integration test runs a 2,048-token model length and validates the logits of two short prompts only. It asserts `result.passed` and then the per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt. Accuracy at longer prompts, up to 2,048 tokens, is untested, and so is any model length above 2,048, up to the 262,144 tokens of `max_position_embeddings`. The long-prompt serve smoke reaches 1,958 of the 2,048 positions (1,446 prompt tokens and 512 generated tokens) and checks only the lengths and the finish reason. |
+| Context length | The device runs use a 2,048-token model length, and the logits are validated for two short prompts. Accuracy at longer prompts, and any model length above 2,048 (up to the 262,144 tokens of `max_position_embeddings`), are untested. |
 | On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test and the serve smoke run greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Present in the code (quantize-on-write under `kv_cache_dtype=fp8`), untested. |
@@ -104,8 +104,5 @@ PyTorch fallback.
 
 `mlp_fallback.py` is adapted from `_torch_mlp_impl` in
 `vllm_neuron/functional/mlp.py` of vLLM Neuron 0.32.0.1.3.0. It keeps only the
-no-norm, no-bias SiLU case, and adds an output dtype for the down projection.
-The shared fallback rounds the down projection to the input dtype, so under
-TP each rank rounds its partial sum to BF16 before the reduction. The model
-uses this file only when `can_run_kernel` is false (CPU mode); on Neuron it
-calls `NF.mlp`.
+no-norm, no-bias SiLU case and adds an output dtype for the down projection.
+The model uses it only when `can_run_kernel` is false (CPU mode).
