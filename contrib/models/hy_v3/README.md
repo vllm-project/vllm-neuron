@@ -253,7 +253,7 @@ on CPU, and the integration test checks the assembled model on device.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
 Every result in this section comes from one run of this folder at this
 revision on one `trn2.48xlarge`, at TP 64 with EP 64 and LNC 2: the unit
@@ -282,17 +282,17 @@ warning.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` and `VLLM_NEURON_BACKEND=neuron_native` on the host CPU | 64 passed, 0 failed, 0 skipped (119.79 s) |
-| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts × 16 greedy tokens, on-device greedy sampling | PASSED (2348.052 s) on the aggregate σ-ratio: 0.8669 ≤ 1.0. The per-prompt two-way check is 1/2: prompt 1 is over K50 (0.0542 > 0.05 at generated token 15), K1000 (0.0998 > 0.08 at token 1) and All (0.1097 > 0.09 at token 1); prompt 2 is within every `TOL_MAP` bound, with one argmax divergence within 1 ULP (generated token 7, Δ 0.0000). `agg_bc` FAIL. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (2128.938 s) on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound; prompt 2 has one argmax divergence within 1 ULP (generated token 7, Δ 0.0000) in all 4 rows. The aggregate σ-ratio, 0.8425 ≤ 1.0, also holds. `agg_bc` FAIL. `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` and `VLLM_NEURON_BACKEND=neuron_native` on the host CPU | 64 passed, 0 failed, 0 skipped (28.97 s) |
+| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, BF16, batch 1, model length 2,048, single-step prefill (`max_num_batched_tokens` 2,048), 2 prompts × 16 greedy tokens, on-device greedy sampling | PASSED (3202.240 s, with the HuggingFace reference). `result.passed` holds on the aggregate σ-ratio: 0.8669 ≤ 1.0. The per-prompt two-way check is 1/2: prompt 1 is over K50 (0.0542 > 0.05 at generated token 15), K1000 (0.0998 > 0.08 at token 1) and All (0.1097 > 0.09 at token 1); prompt 2 is within every `TOL_MAP` bound, with one argmax divergence within 1 ULP (generated token 7, Δ 0.0000). `agg_bc` FAIL. The asserted `PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (2062.210 s). `result.passed` holds on the per-prompt two-way check: 2/2 prompts within every `TOL_MAP` bound; prompt 2 has one argmax divergence within 1 ULP (generated token 7, Δ 0.0000) in all 4 rows. The aggregate σ-ratio, 0.8425 ≤ 1.0, also holds. `agg_bc` FAIL. The asserted `PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` 2/2 and `pp_max_l2_1.5x` 2/2 |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/hy_v3` (the plugin entry point registers the model) | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,446-token prompt (a synthetic ledger of 53 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,446 prompt tokens, 512 completion tokens (1,958 of the 2,048 positions), `finish_reason` `length`, 28.6 s |
+| `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 1,446-token prompt (a synthetic ledger of 53 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,446 prompt tokens, 512 completion tokens (1,958 of the 2,048 positions), `finish_reason` `length`, 28.7 s |
 
-The integration test took 4477.89 s for both cases. That includes the
-HuggingFace reference (FP32, then BF16, on the host CPU, computed once in
-290.39 s and then read from the cache) and the graph compilation and warmup of
-each case (1956.34 s and 1955.49 s in the engine logs). The server's graph
-compilation and warmup took 1852.98 s.
+The integration test took 5265.34 s for both cases. The time of `[1-2048]`
+includes the HuggingFace reference (FP32, then BF16, on the host CPU), which it
+computed in 1212.03 s; `[4-2048]` read the reference from the cache. Each case
+also includes its graph compilation and warmup (1889.81 s and 1891.77 s in the
+engine logs). The server's graph compilation and warmup took 1785.67 s.
 
 The long-prompt smoke checks the prompt length, the completion length and the
 finish reason only; the logit test is the accuracy check. The first 60
@@ -342,7 +342,8 @@ its two-way validation is 1/2 prompts and `agg_bc` is FAIL. `[4-2048]` passed
 on the per-prompt two-way check (two-way validation 2/2 prompts); its
 aggregate σ-ratio, 0.8425, is also ≤ 1.0, and `agg_bc` is FAIL. The per-prompt
 FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`, which the test asserts
-after `result.passed` (`PER_PROMPT_CHECKS`), are 2/2 in both cases.
+after `result.passed` (`PER_PROMPT_CHECKS`), are 2/2 in both cases, so both
+cases pass both assertions of the test.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens; ratio of the two printed maxima). The log prints these metrics for
