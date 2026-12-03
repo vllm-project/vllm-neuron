@@ -1,68 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Bee contrib model on Neuron.
+"""Integration test for the Bee contrib model, served through vLLM on Neuron.
 
-The test serves ``Open-Bee/Bee-8B-RL`` through vLLM with the ``vllm-neuron``
-plugin and compares the raw per-token logits with a CPU golden reference, in
-the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+The test serves ``Open-Bee/Bee-8B-RL`` with the implementation in
+``contrib/models/bee/src/`` and compares the raw per-token logits with a CPU
+golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``BeeForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``BeeForConditionalGeneration``. It reaches the engine core and the workers
+because they are forked from this process; a spawned process would resolve
+vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
+Prompts
+-------
+The two text prompts of ``PROMPTS``, and the chat turn of ``IMAGE_QUESTION``
+with one 1920 x 1080 picture that ``test/bee_reference.py`` draws in code
+(``make_image``). The image selects the 1152 x 1920 grid pinpoint, so the
+vision tower runs 16 tiles (the base tile and a 3 x 5 grid). The unpad step
+removes the padding rows of the grid, and the ``anyres_max_6`` step
+downscales the 75 x 135 feature grid to 49 x 88: the prompt holds 5090 image
+tokens, 729 from the base tile and 49 rows of 88 features and one
+``image_newline`` each. Each prompt generates ``OUTPUT_LENGTH`` tokens.
 
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: the chat turn of ``IMAGE_QUESTION`` with one 1920 x 1080
-   picture that ``test/bee_reference.py`` draws in code (``make_image``). The
-   image selects the 1152 x 1920 grid pinpoint, so the vision tower runs 16
-   tiles (the base tile and a 3 x 5 grid). The unpad step removes the padding
-   rows of the grid, and the ``anyres_max_6`` step downscales the 75 x 135
-   feature grid to 49 x 88: the prompt holds 5090 image tokens, 729 from the
-   base tile and 49 rows of 88 features and one ``image_newline`` each.
-
-Both cases use an 8192-token model length: one image can give about 6000
-image tokens, and vLLM sizes the image budget of a request from the largest
-one. ``max_num_batched_tokens`` is also 8192, so each prompt prefills in one
-step. The text decoder has full causal attention on every layer
-(``sliding_window`` is null, and there is no ALiBi and no chunked or local
-attention), so the test has no long-prompt case. The longest prompt is the
+Both cases use an 8192-token model length (one image can give about 6000
+image tokens) and prefill each prompt in one step. The longest prompt is the
 image prompt (about 5100 tokens); logit accuracy at longer contexts is
 untested.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-the checkpoint's own HF ``BeeForConditionalGeneration`` (remote code of the
-pinned revision) on the host CPU: ``fp32_logits`` is the FP32 greedy baseline,
-and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy
-sequence. BF16 is the dtype of the checkpoint and the dtype that the engine
-serves. The cache key holds the SHA-256 of the picture pixels, and
-``golden_variant`` keeps the key apart from goldens of other reference code.
-
-CPU threads
------------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. When the engine core builds its scheduler,
-it processes a dummy image of the largest size through the HF processor to
-size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the test process
-runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for vLLM's own threads
-(``_single_cpu_thread``), and the reference runs in a forked child with the
-default thread count (``_run_in_forked_child``).
+The ``compute_fn`` of this file runs the checkpoint's own HF
+``BeeForConditionalGeneration`` (remote code of the pinned revision) on the
+host CPU: ``fp32_logits`` is the FP32 greedy baseline, and ``dtype_logits`` is
+a BF16 pass teacher-forced along the FP32 greedy sequence. The cache key holds
+the SHA-256 of the picture pixels.
 
 The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
 true when every prompt passes the two-way check against ``TOL_MAP``, or when
@@ -72,21 +49,18 @@ same token ids as the HF processor.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1, the default of vLLM
-Neuron 0.32) on one trn2.48xlarge: 16 of the 128 logical NeuronCores, with
-12 GiB of HBM per rank. Run it in its own pytest process, so that no earlier
-test has run torch on several threads in the process that vLLM forks:
+The test runs at TP 16 and LNC 1 on one trn2.48xlarge. Run it in its own
+pytest process, so that no earlier test has run torch on several threads in
+the process that vLLM forks (see ``_single_cpu_thread``):
 
     pytest contrib/models/bee/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
 Set ``BEE_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
 Without it, the test downloads the pinned revision (about 17 GB) from the
-HuggingFace Hub. The checkpoint's config, processor and HF model are remote
-code, so the test passes ``trust_remote_code=True``. A first run computes the
-references on the host CPU and compiles the graphs, which takes longer than
-the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+HuggingFace Hub. A first run computes the references and compiles the graphs,
+which takes longer than the vLLM and compiler default timeouts, so the test
+raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -130,15 +104,11 @@ MODEL_ID = "Open-Bee/Bee-8B-RL"
 REVISION = "ef2808afd00cbd4194e0a5b7e6e8c6253dab37e8"
 assert REVISION == _reference.REVISION
 
-# Text decoder: 32 Q heads and 8 KV heads. TP 16 gives each rank 2 Q heads and
-# 1 KV head (each KV head on 2 ranks). Vision tower: encoder TP 16, so each
-# rank holds 1 of the 16 heads, 1/16 of the MLP and 1/16 of the projector, and
-# runs every tile.
+# Text decoder: 32 Q heads and 8 KV heads, so each rank holds 2 Q heads and
+# 1 KV head. The vision tower runs at encoder TP 16 (1 of the 16 heads per rank).
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 weights are about 1.1 GB per rank, so LNC 1 fits. The test sets
-# the degree explicitly, so that a different environment default does not
-# change the setup.
+# At LNC 1 a rank has 12 GiB of HBM, and the BF16 weights take about 1.1 GB
+# per rank. Set explicitly, so that an environment default does not change it.
 LOGICAL_NC_CONFIG = 1
 
 # The model length of both cases.
@@ -146,9 +116,9 @@ MAX_MODEL_LEN = 8192
 # One prefill step holds a whole prompt.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
 
-# One 384 x 384 tile (729 rows) fills one attention block. The 2916-row bucket
-# holds 4 tiles. The 29160-row bucket holds 40 tiles, so it holds the 37 tiles
-# of the largest image (the 16 tiles of the test image run in it).
+# One 384 x 384 tile (729 rows) fills one attention block. The buckets hold 4
+# and 40 tiles; the larger one holds the 37 tiles of the largest image and the
+# 16 tiles of the test image.
 ENCODER_NEURON_CONFIG = {
     "num_encoder_input_buckets": [2916, 29160],
     "encoder_attention_block_size": 729,
@@ -206,16 +176,14 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op when it builds
-    its scheduler: it processes a dummy image of the largest size to size its
-    encoder budget, on ``OMP_NUM_THREADS`` threads. vLLM's front end processes
-    each request image in this process on ``OMP_NUM_THREADS`` threads too, and
-    the Neuron platform sets the variable (to at most 8) when it is unset. So
-    the batch-4 engine would hang after the batch-1 requests unless the
-    variable is 1. The Neuron workers set it to 1 themselves. Both settings are
-    restored after the test.
+    A forked child hangs in its first multi-threaded torch op once the parent
+    has run one (GNU OpenMP does not survive a fork). The engine core that
+    vLLM forks runs such an op when it sizes its encoder budget on a dummy
+    image, and vLLM's front end processes each request image in this process;
+    both use ``OMP_NUM_THREADS`` threads, which the Neuron platform sets to at
+    most 8 when it is unset. With more than one thread, the batch-4 engine
+    would hang after the batch-1 requests. Both settings are restored after the
+    test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -299,20 +267,17 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has 151643 base ids, fewer than the 152000 rows of
-    the LM head, so each step would return rows of different lengths. This
-    function requests all ``vocab_size`` ids and builds each row with that
-    length, the width of the reference. An id above the tokenizer has no token
-    text, so the request skips the detokenization (``detokenize=False``). The
-    function always decodes ``output_length`` tokens (``ignore_eos``), as the
-    reference does.
+    ``tokenizer.vocab_size`` logprobs. The tokenizer has 151643 base ids, fewer
+    than the 152000 rows of the LM head, so its rows would differ in length.
+    This function requests all ``vocab_size`` ids and builds each row with that
+    width, the width of the reference. An id above the tokenizer has no token
+    text, hence ``detokenize=False``. It always decodes ``output_length``
+    tokens (``ignore_eos``), as the reference does.
 
     For the image prompt it sends the prompt ids with one ``<image>`` token in
-    place of the image tokens, and the picture; vLLM expands the placeholder
-    again, and the function checks that the resulting ids are the reference
-    ids. A teacher-forced re-entry appends tokens after the prompt, and the
-    function sends them after the collapsed prompt ids.
+    place of the image tokens, plus the picture, and checks that vLLM's
+    expansion gives the reference ids. Teacher-forced tokens follow the
+    collapsed prompt ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,

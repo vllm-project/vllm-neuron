@@ -29,7 +29,7 @@ vLLM Neuron 0.32.0.1.3.0.
 | `factory.py` | The `BeeForConditionalGeneration` class that vLLM resolves. It keeps vLLM's Bee processor (`LlavaNextMultiModalProcessor` with `BeeProcessingInfo`), declares `SupportsMultiModal`, checks the configs and the engine settings, and builds the model of `model.py`. |
 | `config.py` | `BeeConfig`, `BeeTextConfig` and `BeeVisionConfig` from the HF config (a `PretrainedConfig`, a dict or a `config.json` path). They reject the settings that the model does not implement. |
 | `model.py` | The model: LM head, on-device sampler, the host side of the image encode (`embed_multimodal`), the KV-cache spec and the weight loading. |
-| `text_model.py` | The Qwen3 text decoder, adapted from `vllm_neuron/model/qwen3/model.py` of vLLM Neuron 0.32.0.1.3.0 without its FP8 KV-cache, Eagle3 and prompt-embedding paths, and with the image merge in prefill. A contrib folder does not import another model's package, so the layers are in this file. |
+| `text_model.py` | The Qwen3 text decoder, adapted from `vllm_neuron/model/qwen3/model.py` of vLLM Neuron 0.32.0.1.3.0 without its FP8 KV-cache, Eagle3 and prompt-embedding paths, and with the image merge in prefill. The layers live in this file, so the folder imports no other model's package. |
 | `vision_encoder.py` | The SigLIP tower, the projector and the anyres pack in one graph that writes the image rows into the encoder cache. |
 | `anyres.py` | Host helpers of the image layout: the tile grid, the unpad and downscale geometry, the 4-tap gather plan and the patch unfold. |
 
@@ -111,19 +111,19 @@ layer stay BF16.
 
 ## Feature status
 
+"Covered" names the test that exercises a path; the README validation report
+has the device results on vLLM Neuron 0.32.0.1.3.0.
+
 | Feature | Status |
 |---|---|
-| Text prompts, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (two text prompts of 6 and 11 tokens, 16 generated tokens); passed on vLLM Neuron 0.32.0.1.3.0 (README validation report). |
-| One image per prompt, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (one 1920 x 1080 image: 16 tiles, unpad and downscale, 5,090 image tokens, in the 40-tile bucket); passed on vLLM Neuron 0.32.0.1.3.0. Through `LLM.generate` only; no image request went through `vllm serve`. |
+| Text prompts, batch 1 and batch 4, TP 16, LNC 1 | Covered on device by `test/integration/test_model.py` (two text prompts, 16 generated tokens). |
+| One image per prompt, batch 1 and batch 4, TP 16, LNC 1 | Covered on device by `test/integration/test_model.py` (one 1920 x 1080 image, 16 tiles, in the 40-tile bucket), through `LLM.generate` only. |
 | Image layout (tile grid, unpad, downscale, newline rows, token count) | Covered by `test/unit/test_anyres.py` on CPU for 7 image sizes. |
 | Vision tower, projector, image merge, prefill with padding slots, decode | Covered by `test/unit/test_tiny_model_cpu.py` on CPU (tiny random checkpoint, TP 2, encoder TP 2). |
-| Weight loading and TP sharding | Covered by `test/unit/test_tiny_model_cpu.py` (tiny checkpoint) and `test/unit/test_config.py` (the mappings against the tensor names of the pinned checkpoint). |
-| `vllm serve` with text prompts, TP 16, LNC 1 | Ran on vLLM Neuron 0.32.0.1.3.0: three short `/v1/completions` requests and one 5,095-token prompt with 512 generated tokens (5,607 positions), with no reference comparison. |
-| Logit accuracy above 5,135 positions | Untested; the long-prompt serve smoke reached 5,607 positions with no reference comparison. |
-| Contexts above 5,607 tokens | Untested. |
-| The 4-tile encoder bucket, other image sizes on the device | Untested. |
-| More than one image per prompt | Untested. |
-| Segmented prefill | Untested. |
-| Other TP degrees, LNC 2, Trn3 | Untested. |
+| Weight loading and TP sharding | Covered by `test/unit/test_tiny_model_cpu.py` and `test/unit/test_config.py` (the mappings against the tensor names of the pinned checkpoint). |
+| `vllm serve` with text prompts, TP 16, LNC 1 | Ran on device: three short prompts and one 5,095-token prompt with 512 generated tokens, with no reference comparison. |
+| Logit accuracy above 5,135 positions, contexts above 5,607 tokens | Untested. |
+| The 4-tile encoder bucket, other image sizes on the device, more than one image per prompt | Untested. |
+| Segmented prefill, other TP degrees, LNC 2, Trn3 | Untested. |
 | Video, precomputed image embeddings, disaggregated encoder roles | Not supported. |
 | Quantization, FP8 KV cache, speculative decoding, prefix caching or chunked prefill without segmented prefill | Rejected by the factory. |
