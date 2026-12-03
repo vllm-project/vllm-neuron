@@ -71,17 +71,17 @@ Llama3 model. The differences:
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP 4 at LNC 2 is the configuration of `test/integration/test_model.py` and of the serve command; both passed on vLLM Neuron 0.32.0.1.3.0 on one `trn2.48xlarge` (see the validation report in `README.md`). The code splits the heads, the MLP and expert intermediate sizes, and the vocabulary; the model rejects a degree that does not divide them, so TP 1, 2 and 4 are the only degrees it builds (20 heads and an expert intermediate size of 1,536). `test/unit/test_loading.py` builds the model at TP 4 on the meta device, and `test/unit/test_tiny_e2e.py` runs a tiny model at TP 2 in CPU mode. Other degrees are untested on Neuron. |
-| Expert parallelism | Not implemented. `--enable-expert-parallel` is untested. |
-| LNC | LNC 2, the setting of the integration test and the serve command on 0.32.0.1.3.0. At TP 4 the workers log 14.14 GiB of model weights per rank, more than the 12 GiB of a rank at LNC 1. LNC 1 is untested. |
-| Sequence parallelism (prefill) | Supported by the code, and used by every prefill at TP > 1. The integration test at TP 4 on 0.32.0.1.3.0 and the tiny CPU tests at TP 2 run it. |
-| Context length | The integration test runs a 2,048-token model length with two short prompts (6 and 11 tokens, 16 generated tokens each). The long-prompt serve smoke on 0.32.0.1.3.0 sent one 1,455-token prompt and generated 512 tokens (1,967 of the 2,048 positions); it checks the token counts and the finish reason only. Logit accuracy beyond the short prompts, and model lengths above 2,048, up to 202,752, are untested. |
-| On-device sampling | Supported by the code (`vllm_neuron.nn.sampler.Sampler`). The integration test and the serve smoke on 0.32.0.1.3.0 run greedy on-device sampling (`all_greedy`); other sampling settings are untested. |
+| Tensor parallelism | TP 4 at LNC 2 passed on device (see the validation report in `README.md`). The code splits the heads, the MLP and expert intermediate sizes, and the vocabulary, and rejects a degree that does not divide them, so it builds only at TP 1, 2 and 4. TP 1 and 2 run only in the CPU unit tests. |
+| Expert parallelism | Not implemented. |
+| LNC | LNC 2 is tested. At TP 4 the workers log 14.14 GiB of model weights per rank, more than the 12 GiB of a rank at LNC 1. LNC 1 is untested. |
+| Sequence parallelism (prefill) | Used by every prefill at TP > 1. |
+| Context length | A 2,048-token model length is tested, with logits validated for two short prompts. Longer prompts and model lengths above 2,048, up to 202,752, are untested for accuracy. |
+| On-device sampling | Supported (`vllm_neuron.nn.sampler.Sampler`). Greedy sampling (`all_greedy`) is tested; other sampling settings are untested. |
 | Quantization | Not supported. The factory accepts `quantization` `None` or `"bf16"` and rejects a checkpoint with a `quantization_config`. |
 | FP8 KV cache | Untested. The decode attention kernel takes a BF16 cache only; with another cache dtype the decode attention takes its PyTorch path. |
 | MLA latent cache | Not used. Serving needs `VLLM_MLA_DISABLE=1`, so that vLLM sizes the cache from the K/V heads; the factory stops an engine that sizes it for the latent. |
-| Prefix caching, chunked and segmented prefill | Not supported. Every prompt prefills in one step: the factory rejects `kv_segment_size_buckets` and `max_num_batched_tokens < max_model_len` (`test/unit/test_tiny_e2e.py` checks the rejection). vLLM Neuron 0.32.0.1.3.0 refuses prefix caching without segmented prefill. |
-| Padding slots in the KV write | The KV write maps slots through `paged_slot_indices`, which sends `PAD_SLOT_ID` (-1) to the null block (`test/unit/test_components.py`). |
+| Prefix caching, chunked and segmented prefill | Not supported. Every prompt prefills in one step: the factory rejects `kv_segment_size_buckets` and `max_num_batched_tokens < max_model_len`. vLLM Neuron 0.32.0.1.3.0 refuses prefix caching without segmented prefill. |
+| Padding slots in the KV write | Supported. `paged_slot_indices` sends `PAD_SLOT_ID` (-1) to the null block. |
 | MTP / speculative decoding | Not supported. The MTP layer is not loaded. |
 | `inputs_embeds`, LoRA | Not supported. |
 
@@ -124,11 +124,10 @@ The PyTorch path runs otherwise.
 | `kernels/router_logits_fp32.py` | The NKI FP32 router logits kernel. |
 | `plugin.py` | `register()` for the `vllm.general_plugins` entry point. |
 
-Why these helpers are in the folder: vLLM Neuron 0.32.0.1.3.0 ships no
-decode attention for precomputed Q, K and V with a head dimension of 256, and
-no router matmul without the bias on the logits. `flash_attention.py` is
-adapted from `flash_attention` in
-`vllm_neuron/functional/attention/attention_cte.py`: it keeps that kernel
-call and widens only the head-dimension check to the d-tiled range of the
-nkilib `attention_cte` kernel (a multiple of 128 up to 512). It does not copy
-the rest of that module; every other case goes to `NF.flash_attention`.
+vLLM Neuron 0.32.0.1.3.0 ships no decode attention for precomputed Q, K and
+V with a head dimension of 256, and no router matmul without the bias on the
+logits, so the folder carries both. `flash_attention.py` is adapted from
+`flash_attention` in `vllm_neuron/functional/attention/attention_cte.py`: it
+keeps that kernel call and widens only the head-dimension check to the
+d-tiled range of the nkilib `attention_cte` kernel (a multiple of 128 up to
+512). Every other case goes to `NF.flash_attention`.

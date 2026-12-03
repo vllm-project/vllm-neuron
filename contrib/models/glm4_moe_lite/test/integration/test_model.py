@@ -3,56 +3,34 @@
 """Integration test for the Glm4MoeLite contrib model, served through vLLM on Neuron.
 
 The test serves ``zai-org/GLM-4.7-Flash`` with the implementation in
-``contrib/models/glm4_moe_lite/src/`` at TP 4 and LNC 2 on one
-trn2.48xlarge, decodes 16 greedy tokens for each of 2 short prompts, and
-compares the raw per-token logits with a HuggingFace golden reference, as the
-template in ``contrib/models/template/test/integration/test_model.py`` does.
-
-Prompts and context
--------------------
-Two short prompts of one sentence each. Each case configures a 2,048-token
-model length. ``max_num_batched_tokens`` equals the model length, so each
-prompt prefills in one step, and segmented prefill stays off. The model has no
-sliding window, chunked attention or position-dependent bias, so the test has
-no long-prompt case. Longer prompts and longer contexts are not validated by
-this test.
+``contrib/models/glm4_moe_lite/src/`` at TP 4 and LNC 2 on one trn2.48xlarge,
+decodes 16 greedy tokens for each of 2 short prompts, and compares the raw
+per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. The model has
+no sliding window, chunked attention or position-dependent bias, so there is
+no long-prompt case.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own ``Glm4MoeLiteForCausalLM``;
-the registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to another method. If this folder is also installed
-(``pip install -e contrib/models/glm4_moe_lite``), its plugin entry point
-registers the same implementation in every process.
-
-The model expands the multi-latent attention (MLA) latent into a K/V cache
-with one K and one V head for each query head, so vLLM must size the KV cache
-from those heads and not from the compressed latent. The test sets
-``VLLM_MLA_DISABLE=1`` for that.
+registers the architecture with ``ModelRegistry.register_model`` before it
+builds the engine (option 1 in ``contrib/README.md``). This replaces the entry
+of vLLM's own ``Glm4MoeLiteForCausalLM``. vLLM's engine-core and worker
+processes inherit the registration through the ``fork`` start method, so the
+test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set to another
+method. The test also sets ``VLLM_MLA_DISABLE=1``, so that vLLM sizes the KV
+cache from the expanded K/V heads and not from the MLA latent.
 
 Checkpoint and reference
 ------------------------
-``GLM4_MOE_LITE_CHECKPOINT_PATH`` points at a local copy of the checkpoint at
-the pinned revision. Without it, the test downloads the pinned revision
-(``HF_REVISION``, about 62 GB) from the HuggingFace hub. transformers ships
-the model, so the reference is the transformers ``Glm4MoeLiteForCausalLM``,
-with no remote code. It runs on the host CPU, once in FP32 (about 125 GB of
-host memory) and once in BF16.
+``GLM4_MOE_LITE_CHECKPOINT_PATH`` points at a local copy of the pinned
+revision. Without it, the test downloads ``HF_REVISION`` (about 62 GB) from the
+HuggingFace hub. The reference is the transformers ``Glm4MoeLiteForCausalLM``,
+run on the host CPU in FP32 (about 125 GB of host memory) and in BF16.
 
 Running
 -------
-The engine runs at TP 4 and LNC 2 (``logical_nc_config`` 2), so it uses 4
-logical NeuronCores, which are 8 physical NeuronCores, of one trn2.48xlarge:
+The engine uses 4 logical NeuronCores (8 physical) of one trn2.48xlarge:
 
     NEURON_LOGICAL_NC_CONFIG=2 \\
         pytest contrib/models/glm4_moe_lite/test/integration/test_model.py \\
@@ -63,13 +41,11 @@ Logit validation
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits over all
-154,880 model ids, and ``multi_prompt_logit_validation`` compares the three.
-The test asserts ``result.passed``, which is true when every prompt passes the
-two-way check against the BF16 reference (no argmax divergence and every
-top-K error within ``TOL_MAP``), OR the aggregate sigma-ratio is at most 1.0,
-OR the aggregate Bhattacharyya check passes. So ``TOL_MAP`` alone does not
-gate the test.
+returns dense per-token logits over all 154,880 model ids, and
+``multi_prompt_logit_validation`` compares the three. The test asserts
+``result.passed``: every prompt passes the two-way check against ``TOL_MAP``,
+or the aggregate sigma-ratio is at most 1.0, or the aggregate Bhattacharyya
+check passes.
 """
 
 import importlib.util
@@ -103,8 +79,6 @@ utils = _local_src.helper("glm4_moe_lite_test_utils")
 
 ARCHITECTURE = utils.ARCHITECTURE
 # zai-org/GLM-4.7-Flash at the pinned revision.
-# GLM4_MOE_LITE_CHECKPOINT_PATH overrides the download with a local copy of
-# the same revision.
 MODEL_ID = utils.MODEL_ID
 HF_REVISION = utils.HF_REVISION
 
@@ -121,8 +95,8 @@ OUTPUT_LENGTH = 16
 # Model length of every case.
 MAX_MODEL_LEN = 2048
 
-# The model scores 154,880 ids (config.vocab_size). The tokenizer has fewer
-# base ids, so the generate function below packs rows of the model width.
+# The model scores 154,880 ids (config.vocab_size), more than the tokenizer's
+# base ids, so the generate function packs rows of the model width.
 MODEL_VOCAB_SIZE = utils.PINNED_CONFIG["vocab_size"]
 
 # The bf16 dense-golden tolerance map of the template. The argmax (divergence)
@@ -136,17 +110,14 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Single-node TP 4. 20 Q heads, and MLA expands the latent to 20 K/V heads:
-# TP 4 gives 5 Q heads and 5 K/V heads on each rank. The 64 experts are on
-# every rank, with the expert intermediate size (1,536) split into 384 per
-# rank.
+# TP 4: 5 Q heads and 5 K/V heads on each rank, and all 64 experts with the
+# expert intermediate size split into 384 per rank.
 TENSOR_PARALLEL_SIZE = utils.DEVICE_TP
 
-# The Logical NeuronCore degree. LNC 2: each rank is one logical NeuronCore of
-# 2 physical NeuronCores with 24 GiB of HBM, so TP 4 uses 4 of the 64 logical
-# NeuronCores. The BF16 weights take about 15 GB per rank at TP 4, more than
-# the 12 GiB of a rank at LNC 1, the 0.32.0.1.3.0 default. The value is set
-# here so that an inherited NEURON_LOGICAL_NC_CONFIG does not change it.
+# LNC 2 gives each rank 24 GiB of HBM. The BF16 weights take about 15 GB per
+# rank at TP 4, more than the 12 GiB of a rank at LNC 1, the 0.32.0.1.3.0
+# default. Set here so that an inherited NEURON_LOGICAL_NC_CONFIG does not
+# change it.
 LOGICAL_NC_CONFIG = 2
 
 # Deterministic results across runs.
@@ -185,14 +156,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every model id.
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
-    That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from that count and the largest id it gets back, so a row is narrower
-    than the HF reference when the tokenizer has fewer base ids than
-    ``config.vocab_size``. This function requests all ``vocab_size`` ids and
-    builds each row with that length. It also sets ``ignore_eos``: the HF
-    reference always decodes ``output_length`` tokens, so vLLM must not stop
-    at an end token. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not
-    change.
+    It requests and packs all ``vocab_size`` ids, where that helper sizes rows
+    from ``tokenizer.vocab_size``, which is smaller for this model. It also
+    sets ``ignore_eos``, because the HF reference always decodes
+    ``output_length`` tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -252,9 +219,8 @@ def _expanded_kv_cache(monkeypatch):
     monkeypatch.setenv("VLLM_MLA_DISABLE", "1")
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 at a 2,048-token model
-# length. Batch 4 runs each of the 2 prompts as four identical sequences. Each
-# pair compiles its own graphs.
+# Batch 1 and batch 4 at a 2,048-token model length. Each pair compiles its own
+# graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -286,18 +252,16 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     _register_model()
     checkpoint = utils.resolve_checkpoint()
 
-    # Compute (or load from cache) the HuggingFace reference logits for the
-    # prompts. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16.
+    # Compute (or load from cache) the HuggingFace reference logits. The
+    # checkpoint stores BF16 weights, so the same-dtype reference is BF16.
     model_config = AutoConfig.from_pretrained(checkpoint)
     model_config.torch_dtype = torch.bfloat16
     assert model_config.vocab_size == MODEL_VOCAB_SIZE
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` keys the cache on the
-    # pinned revision.
+    # ``model_id`` and ``golden_variant`` build the golden cache key;
+    # ``model_checkpoint`` is what the reference model loads from.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -310,7 +274,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     prompts_input_ids = [
         [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
     ]
-    # These token ids are what vLLM receives.
     prompt_lengths = [len(prompt_ids[0]) for prompt_ids in prompts_input_ids]
     print(f"Prompt lengths: {prompt_lengths}")
     assert max(prompt_lengths) + OUTPUT_LENGTH <= seq_len
@@ -325,11 +288,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # max_num_batched_tokens equals the model length, so a whole prompt is
-    # prefilled in one step (src/factory.py refuses a split prefill). The
-    # bucket lists pin compilation to the one prefill shape and the one decode
-    # batch of this case. logical_nc_config sets the LNC degree of the engine
-    # and its workers.
+    # max_num_batched_tokens equals the model length, because src/factory.py
+    # refuses a split prefill. The bucket lists pin compilation to the one
+    # prefill shape and the one decode batch of this case.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
