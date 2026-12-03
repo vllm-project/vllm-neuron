@@ -90,17 +90,17 @@ the vocabulary.
 
 ## Feature status
 
-The rows below say which test covers each path. "Passed" means that the test
-passed on vLLM Neuron 0.32.0.1.3.0 on one trn2.48xlarge at TP 8 and LNC 1, in
-the run of the validation report in the folder's `README.md`.
+"Passed" means that a test covering the path passed in the validation run of
+the folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, one trn2.48xlarge, TP 8,
+LNC 1).
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Passed: integration test (TP 8, LNC 1) and serve smokes |
 | TP 8 | Passed: integration test and serve smokes (single node, LNC 1) |
-| TP 16, TP 32 | Implemented, not run on device. CPU mode builds the model at these sizes and runs a tiny random-weight model at TP 4 with 2 copies of each KV head. |
+| TP 16, TP 32 | Implemented, not run on device. The CPU unit tests build the model at these sizes and run a tiny random-weight model at TP 4 with 2 copies of each KV head |
 | Short prompts at a 2048-token model length | Passed: integration test (prompts of 6 and 11 tokens plus 16 generated tokens, logits against HF) |
-| Longer prompts | Logit accuracy untested. One 1,447-token prompt with 512 generated tokens (1,959 positions) completes in the serve long-prompt smoke, which checks the token counts and the finish reason only |
+| Longer prompts | Logit accuracy untested. A 1,447-token prompt completes in the serve long-prompt smoke, which checks only the token counts and the finish reason |
 | Model lengths above 2048 (up to 32768) | Implemented, untested |
 | Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Passed: integration test and serve smokes |
 | Segmented (chunked) prefill | Implemented, not run on device. CPU unit tests only (NKI simulator and torch fallbacks) |
@@ -120,20 +120,12 @@ the run of the validation report in the folder's `README.md`.
 
 The tests are in the folder above this one:
 
-- `test/unit/test_loading.py`: CPU-mode registration contract, config parse,
-  factory and engine-setting checks, TP size checks, the weight mapping
-  against the checkpoint's tensor names, the fused QKV bias loader, and a
-  TP 2 and TP 4 load of a tiny random-weight checkpoint.
-- `test/unit/test_components.py`: RoPE and RMSNorm against HF, and the MLP
-  and the attention (flash prefill, segmented prefill and decode, at TP 2 and
-  TP 4) three-way against HF Qwen2 modules on a tiny random-weight
-  checkpoint, plus the padded-prefill KV write (slot -1).
-- `test/unit/test_tiny_e2e.py`: the whole vLLM pipeline in CPU mode at TP 2
-  on a random-weight tiny MiMo, against HF.
+- `test/unit/`: CPU-mode tests of the registration contract, the config and
+  factory checks, the weight mapping and loaders, the components three-way
+  against HF Qwen2 modules at TP 2 and TP 4, and the whole vLLM pipeline at
+  TP 2 on a random-weight tiny MiMo.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and compares the raw logits with a HuggingFace golden reference. It
-  asserts `result.passed` and then the per-prompt FP32 checks
-  `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt.
+  TP 8 and compares the raw logits with a HuggingFace golden reference.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_mimo_src`.
