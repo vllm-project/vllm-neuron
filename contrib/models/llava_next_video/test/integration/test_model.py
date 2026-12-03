@@ -2,74 +2,57 @@
 # Created by Neuron Agentic Development (NAD)
 """Integration test for the LLaVA-NeXT-Video contrib model on Neuron.
 
-The test serves ``llava-hf/LLaVA-NeXT-Video-7B-hf`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU
-golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+The test serves ``llava-hf/LLaVA-NeXT-Video-7B-hf`` with the implementation in
+``contrib/models/llava_next_video/src/`` and compares the raw per-token logits
+with a CPU golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``LlavaNextVideoForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry.
-A spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``), in place of vLLM's own class for the architecture. The
+engine core and the workers inherit the registration because they are forks
+of this process, so the test requires the ``fork`` start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
+Prompts
+-------
+The two text prompts of ``PROMPTS`` and one video prompt: one user turn with
+``VIDEO_QUESTION`` and the four 336 x 336 frames that
+``llava_next_video_reference.make_video`` draws. vLLM expands its ``<video>``
+token to 4 x 144 = 576 video tokens (595 prompt tokens), and the vision
+encoder runs the four frames in one call of its 2304-patch bucket. Each prompt
+generates ``OUTPUT_LENGTH`` tokens at a 2048-token model length and prefills
+in one step. The text decoder has full causal attention on every layer, so
+there is no long-prompt case; logit accuracy past 595 prompt tokens is
+untested.
 
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. A video prompt: the chat-template text of one user turn with one video and
-   ``VIDEO_QUESTION``, and the four 336 x 336 frames that
-   ``llava_next_video_reference.make_video`` draws in code. vLLM's processor
-   expands the one ``<video>`` token of the prompt to 4 x 144 = 576 video
-   tokens. The vision encoder runs the four frames in one call of its
-   2304-patch bucket (one 576-patch attention block per frame), and the
-   prefill merges the 576 video tokens into the prompt.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step. The text decoder has full causal
-attention on every layer (no sliding window, no ALiBi, no chunked or local
-attention), so the test has no long-prompt case. The longest prompt is the
-595-token video prompt; logit accuracy at longer prompts is untested.
-
-Golden reference
+Logit validation
 ----------------
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-on the host CPU: the ``transformers`` ``LlavaNextVideoForConditionalGeneration``
-of the checkpoint (``test/llava_next_video_reference.py``), which takes the
-video pixels of the checkpoint's video processor, the same pixels that vLLM's
-processor gives the model. ``fp32_logits`` is the FP32 greedy baseline, and
-``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
-The cache key holds the SHA-256 of the video pixels, and ``golden_variant``
-keeps the key apart from goldens of other reference code.
+``compute_fn`` runs the ``transformers`` model of the checkpoint on the host
+CPU (``test/llava_next_video_reference.py``) with the pixels of the
+checkpoint's video processor, the same pixels that vLLM's processor gives the
+model. ``fp32_logits`` is the FP32 greedy baseline, and ``dtype_logits`` is a
+BF16 pass teacher-forced along the FP32 greedy sequence. The golden cache key
+holds the SHA-256 of the video pixels.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. The full-vocabulary generate function also asserts that vLLM
-expands the video token to the token ids of the reference prompt.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: every
+prompt within ``TOL_MAP``, or an aggregate sigma ratio of at most 1.0, or a
+passing aggregate Bhattacharyya check. The generate function also asserts that
+vLLM expands the video token to the token ids of the reference prompt.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1, the default of
-vLLM Neuron 0.32) on one trn2.48xlarge: 16 of the 128 logical NeuronCores,
-which are 16 physical NeuronCores, with 12 GiB of HBM per rank. The vision
-encoder runs at encoder TP 16 on the same 16 ranks:
+TP 16 at LNC 1 on one trn2.48xlarge (16 of the 128 logical NeuronCores, 12 GiB
+of HBM per rank), with the vision encoder at encoder TP 16 on the same ranks:
 
     pytest contrib/models/llava_next_video/test/integration/test_model.py \
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
 Set ``LLAVA_NEXT_VIDEO_CHECKPOINT_DIR`` to a local snapshot of the pinned
-revision. Without it, the test downloads the pinned revision (about 14 GB)
-from the HuggingFace Hub. A first run computes the references on the host CPU
-(FP32 and BF16 passes of the 7B model) and compiles the graphs, which takes
+revision, or the test downloads it (about 14 GB) from the HuggingFace Hub. A
+first run computes the CPU references and compiles the graphs, which takes
 longer than the vLLM and compiler default timeouts, so the test raises them
 (``_COMPILE_TIMEOUTS``) unless they are set.
 """
@@ -109,9 +92,8 @@ _reference = _local_src.helper("llava_next_video_reference")
 ARCHITECTURE = "LlavaNextVideoForConditionalGeneration"
 
 MODEL_ID = "llava-hf/LLaVA-NeXT-Video-7B-hf"
-# The HF revision that the tests and the README pin. Without
-# LLAVA_NEXT_VIDEO_CHECKPOINT_DIR, the test downloads this revision and serves
-# the local snapshot.
+# The pinned HF revision. Without LLAVA_NEXT_VIDEO_CHECKPOINT_DIR, the test
+# downloads it and serves the local snapshot.
 REVISION = "f417d9edeb69a9eaa88283780332d00ce3c66593"
 CHECKPOINT_ENV = "LLAVA_NEXT_VIDEO_CHECKPOINT_DIR"
 assert (MODEL_ID, REVISION, CHECKPOINT_ENV) == (
@@ -123,9 +105,8 @@ assert (MODEL_ID, REVISION, CHECKPOINT_ENV) == (
 # Text decoder: 32 Q heads and 32 KV heads. TP 16 gives each rank 2 Q heads
 # and 2 KV heads. Vision encoder: 16 heads at encoder TP 16, 1 on each rank.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree, set explicitly because a Kubernetes device plugin can set
-# NEURON_LOGICAL_NC_CONFIG=2. vLLM Neuron 0.32 defaults to 1, where a rank has
-# 12 GiB of HBM. The BF16 weights are 14.1 GB, about 0.9 GB per rank at TP 16.
+# Set explicitly: vLLM Neuron 0.32 defaults to LNC 1, but a Kubernetes device
+# plugin can set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The model length of both cases.
@@ -166,10 +147,10 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 32-layer text graphs and the 23-layer encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# The CPU references run first, then the first start compiles the 32-layer
+# text graphs and the 23-layer encoder graph. vLLM's defaults (600 s for the
+# engine start, 600 s per graph compile, 300 s per model execution) are too
+# short for that.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -188,10 +169,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``LlavaNextVideoForConditionalGeneration``
-    class, which has no ``from_configs``.
+    A spawned child does not inherit the in-process registration and resolves
+    vLLM's own class for the architecture, which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -207,19 +186,16 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer reports 32000 ids, and the LM head scores 32064
-    ids, so each step would return rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference. An id above the tokenizer has no token text, so
-    the request skips the detokenization (``detokenize=False``). The function
-    always decodes ``output_length`` tokens (``ignore_eos``), as the reference
-    does.
+    gets back. The tokenizer reports 32000 ids and the LM head scores 32064, so
+    this function requests all ``vocab_size`` ids and builds every row at that
+    width, the width of the reference. An id above the tokenizer has no token
+    text, so the request skips detokenization. It always decodes
+    ``output_length`` tokens (``ignore_eos``), as the reference does.
 
-    For the video prompt it sends the prompt ids with the one ``<video>`` id
-    and the frames; vLLM expands the video token again, and the function checks
-    that the expanded ids are the reference ids. A teacher-forced re-entry
-    appends tokens after the prompt, and the function sends them after the
-    collapsed ids.
+    For the video prompt it sends the ids with the one ``<video>`` id and the
+    frames, plus any teacher-forced tokens after the prompt; vLLM expands the
+    video token again, and the function checks the result against the
+    reference ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
@@ -285,7 +261,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 at the 2048-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -314,10 +290,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     for key, value in _COMPILE_TIMEOUTS.items():
         os.environ.setdefault(key, value)
 
-    # Register the contrib architecture before the engine builds the model.
     # Pass the class, not a "module:Class" string: vLLM inspects a string
-    # entry by importing the module in a new subprocess, which cannot import a
-    # module loaded from a file location.
+    # entry by importing it in a new subprocess, which cannot import a module
+    # loaded from a file location.
     ModelRegistry.register_model(
         ARCHITECTURE, _local_src.load().LlavaNextVideoForConditionalGeneration
     )
@@ -325,8 +300,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     model_path = _reference.resolve_checkpoint_dir()
     config = _reference.read_config(model_path)
     assert config["architectures"] == [ARCHITECTURE]
-    # The goldens take their target dtype from this config. The checkpoint's
-    # config.json sets bfloat16, the dtype that the engine serves.
+    # The goldens take their target dtype from this config: bfloat16, the
+    # dtype that the engine serves.
     model_config = SimpleNamespace(torch_dtype=getattr(torch, config["torch_dtype"]))
     assert model_config.torch_dtype == torch.bfloat16
     vocab_size = config["text_config"]["vocab_size"]
@@ -373,10 +348,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     )
 
     # The engine core is a fork of this process, which ran the CPU reference
-    # with many OpenMP threads. At startup the engine core runs the video
-    # processor on a dummy video, and with more than one OpenMP thread that
-    # run hung in libgomp in the fork (seen in CPU mode). One thread keeps it
-    # out of OpenMP.
+    # with many OpenMP threads. Its startup run of the video processor on a
+    # dummy video hung in libgomp with more than one thread (in CPU mode).
     os.environ["OMP_NUM_THREADS"] = "1"
 
     # Four of these arguments are required by logit validation, not optional

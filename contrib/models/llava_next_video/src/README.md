@@ -18,10 +18,9 @@ scaling, in BF16. It is registered for the architecture
 | `model.py` | The `lm_head`, the on-device sampler, `embed_multimodal`, the encoder warmup inputs, the KV cache wiring and the weight loading |
 
 `text_model.py` is adapted from the Llama model of vLLM Neuron 0.32.0.1.3.0
-(`vllm_neuron/model/llama3/model.py`). A contrib model cannot import another
-model's package, so the folder holds its own copy. The copy keeps only the
-BF16 tensor-parallel path that this model uses; the differences are listed
-below. The shared building blocks (`NF.*` kernels, `vllm_neuron.nn`, the KV
+(`vllm_neuron/model/llama3/model.py`) and keeps only the BF16
+tensor-parallel path that this model uses; the differences are listed below.
+The shared building blocks (`NF.*` kernels, `vllm_neuron.nn`, the KV
 cache helpers, the weight loaders, the merge of the encoder cache into the
 prompt) come from the plugin.
 
@@ -80,13 +79,11 @@ prompt) come from the plugin.
 
 The plugin finds the encoder hooks of a model (`SupportsSpatialMerge`,
 `SupportsEncoderBudget`, `SupportsEncoderCacheLayout`) through its own model
-registry, which does not hold contrib models. For this model it therefore uses
-its defaults: one encoder cache block holds `encoder_attention_block_size`
-rows (576, four frames of 144 rows), and there is no per-step encoder budget.
-`embed_multimodal` reads the block size from the cache and fills the blocks
-densely, so it works with any block size, and it runs a video with more frames
-than the largest bucket in more than one encoder call. The factory declares
-none of these hooks.
+registry, which does not hold contrib models, so the factory declares none of
+them and the plugin uses its defaults: one encoder cache block holds
+`encoder_attention_block_size` rows (576, four frames of 144 rows), and there
+is no per-step encoder budget. `embed_multimodal` reads the block size from
+the cache and fills the blocks densely, so it works with any block size.
 
 ## Kernel paths
 

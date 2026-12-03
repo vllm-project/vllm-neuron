@@ -10,7 +10,7 @@ run their torch paths. The reference is the ``transformers``
 ``LlavaNextVideoForConditionalGeneration`` with the same weights. The tiny
 geometry keeps what the 7B model has: 2 Q heads and 2 KV heads on each rank
 (the 7B model at TP 16), linear RoPE scaling 2.5, a CLIP tower whose feature
-layer -2 skips the last layer, and the 2 x 2 average pool (16 patches and 4
+layer -2 skips the last layer, and the 2 x 2 average pool (64 patches and 16
 video tokens per frame).
 
 1. ``test_weight_shards_reconstruct_checkpoint``: the shards of the 2 ranks
@@ -19,12 +19,12 @@ video tokens per frame).
    tokens of a 3-frame video (two encoder runs of the 2-frame bucket, the
    second with a padding block) and of a 2-frame video into the encoder
    cache. They match the HF ``get_video_features`` (FP32 and BF16,
-   three-way) for cache blocks of 16 rows (one encoder attention block, the
-   layout that the model runner gives a contrib model), 4 rows (one frame)
-   and 3 rows (a frame across two blocks). The padding rows write to the
+   three-way) for cache blocks of 64 rows (one encoder attention block, the
+   layout that the model runner gives a contrib model), 16 rows (one frame)
+   and 24 rows (a frame across two blocks). The padding rows write to the
    scratch block only.
 3. ``test_video_prefill_and_decode_match_hf``: one prefill step of a prompt
-   with the video tokens, padded to a 32-token bucket with the write slot -1,
+   with the video tokens, padded to a 64-token bucket with the write slot -1,
    with the video tokens merged through the encoder slot mapping, then 3
    decode steps on the paged KV cache. The logits match HF (three-way), and
    the padding writes do not reach the last KV block.
