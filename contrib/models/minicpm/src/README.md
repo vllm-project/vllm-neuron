@@ -83,20 +83,20 @@ Hub model id it downloads the files at the engine's `--revision`.
   max_model_len`).
 - Decode builds the causal mask with `NF.gen_attention_decode_mask`, runs
   `NF.attention_decode` without the in-kernel cache update, and writes the new
-  K/V with `scatter_new_kv` (one KV head per rank: an `index_put_` at the
-  `paged_slot_indices` coordinates). Both map padding slots through
+  K/V with `scatter_new_kv` (with one KV head per rank, an `index_put_` at
+  the `paged_slot_indices` coordinates). Both map padding slots through
   `paged_slot_indices`.
 
 ## Feature Status
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP sizes that divide the 36 heads and the 5760 MLP columns and give an even head count per rank: TP 1, 2, 3, 6, 9 and 18. The integration test runs TP 2 at LNC 1 (device results pending); TP 2 runs in the CPU unit tests, and the other sizes are only built there. |
-| Context length | 4096 positions in the checkpoint. The integration test uses a 2048-token model length with short prompts only; longer contexts are untested. |
-| Single-step prefill (segmented prefill off) | The integration test path: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
+| Tensor parallelism | TP sizes that divide the 36 heads and the 5760 MLP columns and give an even head count per rank: TP 1, 2, 3, 6, 9 and 18. TP 2 at LNC 1 ran on Trn2 (integration test and serve smoke) and runs in the CPU unit tests; the CPU unit tests only build the layers at the other sizes. |
+| Context length | 4096 positions in the checkpoint. Logits are validated at a 2048-token model length on 7- and 12-token prompts plus 16 decode tokens. The long-prompt serve smoke ran a 1,448-token prompt with 512 generated tokens and checks token counts only. Logit accuracy at longer contexts and other model lengths are untested. |
+| Single-step prefill (segmented prefill off) | The integration test and serve path: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
 | Chunked prefill with segmented prefill | CPU unit tests only (NKI kernels in the simulator and torch fallbacks). |
-| On-device sampling | Greedy (`all_greedy`) in the integration test. Other sampling settings are untested. |
-| Batch size | Batch 1 and 4 in the integration test, with the same prompt in every row. |
+| On-device sampling | Greedy (`all_greedy`) in the integration test and the serve smoke. Other sampling settings are untested. |
+| Batch size | Batch 1 and 4 in the integration test, with the same prompt in every row. The serve smoke also ran one request with three different prompts (text output only, no logit check). |
 | Quantization, FP8 KV cache | Not supported; the factory refuses them. |
 | RoPE scaling | Not supported; the factory refuses a RoPE type other than `default`. |
 | MiniCPM-MoE checkpoints | Not supported; the factory refuses `num_experts`. |
