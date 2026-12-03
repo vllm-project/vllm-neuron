@@ -598,9 +598,8 @@ class GPT2MLP(nn.Module):
         # bias there; with skip_gate the kernel adds no gate bias, so the
         # result does not change. The TKG down projection gives the activation
         # dtype (BF16). The CTE path gets no gate bias and gives an FP32
-        # result, which keeps the FP32 accumulation through the TP reduction.
-        # The output dtype is a dtype name, as in the plugin's MXFP8 Llama3
-        # and Qwen3 MLP calls.
+        # result (the kernel takes the dtype by name), which keeps the FP32
+        # accumulation through the TP reduction.
         is_tkg = hidden_states.shape[0] <= TKG_BS_SEQLEN_THRESHOLD
         output = NF.mlp(
             hidden_states,

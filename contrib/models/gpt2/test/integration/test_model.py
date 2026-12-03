@@ -11,19 +11,16 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM 0.32 ships
-its own ``GPT2LMHeadModel``; the registration replaces that entry with this
-implementation.
+it builds the engine (option 1 in ``contrib/README.md``), loading the factory
+from this folder through ``test/_local_src.py``. The registration replaces the
+``GPT2LMHeadModel`` that vLLM 0.32 ships.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early when
+vLLM's engine-core and worker processes inherit the registration because the
+offline ``LLM(...)`` path forks them, the default for a Python script.
+``_require_fork_start_method`` fails the test early when
 ``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. After
-``pip install -e contrib/models/gpt2`` the package's general-plugin entry point
-registers the same factory in every process, so either way works.
+``pip install -e contrib/models/gpt2`` the entry point registers the same
+factory in every process, so either way works.
 
 Checkpoint
 ----------
@@ -57,10 +54,8 @@ Prompts and context length
 Two short prompts (6 and 11 tokens with the pinned tokenizer), each followed
 by ``OUTPUT_LENGTH`` generated tokens. Every case configures the model's
 1,024-token ``n_positions`` as ``max_model_len``, but the longest sequence
-that the test validates is 11 + 16 = 27 tokens. GPT-2 has no position-dependent
-feature (no sliding window, no ALiBi, no chunked or local attention) that a
-short prompt cannot reach, so the test has no long-prompt case; logit accuracy
-at longer contexts is untested.
+that the test validates is 11 + 16 = 27 tokens; logit accuracy at longer
+contexts is untested.
 """
 
 import os
@@ -105,10 +100,8 @@ TOL_MAP = {
 TENSOR_PARALLEL_SIZE = TP
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
-# test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 weights of one TP 2 rank take about
-# 0.2 GB.
+# test sets it explicitly because some environments (for example the
+# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
