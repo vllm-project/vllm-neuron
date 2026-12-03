@@ -14,7 +14,7 @@ prompts have 200 tokens, so they cross the 32-token sliding window, give one
 HCA entry (ratio 128) and 50 CSA entries (ratio 4), and the 8 decoded tokens
 read all of them back from the KV cache.
 
-Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
+Accuracy check: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing) and compares the full-vocabulary raw logits of every step
 with ``assert_close_three_way`` (FP32 HF, BF16 HF, vLLM), with its default
 bounds.
