@@ -129,22 +129,23 @@ window), and the factory refuses a `max_model_len` above the window.
 
 ## Feature Status
 
-Device results for vLLM Neuron 0.32.0.1.3.0 are pending (see the validation
-report in `../README.md`). The rows below say what the code supports and what
-the CPU unit tests cover.
+The rows below say what the code supports and which tests cover it on vLLM
+Neuron 0.32.0.1.3.0: the integration test and the two serve smokes on one
+`trn2.48xlarge` at TP 8 and LNC 1 (see the validation report in
+`../README.md`), and the CPU unit tests.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 40 Q heads and the 17920 MLP columns (TP 1, 2, 4, 5, 8, 10, 20 and 40), with zero KV-group padding where the KV heads do not split. The integration test runs TP 8 at LNC 1 (8 Q heads and 2 KV heads per rank after the padding). The tiny end-to-end CPU test runs TP 2 with the same per-rank head counts; the TP 4 shards are loaded and TP 8 and TP 20 are only built in the CPU unit tests. |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Runs in the tiny end-to-end CPU test at TP 2. |
-| Block skip connections | Supported. The CPU unit tests check them against the layer loop of the checkpoint's model, and the tiny end-to-end CPU test runs them in the full model. |
-| Head padding (zero KV groups) | Supported. The CPU unit tests check the padded head counts, the QKV shards at TP 2, 4, 8 and 20 and the o_proj shards at TP 4 and 8, the shards that a tiny checkpoint loads at TP 2 and 4, and the tiny end-to-end CPU test runs a rank with a zero KV group. |
+| Tensor parallelism | The code supports TP sizes that divide the 40 Q heads and the 17920 MLP columns (TP 1, 2, 4, 5, 8, 10, 20 and 40), with zero KV-group padding where the KV heads do not split. The integration test and the serve smokes ran TP 8 at LNC 1 on Neuron (8 Q heads and 2 KV heads per rank after the padding). The tiny end-to-end CPU test runs TP 2 with the same per-rank head counts; the CPU unit tests load weights at TP 1, 2 and 4 and only build TP 20. Other TP sizes are untested on Neuron. |
+| Sequence parallelism (prefill) | Supported: attention and MLP all-gather before and reduce-scatter after. Runs in every prefill at TP > 1: on Neuron at TP 8 in the integration test and the serve smokes, and in the tiny end-to-end CPU test at TP 2. |
+| Block skip connections | Supported. The integration test validates the logits of the full model with them on Neuron at TP 8. The CPU unit tests check them against the layer loop of the checkpoint's model, and the tiny end-to-end CPU test runs them in the full model. |
+| Head padding (zero KV groups) | Supported. The integration test runs it on Neuron at TP 8 (ranks 5 to 7 hold only zero heads). The CPU unit tests check the padded head counts, the QKV shards at TP 2, 4, 8 and 20 and the o_proj shards at TP 4 and 8, the shards that a tiny checkpoint loads at TP 2 and 4, and the tiny end-to-end CPU test runs a rank with a zero KV group. |
 | Vocabulary padding | Supported by the code. The CPU unit tests check the logit mask and the sampler mask padding at TP 20 geometry. TP 8 has no padding columns. |
-| Context length | The integration test validates the logits of two short prompts at a 2040-token model length. The accuracy of longer prompts, and model lengths other than 2040, are untested. Model lengths above 2047 are refused. |
-| Single-step prefill (segmented prefill off) | The integration test and the serve command use it: each prompt prefills in one step, padded to the 2040-token prefill bucket. |
+| Context length | The integration test validates the logits of two short prompts (6 and 11 tokens, 16 generated tokens each) at a 2040-token model length. The long-prompt serve smoke runs one 1,459-token prompt with 512 generated tokens and checks only the token counts and the finish reason. The accuracy of longer prompts, and model lengths other than 2040, are untested. Model lengths above 2047 are refused. |
+| Single-step prefill (segmented prefill off) | Runs on Neuron in the integration test and the serve smokes: each prompt prefills in one step, padded to the 2040-token prefill bucket. |
 | Chunked prefill with segmented prefill | Untested. |
-| On-device sampling | The integration test uses greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. Other batch sizes are untested. |
+| On-device sampling | The integration test and the serve smokes use greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
+| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. The serve smoke sends one request with 3 different prompts, which is not compared with a reference. Other batch sizes are untested. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16 and `fp8_packed_kv`. |
 | Projection biases, tied embeddings | Not supported. The factory refuses `attention_bias: true`, `mlp_bias: true` and `tie_word_embeddings: true`. |
