@@ -1,50 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib ERNIE 4.5 MoE model on Neuron.
+"""Integration test for the ERNIE 4.5 MoE contrib model, served through vLLM.
 
-The test serves ``baidu/ERNIE-4.5-21B-A3B-PT`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
-
-Scope
------
-* One trn2.48xlarge, TP 4 at LNC 2 (8 physical NeuronCores). ERNIE-4.5-21B-A3B
-  has 20 Q heads and 4 KV heads, so TP 4 gives 5 Q heads and 1 KV head per
-  rank, and the 1536-wide expert MLPs split into 384 columns per rank. The
-  BF16 weights are about 11 GB per rank at TP 4, which does not fit in the
-  12 GiB of HBM per rank at LNC 1, so the test sets ``logical_nc_config`` to 2
-  (24 GiB per rank).
-* A model length of 4,096 tokens, at batch 1 and batch 4.
-  ``max_num_batched_tokens`` equals the model length, so each prompt prefills
-  in one step.
-* Two short prompts and 16 decoded tokens for each prompt, with the template
-  tolerance map except K5, which is 0.04 (the comment in ``TOL_MAP`` gives the
-  measured reason). ERNIE 4.5 MoE has full causal attention with RoPE and no
-  sliding window, ALiBi or chunked attention, so the test has no long-prompt
-  case. Logit accuracy at longer prompts is untested.
-
-The test asserts ``result.passed``. It is true when every prompt passes its
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
-(``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
-check (``agg_bc``) passes.
+The test serves ``baidu/ERNIE-4.5-21B-A3B-PT`` with the implementation in
+``contrib/models/ernie4_5_moe/src/`` and compares the raw per-token logits with
+a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM also ships an
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry.register_model`` before it builds the engine (option 1 in
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM ships its own
 ``Ernie4_5_MoeForCausalLM``, so a spawned child would build vLLM's class
-instead. The test therefore fails early with an explanation unless
-``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+instead; the test fails early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset
+or ``fork``.
 
 Running
 -------
-Serving the model needs Neuron hardware (8 physical NeuronCores). The first
-run computes the HuggingFace references on the host CPU and compiles the
-Neuron graphs, so raise the engine-start and compile time limits::
+The configuration below needs one trn2.48xlarge: TP 4 at LNC 2, a 4,096-token
+model length, batch 1 and batch 4. The first run computes the HuggingFace
+references on the host CPU and compiles the Neuron graphs, so raise the
+engine-start and compile time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600 \
@@ -54,6 +33,16 @@ Neuron graphs, so raise the engine-start and compile time limits::
 Set ``ERNIE45_MOE_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, the test downloads the pinned revision (about 44 GB) from the
 Hugging Face Hub.
+
+Logit validation
+----------------
+``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
+``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
+teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
+returns the dense per-token vLLM logits, and ``multi_prompt_logit_validation``
+compares the two. The test asserts ``result.passed``: every prompt passes its
+two-way check against ``TOL_MAP``, or the aggregate sigma ratio is at most 1.0,
+or the aggregate Bhattacharyya check passes.
 """
 
 import importlib.util
@@ -96,8 +85,10 @@ CHECKPOINT_ENV = "ERNIE45_MOE_CHECKPOINT_DIR"
 # Namespaces the cached HF goldens by the checkpoint revision.
 GOLDEN_VARIANT = f"rev_{REVISION[:12]}"
 
-# One trn2.48xlarge, TP 4 at LNC 2: 20 Q heads and 4 KV heads, so each rank
-# has 5 Q heads and 1 KV head.
+# TP 4 at LNC 2 on one trn2.48xlarge: each rank has 5 of the 20 Q heads and
+# 1 of the 4 KV heads. The model weights take 10.31 GiB per rank, which would
+# leave less than 1.7 GiB of the 12 GiB per rank at LNC 1, so the test sets
+# LNC 2 (24 GiB per rank).
 TENSOR_PARALLEL_SIZE = 4
 LOGICAL_NC_CONFIG = 2
 
@@ -114,20 +105,13 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The template tolerance map with one change: K5 is 0.04 (the template uses
-# 0.03). The argmax (divergence) lower bound stays at the strict 1e-5 on every
-# key: a nonzero divergence is a real correctness bug and must not be widened
-# to hide it.
+# The bf16 dense-golden tolerance map, with K5 at 0.04 instead of 0.03: at
+# generated token 1 of the second prompt the CPU BF16 reference is 0.0391
+# (L-inf) from FP32 and Neuron is 0.0079 (batch 1) and 0.0083 (batch 4), and
+# the K5 error against the BF16 reference there is 0.0332 and 0.0388. The
+# argmax (divergence) lower bound stays strict at 1e-5 on every key: a nonzero
+# divergence is a real correctness bug and must not be widened to hide it.
 TOL_MAP = {
-    # K5 is 0.04 on trn2 at TP 4 and LNC 2 (vLLM Neuron 0.32.0.1.3.0). One
-    # early token of the second prompt, generated token 1, is numerically
-    # sensitive: the CPU BF16 reference is itself 0.0391 (L-inf) from FP32
-    # there, while the Neuron logits are 0.0079 (batch 1) and 0.0083 (batch 4)
-    # from FP32. The measured K5 error against the BF16 reference at that token
-    # is 0.0332 at batch 1 and 0.0388 at batch 4. Every other token of that
-    # prompt is within K5 0.03, and the worst K5 of the first prompt is 0.0107
-    # (batch 1) and 0.0104 (batch 4). No token diverges in argmax, and K50,
-    # K1000 and All are within the template bounds, so they are unchanged.
     "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),
@@ -155,9 +139,7 @@ def _checkpoint_path() -> str:
 def _require_fork_start_method() -> None:
     """Fail unless vLLM's child processes inherit this process's registry.
 
-    The registration below reaches the engine core and the workers only when
-    they are forks of this process. vLLM ships its own
-    ``Ernie4_5_MoeForCausalLM``, so a spawned child would resolve vLLM's class,
+    A spawned child would resolve vLLM's own ``Ernie4_5_MoeForCausalLM``,
     which has no ``from_configs``, and fail with an error that does not name
     the cause.
     """
@@ -175,17 +157,15 @@ def _require_fork_start_method() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes:
 
-    * That helper requests ``tokenizer.vocab_size`` logprobs and sizes each
-      row from the largest id it gets back. The ERNIE 4.5 tokenizer has
-      100,295 base ids and the model scores 103,424, so a row can miss ids or
-      change width from one step to the next. This function requests all
-      ``vocab_size`` ids and builds every row with that width, the width of
-      the HF reference.
-    * The HF reference decodes exactly ``output_length`` tokens and does not
-      stop at the end-of-text token. This function sets ``ignore_eos=True``,
-      so that vLLM also returns ``output_length`` tokens for each prompt.
+    * It requests all ``vocab_size`` logprobs and builds every row with that
+      width, the width of the HF reference. The plugin helper requests
+      ``tokenizer.vocab_size`` (100,295 base ids, against 103,424 model ids)
+      and sizes each row from the largest id it gets back, so a row can miss
+      ids or change width from one step to the next.
+    * It sets ``ignore_eos=True``, so that vLLM returns ``output_length``
+      tokens for each prompt, as the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -237,8 +217,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# TP 4 at LNC 2 with the 4,096-token model length, at batch 1 and at batch 4.
-# Each pair compiles its own graphs, so the list stays short.
+# Batch 1 and batch 4 at the 4,096-token model length. Each pair compiles its
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -267,13 +247,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     _require_fork_start_method()
 
-    # Register the contrib architecture before the engine builds the model.
-    # This replaces vLLM's own entry for the same architecture string.
-    #
-    # Pass the class object, not the ``"module:Class"`` string form: vLLM
-    # inspects a string registration by importing it in a fresh interpreter,
-    # which cannot import a module that ``_local_src`` loaded from a file
-    # location. A class object is inspected in this process instead.
+    # Register the contrib class in place of vLLM's own entry. Pass the class
+    # object, not the ``"module:Class"`` string form: vLLM inspects a string
+    # registration by importing it in a fresh interpreter, which cannot import
+    # a module that ``_local_src`` loaded from a file location.
     ModelRegistry.register_model(ARCHITECTURE, getattr(_local_src.load(), ARCHITECTURE))
 
     model_path = _checkpoint_path()
