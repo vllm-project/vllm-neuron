@@ -18,15 +18,16 @@ of this process, so the test requires the ``fork`` start method.
 
 Prompts
 -------
-The two text prompts of ``PROMPTS`` and one video prompt: one user turn with
-``VIDEO_QUESTION`` and the four 336 x 336 frames that
+The text prompt of ``PROMPTS`` (13 tokens) and one video prompt: one user turn
+with ``VIDEO_QUESTION`` and the four 336 x 336 frames that
 ``llava_next_video_reference.make_video`` draws. vLLM expands its ``<video>``
 token to 4 x 144 = 576 video tokens (595 prompt tokens), and the vision
-encoder runs the four frames in one call of its 2304-patch bucket. Each prompt
-generates ``OUTPUT_LENGTH`` tokens at a 2048-token model length and prefills
-in one step. The text decoder has full causal attention on every layer, so
-there is no long-prompt case; logit accuracy past 595 prompt tokens is
-untested.
+encoder runs the four frames in one call of its 2304-patch bucket. Both
+prompts hold the first sentence delimiter of the sequence (see ``PROMPTS``)
+before their last token. Each prompt generates ``OUTPUT_LENGTH`` tokens at a
+2048-token model length and prefills in one step. The text decoder has full
+causal attention on every layer, so there is no long-prompt case; logit
+accuracy past 595 prompt tokens is untested.
 
 Logit validation
 ----------------
@@ -126,9 +127,22 @@ LIMIT_MM_PER_PROMPT = {"video": 1}
 
 # Text prompts to validate. The reference logits come from these same prompts,
 # so no expected text or logits are hard-coded here.
+#
+# The vicuna-7b decoder writes a residual activation of about 2,500 on the
+# first "." or newline of a sequence (and on the newlines right after it), and
+# its layer 30 cancels it again. At such a token the BF16 logits depend on how
+# that cancellation rounds: the CPU BF16 reference is up to 0.12 (max |error| /
+# max |FP32 logit|) away from FP32 there, against about 0.006 at other tokens.
+# "The color of the sky is", "A short summary of the history of the printing
+# press:" and "The human genome contains approximately three billion base
+# pairs of DNA, ..." each score such a token (generated token 13, tokens 1 to
+# 3, token 0). For the printing-press prompt, 13 of 15 CPU BF16
+# runs that differ only in how the tensor-parallel partial sums are split and
+# added (TP 2 to 32) fail TOL_MAP against the CPU BF16 reference. This prompt,
+# like the video prompt, has its first delimiter before its last token, so
+# none of the validated logits is computed at it.
 PROMPTS = [
-    "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    "[INST] Name three prime numbers. [/INST]",
 ]
 # The question of the video prompt.
 VIDEO_QUESTION = _reference.VIDEO_QUESTION

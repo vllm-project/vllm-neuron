@@ -124,7 +124,7 @@ checks of the kernel, so the choice is the same as the one `NF.mlp` makes.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts | Device results pending | `test/integration/test_model.py` (two short prompts); `test/unit/test_tiny_model_cpu.py` and `test/unit/test_engine_cpu.py` on CPU |
+| Text prompts | Device results pending | `test/integration/test_model.py` (one 13-token prompt); `test/unit/test_tiny_model_cpu.py` and `test/unit/test_engine_cpu.py` on CPU |
 | Video prompts (one video per prompt, 4 frames) | Device results pending | `test/integration/test_model.py` (one 4-frame video, 576 video tokens); `test/unit/test_tiny_model_cpu.py` and `test/unit/test_engine_cpu.py` on CPU |
 | Videos with more frames than the largest bucket | CPU only | `test/unit/test_tiny_model_cpu.py` (a 3-frame video in two encoder calls of a 2-frame bucket) |
 | Image input | No | vLLM's processor of this model takes videos only; `embed_multimodal` rejects image pixels |

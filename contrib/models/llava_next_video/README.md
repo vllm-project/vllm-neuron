@@ -229,15 +229,21 @@ tokenizer files.
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at
 TP 16 and LNC 1 and validates its logits against the `transformers`
 `LlavaNextVideoForConditionalGeneration` of the checkpoint on the host CPU. It
-runs batch 1 and batch 4 at a 2048-token model length with three prompts of
-16 greedy tokens each: `"The color of the sky is"`,
-`"A short summary of the history of the printing press:"`, and a video request
-with four 336 x 336 frames drawn in the test (576 video tokens, 595 prompt
-tokens). The test asserts `result.passed` of `multi_prompt_logit_validation`,
-and it checks that vLLM expands the video token to the HF processor's token
-ids. It needs 16 NeuronCores of one `trn2.48xlarge`. It registers the
-architecture in its own process, so it fails early unless
-`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
+runs batch 1 and batch 4 at a 2048-token model length with two prompts of 16
+greedy tokens each: the text prompt `"[INST] Name three prime numbers. [/INST]"`
+(13 tokens) and a video request with four 336 x 336 frames drawn in the test
+(576 video tokens, 595 prompt tokens). The vicuna-7b decoder writes a residual
+activation of about 2,500 on the first `.` or newline of a sequence, and at
+that token the CPU BF16 reference is up to 0.12 (max |error| / max |FP32
+logit|) away from FP32, against about 0.006 elsewhere. Both prompts have that
+token before their last token, so none of the validated logits is computed at
+it. The short prompts `"The color of the sky is"` and
+`"A short summary of the history of the printing press:"` generate it within
+their 16 tokens. The test asserts `result.passed` of
+`multi_prompt_logit_validation`, and it checks that vLLM expands the video
+token to the HF processor's token ids. It needs 16 NeuronCores of one
+`trn2.48xlarge`. It registers the architecture in its own process, so it
+fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`:
 
 ```bash
 pytest contrib/models/llava_next_video/test/integration/test_model.py \
