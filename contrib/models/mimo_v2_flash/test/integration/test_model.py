@@ -1,72 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib MiMo-V2-Flash model on Neuron.
+"""Integration test for the MiMo-V2-Flash contrib model, served through vLLM on Neuron.
 
-The test serves ``XiaomiMiMo/MiMo-V2-Flash`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``XiaomiMiMo/MiMo-V2-Flash`` with the implementation in
+``contrib/models/mimo_v2_flash/src/`` and compares the raw per-token logits
+with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Scope
------
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  cores). MiMo-V2-Flash has 64 Q heads, 4 KV heads in the 9 full-attention
-  layers and 8 KV heads in the 39 sliding-window layers. TP 64 gives 1 Q head
-  and 1 KV head per rank (each full-layer KV head on 16 ranks, each
-  sliding-layer KV head on 8 ranks), and 4 of the 256 experts per rank. The FP8
-  checkpoint becomes about 618 GB of BF16 weights (the multi-token prediction
-  modules are not loaded), about 9.9 GB per rank, and LNC 2 gives each rank
-  24 GiB of HBM. The test sets ``logical_nc_config`` to 2.
-* ``HF_OVERRIDES`` clears ``quantization_config``: the model converts the FP8
-  weights to BF16 itself at load time, and vLLM Neuron does not accept the
-  ``fp8`` quantization method of the checkpoint config.
-* A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
-  equals the model length, so each prompt prefills in one step.
-* Three prompts: the two short template prompts, and one prompt of 300 to 400
-  tokens. 39 of the 48 layers attend over a 128-token sliding window, which the
-  short prompts (6 and 11 tokens, plus 16 decoded tokens) do not reach. The long
-  prompt crosses the window in the prefill and in every decode step. Logit
-  accuracy at longer prompts is untested.
-* 16 decoded tokens for each prompt and the template tolerance map.
-
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes. A case can pass on an aggregate
-score while a prompt fails its two-way check, so the test also asserts the
-per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt.
+Configuration
+-------------
+One trn2.48xlarge at TP 64 and LNC 2: 1 Q head, 1 KV head and 4 of the 256
+experts per rank, about 9.9 GB of BF16 weights in the 24 GiB of HBM of each
+rank. ``HF_OVERRIDES`` clears ``quantization_config``, because the model
+converts the FP8 weights to BF16 at load time and vLLM Neuron does not accept
+the ``fp8`` method of the checkpoint config. Both cases use a 2,048-token model
+length, and each prompt prefills in one step. Besides the two short template
+prompts, ``LONG_PROMPT`` (300 to 400 tokens) crosses the 128-token sliding
+window of 39 of the 48 layers. ``result.passed`` can accept a case on an
+aggregate score while a prompt fails its two-way check, so the test also
+asserts ``PER_PROMPT_CHECKS`` for every prompt.
 
 HF reference
 ------------
-The reference is the transformers ``MiMoV2FlashForCausalLM`` (not the remote
-code of the checkpoint) with eager attention, the transformers attention that
-applies the sinks, loaded on CPU. The transformers FP8 loader needs
-``accelerate``, which the vLLM Neuron image does not install, and it derives
-the block height from the shape of the scale grid, which gives 96-row blocks
-for the full-layer ``k_proj`` (its grid has 128 + 64 rows for each head). So
+The transformers ``MiMoV2FlashForCausalLM`` with eager attention (which
+applies the sinks), on CPU. The transformers FP8 loader needs ``accelerate``,
+which the vLLM Neuron image does not install, and derives 96-row blocks for
+the full-layer ``k_proj`` (its grid has 128 + 64 rows for each head). So
 ``SingleLoadReference`` (in ``test/mimo_v2_flash_test_utils.py``) loads the
 checkpoint without its ``quantization_config`` and applies each
-``weight_scale_inv`` with
-``(fp8.float() * scale).to(dtype)`` over the grid of the weight. It loads the
-model one time in FP32 (about 1.24 TB of host memory) and casts that copy in
-place to BF16 for the second pass. The cast gives the weights of a BF16 load.
+``weight_scale_inv`` over the grid of its weight. It loads the model one time
+in FP32 (about 1.24 TB of host memory) and casts that copy in place to BF16
+for the second pass.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own
-``MiMoV2FlashForCausalLM``, so a spawned child would build vLLM's class
-instead. The test therefore skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is
-unset or ``fork``.
+The test loads the factory from ``src/`` through ``test/_local_src.py`` and
+registers it with ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM ships its own
+``MiMoV2FlashForCausalLM``, which a spawned child would build instead, so the
+test skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the HF
-reference on CPU and compiles the Neuron graphs, so raise the engine-start,
-compile and first-step time limits::
+The first run computes the HF reference and compiles the Neuron graphs, so
+raise the engine-start, compile and first-step time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \\
@@ -75,8 +53,8 @@ compile and first-step time limits::
         -v -s --timeout=28800
 
 Set ``MIMO_V2_FLASH_CHECKPOINT_DIR`` to a local snapshot of the pinned
-revision. Without it, the test downloads the pinned revision from the Hugging
-Face Hub (about 313 GB of FP8 weights).
+revision. Without it, the test downloads the pinned revision (about 313 GB of
+FP8 weights).
 """
 
 import importlib.util
@@ -118,8 +96,7 @@ REVISION = "7bcd25152243a37043045e8196144c8b65e11494"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "MIMO_V2_FLASH_CHECKPOINT_DIR"
 
-# One trn2.48xlarge, TP 64 at LNC 2: 64 Q heads, and 4 (full layers) or 8
-# (sliding layers) KV heads, so each rank has 1 Q head and 1 KV head.
+# One trn2.48xlarge, TP 64 at LNC 2: 1 Q head and 1 KV head per rank.
 TENSOR_PARALLEL_SIZE = 64
 LOGICAL_NC_CONFIG = 2
 
@@ -214,11 +191,9 @@ def _checkpoint_path() -> str:
 def _require_fork_start_method() -> None:
     """Skip unless vLLM's child processes inherit this process's registry.
 
-    The registration below reaches the engine core and the workers only when
-    they are forks of this process. vLLM ships its own
-    ``MiMoV2FlashForCausalLM``, so a spawned child would resolve that class,
-    which has no ``from_configs``, and fail with an error that does not name
-    the cause.
+    A spawned child would resolve vLLM's own ``MiMoV2FlashForCausalLM``, which
+    has no ``from_configs``, and fail with an error that does not name the
+    cause.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -250,14 +225,12 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
 
-    * That helper requests ``tokenizer.vocab_size`` logprobs and sizes each
-      row from the largest id it gets back. The model scores 152,576 ids, and
-      the tokenizer reports 151,643, so a row would miss ids. This function
-      requests all ``vocab_size`` ids and builds every row with that width,
-      the width of the HF reference.
-    * The HF reference decodes exactly ``output_length`` tokens and does not
-      stop at the end-of-text token. This function sets ``ignore_eos=True``,
-      so that vLLM also returns ``output_length`` tokens for each prompt.
+    * It requests all ``vocab_size`` ids and builds every row with that width,
+      the width of the HF reference. The plugin helper requests
+      ``tokenizer.vocab_size`` logprobs; the model scores 152,576 ids and the
+      tokenizer reports 151,643, so its rows would miss ids.
+    * It sets ``ignore_eos=True``, so that vLLM returns ``output_length``
+      tokens for each prompt, as the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -339,13 +312,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     _require_fork_start_method()
 
-    # Register the contrib architecture before the engine builds the model.
-    # This replaces vLLM's own entry for the same architecture string.
-    #
-    # Pass the class object, not the ``"module:Class"`` string form: vLLM
-    # inspects a string registration by importing it in a fresh interpreter,
-    # which cannot import a module that ``_local_src`` loaded from a file
-    # location. A class object is inspected in this process instead.
+    # Replace vLLM's own entry for this architecture before the engine builds
+    # the model. Pass the class object: vLLM inspects a ``"module:Class"``
+    # string in a fresh interpreter, which cannot import a module that
+    # ``_local_src`` loaded from a file location.
     ModelRegistry.register_model(
         ARCHITECTURE, getattr(_local_src.src_package(), ARCHITECTURE)
     )
