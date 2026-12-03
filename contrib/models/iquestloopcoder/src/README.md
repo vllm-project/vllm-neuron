@@ -147,38 +147,42 @@ the HF remote code. Three places sum or mix in FP32 and round to BF16 once:
 
 | Item | Per rank |
 |---|---|
-| Weights (with the pad heads and the gate's Q projection) | About 10.8 GB (10.0 GiB) |
+| Weights (with the pad heads and the gate's Q projection) | 10.05 GiB (logged by every worker at TP 8 and LNC 2) |
 | KV cache, both caches (2 x 80 layers, 1 KV head, BF16) | 80 KiB per token |
 
 The loop-1 decode gate needs the rotated Q, and the decode kernel does not
 return Q, so each layer also keeps the Q weight on its own (`q_proj_weight`,
-about 0.6 GB of the total at TP 8). At LNC 1 a rank has 12 GiB of HBM, so the
-serve example and the integration test use LNC 2 (24 GiB per rank).
+about 0.6 GB of the total at TP 8). At LNC 1 a rank has 12 GiB of HBM, which
+would leave less than 2 GiB for both KV caches and the runtime, so the serve
+example and the integration test use LNC 2 (24 GiB per rank). LNC 1 is
+untested. At LNC 2, vLLM sizes the KV cache to 86,816 tokens.
 
 ## Feature status
 
 The statuses come from the code in this folder and from what the tests in
 `test/` run. "Device integration test" means that
-`test/integration/test_model.py` runs the feature on Neuron (TP 8 at LNC 2, a
-2048-token model length, two short prompts of 6 and 11 tokens and one long
-prompt of up to 2,016 tokens, 16 validated tokens each, batch 1 and 4); its
-results are pending in the validation report of the model folder's
-`README.md`.
+`test/integration/test_model.py` runs the feature on Neuron and compares its
+logits with the reference (TP 8 at LNC 2, a 2048-token model length, two short
+prompts of 6 and 11 tokens and one long prompt of 2,014 tokens, 16 validated
+tokens each, batch 1 and 4). "Serve smoke" means that the `vllm serve` run of
+the validation report exercises it without a reference comparison. Both ran on
+vLLM Neuron 0.32.0.1.3.0; the results are in the validation report of the
+model folder's `README.md`.
 
 | Feature | Status |
 |---|---|
-| BF16 checkpoint and compute | Device integration test (results pending) |
-| TP 8, LNC 2, single node | Device integration test (results pending) |
+| BF16 checkpoint and compute | Device integration test; serve smoke |
+| TP 8, LNC 2, single node | Device integration test; serve smoke |
 | TP 2 | CPU mode only, with tiny random-weight models (one decoder layer at TP 8 with the 40/8 head layout also runs in CPU mode) |
-| Loop-1 window in prefill (prompt longer than 64 tokens) | Device integration test, long prompt (results pending); CPU mode with tiny models |
-| Loop-1 window in decode (past position 64) | Device integration test, long prompt (results pending); CPU mode with tiny models |
+| Loop-1 window in prefill (prompt longer than 64 tokens) | Device integration test, long prompt (2,014 tokens); serve smoke, 1,450-token prompt; CPU mode with tiny models |
+| Loop-1 window in decode (past position 64) | Device integration test, long prompt (16 generated tokens after the 2,014-token prompt); serve smoke, 512 tokens after a 1,450-token prompt; CPU mode with tiny models |
 | Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step) |
-| Fused decode attention kernel | Device integration test (16 decode steps per prompt) |
-| On-device greedy sampling | Device integration test |
+| Fused decode attention kernel | Device integration test (generated tokens 1 to 15 of each prompt); serve smoke |
+| On-device greedy sampling | Device integration test; serve smoke |
 | Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False`; the tokenizer cannot decode the padding ids |
-| Context up to 2,032 positions (prompt plus 16 generated tokens) | Device integration test (results pending) |
+| Context up to 2,030 positions (the 2,014-token prompt plus 16 generated tokens) | Device integration test |
 | Context beyond 2048 tokens (up to 131072) | Untested |
-| Decode batch sizes 1 and 4 | Device integration test; other batch sizes untested |
+| Decode batch sizes 1 and 4 | Device integration test, with the same prompt in every row; other batch sizes, and batches of different prompts, untested |
 | Chunked prefill, segmented prefill, prefix caching | Rejected by the factory |
 | Speculative decoding, `inputs_embeds` | Rejected by the model |
 | Attention data parallelism, expert parallelism, `decode_context_length_buckets` | Rejected by the factory |
