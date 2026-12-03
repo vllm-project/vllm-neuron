@@ -2,25 +2,18 @@
 # Created by Neuron Agentic Development (NAD)
 """Load this contrib model's ``src/`` package by file location.
 
-A contrib model is not part of the ``vllm_neuron`` package, so there is no
-``vllm_neuron.model.hyperclovax`` to import. Two obvious alternatives both fail:
-
-* a plain ``import src`` would collide with every other contrib model, and
-* an absolute ``contrib.models.hyperclovax.src`` path resolves only while the
-  repository root is on ``sys.path``, which stops holding the moment the folder
-  is copied into an application — and "simple to copy into an application" is
-  the whole rationale of the self-containment rule in ``contrib/README.md``.
+A contrib model is not part of the ``vllm_neuron`` package, a plain
+``import src`` would collide with every other contrib model, and an absolute
+``contrib.models.hyperclovax.src`` path resolves only while the repository root
+is on ``sys.path``, which stops holding once the folder is copied into an
+application.
 
 So load ``src/`` once, by file location, under a name that is unique to this
-model. Relative imports inside the package (``from .config import ...``)
-resolve, because the spec carries ``submodule_search_locations`` and the
-package is in ``sys.modules`` before ``exec_module`` runs. Nothing here reads
-the repository root, and the package stays in ``sys.modules``, so a forked
-child process (an ``MPExecutor`` worker, or the vLLM engine core) resolves the
-same classes.
-
-Every test in this folder reaches the implementation through this module.
-``test/conftest.py`` puts this directory on ``sys.path`` so that
+model. Relative imports inside the package resolve, because the spec carries
+``submodule_search_locations`` and the package is in ``sys.modules`` before
+``exec_module`` runs. The package stays in ``sys.modules``, so a forked child
+process (an ``MPExecutor`` worker, or the vLLM engine core) resolves the same
+classes. ``test/conftest.py`` puts this directory on ``sys.path`` so that
 ``test/unit`` and ``test/integration`` can both import it.
 """
 

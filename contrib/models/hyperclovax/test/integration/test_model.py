@@ -7,56 +7,25 @@ implementation in ``contrib/models/hyperclovax/src/`` and compares the raw
 per-token logits with a HuggingFace golden reference, as the template in
 ``contrib/models/template/test/integration/test_model.py`` does.
 
-Registering the model
----------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM maps
-``HyperCLOVAXForCausalLM`` to its own implementation, so the call replaces that
-entry. If this folder is also installed with
-``pip install -e contrib/models/hyperclovax``, the plugin entry point registers
-the same factory again in every process, which is equivalent.
+The test registers the architecture itself with
+``ModelRegistry.register_model`` (option 1 in ``contrib/README.md``), which
+replaces vLLM's own ``HyperCLOVAXForCausalLM``. The registration reaches the
+engine core and the workers because the offline ``LLM(...)`` path forks them
+from this process; the test fails early under another start method. If the
+folder is also installed, the plugin entry point registers the same factory.
 
-The registration has to reach vLLM's engine-core and worker processes. Without
-the installed entry point it reaches them by inheritance: the offline
-``LLM(...)`` path starts those processes with the ``fork`` start method, so
-they inherit this process's ``sys.modules`` and the populated
-``ModelRegistry``. The test fails early if ``VLLM_WORKER_MULTIPROC_METHOD``
-selects another start method (see ``_require_fork_start_method``).
-
-Cases
------
-``[1-2048]`` and ``[4-2048]``: the two short prompts of ``PROMPTS`` at a
-2,048-token model length, with one sequence and with a 4-sequence batch
-(``replicate_to_batch_size``). The token budget of one step is the model
-length, so each prompt prefills in one step.
-
-Checkpoint
-----------
-``HYPERCLOVAX_CHECKPOINT_PATH`` points at a local snapshot of the pinned
-revision (``HF_REVISION`` in ``test/hyperclovax_test_utils.py``). Without it,
-the test downloads that revision (about 59 GB, float32) from the HuggingFace
-hub.
-
-Running
--------
-The configuration below needs 8 NeuronCores at LNC 1 (8 physical NeuronCores)
-on one trn2.48xlarge:
+The checkpoint comes from ``HYPERCLOVAX_CHECKPOINT_PATH`` (a local snapshot of
+``HF_REVISION`` in ``test/hyperclovax_test_utils.py``), or the test downloads
+that revision (about 59 GB, float32). It needs 8 NeuronCores at LNC 1 on one
+trn2.48xlarge:
 
     pytest contrib/models/hyperclovax/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Logit validation
-----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-(below) wraps the vLLM ``LLM`` so that it returns dense per-token logits over
-the whole model vocabulary, and ``multi_prompt_logit_validation`` compares the
-three. The test asserts ``result.passed``, which holds when every prompt is
-within ``TOL_MAP`` against the BF16 reference, or when an aggregate check
-passes (the sigma ratio at most 1.0, or the Bhattacharyya check).
+``get_cached_reference_goldens`` computes (and caches) the FP32 baseline
+logits and a BF16 pass teacher-forced along the FP32 greedy sequence.
+``multi_prompt_logit_validation`` compares the vLLM logits with both, and the
+test asserts ``result.passed``.
 """
 
 import os
@@ -81,10 +50,8 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5 — a nonzero divergence is a real
-# correctness bug and must not be widened to hide it. The per-K upper bounds
-# bound the allowed top-K logit drift.
+# The template's bf16 tolerance map. The argmax (divergence) lower bound stays
+# strict at 1e-5; the per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -92,19 +59,14 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# 48 Q heads and 8 KV heads: TP 8 gives 6 Q heads and 1 KV head per rank. All
-# cases run on one node.
+# 48 Q heads and 8 KV heads: TP 8 gives 6 Q heads and 1 KV head per rank.
 TENSOR_PARALLEL_SIZE = 8
 
-# The LNC degree, set explicitly because a Kubernetes device plugin can set
-# another one. At LNC 1, TP 8 uses 8 physical NeuronCores with 12 GiB of HBM
-# per rank. The BF16 weights take about 3.7 GB per rank.
+# Set explicitly because a Kubernetes device plugin can set another LNC.
 LOGICAL_NC_CONFIG = 1
 
-# The first start compiles the prefill and decode graphs of the 14B model.
-# The test raises vLLM's defaults (600 s for the engine start, 300 s for one
-# model execution) to leave headroom for that compile, unless the
-# environment already sets them.
+# Headroom for the first compile of the 14B model's graphs, unless the
+# environment already sets these.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "7200",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -123,10 +85,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail unless the engine's child processes will inherit this registry.
 
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see the "Registering the model"
-    section of the module docstring). Under ``spawn`` the architecture resolves
-    to vLLM's own class in those processes, and the run fails inside a worker.
+    Under ``spawn`` the architecture resolves to vLLM's own class in the engine
+    core and the workers, and the run fails inside a worker.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -150,22 +110,18 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes,
-    all needed for this checkpoint:
+    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes
+    for this checkpoint:
 
-    * The model scores 110,592 ids, but the tokenizer reports a base
-      ``vocab_size`` of 110,491 (and 110,524 entries with the added tokens).
-      The plugin helper requests ``tokenizer.vocab_size`` logprobs and sizes
-      each row from the largest id it gets back, so the rows get different
-      lengths and ``torch.stack`` fails before any validation runs. This
-      function requests all ``vocab_size`` ids of the model config and builds
-      each row with that width, the width of the HF reference.
-    * ``detokenize=False``: vLLM would otherwise decode every one of the
-      110,592 logprob ids to a string at each step, including the 68 padding
-      ids past the tokenizer, which have no token string. The comparison reads
-      only the logits.
+    * The model scores 110,592 ids, but the tokenizer reports a ``vocab_size``
+      of 110,491, and the plugin helper sizes each row from the ids it gets
+      back, so rows differ in length. This function requests all
+      ``vocab_size`` ids of the model config and builds every row with that
+      width, the width of the HF reference.
+    * ``detokenize=False``: the 68 padding ids past the tokenizer have no token
+      string, and the comparison reads only the logits.
     * ``ignore_eos=True``: the HF reference decodes exactly ``output_length``
-      tokens, so the vLLM run must not stop early on an end-of-sequence token.
+      tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -222,10 +178,9 @@ def _reference_config(model_path: str):
     """Return the HF config for the reference, with BF16 as the reference dtype.
 
     The checkpoint stores FP32 weights and the engine serves BF16, so the
-    same-dtype reference must be BF16 (``get_cached_reference_goldens`` reads
-    ``torch_dtype``). The checkpoint's ``auto_map`` names a remote-code file
-    that the checkpoint does not ship; ``use_native_hf_classes`` makes the
-    reference loader pick the transformers built-in ``HyperCLOVAXForCausalLM``.
+    same-dtype reference is BF16. ``use_native_hf_classes`` makes the reference
+    loader pick the transformers built-in ``HyperCLOVAXForCausalLM``, because
+    the remote-code file that ``auto_map`` names is not in the checkpoint.
     """
     from transformers import AutoConfig
 
@@ -292,22 +247,17 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     for prompt_ids in prompts_input_ids:
         assert len(prompt_ids[0]) + OUTPUT_LENGTH <= seq_len
 
-    # Four of these arguments are required by logit validation, not optional
-    # tuning. Do not remove them:
+    # Four of these arguments are required by logit validation:
     #   * max_logprobs=-1 gathers the full vocabulary instead of a top-K slice.
-    #   * logprobs_mode="raw_logits" returns raw logits. Without it vLLM returns
-    #     normalized log-probabilities, which do not match the HF reference.
-    #   * async_scheduling=False keeps logprobs available. The async path returns
-    #     before it computes logprobs, so generate_fn gets no logits.
+    #   * logprobs_mode="raw_logits" returns raw logits, not log-probabilities.
+    #   * async_scheduling=False keeps logprobs available.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic.
     #
-    # dtype="bfloat16" is model-specific: the checkpoint stores FP32 weights,
-    # and the implementation computes in BF16 (the loader casts each weight).
-    #
-    # The two bucket lists pin compilation to the one prefill shape and the one
-    # decode batch this case uses. The token budget of one step is the model
-    # length, so each prompt prefills in one step.
+    # dtype="bfloat16": the checkpoint stores FP32 weights, and the
+    # implementation computes in BF16. The bucket lists pin compilation to the
+    # one prefill shape and decode batch of this case; the token budget equals
+    # the model length, so each prompt prefills in one step.
     llm = LLM(
         model=model_path,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
