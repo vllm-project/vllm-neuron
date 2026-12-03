@@ -21,16 +21,14 @@ HuggingFace reference
 ---------------------
 The checkpoint ships remote config, tokenizer and modeling code
 (``auto_map``). The remote config and tokenizer code run with transformers
-5.17 (the version in the vLLM Neuron 0.32.0.1.3.0 image). The remote modeling
-code does not import: it imports ``LossKwargs`` from ``transformers.utils``,
-which transformers 5 no longer has. The reference model is therefore the
-transformers ``LlamaForCausalLM`` on the same weights, with the same dynamic
-RoPE settings (:func:`llama_reference_config`). InternLM3 has the Llama
-equations and the Llama weight names. The unit test
-``test_llama_reference_matches_remote_code`` checks this on CPU: it runs the
-remote modeling code, with a stand-in for that one missing type name
-(:func:`remote_modeling_code`), and compares its logits with the Llama
-reference for the same random weights.
+5.17; the remote modeling code does not import, because it imports
+``LossKwargs`` from ``transformers.utils``, which transformers 5 no longer
+has. InternLM3 has the Llama equations and weight names, so the reference
+model is the transformers ``LlamaForCausalLM`` on the same weights and dynamic
+RoPE settings (:func:`llama_reference_config`). The unit test
+``test_llama_reference_matches_remote_code`` runs the remote modeling code
+with a stand-in for the missing type name (:func:`remote_modeling_code`) and
+compares its logits with the Llama reference.
 
 Every function that an ``MPExecutor`` worker calls is a top-level function,
 and each test gives it to the worker through ``functools.partial``, so that the
