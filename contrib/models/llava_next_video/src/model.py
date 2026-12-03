@@ -380,14 +380,21 @@ class LlavaNextVideoForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
             block_ids = cache.allocate(
                 mm_hash, cache.dense_tokens_per_block(video.shape[0] * tpf, bs)
             )
-            patches = patchify_frames(video.to(torch.float32), vc.patch_size)
+            # Patchify and cast to BF16 on the CPU. A host-to-device copy keeps
+            # the dtype of its source: the Neuron device rejects a ``.to()``
+            # that changes the dtype and the device in one call.
+            patches = patchify_frames(video.to(torch.float32), vc.patch_size).to(
+                torch.bfloat16
+            )
             for start in range(0, video.shape[0], max_frames):
                 chunk = patches[start : start + max_frames]
                 n = chunk.shape[0]
                 _, num_blocks = select_frame_bucket(
                     n, buckets, block_size, enc_nc.dp_size
                 )
-                packed = torch.zeros(num_blocks, block_size, vc.patch_dim)
+                packed = torch.zeros(
+                    num_blocks, block_size, vc.patch_dim, dtype=torch.bfloat16
+                )
                 packed[:n] = chunk
                 write_indices = chunk_write_indices(
                     block_ids,
@@ -398,7 +405,7 @@ class LlavaNextVideoForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
                     scratch_block_id=cache.scratch_block_id,
                 )
                 self.visual(
-                    pixel_values=packed.to(dtype=torch.bfloat16, device=device),
+                    pixel_values=packed.to(device),
                     encoder_cache_buffer=cache.buffer,
                     write_indices=write_indices.to(device),
                 )

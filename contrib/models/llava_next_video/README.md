@@ -287,7 +287,9 @@ pytest contrib/models/llava_next_video/test/integration/test_model.py \
   including a video that runs in two encoder calls; a prefill with the merged
   video tokens and padding slots, and a text prefill, then three decode steps,
   give the `transformers` logits, and the padding writes do not reach a live
-  KV block; bad video inputs raise before any cache block is allocated.
+  KV block; bad video inputs raise before any cache block is allocated; the
+  pixels and the write indices go to the model device with no dtype change in
+  the copy (the Neuron device rejects a copy that also casts).
 - `test_engine_cpu.py`: the tiny checkpoint with the tokenizer and processor
   files of the pinned checkpoint, served through `LLM(...)` in CPU mode at
   TP 2 with a text prompt and a 4-frame video prompt in one batch. The video
@@ -300,7 +302,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/llava_next_video/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 29 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 30 passed, 0 failed, 0 skipped.
 
 ### Module tests
 

@@ -32,6 +32,11 @@ video tokens per frame).
 5. ``test_bad_inputs_are_rejected``: an image input, a frame of the wrong size
    and a missing hash raise a ``ValueError`` before any cache block is
    allocated.
+6. ``test_device_copies_keep_dtype``: with FP32 input frames, the two copies
+   that ``embed_multimodal`` makes to the model device (the BF16 pixels and
+   the write indices) keep the dtype of their source. The Neuron device
+   rejects a ``.to()`` that changes the dtype and the device in one call, so
+   the cast to BF16 runs on the host.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -141,6 +146,35 @@ class _Harness(nn.Module):
                 torch.tensor([len(ids) for ids in block_ids]),
                 cache.buffer.clone(),
             )
+        if kind == "device_copies":
+            # A host-to-device copy on the Neuron device keeps the dtype of its
+            # source, so a ``.to()`` that names a device must not also cast.
+            # Record each ``Tensor.to`` call that ``embed_multimodal`` makes
+            # with a device argument, with True when it changes the dtype.
+            videos, hashes = args
+            code = type(self.model).embed_multimodal.__code__
+            original_to = torch.Tensor.to
+            changed = []
+
+            def recording_to(tensor, *to_args, **to_kwargs):
+                out = original_to(tensor, *to_args, **to_kwargs)
+                names_device = "device" in to_kwargs or any(
+                    isinstance(a, (torch.device, str, torch.Tensor)) for a in to_args
+                )
+                if names_device and sys._getframe(1).f_code is code:
+                    changed.append(out.dtype != tensor.dtype)
+                return out
+
+            torch.Tensor.to = recording_to
+            try:
+                self.model.embed_multimodal(
+                    pixel_values_videos=list(videos),
+                    encoder_cache=self.encoder_caches[FRAME_PATCHES],
+                    mm_hashes=list(hashes),
+                )
+            finally:
+                torch.Tensor.to = original_to
+            return torch.tensor(changed, dtype=torch.bool)
         if kind == "reject":
             # Each call must raise a ValueError with the expected text before
             # it allocates a cache block. Returns one flag for each call.
@@ -630,3 +664,17 @@ def test_bad_inputs_are_rejected(executor):
     flags = _run(executor, "reject", cases, expected).tolist()
     assert flags[:-1] == [True] * len(cases), f"Unexpected errors: {flags}"
     assert flags[-1], "A rejected call allocated cache blocks"
+
+
+@pytest.mark.timeout(1800)
+def test_device_copies_keep_dtype(executor):
+    """The pixels and write indices go to the device without a dtype change."""
+    video = _random_video(2, seed=5)
+    assert video.dtype == torch.float32
+    changed = _run(executor, "device_copies", [video], ("copies",)).tolist()
+    # One copy of the pixels and one of the write indices per encoder call.
+    assert len(changed) == 2, f"Expected 2 device copies, got {len(changed)}"
+    assert changed == [False, False], (
+        "A .to() call of embed_multimodal changes the dtype and the device "
+        "together, which the Neuron device rejects. Cast on the host first."
+    )
