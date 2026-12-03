@@ -281,11 +281,13 @@ pytest contrib/models/llava_next/test/integration/test_model.py \
   order against the transformers `pack_image_features` merge; the encoder
   cache write indices; the bucket and call helpers.
 - `test_tiny_model_cpu.py`: a tiny random checkpoint (2 text layers, 3 CLIP
-  layers) on 2 CPU ranks (TP 2, encoder DP 2). The shards of the production
-  `load_weights` put back together give the checkpoint; `embed_multimodal`
-  writes image tokens that match the HF vision tower, projector and anyres
-  merge; an image prefill with padding slots and one decode step give the HF
-  logits. The comparisons are three-way (FP32 HF, BF16 HF, the model).
+  layers) on 2 CPU ranks (TP 2, encoder DP 2) at LNC 1, which the test sets
+  for its ranks, so a host that exports `NEURON_LOGICAL_NC_CONFIG=2` runs the
+  same setup. The shards of the production `load_weights` put back together
+  give the checkpoint; `embed_multimodal` writes image tokens that match the
+  HF vision tower, projector and anyres merge; an image prefill with padding
+  slots and one decode step give the HF logits. The comparisons are three-way
+  (FP32 HF, BF16 HF, the model).
 - `test_tiny_e2e_cpu.py`: an image request with the tiny checkpoint through
   vLLM in CPU mode at TP 1, from the front end's processor to the on-device
   encoder cache and the decode steps, against HF in FP32 and BF16.

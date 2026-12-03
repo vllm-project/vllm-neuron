@@ -28,6 +28,14 @@ column on each side of the grid, so the image gives 1704 image tokens.
    logits of the last prompt token and of the decode token match HF
    (three-way), and the padding writes do not reach the last KV block.
 
+The ranks run at LNC 1, the tested setup of this folder: the executor gets
+``logical_nc_config=1`` and starts its workers with that degree. A trn2 host
+exports its own ``NEURON_LOGICAL_NC_CONFIG`` (2 on a trn2.48xlarge), and
+without the argument the ranks take that degree. LNC 2 is untested: there, the
+1920-token block table of the decode step (60 blocks of 32 tokens) is not a
+multiple of the 2 x 128-token tile of the decode mask, and the CPU-mode decode
+mask indexes past the table.
+
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
         pytest contrib/models/llava_next/test/unit -v
@@ -75,6 +83,10 @@ pytestmark = [
 ]
 
 TP = 2
+# The LNC degree of the ranks: LNC 1, the tested setup (see the module
+# docstring). The executor starts its workers with it, and this process keeps
+# its own degree.
+LOGICAL_NC_CONFIG = 1
 TEXT = _reference.TINY_TEXT_CONFIG
 VISION = _reference.TINY_VISION_CONFIG
 NUM_LAYERS = TEXT["num_hidden_layers"]
@@ -237,6 +249,7 @@ def executor(tiny_checkpoint):
         device="cpu",
         encoder_tp_size=1,
         encoder_dp_size=TP,
+        logical_nc_config=LOGICAL_NC_CONFIG,
     )
 
 
