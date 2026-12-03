@@ -133,15 +133,16 @@ tests use `--tokenizer-mode skywork_r1v`.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 tile per image | Tested by the logit test for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 (device results pending) | `test/integration/test_model.py` (TP 8, LNC 2) |
-| Tokenizer (`skywork_r1v` mode) | The logit test asserts the prompt ids against `tokenizer.json` and the engine's tokenizer; the CPU tests check the mode on a tiny tokenizer of the same layout | `test/integration/test_model.py`; `test/unit/test_tokenizer.py` |
+| Text and image prompts, one 448 x 448 tile per image | Yes on device: logits within every bound and no argmax divergence for 2 text prompts and 1 image prompt, batch 1 and 4, on vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (TP 8, LNC 2) |
+| Tokenizer (`skywork_r1v` mode) | Yes on device: the logit test asserts the prompt ids against `tokenizer.json` and the engine's tokenizer, and the serve smoke ran with the mode; the CPU tests check the mode on a tiny tokenizer of the same layout | `test/integration/test_model.py`; README validation report (serve smoke); `test/unit/test_tokenizer.py` |
 | vLLM's default tokenizer mode | Not supported (see Tokenizer) | - |
-| Image merge, prefill, decode | The image prompt of the logit test on device; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
+| Image merge, prefill, decode | On device for the image prompt of the logit test; with padding slots (-1) on CPU only | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Images of more than one tile | CPU only (a 2-tile image in the tiny encoder); untested on device | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
-| Context up to 279 positions | Tested by the logit test (the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
-| Longer context, up to 2,048 positions | The long-prompt serve smoke runs one longer prompt with no reference check; logit accuracy is untested | README validation report (long-prompt serve smoke) |
+| Context up to 279 positions | Yes on device (logit test: the 263-token image prompt and 16 generated tokens) | `test/integration/test_model.py` |
+| Context of 280 to 1,960 positions | Runs on device with no reference check: the long-prompt serve smoke, 1,448 prompt tokens and 512 generated tokens; logit accuracy is untested | README validation report (long-prompt serve smoke) |
+| Context of 1,961 to 2,048 positions | Untested | - |
 | Context above 2048 tokens | Untested | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
