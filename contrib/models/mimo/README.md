@@ -68,8 +68,9 @@ vllm serve XiaomiMiMo/MiMo-7B-RL \
   `[2048]` keeps prefill to one 2048-token graph. The factory refuses a
   `--max-num-batched-tokens` below `--max-model-len` unless segmented prefill
   (`kv_segment_size_buckets`) is on, which is untested on device.
-- The engine compiles its graphs at start. The validation report lists the
-  timeout and LNC environment variables of the tested run.
+- The engine compiles its graphs at start. The tested server ran with
+  `NEURON_LOGICAL_NC_CONFIG=1`, `VLLM_ENGINE_READY_TIMEOUT_S=7200` and
+  `NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400` in the environment.
 
 Then send a request:
 
@@ -233,41 +234,23 @@ application. `test/mimo_test_utils.py` holds the shared helpers, and
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-One run of the code in this folder on one `trn2.48xlarge` at TP 8 and LNC 1:
-the unit tests, the integration test, then the serve command under Usage.
-
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. The checkpoint is
-`XiaomiMiMo/MiMo-7B-RL` at the pinned revision
-`732bc55e9159c2f11dd049a700af0a3dbf916668`: the integration test read a local
-snapshot through `MIMO_7B_RL_CHECKPOINT`, and the server loaded it by its Hub
-id with `--revision`. Both ran with `NEURON_LOGICAL_NC_CONFIG=1`,
-`VLLM_ENGINE_READY_TIMEOUT_S=7200` and `NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400`
-in the environment; the integration test ran with `--timeout=14400`. In each
-integration case and in the server, every worker logged 1.78 GiB of HBM used
-(the BF16 weights) and 10.22 GiB free of the 12.00 GiB of a logical core, and
-the engine sized the KV cache at 192,928 tokens.
+Checkpoint: `XiaomiMiMo/MiMo-7B-RL` at revision `732bc55e9159c2f11dd049a700af0a3dbf916668`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, no Neuron device | 50 passed, 0 failed, 0 skipped (46.73 s): 35 in `test_loading.py`, 13 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts × 16 greedy tokens, on-device greedy sampling | PASSED (229.419 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (331.210 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/mimo` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server; one 1,447-token prompt (a synthetic ledger of 46 depot records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 5.4 s |
-
-The integration test took 561.54 s for both cases, including the HuggingFace
-reference (computed once, in 27.68 s, then read from the disk cache) and an
-engine start of 131.00 s and 127.21 s. The server's engine start took
-187.70 s, for one 2,048-token prefill bucket and decode at batch 1, 2 and 4.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, no Neuron device | 50 passed, 0 failed, 0 skipped: 35 in `test_loading.py`, 13 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts × 16 greedy tokens, on-device greedy sampling | PASSED, 1/2 prompts within the two-way check |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 1/2 prompts within the two-way check |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/mimo`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt, plus one request with all 3 prompts at `max_tokens` 16 (a prefix of each output) | Passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server; one 1,447-token prompt (a synthetic ledger of 46 depot records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -278,21 +261,14 @@ engine start of 131.00 s and 127.21 s. The server's engine start took
 | `[4-2048]` | 1/2 | PASSED | 0.0124 at token 12 | 0.0199 at token 9 | 0.0241 at token 13 | 0.0357 at token 14 | 0.0000 at token 2 (within 1 ULP) |
 | `[4-2048]` | 2/2 | FAILED | 0.0275 at token 8 | 0.0288 at token 7 | 0.0338 at token 7 | 0.0339 at token 11 | 0.5000 (> 1 ULP) at token 8 |
 
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first). In `[4-2048]` the maxima are the same in all 4 batch rows. Every top-K
-error is within `TOL_MAP`.
-
-- Prompt 1: at token 2 Neuron's greedy token is not the CPU BF16 reference's
-  top token, at the same Neuron logit (gap 0.0000, within 1 ULP).
-- Prompt 2: at token 8 Neuron picks the FP32 reference's token `' German'`
-  (its greedy tokens 0 to 14 are the FP32 reference's), and the CPU BF16
-  reference's top token is a different one, 0.5000 below `' German'` in the
-  Neuron logits. Here the CPU BF16 reference, not Neuron, departs from the
-  FP32 greedy sequence.
-
-Both cases pass `result.passed` on the aggregate σ-ratio 0.9894 ≤ 1.0 (1/2
-prompts pass the two-way check, and `agg_bc` is FAIL), and the asserted
-per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2.
+Neuron against the CPU BF16 reference, token 0 being the first generated
+token, with the same maxima in all 4 rows of `[4-2048]`. Both cases pass on
+the aggregate σ-ratio 0.9894 ≤ 1.0 (1/2 prompts pass the two-way check), with
+`agg_bc` FAIL and the asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2.
+Prompt 2 fails on the argmax check alone: at token 8 Neuron keeps the FP32
+reference's greedy token `' German'` (its tokens 0 to 14 are the FP32
+reference's), while the CPU BF16 reference's top token is a different one,
+0.5000 below `' German'` in the Neuron logits.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens; batch row 0 for `[4-2048]`, the same values in both cases):
@@ -302,55 +278,29 @@ tokens; batch row 0 for `[4-2048]`, the same values in both cases):
 | 1/2 | 0.0273 | 0.0300 | 1.10x | 0.0234 | 0.0243 | 1.04x |
 | 2/2 | 0.0266 | 0.0235 | 0.88x | 0.0176 | 0.0222 | 1.26x |
 
-Token by token, the largest Neuron / CPU BF16 ratio is 1.48x for L-inf and
-1.68x for L2, both at prompt 2, token 5. Informational checks, not asserted,
-in both cases: `pp_max_linf_2.0x`, `pp_max_l2_2.0x`, `pp_tok_linf_1.5x`,
-`pp_static_0.03` and `pp_static_0.05` 2/2; `pp_tok_l2_1.5x` 1/2 (prompt 2,
-tokens 4 and 5); `agg_linf_1.5x` and `agg_l2_1.5x` PASS; `agg_linf_1.2x` and
-`agg_l2_1.2x` FAIL.
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. First 60 characters of each output as a Python string literal:
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris. The city of Paris is located on the river Seine. The'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'  # 斐波那契数列\n    if n == 1:\n        return 1\n    elif n == 2:\n'` |
 
-The third output opens with a comment in Chinese ("Fibonacci sequence"). The
-long-prompt completion starts with
-`' \nThe ledger provides a detailed record of depot activities '`. None of the
-serve outputs is checked against a reference.
+The long-prompt completion starts
+`' \nThe ledger provides a detailed record of depot activities '`; no serve
+output is checked against a reference.
 
 ### Exceptions
 
-- **Untested configurations:** tensor parallel degrees other than 8 on Neuron
-  (TP 2 and TP 4 run only in the CPU unit tests, on a tiny random-weight
-  model), LNC 2 (including an environment that presets
-  `NEURON_LOGICAL_NC_CONFIG=2`), Trn3, vLLM Neuron and Neuron SDK versions
-  other than 0.32.0.1.3.0 and 2.34, prefix caching, asynchronous scheduling,
-  segmented prefill on device (it runs only in the CPU unit tests), non-greedy
-  on-device sampling, speculative decoding, and checkpoints other than
-  `XiaomiMiMo/MiMo-7B-RL` at the pinned revision.
-- **Short prompts only.** Logit accuracy is validated only for the two prompts
-  of the integration test (6 and 11 tokens), at batch 1 and 4. Model lengths
-  above 2,048 (the checkpoint allows 32,768) are untested, and the 1,447-token
-  long-prompt smoke checks only that the request completes.
+- **Untested on Neuron:** TP other than 8 (TP 2 and TP 4 run only in the CPU
+  unit tests), LNC 2, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
+- **Lengths and prefill:** only a 2,048-token model length (of 32,768) and
+  single-step prefill; segmented prefill runs only in the CPU unit tests.
 - **Not implemented:** the MTP layer and MTP speculative decoding, quantized
-  weights, the FP8 KV cache, LoRA, `inputs_embeds`, pipeline parallelism and
-  multimodal input.
-- **Offline example not run as written.** The integration test builds
-  `LLM(...)` with the same parallelism, length, prefill and LNC arguments, but
-  from a local copy of the pinned revision, with its own registration, the
-  logit arguments (`max_logprobs=-1`, `logprobs_mode="raw_logits"`) and one
-  decode batch bucket per case.
-- **Own logit packing.** The integration test packs logits with its own
-  `_full_vocab_generate_fn` instead of the plugin's
-  `create_offline_vllm_generate_fn`, because the model scores 151680 ids and
-  the tokenizer has 151643 base tokens. The comparison and the tolerance map
-  are the plugin's.
-- **No dataset evaluation and no performance figures.**
+  weights, the FP8 KV cache, LoRA, `inputs_embeds`, pipeline parallelism.
+- **Untested:** prefix caching, asynchronous scheduling, non-greedy sampling,
+  speculative decoding, and checkpoints other than the pinned MiMo-7B-RL.
+- **Accuracy scope:** 2 prompts of 6 and 11 tokens × 16 generated tokens; no
+  dataset evaluation and no performance figures.
+- **Test harness:** the test builds its own `LLM(...)`, not the offline example
+  as written, and packs the 151680-id logits with `_full_vocab_generate_fn`.
