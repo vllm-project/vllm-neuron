@@ -78,10 +78,10 @@ projector, the anyres gather and the LM head use torch.
 
 | Feature | Status |
 |---|---|
-| Text prompts, image prompts (one image per prompt) | Implemented. Covered by `test/integration/test_model.py` (TP 16, LNC 1, model length 2,048, batch 1 and 4; device results pending) and by the tiny model of `test/unit/test_tiny_model_cpu.py` (TP 2 on CPU). |
-| One 384 x 384 image (3 crops) | Covered by the integration test (device results pending). Other image sizes: the 3- and 5-crop grids of the tiny model on CPU only. |
-| Prompts up to 1,529 tokens with 16 generated tokens (1,545 positions) | Covered by the integration test (device results pending). Longer contexts, up to the 40,960 positions of the config, are untested. |
-| Encoder TP 1 with encoder DP 16 | Covered by the integration test (device results pending). Encoder TP 2 and encoder DP 2 on CPU only (tiny model). |
+| Text prompts, image prompts (one image per prompt) | Implemented. Covered on vLLM Neuron 0.32.0.1.3.0 by `test/integration/test_model.py` (TP 16, LNC 1, model length 2,048, batch 1 and 4), and by the tiny model of `test/unit/test_tiny_model_cpu.py` (TP 2 on CPU). |
+| One 384 x 384 image (3 crops) | Covered by the integration test. Other image sizes: the 3- and 5-crop grids of the tiny model on CPU only. |
+| Prompts up to 1,529 tokens with 16 generated tokens (1,545 positions) | Covered by the integration test. The long-prompt serve smoke generates to 1,959 positions (a 1,447-token text prompt and 512 tokens) without a reference comparison. Longer contexts, up to the 40,960 positions of the config, are untested. |
+| Encoder TP 1 with encoder DP 16 | Covered by the integration test. Encoder TP 2 and encoder DP 2 on CPU only (tiny model). |
 | More than one image per prompt | Not supported (the HF model uses only the base crop then; vLLM's processor does not model it). |
 | Video, precomputed image embeddings | Not supported: `embed_multimodal` raises. |
 | Segmented (chunked) prefill | Implemented through `NF.segmented_attention`; untested. The factory refuses a chunked prefill without segmented prefill. |
