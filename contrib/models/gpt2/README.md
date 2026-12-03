@@ -248,8 +248,9 @@ the default branch, which points at that revision).
 | `[4-1024]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0102 at token 4 | 0.0112 at token 4 | 0.0111 at token 4 | 0.0125 at token 4 | 0.1317 at token 6, 0.8756 at token 9, 0.3345 at token 13, in each of the 4 rows |
 
 Both cases pass on the per-prompt two-way check (2/2 prompts), not on an
-aggregate score: the aggregate σ-ratio is 1.0138 (above 1.0) and `agg_bc`
-failed. Each argmax divergence (token 0 is the first generated token; the text
+aggregate score: the aggregate σ-ratio is 1.0138 (above 1.0), `agg_bc`
+failed, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in each case.
+Each argmax divergence (token 0 is the first generated token; the text
 in parentheses is the FP32 greedy token) is a step where the CPU BF16
 reference, teacher-forced along the FP32 sequence, has a different argmax from
 both FP32 and Neuron; the Neuron greedy tokens equal the FP32 ones at all 16
