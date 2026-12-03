@@ -303,21 +303,23 @@ checkpoint:
   `pack_image_features` code of the checkpoint written out in torch, and the
   image token count against vLLM's `BeeProcessingInfo`; the 37-tile maximum.
 - `test_tiny_model_cpu.py`: a tiny random checkpoint (2 Qwen3 layers, 2
-  SigLIP layers) on 2 CPU ranks (TP 2, encoder TP 2). The shards of the
-  production `load_weights` put back together give the checkpoint;
-  `embed_multimodal` writes the 5,090 image rows of a 1920 x 1080 image that
-  match a reference built from the transformers `Qwen3ForCausalLM` and
-  `SiglipVisionModel` with the projector and the anyres pack of the
-  checkpoint; an image prefill with padding slots and one decode step give the
-  reference logits. The comparisons are three-way (FP32 reference, BF16
-  reference, the model).
+  SigLIP layers) on 2 CPU ranks (TP 2, encoder TP 2) at LNC 1, which the test
+  sets for its ranks, so a host that exports `NEURON_LOGICAL_NC_CONFIG=2` runs
+  the same setup. The shards of the production `load_weights` put back
+  together give the checkpoint; `embed_multimodal` writes the 5,090 image
+  rows of a 1920 x 1080 image that match a reference built from the
+  transformers `Qwen3ForCausalLM` and `SiglipVisionModel` with the projector
+  and the anyres pack of the checkpoint; an image prefill with padding slots
+  and one decode step give the reference logits. The comparisons are
+  three-way (FP32 reference, BF16 reference, the model).
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/bee/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 58 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 58 passed, 0 failed, 0 skipped,
+with `NEURON_LOGICAL_NC_CONFIG` unset, 1 and 2.
 
 ### Module tests
 
