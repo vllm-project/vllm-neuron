@@ -26,14 +26,11 @@ pip install -e contrib/models/paddleocr_vl
 
 The install adds a `vllm.general_plugins` entry point (`src/plugin.py`) that
 registers `PaddleOCRVLForConditionalGeneration`, the architecture in the
-checkpoint's `config.json`, in every vLLM process. `vllm serve` and `LLM(...)`
-then find the architecture with no other setup.
-
-vLLM has its own class for `PaddleOCRVLForConditionalGeneration`, and this
-registration replaces it while the package is installed. The factory keeps
-vLLM's multimodal processor for the architecture (the image resize and the
-expansion of the image placeholder), so the front end accepts images as
-before.
+checkpoint's `config.json`, in every vLLM process, so `vllm serve` and
+`LLM(...)` find it with no other setup. vLLM has its own class for this
+architecture; the registration replaces it while the package is installed, and
+the factory keeps vLLM's multimodal processor (the image resize and the
+expansion of the image placeholder).
 
 ### Serve with the OpenAI-compatible server
 
@@ -175,6 +172,9 @@ To iterate without Neuron hardware, run in CPU mode by setting
 | Trn3                   | Not tested                            | Not tested       |
 | Trn2                   | Working (TP 8, LNC 1)                 | Not tested       |
 
+The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only; everything
+outside the tested cell is untested, not known-broken.
+
 ## Example Checkpoints
 
 - <https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6/tree/132c45f52c0a26ed5a6b2f6bd8e3985794cc27dd>
@@ -210,12 +210,10 @@ position grid with `align_corners=False`, as the checkpoint's own code does
 (see `src/README.md`). With an empty golden cache, the first case computes the
 references on the host CPU.
 
-The test registers the architecture in its own process and fails early unless
-`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`. A forked process hangs in
-its first multi-threaded torch op once its parent has run one, so the test
-runs torch on one thread (`OMP_NUM_THREADS=1`) and computes the HF reference
-in a forked child. Run it in its own pytest process; it needs 8 NeuronCores of
-one `trn2.48xlarge`:
+The test registers the architecture in its own process, fails early unless
+`VLLM_WORKER_MULTIPROC_METHOD` is unset or `fork`, runs torch on one thread
+(`OMP_NUM_THREADS=1`) and computes the HF reference in a forked child. Run it
+in its own pytest process; it needs 8 NeuronCores of one `trn2.48xlarge`:
 
 ```bash
 pytest contrib/models/paddleocr_vl/test/integration/test_model.py \
@@ -254,25 +252,19 @@ the kernels.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 (vision encoder DP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. The checkpoint is
-`PaddlePaddle/PaddleOCR-VL-1.6` at the pinned revision: the integration test
-read a local snapshot through `PADDLEOCR_VL_CHECKPOINT_DIR`, and the server
-used the Hub id with `--revision` while the Hub's default branch was at that
-revision. Both ran with `NEURON_LOGICAL_NC_CONFIG=1` and the timeouts under
-Usage. Each worker held 0.93 GiB of model weights and 0.01 GiB of encoder
-cache in the 12.00 GiB of HBM of its logical core, and the engine reported a
-KV cache of 385,856 tokens.
+Checkpoint: `PaddlePaddle/PaddleOCR-VL-1.6` at the pinned revision, a local
+snapshot for the integration test and the Hub id with `--revision` for the
+server (the Hub's default branch was at that revision).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, host CPU of the same instance | 36 passed, 0 failed, 0 skipped (50.90 s): 22 in `test_config.py`, 6 in `test_preprocessing.py`, 4 in `test_registration.py`, 3 in `test_tiny_model_cpu.py`, 1 in `test_tiny_e2e_cpu.py` |
-| `test_model_accuracy[1-2048]` | TP 8, vision encoder DP 8, LNC 1, batch 1, model length 2,048, one-step prefill, 3 prompts × 16 greedy tokens | PASSED (191.364 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (232.794 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/paddleocr_vl` | Passed, 3 of 3 prompts |
-| `vllm serve` long-prompt smoke | The same server, a 242-token text prompt, `max_tokens` 16, `temperature` 0, `ignore_eos` | Passed: 242 prompt tokens, 16 completion tokens, `finish_reason` `length`, 0.2 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, host CPU of the same instance | 36 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, vision encoder DP 8, LNC 1, batch 1, model length 2,048, one-step prefill, 3 prompts (6, 11 and 269 tokens) × 16 greedy tokens | PASSED, two-way validation 2/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, two-way validation 2/3 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, raw text prompts without the chat template, one request per prompt | Passed, 3 of 3 prompts, 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 242-token text prompt (a synthetic ledger of 6 trade records and a request for a report), `max_tokens` 16, `temperature` 0, `ignore_eos` | Passed: 242 prompt tokens, 16 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
@@ -285,25 +277,16 @@ KV cache of 385,856 tokens.
 | `[4-2048]` | 2/3 | PASSED | 0.0290 at token 2 | 0.0349 at token 2 | 0.0435 at token 2 | 0.0617 at token 0 | none |
 | `[4-2048]` | 3/3 | PASSED | 0.0111 at token 14 | 0.0111 at token 14 | 0.0211 at token 15 | 0.0251 at token 15 | none |
 
-Neuron against the CPU BF16 reference, 16 generated tokens per prompt (token 0
-is the first); in `[4-2048]` every token result is the same in all 4 batch
-rows. Prompt 1 is over K5 at generated token 3 in both cases, the only token
-over a bound. Both cases pass `result.passed` on the aggregate σ-ratio (0.9478
-and 0.9521, ≤ 1.0), not on the per-prompt two-way check, so the test also
-asserts `PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 3/3
-in both cases. `[4-2048]` also passes `agg_bc`; `[1-2048]` does not.
+Both cases passed on the aggregate `agg_sigma_ratio` (0.9478 and 0.9521,
+against 1.0) together with the asserted `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` (3/3 in both), not on the per-prompt two-way check (2/3
+prompts); `agg_bc` failed in `[1-2048]` and passed in `[4-2048]`. In
+`[1-2048]`, Neuron's argmax at generated token 5 (0 is the first) of prompt 2
+differs from the CPU BF16 reference's, with a gap of 0.0625 between the two
+Neuron logits, within 1 BF16 ULP; `[4-2048]` has no divergence.
 
-In `[1-2048]`, Neuron's argmax at generated token 5 of prompt 2 differs from
-the CPU BF16 reference's. The gap between the two Neuron logits is 0.0625,
-within 1 BF16 ULP, so the token passes and the validator continues along the
-reference tokens. At that token the error against FP32 is 0.0259 L-inf and
-0.0214 L2 for Neuron, and 0.0241 and 0.0219 for CPU BF16 (BC 0.9955).
-`[4-2048]` has no divergence.
-
-Error against the FP32 reference per prompt: the maximum over the generated
-tokens, with the token where it peaks. `pp_max_*_1.5x` holds for a prompt when
-the Neuron maximum is below 1.5 × the CPU BF16 maximum. The log prints these
-metrics for batch row 0 only, so the `[4-2048]` rows are row 0:
+Error against the FP32 reference, max over the 16 generated tokens with the
+token where it peaks (the `[4-2048]` rows are batch row 0):
 
 | Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
 |---|---|---|---|---|---|---|---|
@@ -316,56 +299,34 @@ metrics for batch row 0 only, so the `[4-2048]` rows are row 0:
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt,
-raw text prompts without the chat template; 32 tokens returned per prompt. A
-request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. The smoke checks only that each completion is non-empty.
-
-| Prompt | First 60 characters of the completion |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' the time when the city was the capital of the state of the '` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'The image is too blurry to be shown and text is too blurry t'` |
 
-The long-prompt request (a synthetic ledger of 6 trade records and a request
-for a report) returned `' Write anSW.\n\nThe text in the report is the depot and'`.
+The long-prompt request returned `' Write anSW.\n\nThe text in the report is the depot and'`.
 
 ### Model configuration
 
 | Item | Value |
 |---|---|
-| Architecture class | `PaddleOCRVLForConditionalGeneration` |
-| Implementation | Vision encoder, projector and ERNIE-4.5 style text decoder with M-RoPE, BF16 |
+| Architecture class | `PaddleOCRVLForConditionalGeneration`: vision encoder, projector and ERNIE-4.5 style text decoder with M-RoPE, BF16 |
 | Parallelism | TP 8 at LNC 1 (2 Q heads and 1 KV head per rank); vision encoder DP 8, each rank holding the full encoder |
-| Context length | `--max-model-len 2048` |
-| Prefill | One step per prompt (segmented prefill off) |
+| Context and prefill | `--max-model-len 2048`, one prefill step per prompt (segmented prefill off) |
 | Vision encoder | One 1024-row attention block per image; images up to 448 x 448 pixels (`max_pixels` 200704) |
-| Registration | `pip install -e contrib/models/paddleocr_vl` (a `vllm.general_plugins` entry point) |
 
 ### Exceptions
 
-- **Prompt 1 is over the two-way K5 tolerance** at one generated token in both
-  cases; both cases pass on the aggregate σ-ratio and the asserted per-prompt
-  FP32 checks.
-- **Tested setup.** Only TP 8 at LNC 1 on one `trn2.48xlarge`, with
-  `NEURON_LOGICAL_NC_CONFIG=1` set. Other TP degrees, encoder TP (`tp_size` in
-  `encoder_neuron_config`), other encoder DP degrees, LNC 2, Trn3 and other
-  vLLM Neuron versions are untested. The CPU unit tests run TP 1 and TP 2 with
-  the tiny checkpoint.
-- **Context.** Contexts above 285 tokens (the 269-token OCR prompt plus 16
-  generated tokens) and a `--max-model-len` above 2048 (the checkpoint allows
-  131072) are untested.
-- **Images.** Images larger than 448 x 448, encoder buckets and attention
-  blocks other than 8192 and 1024, and more than one image per prompt are
-  untested. The device run used one image size (448 x 448); the CPU tests also
-  run 448 x 308.
-- **No image request through the server.** The OCR chat request and the
-  offline example under Usage were not run as written; the integration test
-  sends the image through `LLM.generate` with the same engine configuration.
-- **Batch sizes** other than 1 and 4 are untested in the logit test. The serve
-  outputs are not checked against a reference.
+- **Prompt 1 is over the two-way K5 bound** at generated token 3 in both
+  cases; both pass on the aggregate σ-ratio and the asserted per-prompt checks.
+- **Not tested on device:** TP other than 8 (TP 1 and 2 run in the CPU tests),
+  encoder TP or other encoder DP degrees, LNC 2, Trn3, other vLLM Neuron versions.
+- **Untested lengths and batch sizes:** contexts above 285 tokens, model lengths
+  above 2048 (the checkpoint allows 131072), logit-test batches other than 1 and 4.
+- **Untested images:** above 448 x 448 or several per prompt, other encoder
+  buckets, and the image examples under Usage as written (the test calls `LLM.generate`).
 - **Not supported:** video input, the disaggregated encoder roles
   (`mm_encoder_only`, `mm_language_model_only`) and speculative decoding.
-- **Not tested:** quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill, LoRA, non-greedy sampling, asynchronous scheduling, a
-  dataset accuracy evaluation and performance measurement.
+- **Not tested:** quantization, the FP8 KV cache, prefix caching, chunked or segmented
+  prefill, LoRA, non-greedy sampling, async scheduling, dataset or performance runs.
