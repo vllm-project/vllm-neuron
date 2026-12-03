@@ -9,11 +9,9 @@ Solar Pro is a dense, text-only decoder with the Llama layout and the Llama
 checkpoint tensor names, plus block skip connections between decoder layers.
 `model.py` is adapted from the BF16 path of the plugin's Llama model
 (`vllm_neuron/model/llama3/model.py` in vLLM Neuron 0.32.0.1.3.0), with the
-classes renamed. It is a copy and not an import, because a contrib folder
-does not import another model's package; the copy keeps only the BF16, TP and
-SP code that this checkpoint uses (see "Differences from the Llama model").
-`config.py` reads the Solar config, and `factory.py` refuses the settings
-that the code does not implement.
+classes renamed and only the BF16, TP and SP code that this checkpoint uses
+(see "Differences from the Llama model"). `config.py` reads the Solar config,
+and `factory.py` refuses the settings that the code does not implement.
 
 ## Architecture
 
@@ -129,32 +127,31 @@ window), and the factory refuses a `max_model_len` above the window.
 
 ## Feature Status
 
-The rows below say what the code supports and which tests cover it on vLLM
-Neuron 0.32.0.1.3.0: the integration test and the two serve smokes on one
-`trn2.48xlarge` at TP 8 and LNC 1 (see the validation report in
-`../README.md`), and the CPU unit tests.
+"Tested" means covered by the integration test or the serve smokes on vLLM
+Neuron 0.32.0.1.3.0, at TP 8 and LNC 1 on one `trn2.48xlarge` (see the
+validation report in `../README.md`).
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 40 Q heads and the 17920 MLP columns (TP 1, 2, 4, 5, 8, 10, 20 and 40), with zero KV-group padding where the KV heads do not split. The integration test and the serve smokes ran TP 8 at LNC 1 on Neuron (8 Q heads and 2 KV heads per rank after the padding). The tiny end-to-end CPU test runs TP 2 with the same per-rank head counts; the CPU unit tests load weights at TP 1, 2 and 4 and only build TP 20. Other TP sizes are untested on Neuron. |
-| Sequence parallelism (prefill) | Supported: attention and MLP all-gather before and reduce-scatter after. Runs in every prefill at TP > 1: on Neuron at TP 8 in the integration test and the serve smokes, and in the tiny end-to-end CPU test at TP 2. |
-| Block skip connections | Supported. The integration test validates the logits of the full model with them on Neuron at TP 8. The CPU unit tests check them against the layer loop of the checkpoint's model, and the tiny end-to-end CPU test runs them in the full model. |
-| Head padding (zero KV groups) | Supported. The integration test runs it on Neuron at TP 8 (ranks 5 to 7 hold only zero heads). The CPU unit tests check the padded head counts, the QKV shards at TP 2, 4, 8 and 20 and the o_proj shards at TP 4 and 8, the shards that a tiny checkpoint loads at TP 2 and 4, and the tiny end-to-end CPU test runs a rank with a zero KV group. |
-| Vocabulary padding | Supported by the code. The CPU unit tests check the logit mask and the sampler mask padding at TP 20 geometry. TP 8 has no padding columns. |
-| Context length | The integration test validates the logits of two short prompts (6 and 11 tokens, 16 generated tokens each) at a 2040-token model length. The long-prompt serve smoke runs one 1,459-token prompt with 512 generated tokens and checks only the token counts and the finish reason. The accuracy of longer prompts, and model lengths other than 2040, are untested. Model lengths above 2047 are refused. |
-| Single-step prefill (segmented prefill off) | Runs on Neuron in the integration test and the serve smokes: each prompt prefills in one step, padded to the 2040-token prefill bucket. |
+| Tensor parallelism | TP sizes that divide the 40 Q heads and the 17920 MLP columns (TP 1, 2, 4, 5, 8, 10, 20 and 40), with zero KV-group padding where the KV heads do not split. Only TP 8 (LNC 1) runs on Neuron: 8 Q heads and 2 KV heads per rank after the padding. The CPU unit tests run TP 2 end to end on a tiny checkpoint with the same per-rank head counts, load weights at TP 1, 2 and 4, and build TP 20. |
+| Sequence parallelism (prefill) | Supported: attention and MLP all-gather before and reduce-scatter after. Tested at TP 8. |
+| Block skip connections | Supported. Tested in the full model at TP 8; the CPU unit tests check them against the layer loop of the checkpoint's model. |
+| Head padding (zero KV groups) | Supported. Tested at TP 8 (ranks 5 to 7 hold only zero heads); the CPU unit tests check the shards at TP 2, 4, 8 and 20. |
+| Vocabulary padding | Supported. CPU unit tests only (TP 20 geometry); TP 8 has no padding columns. |
+| Context length | Tested at a 2040-token model length. Logit accuracy is checked on short prompts only. Model lengths above 2047 are refused. |
+| Single-step prefill (segmented prefill off) | Tested: each prompt prefills in one step, padded to the 2040-token prefill bucket. |
 | Chunked prefill with segmented prefill | Untested. |
-| On-device sampling | The integration test and the serve smokes use greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of a batch. The serve smoke sends one request with 3 different prompts, which is not compared with a reference. Other batch sizes are untested. |
-| Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
-| FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16 and `fp8_packed_kv`. |
-| Projection biases, tied embeddings | Not supported. The factory refuses `attention_bias: true`, `mlp_bias: true` and `tie_word_embeddings: true`. |
-| RoPE types | `default` only. The factory refuses RoPE scaling. |
+| On-device sampling | Greedy (`all_greedy`) tested. Other sampling settings are untested. |
+| Batch size | Batch 1 and 4 tested, with the same prompt in every row. Other batch sizes are untested. |
+| Quantization | Not supported (refused by the factory). |
+| FP8 KV cache | Not supported (refused by the factory). |
+| Projection biases, tied embeddings | Not supported (refused by the factory). |
+| RoPE types | `default` only. |
 | Sliding window | Not implemented; the factory refuses a model length at which it would mask a key (see "Sliding window"). |
-| Prefix caching | Untested. The integration test and the serve command run with prefix caching off. |
+| Prefix caching | Untested. |
 | Prompt embeddings | Not supported. The model raises a `ValueError` for `inputs_embeds`. |
 | Speculative decoding | Untested. The forward keeps the plugin's rejection-sampling step, and it has no Eagle3 hidden-state outputs. |
-| LoRA, pipeline parallelism | Not supported. The implementation has no code for them. |
+| Data parallelism, decode context parallelism, LoRA, pipeline parallelism | Not supported. |
 
 ## Kernel Paths
 

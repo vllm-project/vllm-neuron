@@ -9,73 +9,44 @@ logits with a HuggingFace golden reference, as the template in
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM has a class
-of its own for ``SolarForCausalLM``; the registration replaces it with the
-Neuron implementation.
+The test registers the architecture with ``ModelRegistry.register_model``
+before it builds the engine (option 1 in ``contrib/README.md``), loading the
+factory from this folder through ``test/_local_src.py``. The registration
+replaces vLLM's own ``SolarForCausalLM`` class. The engine core and the
+workers inherit it only because ``LLM(...)`` forks them, so the test fails
+early when ``VLLM_WORKER_MULTIPROC_METHOD`` names another start method.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. A spawned child re-imports from scratch and does not see the
-registration, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to a method other than ``fork``.
-
-Checkpoint
-----------
+Checkpoint and reference
+------------------------
 ``SOLAR_CHECKPOINT_PATH`` points at a local copy of the pinned revision
-(``HF_REVISION`` in ``test/solar_test_utils.py``). Without it, the test
-downloads the pinned revision (about 44 GB) from the HuggingFace hub. The
-checkpoint ships its own config code (``auto_map``), so the test loads it with
-``trust_remote_code=True``.
-
-HuggingFace reference
----------------------
-The remote modeling code of the checkpoint does not run with the installed
-transformers (5.17), so the reference is the transformers ``LlamaForCausalLM``
-on the same weights with the Solar block skip connections added as forward
-pre-hooks (``model_loader=solar_reference_loader``), with its own golden cache
-key (``golden_variant``). ``test/solar_test_utils.py`` explains why, and the
-unit test ``test_reference_matches_remote_code`` checks on CPU that this
-reference gives the logits of the remote code.
-
-Prompts and configuration
--------------------------
-The test validates the two short prompts in ``PROMPTS``. Solar Pro has a
-2047-token sliding window, and the factory refuses a model length above it, so
-the window never masks a key and no prompt can cross it. The engine runs a
-2040-token model length with 2040-token prefill steps, so each prompt prefills
-in one step. Logit accuracy for longer prompts is not tested here.
+(``HF_REVISION`` in ``test/solar_test_utils.py``); without it the test
+downloads that revision (about 44 GB). The checkpoint's remote modeling code
+does not run with transformers 5.17, so the reference is the transformers
+``LlamaForCausalLM`` on the same weights with the Solar block skip
+connections added as forward pre-hooks (``solar_reference_loader``), under
+its own golden cache key. ``test_reference_matches_remote_code`` checks it
+against the remote code on CPU.
 
 Running
 -------
-The test runs TP 8 at LNC 1 on one trn2.48xlarge node: 8 of the 128 logical
-NeuronCores of the instance at LNC 1 (8 physical NeuronCores). It sets
-``logical_nc_config`` 1 itself (see ``LOGICAL_NC_CONFIG``):
+TP 8 at LNC 1 on one trn2.48xlarge node (8 NeuronCores):
 
     pytest contrib/models/solar/test/integration/test_model.py \\
         -v -s --timeout=14400
 
-A first run computes the HuggingFace references on the host CPU and compiles
-the 64-layer graphs. The test raises three vLLM and compiler timeouts as a
-margin for that compile (see ``_COMPILE_TIMEOUTS``) unless they are already
-set in the environment.
+Both cases run a 2040-token model length, below the 2047-token sliding
+window, so the window never masks a key. ``_COMPILE_TIMEOUTS`` raises three
+timeouts for the first compile of the 64-layer graphs unless they are set.
 
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a same-dtype pass
-teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits over the whole
-model vocabulary, and ``multi_prompt_logit_validation`` compares the Neuron
-logits with both references.
-
-The test asserts ``result.passed``. It is true when every prompt passes the
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+``get_cached_reference_goldens`` computes (and caches) the FP32 baseline
+(``fp32_logits``) and a BF16 pass teacher-forced along the FP32 greedy
+sequence (``dtype_logits``). ``_full_vocab_generate_fn`` returns dense
+per-token logits over the whole model vocabulary, and
+``multi_prompt_logit_validation`` compares them with both references. The
+test asserts ``result.passed``: every prompt within ``TOL_MAP``, or an
+aggregate check passing.
 """
 
 import os
@@ -102,10 +73,9 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# Model length of both cases: the largest multiple of the TP degree that is
-# not above the 2047-token sliding window. Prefill runs in one step of up to
-# this many tokens (``max_num_batched_tokens`` is the same), so segmented
-# prefill is off.
+# The largest multiple of the TP degree not above the 2047-token sliding
+# window. ``max_num_batched_tokens`` is the same, so each prompt prefills in
+# one step.
 MAX_MODEL_LEN = 2040
 
 # Number of tokens to decode and validate per prompt.
@@ -122,21 +92,15 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# 40 query heads and 10 KV heads. TP 8 cannot split 10 KV heads, so the model
-# adds zero KV groups up to 64 query heads and 16 KV heads: TP 8 gives each
-# rank 8 query heads and 2 KV heads, and ranks 5-7 hold only zero heads. The
-# serve example in README.md uses the same TP 8.
+# With zero KV-group padding, each of the 8 ranks holds 8 query heads and 2 KV
+# heads (see src/README.md, "Head padding").
 TENSOR_PARALLEL_SIZE = DEVICE_TP
 
-# Logical NeuronCore degree. vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1, where
-# a rank has 12 GiB of HBM. The BF16 weights with the zero KV groups are
-# about 6.2 GB per rank at TP 8, which leaves room for the KV cache. The serve
-# example in README.md sets the same degree.
+# LNC 1: 12 GiB of HBM per rank, for about 6.2 GB of BF16 weights per rank.
 LOGICAL_NC_CONFIG = 1
 
-# Engine-start, per-graph compile and model-execution timeouts, set high as a
-# margin for the first compile of the 64-layer graphs. vLLM's defaults for the
-# first and the third are 600 s and 300 s.
+# Engine-start, per-graph compile and model-execution timeouts, raised for the
+# first compile of the 64-layer graphs.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -148,12 +112,7 @@ torch.manual_seed(42)
 
 
 def _require_fork_start_method() -> None:
-    """Fail unless the engine's child processes inherit this registration.
-
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model" in
-    the module docstring).
-    """
+    """Fail unless the engine's child processes inherit this registration."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") or "fork"
     if method != "fork":
         pytest.fail(
@@ -175,18 +134,13 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with three
-    changes. That helper requests ``tokenizer.vocab_size`` logprobs and sizes
-    each row from the largest id it gets back. The Solar tokenizer reports a
-    base vocabulary of 32,000 ids, and the model scores 32,128 ids (the base
-    vocabulary and 128 added tokens), so each step would return a top-k
-    subset and rows of different lengths. This function requests all
-    ``vocab_size`` ids and builds each row with that length, the width of the
-    HF reference. It sets ``detokenize=False``: the comparison reads only the
-    token ids and the logits. It also sets ``ignore_eos``: the HF reference
-    always decodes ``output_length`` tokens, so vLLM must not stop early at an
-    end-of-sequence id. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do
-    not change.
+    The plugin's ``create_offline_vllm_generate_fn`` requests
+    ``tokenizer.vocab_size`` logprobs. The Solar tokenizer reports 32,000 base
+    ids and the model scores 32,128 (128 added tokens), so this version
+    requests all ``vocab_size`` ids and builds rows of that width, the width
+    of the HF reference. It also sets ``ignore_eos``, so vLLM decodes all
+    ``output_length`` tokens as the HF reference does, and turns off
+    detokenization.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -240,9 +194,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# Batch 1 and batch 4 at the 2040-token model length. Batch 4 runs four copies
-# of each prompt and checks the batched decode graph. Each pair compiles its
-# own graphs.
+# Batch 1 and batch 4 (four copies of each prompt) at the 2040-token model
+# length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -277,15 +230,11 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16. The reference is the transformers Llama model with the Solar
-    # block skip connections on the checkpoint weights (see the module
-    # docstring). It runs on the host CPU: the FP32 model (about 89 GB) and
-    # then the BF16 model (about 44 GB), one at a time, with SDPA attention.
+    # is BF16. It runs on the host CPU: the FP32 model (about 89 GB), then the
+    # BF16 model (about 44 GB). ``model_id`` only builds the golden cache key;
+    # ``model_checkpoint`` is what the reference loads.
     reference_config = load_llama_reference_config(checkpoint)
     tokenizer = load_tokenizer(checkpoint)
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` ties the cached goldens
-    # to the reference and to the pinned checkpoint revision.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -307,8 +256,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # trust_remote_code=True lets vLLM load the checkpoint's config code. The
-    # two bucket lists pin compilation to the one prefill shape and the one
+    # The two bucket lists pin compilation to the one prefill shape and the one
     # decode batch this case uses. ``logical_nc_config`` is a top-level key of
     # additional_config, not a neuron_config key.
     llm = LLM(
