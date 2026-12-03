@@ -114,9 +114,10 @@ TP size and larger than it. Only TP 8 runs on device.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 is the device setup (device results pending); TP 2 runs in the CPU unit tests on a tiny checkpoint; other TP sizes are untested |
+| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 runs on device (the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0); TP 2 runs in the CPU unit tests on a tiny checkpoint; other TP sizes are untested |
 | Sequence parallelism (SP) in prefill | Same SP pattern as the dense models of the plugin, on in every prefill at TP > 1 (the TP 8 device test and the TP 2 CPU test `test_tiny_e2e.py`) |
-| Context length | Logits validated up to 27 positions under a 2,048-token `max_model_len`; logit accuracy at longer contexts, and any `max_model_len` above 2,048, is untested (see `../README.md`) |
+| Context length | Logits validated up to 27 positions under a 2,048-token `max_model_len`. The long-prompt serve smoke runs a 1,461-token prompt and 512 generated tokens and checks only the token counts. Logit accuracy at longer contexts, and any `max_model_len` above 2,048, is untested (see `../README.md`) |
+| Batch size | Batch 1 and 4 in the integration test (the same prompt in every row of batch 4); the serve smoke sends one request with 3 prompts and compares only the text. Other batch sizes are untested |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention DP | Not supported |
 | Segmented (chunked) prefill | `NF.segmented_attention` when `kv_segment_size` is set. Untested. Without segmented prefill the factory rejects `max_num_batched_tokens` below `max_model_len` |
@@ -126,5 +127,5 @@ TP size and larger than it. Only TP 8 runs on device.
 | FP8 KV cache | Not supported; the factory rejects it |
 | Quantized weights | Not supported |
 | `inputs_embeds` | Not supported, the model raises a ValueError |
-| LNC | LNC 1 is the device setup (device results pending); LNC 2 is untested |
+| LNC | LNC 1 runs on device; LNC 2 is untested |
 | Trn3 | Untested |
