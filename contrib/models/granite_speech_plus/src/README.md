@@ -39,18 +39,18 @@ does not use it.
 | `model.py` | The text decoder, the `lm_head`, the sampler, the KV cache wiring, the weight mappings and the checkpoint directory of the configured revision |
 | `fp32_projections.py` | FP32-output output projection and MLP, adapted from `vllm_neuron/functional/attention/o_proj.py` and `vllm_neuron/functional/mlp.py`; see below |
 
-`fp32_projections.py` has two functions. The decoder keeps the FP32 result of
-each row-parallel projection through the TP reduction and rounds it to BF16
-one time, after the sum. The shipped `vllm_neuron.functional.o_proj` calls the
-output projection kernel with no output dtype, so its output is BF16, and the
-shipped `vllm_neuron.functional.mlp` sends a decode step to the TKG kernel,
-which cannot give an FP32 output from BF16 weights. The two functions call the
-same nkilib kernels (`output_projection_cte` and the nkilib MLP kernel, which
-the shipped module wraps as `wrapped_mlp`) for the one unquantized, bias-free
-call of this decoder, with an FP32 output, and the MLP with the CTE kernel at
-every token count. They import the kernel gates of the shipped modules
-(`_can_use_kernel` of `o_proj.py` and `_cte_i_tiles_fit` of `mlp.py`) and
-copy none of the quantized, normed, fused-add or LoRA routes.
+`fp32_projections.py` keeps the FP32 result of each row-parallel projection
+through the TP reduction and rounds it to BF16 one time, after the sum. The
+shipped `vllm_neuron.functional.o_proj` calls the output projection kernel with
+no output dtype, so its output is BF16, and the shipped
+`vllm_neuron.functional.mlp` sends a decode step to the TKG kernel, which
+cannot give an FP32 output from BF16 weights. The two functions here call the
+same nkilib kernels (`output_projection_cte`, and the nkilib MLP kernel that
+the shipped module wraps as `wrapped_mlp`, in CTE mode at every token count)
+with an FP32 output, for the one unquantized, bias-free call of this decoder.
+They reuse the kernel gates of the shipped modules (`_can_use_kernel` of
+`o_proj.py`, `_cte_i_tiles_fit` of `mlp.py`) and copy none of the quantized,
+normed, fused-add or LoRA routes.
 
 `model.py` also has `resolve_checkpoint_dir`. The Neuron model runner gives
 `load_weights` the `--model` value. For a Hub id, the shared safetensors loader
@@ -94,8 +94,8 @@ optimization level, the model asks for `-O3` on the decode graph
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 16 at LNC 1 on Trn2 | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each; both cases passed), and by a `vllm serve` smoke with the serve command of `README.md` (three short prompts) |
-| Contexts above the 27 tokens of the logit test | Untested for accuracy. A `vllm serve` smoke ran one 1,452-token prompt with 512 generated tokens and checked only the token counts. Model lengths above 2048 tokens are untested |
+| Text generation, BF16, TP 16 at LNC 1 on Trn2 | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each) and by the `vllm serve` smoke of `README.md` |
+| Contexts above the 27 tokens of the logit test | Untested for accuracy; the long-prompt `vllm serve` smoke (1,452-token prompt, 512 generated tokens) checks the token counts only. Model lengths above 2048 tokens are untested |
 | Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
 | FP32-output projections | Covered by `test/unit/test_fp32_projections.py` (torch paths, and kernel paths in the NKI simulator) |
 | Weight mappings and TP 16 shards | Covered by `test/unit/test_loading.py` |

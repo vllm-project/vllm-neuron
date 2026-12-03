@@ -12,33 +12,28 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own class for
-``GraniteSpeechPlusForConditionalGeneration``; the registration replaces it.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``, and replaces
+vLLM's own class for ``GraniteSpeechPlusForConditionalGeneration``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early when
+The registration reaches vLLM's engine-core and worker processes by
+inheritance: the offline ``LLM(...)`` path starts them with the ``fork`` start
+method, so they inherit this process's ``sys.modules`` and the populated
+``ModelRegistry``. ``_require_fork_start_method`` fails the test early when
 ``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. After
-``pip install -e contrib/models/granite_speech_plus`` the package's
-general-plugin entry point registers the same factory in every process, so
-either way works.
+``pip install -e contrib/models/granite_speech_plus`` the package's entry point
+registers the same factory in every process, so either way works.
 
-Checkpoint and tokenizer
-------------------------
-The test reads ``GRANITE_SPEECH_PLUS_CHECKPOINT_PATH`` when it is set (a local
-copy of the pinned revision). Otherwise it downloads the JSON files, the chat
-template and the three safetensors shards of ``MODEL_ID`` at the 40-character
-``REVISION`` from the Hugging Face Hub (about 4.2 GB). The engine serves the
-local snapshot.
+Checkpoint
+----------
+The test reads ``GRANITE_SPEECH_PLUS_CHECKPOINT_PATH`` (a local copy of the
+pinned revision) when it is set. Otherwise it downloads the JSON files, the
+chat template and the three safetensors shards of ``MODEL_ID`` at
+``REVISION`` (about 4.2 GB). The engine serves the local snapshot.
 
 Running
 -------
-The configuration below runs TP 16 on one trn2.48xlarge node at LNC 1, which
-uses 16 logical (and 16 physical) NeuronCores:
+TP 16 on one trn2.48xlarge node at LNC 1 (16 NeuronCores):
 
     pytest contrib/models/granite_speech_plus/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
@@ -53,16 +48,8 @@ that it returns dense per-token logits of all 100,353 model ids, and
 ``multi_prompt_logit_validation`` compares the three. The test asserts
 ``result.passed``, which is true when every prompt passes the two-way check
 against ``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when
-the aggregate Bhattacharyya check passes.
-
-Prompts and context length
---------------------------
-Two short prompts (6 and 11 tokens with the pinned tokenizer, which adds no
-BOS token), each followed by ``OUTPUT_LENGTH`` generated tokens. Every case
-configures a 2,048-token ``max_model_len``, but the longest sequence that the
-test validates is 11 + 16 = 27 tokens. The decoder has full attention with no
-sliding window, no ALiBi and no chunked or local attention, so the test has
-no long-prompt case; logit accuracy at longer contexts is untested.
+the aggregate Bhattacharyya check passes. The prompts have 6 and 11 tokens (the
+tokenizer adds no BOS token), so the longest validated sequence is 27 tokens.
 """
 
 import os
@@ -81,9 +68,7 @@ TENSOR_PARALLEL_SIZE = _TP
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
 # test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 text decoder weights of one TP 16 rank
-# take about 0.3 GB.
+# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # Number of tokens to decode and validate per prompt.
@@ -158,12 +143,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
     That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
     from the largest id it gets back. The tokenizer of this checkpoint reports
-    100,352 ids, and the model scores 100,353. Thus each step leaves out one
-    id, the rows can get different lengths, and the helper stops in
-    ``torch.stack`` before any validation runs. This function requests all
-    ``vocab_size`` ids and builds each row with that length, so a row has the
-    same width as the HF reference. ``multi_prompt_logit_validation`` and
-    ``TOL_MAP`` do not change.
+    100,352 ids and the model scores 100,353, so the rows could get different
+    lengths and fail in ``torch.stack``. This function requests all
+    ``vocab_size`` ids and builds each row with that length, the width of the
+    HF reference.
 
     Args:
         llm: The running vLLM ``LLM``.
