@@ -186,12 +186,17 @@ start method, so the test fails early with an explanation when
 
 The test has two cases, `test_model_accuracy[1-2048]` and
 `test_model_accuracy[4-2048]` (batch 1 and batch 4, 2,048-token model length).
-Each validates 16 decoded tokens for the prompts `"The color of the sky is"`
-and `"A short summary of the history of the printing press:"` with the
-tolerance map K5 0.03, K50 0.05, K1000 0.08, All 0.09 (atol 1e-5). The test
-asserts `result.passed`: every prompt passes its two-way check against the
-tolerance map, or the aggregate sigma ratio is at most 1.0, or the aggregate
-Bhattacharyya check passes.
+Each validates 16 decoded tokens for the prompts `"The human genome contains
+approximately three billion base pairs of DNA, encoding the genetic
+instructions for building and maintaining a human organism."` and `"A short
+summary of the history of the printing press:"` with the tolerance map K5
+0.03, K50 0.05, K1000 0.08, All 0.09 (atol 1e-5). The test asserts
+`result.passed`: every prompt passes its two-way check against the tolerance
+map, or the aggregate sigma ratio is at most 1.0, or the aggregate
+Bhattacharyya check passes. It also asserts `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` at 2/2: for each prompt, the largest L-inf and L2 errors of
+the Neuron logits against FP32 are within 1.5 times those of the CPU BF16
+reference.
 
 ### Optional: unit tests
 

@@ -17,7 +17,11 @@ longer prompts is untested.
 The test asserts ``result.passed``. It is true when every prompt passes its
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
 (``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
-check (``agg_bc``) passes.
+check (``agg_bc``) passes. The test also asserts the per-prompt checks
+``pp_max_linf_1.5x`` and ``pp_max_l2_1.5x`` for every prompt: the largest
+L-inf and the largest L2 error of the Neuron logits against the FP32
+reference stay within 1.5 times those of the CPU BF16 reference for the same
+prompt.
 
 Registering the model
 ---------------------
@@ -96,7 +100,9 @@ CONTEXT_LENGTH = 2048
 # The prompts to validate. The HF reference logits come from these same
 # prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
-    "The color of the sky is",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
     "A short summary of the history of the printing press:",
 ]
 
@@ -109,6 +115,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Deterministic results across runs.
 torch.manual_seed(42)
@@ -314,6 +326,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
