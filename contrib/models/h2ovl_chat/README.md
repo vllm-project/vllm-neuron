@@ -108,18 +108,36 @@ The model-specific arguments:
 - `--host 127.0.0.1` keeps the server on the local machine. It listens on
   port 8000.
 
-Then send a request:
+Then send a request. The checkpoint is a chat model, so write the prompt in
+its `h2ogpt2` chat format, `<|prompt|>{text}<|end|><|answer|>`:
 
 ```bash
 curl http://127.0.0.1:8000/v1/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "h2oai/h2ovl-mississippi-2b",
-        "prompt": "The capital of France is",
+        "prompt": "<|prompt|>The capital of France is<|end|><|answer|>",
         "max_tokens": 32,
         "temperature": 0
     }'
 ```
+
+`/v1/chat/completions` builds the same prompt from the checkpoint's chat
+template. The model ends an answer with `<|end|>` (id 32009), one of the two
+stop ids in the checkpoint's `generation_config.json`.
+
+A plain text prompt without the chat format gives repetitive output, from the
+transformers reference on CPU as well: on the prompt ids of vLLM's tokenizer,
+the FP32 reference continues `The capital of France is` with ` in in in ...`
+and `def fibonacci(n):` with `))))))))))))`.
+
+vLLM loads the tokenizer with transformers' `AutoTokenizer`, which in
+transformers 5.17.0 maps `model_type` `h2ovl_chat` to the generic
+`TokenizersBackend` instead of the checkpoint's `LlamaTokenizer`. That
+tokenizer does not add SentencePiece's leading `▁`: a prompt that starts with
+`The` gets the id of `The` (1014), where the checkpoint's `LlamaTokenizer`
+gives `▁The` (415). The integration test tokenizes with the same
+`AutoTokenizer`.
 
 ### Offline inference with the Python API
 
@@ -159,12 +177,12 @@ llm = LLM(
 )
 
 sampling_params = SamplingParams(temperature=0.0, max_tokens=64)
-# vLLM expands the <image> placeholder to the image's tokens. The image
-# prompt uses the checkpoint's h2ogpt2 chat format.
+# Both prompts use the checkpoint's h2ogpt2 chat format. vLLM expands the
+# <image> placeholder to the image's tokens.
 image = Image.open("picture.png").convert("RGB")
 outputs = llm.generate(
     [
-        "The capital of France is",
+        "<|prompt|>The capital of France is<|end|><|answer|>",
         {
             "prompt": "<|prompt|><image>\nDescribe the picture.<|end|><|answer|>",
             "multi_modal_data": {"image": image},
@@ -343,14 +361,13 @@ validation and serve smoke.
   allows 8192 positions.
 - **Images.** Only the 5-tile image of the integration test runs on device.
   Other tile counts (up to 13), more than one image in one prompt (where the
-  processor turns off multi-scale adaptive cropping), other encoder buckets
-  and image requests through `/v1/chat/completions` are untested on device.
-  Precomputed image embeddings and the disaggregated encoder roles are not
-  supported.
-- **Untested or not supported.** Segmented (chunked) prefill, prefix caching,
-  LoRA, speculative decoding, pipeline parallelism, non-greedy on-device
-  sampling and asynchronous scheduling. Quantization and the FP8 KV cache are
-  refused.
+  processor turns off multi-scale adaptive cropping) and other encoder
+  buckets are untested on device. Precomputed image embeddings and the
+  disaggregated encoder roles are not supported.
+- **Untested or not supported.** Requests through `/v1/chat/completions`,
+  segmented (chunked) prefill, prefix caching, LoRA, speculative decoding,
+  pipeline parallelism, non-greedy on-device sampling and asynchronous
+  scheduling. Quantization and the FP8 KV cache are refused.
 - **Offline example.** The `LLM(...)` example in Usage was not run as written.
   The integration test builds its engine with the same TP, LNC, lengths,
   buckets and encoder config, plus the logit-validation arguments and its own
