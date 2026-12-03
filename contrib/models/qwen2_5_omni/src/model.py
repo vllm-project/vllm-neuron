@@ -406,7 +406,7 @@ class Qwen2_5OmniTextAttention(nn.Module):
 
         # Step 3: attention. With segmented prefill, a chunk attends to the
         # cached context of the earlier chunks and to itself. Without it, the
-        # prompt prefills in one step (see factory._check_prefill_chunking),
+        # prompt prefills in one step (see factory.check_prefill_chunking),
         # so the chunk is the whole context.
         if kv_segment_size:
             attn_output = NF.segmented_attention(

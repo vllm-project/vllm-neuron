@@ -4,40 +4,32 @@
 
 The test serves ``Qwen/Qwen2.5-Omni-7B`` (the thinker text decoder) through
 vLLM with the ``vllm-neuron`` plugin and compares the raw per-token logits with
-a HuggingFace golden reference, as ``contrib/models/template`` does.
+a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Qwen2_5OmniModel``; the registration replaces it.
-The registration reaches the engine core and the workers because they are
-forked from this process and inherit its registry. A spawned process would
-resolve vLLM's own class, so the test requires the ``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``Qwen2_5OmniModel``. It reaches the engine core and the workers because they
+are forked from this process and inherit its registry; a spawned process would
+resolve vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test.
-
-Golden reference
+Logit validation
 ----------------
+Each case prefills every prompt in one step (``max_num_batched_tokens`` equals
+the model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
+attention only, so the test has no long-prompt case.
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
 on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the HF ``Qwen2_5OmniThinkerTextModel`` with the separate thinker ``lm_head``
+BF16 pass teacher-forced along the FP32 greedy sequence. The reference is the
+HF ``Qwen2_5OmniThinkerTextModel`` with the separate thinker ``lm_head``
 (``test/qwen2_5_omni_reference.py``), because the full HF thinker class also
-builds the audio and vision towers. ``golden_variant`` keeps its cache key
-apart from a reference of the full model.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+builds the audio and vision towers; ``golden_variant`` keeps its cache key
+apart from a reference of the full model. The test asserts ``result.passed``
+of ``multi_prompt_logit_validation``.
 
 Running
 -------
@@ -46,11 +38,11 @@ The test needs 4 NeuronCores at LNC 1 on one trn2.48xlarge:
     pytest contrib/models/qwen2_5_omni/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Set ``QWEN2_5_OMNI_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, vLLM and the reference download the checkpoint (about 22 GB) from
-the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``QWEN2_5_OMNI_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it, vLLM and the reference download the checkpoint (about 22 GB) from
+the HuggingFace Hub. A first run computes the HF references and compiles the
+graphs, which takes longer than the vLLM and compiler default timeouts, so the
+test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -98,8 +90,6 @@ _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 TENSOR_PARALLEL_SIZE = 4
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
 # plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# thinker weights take about 4 GB per rank at TP 4.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
