@@ -305,8 +305,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/paddleocr_vl/test/unit -v
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 36 passed, 0 failed, 0 skipped,
-also on the host CPU of the `trn2.48xlarge` of the validation report (49.90 s).
+On vLLM Neuron 0.32.0.1.3.0, on the host CPU of the `trn2.48xlarge` of the
+validation report: 36 passed, 0 failed, 0 skipped (50.90 s).
 
 ### Module tests
 
@@ -321,12 +321,12 @@ the kernels.
 Every result in this section comes from one run on one `trn2.48xlarge`, at
 TP 8 and LNC 1, of the tests in this folder: the unit tests, the integration
 test, then the serve command under Usage with the requests described below.
-The integration test of that run asserted `result.passed` and the image
-placeholder expansion, and both held in both cases. It did not yet assert
-`PER_PROMPT_CHECKS`: the test asserts them now, after `result.passed`, because
-both cases pass `result.passed` on the aggregate score (below). The run
-measured `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 3/3 in both cases, the
-values that the assertions require.
+The integration test ran as it ships in this folder. In both cases it
+asserted the image placeholder expansion, `result.passed`, and then the
+per-prompt FP32 checks `PER_PROMPT_CHECKS` (`pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` at 3/3), and every assertion held. The test asserts
+`PER_PROMPT_CHECKS` because both cases pass `result.passed` on the aggregate
+score, not on the per-prompt two-way check (below).
 
 #### Environment
 
@@ -362,13 +362,13 @@ logical core, and the engine logged a KV cache of 385,856 tokens. TP 8 uses
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, on the host CPU of the same instance | 36 passed, 0 failed, 0 skipped (49.90 s): 22 in `test_config.py`, 6 in `test_preprocessing.py`, 4 in `test_registration.py`, 3 in `test_tiny_model_cpu.py`, 1 in `test_tiny_e2e_cpu.py` |
-| `test_model_accuracy[1-2048]` | TP 8 and vision encoder DP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (text prompts of 6 and 11 tokens, and the OCR prompt of 269 tokens with a 448 x 448 page) × 16 greedy tokens, on-device greedy sampling | PASSED (183.265 s). `result.passed` on the aggregate σ-ratio 0.9478 ≤ 1.0; two-way validation 2/3 prompts: prompt 1 is over K5 at generated token 3 (0.0415 > 0.03); `agg_bc` FAIL. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (236.999 s). `result.passed` on the aggregate σ-ratio 0.9521 ≤ 1.0 and on `agg_bc` (PASS); two-way validation 2/3 prompts: prompt 1 is over K5 at generated token 3 (0.0403 > 0.03) in all 4 rows. `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3. Every token result is the same in all 4 rows |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, on the host CPU of the same instance | 36 passed, 0 failed, 0 skipped (50.90 s): 22 in `test_config.py`, 6 in `test_preprocessing.py`, 4 in `test_registration.py`, 3 in `test_tiny_model_cpu.py`, 1 in `test_tiny_e2e_cpu.py` |
+| `test_model_accuracy[1-2048]` | TP 8 and vision encoder DP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill (`max_num_batched_tokens` 2,048), 3 prompts (text prompts of 6 and 11 tokens, and the OCR prompt of 269 tokens with a 448 x 448 page) × 16 greedy tokens, on-device greedy sampling | PASSED (191.364 s). `result.passed` on the aggregate σ-ratio 0.9478 ≤ 1.0; two-way validation 2/3 prompts: prompt 1 is over K5 at generated token 3 (0.0415 > 0.03); `agg_bc` FAIL. The asserted `PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, 64 validated tokens per prompt) | PASSED (232.794 s). `result.passed` on the aggregate σ-ratio 0.9521 ≤ 1.0 and on `agg_bc` (PASS); two-way validation 2/3 prompts: prompt 1 is over K5 at generated token 3 (0.0403 > 0.03) in all 4 rows. The asserted `PER_PROMPT_CHECKS`: `pp_max_linf_1.5x` 3/3 and `pp_max_l2_1.5x` 3/3. Every token result is the same in all 4 rows |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/paddleocr_vl` (the plugin entry point registers the model) | passed (3/3 prompts): a non-empty completion of 32 tokens each. One request with all 3 prompts at `max_tokens` 16 returned, for each prompt, a prefix of its 32-token output |
 | `vllm serve` long-prompt smoke | The same server. `/v1/completions` with a 242-token text prompt (a synthetic ledger of 6 trade records and a request for a report), `max_tokens` 16, `temperature` 0, `ignore_eos` | passed: 242 prompt tokens, 16 completion tokens (258 of the 2,048 positions), `finish_reason` `length`, 0.2 s |
 
-The integration test took 421.18 s for both cases, including the engine start
+The integration test took 425.07 s for both cases, including the engine start
 of each case. Both cases read the CPU references from the golden cache
 (`VLLM_NEURON_GOLDEN_CACHE_DIR`), which already held them for these prompts,
 this revision and this `golden_variant`, and the test checked that the cached
@@ -423,8 +423,8 @@ both). `[4-2048]` also passes `agg_bc`, which needs a Bhattacharyya
 coefficient of at least 0.99 at every generated token over the errors of all
 prompts (0.9903 at its lowest, token 0); `[1-2048]` fails it (0.9882 at
 token 15). The per-prompt FP32 checks `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x`, which the test now asserts after `result.passed`, are 3/3
-in both cases.
+`pp_max_l2_1.5x`, which the test asserts after `result.passed`, are 3/3 in
+both cases, so both assertions held.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
 tokens, with the token where it peaks; ratio of the two printed maxima). The
@@ -495,9 +495,6 @@ completion, not its content; the logit test is the accuracy check.
   so it did not exercise an environment that presets
   `NEURON_LOGICAL_NC_CONFIG=2`.
 - No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- The device run of the validation report used the integration test before it
-  asserted `PER_PROMPT_CHECKS`. The run measured both checks at 3/3 in both
-  cases, but the test with these assertions has not run on a device.
 - Contexts above 285 tokens are untested: the longest test prompt is the
   269-token OCR prompt, with 16 generated tokens. The long-prompt serve smoke
   (242 prompt tokens and 16 generated tokens) stays below that and checks
