@@ -154,8 +154,7 @@ pytest contrib/models/olmo/test/integration/test_model.py \
 - Reference: an HF FP32 baseline and a BF16 pass teacher-forced along it,
   computed on the host CPU and cached by `get_cached_reference_goldens`.
 - Tolerance: `TOL_MAP` is the template's BF16 map with K5 at 0.04 instead of
-  0.03: at generated token 12 of prompt 2 the CPU BF16 reference is itself
-  0.0606 (L∞) from FP32, and the Neuron K5 error there is 0.0330.
+  0.03; the validation report gives the measured reason.
 - Assertions: `result.passed`, then `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
   for every prompt, because `result.passed` also accepts an aggregate score.
 - The model has 50,304 vocabulary rows and the tokenizer 50,280 tokens, so
@@ -200,37 +199,24 @@ LayerNorm and RoPE with HF on CPU.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-One run of the code and tests in this folder on one `trn2.48xlarge` at TP 8
-and LNC 1: the unit tests, the integration test, then the serve command under
-Usage.
-
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0.
-
 Checkpoint: `allenai/OLMo-1B-hf` at the pinned revision
-`aee7752d9c08ee4775e9b0091426d8410e8f6a89`. The tests read a local snapshot of
-it through `OLMO_CHECKPOINT_PATH`; the server read the config and tokenizer
-through `--revision` and the weights from the default branch, which is at the
-same revision. The environment set `NEURON_LOGICAL_NC_CONFIG=2`; the test and
-the server pass `"logical_nc_config": 1`, and both logged an LNC degree of 1.
-Neither set `VLLM_NEURON_BACKEND`, so both ran on the default `neuron_native`
-route.
+`aee7752d9c08ee4775e9b0091426d8410e8f6a89`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU | 18 passed (28.97 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, 2 prompts × 16 greedy tokens | PASSED (123.227 s) on the per-prompt two-way check (2/2 prompts). Asserted `pp_max_linf_1.5x` 2/2, `pp_max_l2_1.5x` 2/2 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (129.936 s) on the per-prompt two-way check (2/2 prompts). Asserted `pp_max_linf_1.5x` 2/2, `pp_max_l2_1.5x` 2/2 |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/olmo` | passed (3/3 prompts), 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, a 1,465-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: one prefill step, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length`, 2.5 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU | 18 passed |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, 2 prompts × 16 greedy tokens | PASSED, two-way validation 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, two-way validation 2/2 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,465-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: one prefill step, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -241,13 +227,16 @@ route.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0089 at token 4 | 0.0132 at token 11 | 0.0360 at token 11 | 0.0637 at token 11 | 0.0000 (one divergence in each row, at token 1) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0330 at token 12 | 0.0330 at token 12 | 0.0542 at token 12 | 0.0729 at token 12 | none |
 
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first). In `[4-2048]` the four rows of a prompt give the same maxima. At the
-divergence the two tokens tie in Neuron's BF16 logits (gap 0.0000, within
-1 BF16 ULP), and the validator continues along the reference tokens.
+Both cases passed on the per-prompt two-way check against the CPU BF16
+reference (2/2 prompts; token 0 is the first generated token), with `agg_bc`
+FAIL, the aggregate σ-ratio 1.0342 (`[1-2048]`) and 1.0341 (`[4-2048]`), above
+1.0, and the asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 2/2 in both.
+K5 is 0.04 instead of the template's 0.03: at generated token 12 of prompt 2
+the CPU BF16 reference is itself 0.0606 (L∞) from FP32, and the Neuron K5
+error there is 0.0330.
 
 Error against the FP32 reference, per prompt (max over the 16 generated
-tokens; the validator prints batch row 0 only):
+tokens of batch row 0):
 
 | Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
 |---|---|---|---|---|---|---|---|
@@ -256,56 +245,33 @@ tokens; the validator prints batch row 0 only):
 | `[4-2048]` | 1/2 | 0.0496 | 0.0320 | 0.65x | 0.0551 | 0.0354 | 0.64x |
 | `[4-2048]` | 2/2 | 0.0606 | 0.0793 | 1.31x | 0.0634 | 0.0823 | 1.30x |
 
-Informational checks, not asserted: the aggregate σ-ratio is 1.0342
-(`[1-2048]`) and 1.0341 (`[4-2048]`), above 1.0; `agg_bc` is FAIL in both
-(the cross-prompt Bhattacharyya coefficient is below 0.99 at generated tokens
-7, 9 and 11); `agg_linf_1.2x` and `agg_l2_1.2x` are FAIL, `agg_linf_1.5x` and
-`agg_l2_1.5x` PASS; `pp_tok_linf_1.5x` and `pp_tok_l2_1.5x` are 2/2;
-`pp_static_0.03` and `pp_static_0.05` are 0/2 and 1/2 (the CPU BF16 reference
-would get the same counts).
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-first 60 characters of each output as a Python string literal. One request
-with all three prompts at `max_tokens` 16 returned a prefix of each output.
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' the city of Paris. The capital of France is the city of Par'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` (the whole output) |
 | `def fibonacci(n):` | `'\n        if n == 0:\n            return 1\n        if n == 1:\n'` |
 
 The long-prompt completion starts
-`' On day 126, the depot in Quito weighed 955 units of tea. Th'`. The serve
-smokes check only that each output is not empty and, for the long prompt, the
-prompt and completion lengths; the logit test is the accuracy check.
+`' On day 126, the depot in Quito weighed 955 units of tea. Th'`.
 
 ### Exceptions
 
-- **Not tested on device:** TP sizes other than 8 (TP 2 runs only in the CPU
+- **Not tested on device:** TP degrees other than 8 (TP 2 runs only in the CPU
   unit tests, on a tiny random checkpoint), LNC 2, Trn3, and vLLM Neuron
   versions other than 0.32.0.1.3.0.
-- **Context length.** The logit test validates at most 27 positions (prompts
-  of 6 and 11 tokens plus 16 generated tokens) at batch 1 and 4; logit
-  accuracy for longer sequences, up to the 2,048-token `max_model_len`, is
-  untested. The long-prompt serve smoke reaches 1,977 positions but checks
-  only lengths. `max_position_embeddings` is 2,048; a larger `--max-model-len`
-  needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and is untested.
-- **Chunked and segmented prefill.** Every test prefills each prompt in one
-  step; the segmented prefill path is in the code but untested. Without
-  segmented prefill, the factory rejects `max_num_batched_tokens` below
-  `max_model_len`.
-- **Not supported:** `clip_qkv`, an attention bias, a non-default RoPE type
-  and an FP8 KV cache (the factory rejects them), `inputs_embeds`, weight
-  quantization (the model computes in BF16) and LoRA.
-- **Also untested:** prefix caching (every test turns it off), non-greedy
-  on-device sampling, speculative decoding, data parallelism, multi-node
-  serving, asynchronous scheduling, and checkpoints other than
-  `allenai/OLMo-1B-hf`.
-- **The offline `LLM(...)` example under Usage was not run as written.** The
-  integration test builds `LLM(...)` with the same parallelism, length,
-  prefill and LNC arguments, plus its own registration, its logit-capture
-  settings and one batch bucket per case; the serve smoke sent the request of
-  the `curl` example (from Python).
-- **No dataset evaluation and no performance figures.**
+- **Context length:** logits are validated up to 27 positions (11 + 16); the
+  long-prompt smoke reaches 1,977 positions but checks only lengths. A
+  `--max-model-len` above 2,048 (`max_position_embeddings`) needs
+  `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and is untested.
+- **Not tested:** prefix caching, chunked and segmented prefill, speculative
+  decoding, non-greedy sampling, data parallelism, multi-node serving,
+  asynchronous scheduling, and checkpoints other than `allenai/OLMo-1B-hf`.
+- **Not supported:** weight quantization (the model computes in BF16), LoRA and
+  `inputs_embeds`. The factory rejects `clip_qkv`, an attention bias, a
+  non-default RoPE type, an FP8 KV cache, and `max_num_batched_tokens` below
+  `max_model_len` without segmented prefill.
+- **No dataset evaluation and no performance figures.** The serve outputs are
+  not checked against a reference, and the offline `LLM(...)` example under
+  Usage was not run as written.
