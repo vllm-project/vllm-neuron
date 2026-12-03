@@ -137,13 +137,13 @@ attention code applies the 512-token window in its masks.
 
 | Feature | Status |
 |---------|--------|
-| BF16 checkpoint, TP 64 + EP 16, LNC 2, one trn2.48xlarge | Device results pending (`test/integration/test_model.py`) |
-| Batch 1 and batch 4 at a 2,048-token model length | Device results pending (`test/integration/test_model.py`) |
-| Sliding window crossed in prefill and decode | Device results pending (one 718-token prompt in `test/integration/test_model.py`); CPU: `test/unit/test_tiny_engine.py` (16-token window) |
+| BF16 checkpoint, TP 64 + EP 16, LNC 2, one trn2.48xlarge | Device, vLLM Neuron 0.32.0.1.3.0: `test/integration/test_model.py` (both cases pass) and the `vllm serve` smoke |
+| Batch 1 and batch 4 at a 2,048-token model length | Device: `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]` |
+| Sliding window crossed in prefill and decode | Device: the 718-token prompt of `test/integration/test_model.py` (over the K5 bound; largest error against FP32 0.72x that of the CPU BF16 reference); CPU: `test/unit/test_tiny_engine.py` (16-token window) |
 | Partial RoPE with llama3 scaling, permuted head layout | CPU: `test/unit/test_components.py`, `test/unit/test_tiny_engine.py` |
 | Router, SwiGLU clamps, shared expert | CPU: `test/unit/test_components.py` |
 | TP + EP layout, loaders, prefill and batched decode through vLLM | CPU: `test/unit/test_tiny_engine.py` (TP 4, `ep_degree` 2) |
-| Prompts longer than 718 tokens, model lengths above 2,048 | Untested |
+| Prompts longer than 718 tokens, model lengths above 2,048 | Untested (the 1,452-token serve smoke checks lengths only) |
 | Prefix caching, chunked or segmented prefill | Untested |
 | Other TP degrees and `ep_degree` values, LNC 1, more than one node | Untested |
 | Sampled (non-greedy) on-device sampling | Untested |
