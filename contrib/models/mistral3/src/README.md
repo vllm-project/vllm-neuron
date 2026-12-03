@@ -89,8 +89,8 @@ checks the selection.
 
 | Feature | Status | Covered by |
 |---------|--------|------------|
-| Text generation, TP 16, LNC 1 | Implemented; device results pending | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048) |
-| Prefill in one step (model length 2048) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 7 and 12 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,472-token prompt) checks only the token counts |
+| Text generation, TP 16, LNC 1 | Working on Trn2 with vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (batch 1 and batch 4, model length 2048, both PASSED) and the serve smoke of the README validation report |
+| Prefill in one step (model length 2048) | Working; logit accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 7 and 12 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,444-token prompt and 512 generated tokens) checks only the token counts and the finish reason |
 | Decoder on CPU (TP 4, the per-rank geometry of TP 16) | Implemented | `test/unit/test_tiny_model_cpu.py` (padded prefill and two decode steps against HF) |
 | vLLM pipeline on CPU (TP 2) | Implemented | `test/unit/test_tiny_e2e_cpu.py` (two text requests against HF) |
 | Model lengths above 2048 | Untested | None |
