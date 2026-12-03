@@ -88,9 +88,15 @@ TENSOR_PARALLEL_SIZE = 2
 LOGICAL_NC_CONFIG = 2
 
 # The prompts to validate. The HF reference logits are computed from these
-# same prompts, so no expected text or logits are hard-coded here.
+# same prompts, so no expected text or logits are hard-coded here. The test
+# does not use the template prompt "The color of the sky is": the model ends
+# it with its end-of-turn token after two tokens, and two of the 13 tokens that
+# follow have an FP32 top-1 margin (0.104 and 0.009) below two BF16 steps of
+# their logits.
 PROMPTS = [
-    "The color of the sky is",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
     "A short summary of the history of the printing press:",
 ]
 

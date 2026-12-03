@@ -197,11 +197,16 @@ NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
 
 The test has two cases, `test_model_accuracy[1-4096]` and
 `test_model_accuracy[4-4096]`: batch 1 and batch 4 (each prompt in 4
-sequences) at a 4096-token model length, with the prompts `"The color of the
-sky is"` (6 tokens) and `"A short summary of the history of the printing
-press:"` (11 tokens). Each prompt prefills in one step; the test has no
-long-prompt case. It validates the raw logits of 16 decoded tokens per prompt
-with `multi_prompt_logit_validation` (three-way: FP32 HF, BF16 HF and Neuron)
+sequences) at a 4096-token model length, with the prompts `"The human genome
+contains approximately three billion base pairs of DNA, encoding the genetic
+instructions for building and maintaining a human organism."` (24 tokens) and
+`"A short summary of the history of the printing press:"` (11 tokens). The
+template prompt `"The color of the sky is"` is not used: the model ends it
+with its end-of-turn token after two tokens, and two of the tokens that follow
+have an FP32 top-1 margin (0.104 and 0.009) below two BF16 steps of their
+logits. Each prompt prefills in one step; the test has no long-prompt case.
+It validates the raw logits of 16 decoded tokens per prompt with
+`multi_prompt_logit_validation` (three-way: FP32 HF, BF16 HF and Neuron)
 and the template's BF16 tolerance map: top-K bounds 0.03 (K=5), 0.05 (K=50),
 0.08 (K=1000) and 0.09 (all), each with an atol of 1e-5. It asserts
 `result.passed`.
