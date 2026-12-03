@@ -22,14 +22,12 @@ reference. The cases:
   has padding slots.
 - ``batch2``: a 300-token and a 600-token prompt in one batch of two.
 
-The engine runs at LNC 1, the tested setup of this folder, through the
-top-level ``logical_nc_config`` key of ``additional_config``, as in the
-integration test and the serve command of the README. A trn2 host exports its
-own ``NEURON_LOGICAL_NC_CONFIG`` (2 on a trn2.48xlarge), and without the key
-the engine takes that degree. LNC 2 is untested: there, the runner trims the
-sliding-layer block table of a batch of two to 12 blocks (384 tokens), which
-is not a multiple of the 2 x 128-token tile of the decode mask at LNC 2, and
-the CPU-mode decode mask indexes past the table.
+The engine runs at LNC 1, the tested setup, through the top-level
+``logical_nc_config`` key of ``additional_config``, so that the
+``NEURON_LOGICAL_NC_CONFIG`` of a trn2 host (2 on a trn2.48xlarge) does not
+change it. LNC 2 is untested: there the trimmed sliding-layer block table of
+the batch of two (12 blocks, 384 tokens) is not a multiple of the
+2 x 128-token decode-mask tile.
 
 Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing). The error of vLLM against FP32 must be at most 5x the BF16

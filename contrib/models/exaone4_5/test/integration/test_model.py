@@ -4,72 +4,44 @@
 
 The test serves the text decoder of ``LGAI-EXAONE/EXAONE-4.5-33B`` with the
 implementation in ``contrib/models/exaone4_5/src/`` at TP 8 and LNC 1 on one
-trn2.48xlarge, decodes 16 greedy tokens for each of 3 prompts, and compares
-the raw per-token logits with a HuggingFace golden reference, as the template
-in ``contrib/models/template/test/integration/test_model.py`` does.
+trn2.48xlarge and compares the raw per-token logits with a HuggingFace golden
+reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
-Prompts and the sliding window
-------------------------------
-Two short prompts of one sentence each, and one long prompt of 4,480 to 4,736
-tokens. The long prompt is built in this file from fixed text and cut with the
-checkpoint's tokenizer (see ``_long_prompt``), so it is the same in every run.
-48 of the 64 layers attend to a window of 4,096 tokens (a query at position
-``p`` sees the keys ``p - 4095`` to ``p``), so the long prompt crosses the
-window: from position 4,096 on, the window removes keys of every sliding
-layer, in prefill and in each decode step. In decode, the runner trims the
-block table of each sliding layer to the window. The other 16 layers attend
-to the whole prompt. The question at the end of the long prompt asks about its
-first lines, which only those 16 layers reach from the last positions. The
-short prompts do not reach the window.
-
-Each case configures an 8,192-token model length. ``max_num_batched_tokens``
-equals the model length, so each prompt prefills in one step
-(``NF.flash_attention`` with the window on the sliding layers), and segmented
-prefill stays off. Longer prompts and longer contexts are not validated by
-this test.
+Prompts
+-------
+Two short prompts and one long prompt of 4,480 to 4,736 tokens, built in this
+file from fixed text and cut with the checkpoint's tokenizer (see
+``_long_prompt``). 48 of the 64 layers attend to a 4,096-token window, so the
+long prompt crosses the window in prefill and in every decode step. Its
+question asks about the first lines of the prompt, which only the 16
+full-attention layers reach from the last positions. ``max_num_batched_tokens``
+equals the 8,192-token model length, so each prompt prefills in one step.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM maps ``Exaone4_5_ForConditionalGeneration``
-to its own multimodal class; the registration replaces that entry with the
-text decoder of this folder.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to another method. If this folder is also installed
-(``pip install -e contrib/models/exaone4_5``), its plugin entry point
-registers the same implementation in every process.
-
-Checkpoint and reference
-------------------------
-``EXAONE4_5_CHECKPOINT_PATH`` points at a local copy of the checkpoint at the
-pinned revision. Without it, the test downloads the pinned revision
-(``HF_REVISION``, about 69 GB) from the HuggingFace Hub. transformers ships
-the EXAONE 4.5 model, so the reference is the transformers
-``Exaone4_5_ForConditionalGeneration`` with text input, with no remote code.
-It runs on the host CPU, once in FP32 (about 140 GB of host memory) and once in
-BF16.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+from this folder through ``test/_local_src.py``, and the registration replaces
+vLLM's own multimodal ``Exaone4_5_ForConditionalGeneration``. vLLM's
+engine-core and worker processes inherit the registration through the default
+``fork`` start method, so the test stops early when
+``VLLM_WORKER_MULTIPROC_METHOD`` names another method.
 
 Running
 -------
-The engine runs at TP 8 and LNC 1 (``logical_nc_config`` 1), so it uses 8 of
-the 128 logical NeuronCores of one trn2.48xlarge, which are 8 physical
-NeuronCores with 12 GiB of HBM each:
+``EXAONE4_5_CHECKPOINT_PATH`` points at a local copy of the pinned revision.
+Without it, the test downloads ``HF_REVISION`` (about 69 GB) from the
+HuggingFace Hub. The reference is the transformers
+``Exaone4_5_ForConditionalGeneration`` with text input, run on the host CPU in
+FP32 (about 140 GB of host memory) and in BF16. The engine uses 8 NeuronCores:
 
     pytest contrib/models/exaone4_5/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-The first run computes the references on the host CPU and compiles the
-graphs of a 64-layer model, which takes longer than the vLLM and compiler
-default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they
-are already set.
+The first run compiles a 64-layer model, so the test raises the vLLM and
+compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are already set.
 
 Logit validation
 ----------------
@@ -77,11 +49,10 @@ Logit validation
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``create_offline_vllm_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits, and
-``multi_prompt_logit_validation`` compares the three. The test asserts
-``result.passed``, which is true when every prompt passes the two-way check
-against the BF16 reference (no argmax divergence and every top-K error within
-``TOL_MAP``), OR the aggregate sigma-ratio is at most 1.0, OR the aggregate
-Bhattacharyya check passes. So ``TOL_MAP`` alone does not gate the test.
+``multi_prompt_logit_validation`` compares the three. ``result.passed`` is true
+when every prompt passes the two-way check (no argmax divergence and every
+top-K error within ``TOL_MAP``), or the aggregate sigma-ratio is at most 1.0,
+or the aggregate Bhattacharyya check passes.
 """
 
 import importlib.util
@@ -158,19 +129,14 @@ TOL_MAP = {
 # head on each rank.
 TENSOR_PARALLEL_SIZE = utils.DEVICE_TP
 
-# The Logical NeuronCore degree. LNC 1, the default of vLLM Neuron
-# 0.32.0.1.3.0: each rank is one physical NeuronCore with 12 GiB of HBM, so
-# TP 8 uses 8 of the 128 logical NeuronCores. The value is set here so that an
-# inherited NEURON_LOGICAL_NC_CONFIG does not change it.
+# LNC 1, the default of vLLM Neuron 0.32.0.1.3.0: each rank is one physical
+# NeuronCore with 12 GiB of HBM. Set here so that an inherited
+# NEURON_LOGICAL_NC_CONFIG does not change it.
 LOGICAL_NC_CONFIG = 1
 
-# The BF16 text weights are 4.07 billion parameters (7.57 GiB) on each rank at
-# TP 8. vLLM Neuron sizes the KV cache as min(HBM * gpu_memory_utilization -
-# weights, 0.3 * HBM * gpu_memory_utilization). At its default of 0.92 the KV
-# cache gets 3.31 GiB and leaves 1.1 GiB of the 12 GiB for the compiled
-# graphs. At 0.80 the KV cache gets about 2.0 GiB (about 65,000 tokens at 32
-# KiB per token on each rank), more than the 4 x 8,192 tokens of a case, and
-# leaves about 2.4 GiB for the graphs.
+# Each rank holds 7.57 GiB of BF16 weights at TP 8. At 0.80 the KV cache gets
+# about 2.0 GiB, more than the 4 x 8,192 tokens of a case, and about 2.4 GiB of
+# the 12 GiB stays free for the compiled graphs (1.1 GiB at the default 0.92).
 GPU_MEMORY_UTILIZATION = 0.80
 
 # The first run compiles a 64-layer model; these limits leave margin for that
