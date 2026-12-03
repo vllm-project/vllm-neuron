@@ -262,7 +262,12 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   llama3 scaling, the router, the SwiGLU clamps in the transformers form and
   in the gate-before-silu form of the MoE kernels, the clamped shared expert,
   the QKV, norm, output, expert and vocabulary loaders for ranks of the TP 64
-  / EP 16 layout, and the checkpoint key mappings.
+  / EP 16 layout, and the checkpoint key mappings. The shared-expert test
+  compares the float32 outputs at 1e-5, below the rounding of the
+  projections, so the module takes the transposed views of the transformers
+  weights and both sides make the same float32 GEMM calls: the BLAS does not
+  promise the same bits for another memory layout, and on some hosts the two
+  layouts differ by up to 2e-3.
 - `test_reference.py` (2 tests): the HF reference loader of the integration
   test on the tiny checkpoint (every tensor filled, the FP32 router, no MTP
   tensor), and the plugin's three-way golden generation with that loader,

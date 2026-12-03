@@ -201,7 +201,20 @@ def test_swiglu_clamp_matches_hf_experts(cfg, hf_cfg):
 
 
 def test_shared_expert_clamped_mlp_matches_hf(cfg, hf_cfg):
-    """The clamped shared expert of layer 44 against Step3p7MLP."""
+    """The clamped shared expert of layer 44 against Step3p7MLP.
+
+    The bound (1e-5) is below the float32 rounding of the projections: each
+    side differs from a float64 evaluation by up to 5.8e-4 at outputs up to
+    1.2e3. So both sides must make the same float32 GEMM calls. The module
+    takes its weights as transposed views of the ``nn.Linear`` weights: the
+    [in, out] shape of ``src/`` in the memory layout of ``nn.Linear``. Then
+    ``hidden @ weight`` and ``F.linear`` pass the same operands to the BLAS
+    and give the same bits on any host. A transposed contiguous copy makes
+    the BLAS take another kernel, which can add the products in another
+    order. Whether it does depends on the CPU, the thread count and the BLAS
+    code path: some hosts give the same bits for both layouts, others differ
+    by up to 2e-3.
+    """
     from transformers.models.step3p7.modeling_step3p7 import Step3p7MLP
 
     moe = _local_src.load("moe")
@@ -217,9 +230,11 @@ def test_shared_expert_clamped_mlp_matches_hf(cfg, hf_cfg):
         layers.ParallelLayout(world=1, ep_degree=1),
         torch.float32,
     )
-    ours.gate_proj_weight.data = hf.gate_proj.weight.data.T.contiguous()
-    ours.up_proj_weight.data = hf.up_proj.weight.data.T.contiguous()
-    ours.down_proj_weight.data = hf.down_proj.weight.data.T.contiguous()
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        param = getattr(ours, f"{name}_weight")
+        view = getattr(hf, name).weight.data.T
+        assert view.shape == param.shape
+        param.data = view
     x = torch.randn(64, cfg.hidden_size) * 8
     with torch.no_grad():
         want = hf(x)
