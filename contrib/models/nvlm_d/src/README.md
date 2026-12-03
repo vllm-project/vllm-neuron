@@ -107,10 +107,10 @@ the prefill graph keeps the base level.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 64 on device (results pending); TP 4 in the CPU tests | TP 64 gives each rank 1 Q head and 1 KV head, and each KV head is on 8 ranks. The TP degree must divide the 64 Q heads, the 29568 intermediate rows and the 152064 vocabulary rows, and the TP degree and the 8 KV heads must divide one another. |
+| Text TP | TP 64 on device; TP 4 in the CPU tests | TP 64 gives each rank 1 Q head and 1 KV head, and each KV head is on 8 ranks. The TP degree must divide the 64 Q heads, the 29568 intermediate rows and the 152064 vocabulary rows, and the TP degree and the 8 KV heads must divide one another. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision encoder TP | Encoder TP 8 on device (results pending); encoder TP 2 in the CPU tests | The 32 padded heads give 4 heads per rank at encoder TP 8. The encoder TP degree must divide 32, 12800 and 29568. |
-| Vision encoder DP | Encoder DP 8 on device (results pending); encoder DP 2 in the CPU tests | The blocks of an encoder run are split over the encoder DP ranks and gathered before the cache write. Trn2 refuses some rank strides of the DP group (at LNC 1, a stride of 4), so encoder TP 8 is the setting with TP 64 at LNC 1. |
+| Vision encoder TP | Encoder TP 8 on device; encoder TP 2 in the CPU tests | The 32 padded heads give 4 heads per rank at encoder TP 8. The encoder TP degree must divide 32, 12800 and 29568. |
+| Vision encoder DP | Encoder DP 8 on device; encoder DP 2 in the CPU tests | The blocks of an encoder run are split over the encoder DP ranks and gathered before the cache write. Trn2 refuses some rank strides of the DP group (at LNC 1, a stride of 4), so encoder TP 8 is the setting with TP 64 at LNC 1. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
 
 ## Limits
@@ -138,13 +138,13 @@ the prefill graph keeps the base level.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts, and an image prompt with one 3-tile image (2 tiles and the thumbnail) | Device results pending | `test/integration/test_model.py` (TP 64, LNC 1; batch 1 and 4) |
+| Text prompts, and an image prompt with one 3-tile image (2 tiles and the thumbnail) | Yes, on device (vLLM Neuron 0.32.0.1.3.0) | `test/integration/test_model.py` (TP 64, LNC 1; batch 1 and 4) |
 | Images of 1 tile or of 4 to 7 tiles | CPU only (1 to 3 tiles in the tiny model); untested on device | `test/unit/test_tiny_model_cpu.py` |
 | Image merge with tile tags between the image rows, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 4) |
 | Encoder DP scatter and gather, cross-rank QK norm, zero heads | CPU only | `test/unit/test_tiny_model_cpu.py` (encoder TP 2, encoder DP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
-| Context up to 2048 tokens | Device results pending: the logit test prompts have at most 791 tokens; the long-prompt serve check sends one 1,472-token prompt with 512 generated tokens | `test/integration/test_model.py`, README validation report |
+| Context up to 2048 tokens | Logits checked up to 807 positions (a 791-token prompt and 16 generated tokens); one 1,447-token text prompt with 512 generated tokens (1,959 positions) served without a logit check | `test/integration/test_model.py`; the long-prompt serve smoke in the README validation report |
 | Context above 2048 tokens | Untested | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |

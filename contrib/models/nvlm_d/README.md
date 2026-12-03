@@ -221,10 +221,10 @@ the `VLLM_NEURON_*` environment variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
-| ---------------------- | ------------------------------------- | ---------------- |
-| Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 64, LNC 1) | Not tested       |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
+| ---------------------- | ------------------------------- | ---------------- |
+| Trn3                   | Not tested                      | Not tested       |
+| Trn2                   | Working (TP 64, LNC 1)          | Not tested       |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -352,23 +352,73 @@ kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
 #### Environment
 
-Device results pending.
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | `trn2.48xlarge` (LNC 1), 1 node | 64 (encoder TP 8, encoder DP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `nvidia/NVLM-D-72B` at revision
+`11e9e0f8d265d65ddaa8f9445b6f55fdec9d686f`.
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 45 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 64, LNC 1, batch 1, max model length 2048, 3 prompts with 16 generated tokens each | PASSED (771.8 s): 3/3 prompts within `TOL_MAP` |
+| `test_model_accuracy[4-2048]` | TP 64, LNC 1, batch 4 (each prompt in 4 rows), max model length 2048, 3 prompts with 16 generated tokens each | PASSED (807.5 s): 3/3 prompts within `TOL_MAP` |
+| `vllm serve` smoke | the serve command under Usage, after `pip install -e` | passed (3/3 prompts) |
+| `vllm serve` long-prompt smoke | the same server, one 1,447-token prompt, `max_tokens` 512, `ignore_eos` | passed: 512 tokens, `finish_reason` `length`, 17.3 s |
+
+Both cases pass on the per-prompt two-way check: every prompt is within
+`TOL_MAP` and has no argmax divergence over 1 ULP. The aggregate checks are
+informational here: `agg_sigma_ratio` is 1.0258 (above 1.0), `agg_bc` fails,
+and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 3/3 in both cases.
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max divergence (1 ULP) | Max K5 (0.03) | Max K50 (0.05) | Max K1000 (0.08) | Max All (0.09) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The color of the sky is` | PASSED | 0.0000 | 0.0080 (token 5) | 0.0085 (token 10) | 0.0120 (token 10) | 0.0128 (token 1) |
+| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0000 | 0.0073 (token 9) | 0.0091 (token 0) | 0.0091 (token 0) | 0.0077 (token 0) |
+| `[1-2048]` | 3/3, `<image>\nThe picture shows` (3 tiles, 791 tokens) | PASSED | 0.0000 | 0.0179 (token 10) | 0.0311 (token 13) | 0.0363 (token 13) | 0.0363 (token 13) |
+
+`[4-2048]` gives the same maxima at the same generated tokens in each of its
+4 rows. Token numbers count the generated tokens from 0. Prompt 2: the argmax
+diverges at generated token 5, where Neuron gives its own top token and the
+reference token the same logit (Δ 0.0000, within 1 BF16 ULP); the validation
+teacher-forces the reference token and continues. Prompts 1 and 3 have no
+divergence.
+
+Largest error against the FP32 reference over the 16 generated tokens of each
+prompt (normalized L∞ and L2), the same in both cases:
+
+| Prompt | CPU BF16 L∞ | Neuron L∞ | Ratio | CPU BF16 L2 | Neuron L2 | Ratio |
+|---|---|---|---|---|---|---|
+| 1 | 0.0352 | 0.0344 | 0.98 | 0.2158 | 0.2163 | 1.00 |
+| 2 | 0.0105 | 0.0114 | 1.09 | 0.0295 | 0.0306 | 1.04 |
+| 3 (image) | 0.0449 | 0.0486 | 1.08 | 0.1295 | 0.1301 | 1.00 |
 
 #### Serve smoke
 
-Device results pending.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
+32 tokens returned for each. One 3-prompt request with `max_tokens` 16
+returned a prefix of each text.
+
+| Prompt | First 60 characters of the completion |
+|---|---|
+| `The capital of France is` | `' Paris. The capital of the United States is Washington, D.C.'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` |
+| `def fibonacci(n):` | `' # n is the number of terms\n    fib_list = []\n    a, b = 0, '` |
+
+The long-prompt request sends a 1,447-token text prompt (46 numbered records
+and a question that asks for a summary) with `max_tokens` 512 and
+`temperature` 0, so the request fills 1,959 of the 2,048 positions. The
+completion starts with
+`' The ledger above contains a detailed record of trade activi'`.
 
 ### Model configuration
 
@@ -377,7 +427,7 @@ Device results pending.
 | Architecture class | `NVLM_D` (the `architectures` field of the checkpoint) |
 | Implementation | InternViT-6B vision tower, pixel shuffle, `mlp1` projector and Qwen2 text decoder, BF16 |
 | Parallelism | TP 64 at LNC 1 on one `trn2.48xlarge`, 64 of the 128 logical NeuronCores (1 Q head and 1 KV head per rank); vision tower at encoder TP 8 and encoder DP 8 (4 heads per rank) |
-| Context length | `--max-model-len 2048`; the integration test prompts have at most 791 tokens, plus 16 generated tokens; the long-prompt serve check (results pending) sends one 1,472-token prompt with 512 generated tokens; contexts above 2048 tokens are untested |
+| Context length | `--max-model-len 2048`; the integration test prompts have at most 791 tokens, plus 16 generated tokens; the long-prompt serve smoke sends one 1,447-token prompt with 512 generated tokens (1,959 positions); contexts above 2048 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision tower | Up to 7 tiles of 448 x 448 per image (the checkpoint settings), one tile per 1152-row attention block, a 9216-row (8-block) encoder bucket |
 | Registration | `pip install -e contrib/models/nvlm_d` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -409,10 +459,11 @@ Device results pending.
   FP8 KV cache (refused), LoRA, speculative decoding and pipeline parallelism
   are untested or not supported.
 - Non-greedy on-device sampling and asynchronous scheduling are untested.
-- The image request through `/v1/chat/completions` and the offline
-  `LLM(...)` example in Usage were not run as written. The integration test
-  builds its engine with the same TP, LNC, lengths, buckets and encoder
-  config, plus the logit-validation arguments and its own registration, and
-  sends its prompts as token ids.
-- Dataset evaluation (for example MMMU or ChartQA) was not run.
+- The serve smoke sends text prompts only. The image request through
+  `/v1/chat/completions` and the offline `LLM(...)` example in Usage were not
+  run as written. The integration test builds its engine with the same TP,
+  LNC, lengths, buckets and encoder config, plus the logit-validation
+  arguments and its own registration, and sends its prompts as token ids.
+- Dataset evaluation (for example MMMU or ChartQA) and performance
+  measurement were not run.
 - Other checkpoints of the architecture are untested.
