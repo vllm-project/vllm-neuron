@@ -521,13 +521,16 @@ class Qwen3_5Attention(nn.Module):
         flattened ``[blocks * kv_heads, block_size, dim]`` gather as
         ``forward_decode``, and the chunk's own come from this step's
         projections: keys are ``[prefix | chunk]``, the prefix visible below
-        ``cached_seq_len`` and the chunk causally. The gather reads the cache as
-        it was before this step's ``index_put_`` (functionalised; see
-        ``forward_decode``).
+        ``cached_seq_len`` and the chunk causally. The chunk's K/V are written
+        before the gather: the write only touches positions at or past
+        ``cached_seq_len``, which the gather masks, and gathering the cache as
+        it was before the write made the compiler copy the whole cache (8 ms
+        and 6.6 GB of reads per 128-token chunk on 397B-A17B).
         """
         cos, sin = position_embeddings
         tokens = hidden_states.shape[0]
         q, k, v, gate = self._qkv(hidden_states, cos, sin)
+        self._write_kv(k, v, metadata)
 
         block_table = metadata["block_table_tensor"][:1].to(torch.long)
         num_blocks, nkh, block_size = self.k_cache.shape[0], self.k_cache.shape[1], self.k_cache.shape[2]
@@ -547,8 +550,6 @@ class Qwen3_5Attention(nn.Module):
         # A select, not a multiply: the unwritten tail of a page can hold
         # non-finite bits (see ``forward_decode``).
         v_ctx = torch.where(in_prefix.view(1, ctx_len, 1), v_ctx, torch.zeros_like(v_ctx))
-
-        self._write_kv(k, v, metadata)
 
         # Query heads grouped under their KV head: [kv_heads, groups * T, dim].
         groups = self.num_kv_groups
