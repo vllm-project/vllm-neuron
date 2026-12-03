@@ -263,7 +263,11 @@ layer, two CSA layers, one HCA layer, hash routing and biased top-k routing.
   decode, greedy sampling), with 200-token prompts that cross the 32-token
   sliding window of the tiny model and fill its HCA and CSA layers. The
   full-vocabulary logits of 8 decoded tokens are checked against the
-  transformers model in FP32 and BF16 with `assert_close_three_way`.
+  transformers model in FP32 and BF16 with `assert_close_three_way`. The
+  engine runs at LNC 1 (`logical_nc_config` 1), whatever
+  `NEURON_LOGICAL_NC_CONFIG` the host exports: at LNC 2 the blockwise prefill
+  MoE kernel reads the hidden states in tiles of 512 columns, more than the
+  256 of the tiny model.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -271,7 +275,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 On CPU with vLLM Neuron 0.32.0.1.3.0, the unit tests give 33 passed, 0
-failed, 0 skipped.
+failed, 0 skipped, both with `NEURON_LOGICAL_NC_CONFIG` unset and with it set
+to 2.
 
 ### Optional: module tests
 

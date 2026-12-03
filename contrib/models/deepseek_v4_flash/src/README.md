@@ -48,7 +48,7 @@ At tensor-parallel size `tp` (64 in the tested setup):
 | Feature | Status |
 |---|---|
 | Tensor parallelism | TP 64 at LNC 2 is the tested degree (`test/integration/test_model.py`). The factory rejects a degree that does not divide the 64 query heads, the 256 routed experts, the shared-expert size or the vocabulary. TP 1 and TP 2 run only in the CPU unit tests (`test/unit/test_tiny_e2e.py`) and are untested on device. |
-| LNC | LNC 2. Each of the 64 ranks holds about 10.6 GB of weights and about 2.2 GB of KV cache (257 blocks), and LNC 2 gives it 24 GiB of HBM. LNC 1 is untested. |
+| LNC | LNC 2. Each of the 64 ranks holds about 10.6 GB of weights and about 2.2 GB of KV cache (257 blocks), and LNC 2 gives it 24 GiB of HBM. LNC 1 is untested on device. The tiny CPU test (`test/unit/test_tiny_e2e.py`) runs its kernels in the NKI simulator at LNC 1. |
 | Context length | At most 2,048 tokens (4 x `index_topk`). In that range a CSA layer has at most 512 entries, so the indexer would select every entry, and the attention without the indexer is exact. The factory rejects a longer model length. The integration test validates the logits at a 2,048-token model length with two short prompts and one prompt of 1,792 to 1,856 tokens, which crosses the sliding window and fills the HCA and CSA layers. |
 | Sliding window and compressed attention | Covered by the long prompt of the integration test, and by the 200-token prompts of the tiny CPU test (sliding window of 32 tokens). |
 | Batch size | One prefill sequence for each step (the Neuron scheduler schedules one prefill at a time) and a decode batch of several sequences. The integration test runs batch 1 and batch 4. |
