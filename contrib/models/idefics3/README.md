@@ -232,7 +232,16 @@ FP32 (see `test/idefics3_reference.py`). The test asserts `result.passed` of
 placeholder to the HF processor's token ids. It needs 16 logical NeuronCores
 at LNC 2 of one `trn2.48xlarge`. The test registers the architecture in its
 own process and fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or
-`fork`:
+`fork`.
+
+vLLM forks the engine core from the test process, and a forked process hangs
+in its first multi-threaded torch op once its parent has run one (torch's CPU
+threads use GNU OpenMP, which does not survive a fork). The engine core runs
+such an op when it builds its scheduler: it processes a dummy image of the
+largest size to size its encoder budget. So the test process runs torch on one
+thread with `OMP_NUM_THREADS=1`, and the HF reference runs in a forked child
+with the default thread count. Run the integration test in its own pytest
+process:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \
