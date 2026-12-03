@@ -1,23 +1,18 @@
 # Phi: architecture and feature status
 
-This card describes the implementation in this folder. Everything in it comes
-from `config.py`, `factory.py`, `model.py`, `weight_loaders.py` and
-`lm_head.py`, or from the tests in `../test/`. The model folder's `README.md`
-has the usage, the test commands and the validation report.
+This directory holds the `PhiForCausalLM` implementation for the native
+route (`neuron_native`). The target checkpoint is `microsoft/phi-2`. The model
+folder's `README.md` has the usage, the test commands and the validation
+report.
 
 ## Architecture
 
-`PhiForCausalLM` (microsoft/phi-2) is a dense multi-head decoder with these
-differences from Llama:
-
-- One LayerNorm with a weight and a bias (`layer_norm_eps`) in each layer, in
-  place of RMSNorm, and a parallel residual:
-  `h = x + attn(ln(x)) + mlp(ln(x))`. Each norm computes its statistics in
-  FP32.
-- Partial RoPE: only the first `rotary_dim = head_dim * partial_rotary_factor`
-  channels of each head are rotated (32 of 80).
-- A non-gated MLP, `fc2(gelu_tanh(fc1(x)))` (`gelu_new` of HF).
-- A bias on q/k/v, dense, fc1, fc2 and the LM head.
+`PhiForCausalLM` is a dense multi-head decoder. It differs from Llama in its
+parallel residual with one LayerNorm per layer
+(`h = x + attn(ln(x)) + mlp(ln(x))`, statistics in FP32), partial RoPE on the
+first `rotary_dim = head_dim * partial_rotary_factor` channels of each head,
+a non-gated MLP `fc2(gelu_tanh(fc1(x)))` (`gelu_new` of HF), and a bias on
+every projection.
 
 | Field | Value |
 |-------|-------|
@@ -32,11 +27,10 @@ differences from Llama:
 | Vocabulary | 51200 (the tokenizer has 50295 tokens), untied `lm_head` |
 | Compute dtype | BF16 (the checkpoint stores float16; the loader casts it) |
 
-The config dataclass defaults are this geometry, and `from_configs`
-overwrites them from the checkpoint's `config.json`. `hoist_rope_parameters`
-from `vllm_neuron.model.config_utils` reads `rope_theta` out of the
-transformers 5 `rope_parameters` field; `config.py` reads
-`partial_rotary_factor` from there too.
+The config dataclass defaults are this geometry; `from_configs` overwrites
+them from the checkpoint's `config.json`, and reads `rope_theta` and
+`partial_rotary_factor` from the transformers 5 `rope_parameters` field when
+it is present.
 
 | File | Contents |
 | --- | --- |
@@ -110,23 +104,22 @@ layer rounds one sum at the magnitude of the residual stream.
 `lm_head.py` is adapted from `ColumnParallelLinear._load_from_state_dict` in
 `vllm_neuron/nn/cpl.py`. That method decides whether the bias is already
 sharded by comparing the weight shape with the bias shape, which never match,
-so it slices the `[vocab / TP]` bias that the checkpoint loaders already
-sharded a second time: every rank after rank 0 gets an empty slice. The copy
-compares the bias with the bias, and keeps the weight logic of the plugin.
+so it slices the pre-sharded `[vocab / TP]` bias again and every rank after
+rank 0 gets an empty slice. The copy compares the bias with the bias and keeps
+the weight logic of the plugin.
 
 ## Feature status
 
-"Device" means that the run on Trn2 (one `trn2.48xlarge`, TP 8, LNC 1) with
-vLLM Neuron 0.32.0.1.3.0 in the validation report of `../README.md` covers
-it: the integration test, or the `vllm serve` smokes. "CPU" means a unit
-test in `../test/unit/` runs it without Neuron hardware. "Not run" means the
-code path exists, but no test runs it.
+"Device" means the validation run in `../README.md` (one `trn2.48xlarge`,
+TP 8, LNC 1, vLLM Neuron 0.32.0.1.3.0) covers it, through the integration
+test or the `vllm serve` smokes. "CPU" means a unit test in `../test/unit/`
+covers it. "Not run" means the code path exists but no test runs it.
 
 | Feature | Status |
 | --- | --- |
-| BF16 compute from the float16 checkpoint | Device: `test_model_accuracy[1-2048]` and `[4-2048]`, both PASSED on `agg_bc` with `PER_PROMPT_CHECKS` 2/2. CPU: `test_tiny_phi_tp2_logits_match_hf` (a float16 tiny checkpoint). |
+| BF16 compute from the float16 checkpoint | Device: `test_model_accuracy[1-2048]` and `[4-2048]`. CPU: `test_tiny_phi_tp2_logits_match_hf` (a float16 tiny checkpoint). |
 | Tensor parallelism | Device: TP 8 at LNC 1. CPU: TP 2 end to end and for the MLP. |
-| Context | Device: prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length (logit validation), and one 1,470-token prompt plus 512 decode tokens (1,982 positions) in the `vllm serve` long-prompt smoke (lengths and finish reason only). Longer prompts are untested. |
+| Context | Device: logits checked for prompts of 6 and 11 tokens plus 16 decode tokens at a 2,048-token model length; one 1,470-token prompt plus 512 decode tokens (1,982 positions) in the long-prompt smoke, without a logit check. Longer contexts are untested. |
 | Single-step prefill (`NF.flash_attention`) | Device: both integration cases, and the 1,470-token prompt of the long-prompt smoke (one step, logits not checked). CPU: `test_tiny_phi_tp2_logits_match_hf`. |
 | Chunked prefill with segmented prefill (`NF.segmented_attention`) | Not run. |
 | Fused decode kernel (`NF.attention_decode`) | Device: both integration cases. CPU: `test_decode_kernel_call_contract` checks the inputs of the call only. |

@@ -10,60 +10,31 @@ HuggingFace golden reference, as the template in
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-``PhiForCausalLM``, and the call replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test fails early if ``VLLM_WORKER_MULTIPROC_METHOD`` selects
-another start method. If this folder is also installed
-(``pip install -e contrib/models/phi``), its plugin entry point registers the
-same implementation in every process.
-
-Checkpoint
-----------
-Set ``PHI_CHECKPOINT_PATH`` to a local copy of the checkpoint at the pinned
-revision (``HF_REVISION``). Without it, the test downloads that revision
-(about 5.6 GB, float16) from the HuggingFace Hub. The reference and vLLM load
-the same directory.
+loads the factory from ``src/`` (through ``test/_local_src.py``) and registers
+it with ``ModelRegistry.register_model`` before it builds the engine, in place
+of vLLM's own ``PhiForCausalLM`` (option 1 in ``contrib/README.md``). The
+engine-core and worker processes inherit the registration because the offline
+``LLM(...)`` path forks them.
 
 Running
 -------
-The engine runs at TP 8 on one trn2.48xlarge, at LNC 1 (8 logical
-NeuronCores, which are 8 physical NeuronCores). The HF FP32 and BF16
-references of the two prompts run on the host CPU first:
+Set ``PHI_CHECKPOINT_PATH`` to a local copy of the pinned revision
+(``HF_REVISION``), or the test downloads it (about 5.6 GB). The engine runs at
+TP 8 and LNC 1 on one trn2.48xlarge, with a 2,048-token model length; each
+prompt prefills in one step, and a sequence holds at most 27 tokens:
 
     pytest contrib/models/phi/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Context
--------
-Each case configures a 2,048-token model length. The two prompts are 6 and 11
-tokens long with the checkpoint's tokenizer, so with the 16 generated tokens a
-sequence holds at most 27 tokens. Phi has no position-dependent feature
-other than RoPE (no sliding window, no ALiBi, no chunked attention), so the
-test uses short prompts only, and longer contexts are untested.
-``max_num_batched_tokens`` equals the model length, so each prompt is
-prefilled in one step (``NF.flash_attention``; segmented prefill stays off).
-
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits of every
-vocabulary id, and ``multi_prompt_logit_validation`` compares the three. The
-test asserts ``result.passed``. That result passes when every prompt passes
-the two-way check against ``TOL_MAP``, or when the aggregate ``agg_sigma_ratio``
-is at most 1.0, or when ``agg_bc`` passes, so a case can pass on an aggregate
-score while a prompt is outside the two-way bounds. The test therefore also
-asserts ``PER_PROMPT_CHECKS``: for each prompt, the largest Neuron error
-against FP32 (L-inf and L2) must be below 1.5 times the largest error of the
-CPU BF16 reference for that prompt.
+``get_cached_reference_goldens`` computes (and caches) the FP32 baseline
+(``fp32_logits``) and a BF16 pass teacher-forced along the FP32 greedy
+sequence (``dtype_logits``). ``multi_prompt_logit_validation`` compares them
+with the Neuron logits of every vocabulary id. ``result.passed`` also accepts
+a case on an aggregate score while a prompt is outside ``TOL_MAP`` (both
+phi-2 cases pass on ``agg_bc``), so the test also asserts
+``PER_PROMPT_CHECKS``.
 """
 
 import os
@@ -101,13 +72,11 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one compares the
-# largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt.
+# For each prompt, the largest Neuron error against FP32 (L-inf and L2) must
+# be below 1.5x that of the CPU BF16 reference.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# TP 8 on one trn2.48xlarge node. 32 query heads and 32 KV heads give 4 query
-# heads and 4 KV heads on each rank.
+# TP 8 on one trn2.48xlarge: 4 query heads and 4 KV heads on each rank.
 TENSOR_PARALLEL_SIZE = TP_SIZE
 
 # Deterministic results across runs.
@@ -115,13 +84,7 @@ torch.manual_seed(42)
 
 
 def _require_fork_start_method() -> None:
-    """Fail unless the engine's child processes will inherit this registry.
-
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model"
-    above). Under ``spawn`` the architecture resolves to vLLM's own Phi class
-    in those processes, which does not run on Neuron.
-    """
+    """Fail unless the engine core and the workers inherit this registry."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
         pytest.fail(
@@ -136,9 +99,8 @@ def _require_fork_start_method() -> None:
 def _register_model() -> None:
     """Load the factory from ``src/`` and register it with vLLM.
 
-    The factory is registered as a class object, not as a ``"module:Class"``
-    string: vLLM resolves a string registration by import, and a module that
-    was loaded by file location cannot be imported by name.
+    The class object is registered, not a ``"module:Class"`` string, because a
+    module loaded by file location cannot be imported by name.
     """
     from vllm import ModelRegistry
 
@@ -148,13 +110,10 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
-    That helper requests ``tokenizer.vocab_size`` logprobs (50,257 here) and
-    sizes each row from the largest id it gets back. The model scores 51,200
-    ids, so each step returns a different top-k subset, the rows get different
-    lengths, and the helper stops in ``torch.stack``. This function requests
-    all ``vocab_size`` ids (``config.vocab_size``, 51,200) and gives every row
-    that length, the width of the HF reference.
+    The plugin's ``create_offline_vllm_generate_fn`` requests
+    ``tokenizer.vocab_size`` ids (50,257), which gives rows of different
+    lengths for this model; this copy requests all ``config.vocab_size`` ids
+    (51,200), the width of the HF reference.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -194,8 +153,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# The (batch_size, seq_len) pairs. Batch 1 and batch 4 run the same prompts
-# (batch 4 runs four copies of each prompt). Each pair compiles its own graphs.
+# Batch 4 runs four copies of each prompt. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -226,7 +184,6 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     _register_model()
     checkpoint = resolve_checkpoint()
 
-    # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
     # The checkpoint stores float16 weights and the engine serves BF16, so the
     # same-dtype reference is BF16.
     model_config = AutoConfig.from_pretrained(checkpoint)
@@ -234,9 +191,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` keys the cache on the
-    # pinned revision.
+    # ``model_id`` and ``golden_variant`` (the pinned revision) key the golden
+    # cache; the reference model loads from ``model_checkpoint``.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -257,12 +213,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # logical_nc_config sets LNC 1 explicitly: on Kubernetes the Neuron device
-    # plugin sets NEURON_LOGICAL_NC_CONFIG, and vLLM Neuron keeps that value
-    # unless logical_nc_config is given. max_num_batched_tokens equals the
-    # model length, so a whole prompt is prefilled in one step. The two bucket
-    # lists pin compilation to the one prefill shape and the one decode batch
-    # that this case uses.
+    # logical_nc_config pins LNC 1 even where NEURON_LOGICAL_NC_CONFIG is set
+    # (as on Kubernetes). The two bucket lists pin compilation to the one
+    # prefill shape and the one decode batch that this case uses.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,

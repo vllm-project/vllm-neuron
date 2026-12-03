@@ -41,7 +41,7 @@ ARCHITECTURE = "PhiForCausalLM"
 TP_SIZE = 8
 # LNC 1, the default of vLLM Neuron 0.32.0.1.3.0, set explicitly by the
 # integration test and the serve command. Each of the 8 ranks is one physical
-# NeuronCore with 12 GiB of HBM, and holds about 0.7 GiB of the BF16 weights.
+# NeuronCore with 12 GiB of HBM.
 LOGICAL_NC_CONFIG = 1
 
 # config.json of MODEL_ID at HF_REVISION, verbatim.
