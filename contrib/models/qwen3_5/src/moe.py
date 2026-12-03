@@ -57,6 +57,8 @@ FP8 = torch.float8_e4m3fn
 # Decode through ``kernels/moe_tkg_hits*.py`` (only the local experts that were
 # routed to) for batches up to the batch kernel's token tile.
 HITS_MAX_TOKENS = 128
+# Prefill runs every local expert over every token below this many local experts.
+DENSE_PREFILL_MAX_LOCAL_EXPERTS = 8
 
 
 def _pack_first_permutation(keep: torch.Tensor) -> torch.Tensor:
@@ -529,6 +531,11 @@ class Qwen3_5SparseMoeBlock(nn.Module):
                 expert_affinities, self._local_expert_indices(expert_affinities.device)
             )
 
+        if self.num_local_experts <= DENSE_PREFILL_MAX_LOCAL_EXPERTS:
+            out = self._experts_dense(normed, expert_affinities)
+            out = out + self._shared_expert(normed)
+            return self._combine(out, is_prefill=True)
+
         # Padding tokens still route somewhere, and blocks that hold nothing but
         # padding are skipped at runtime via ``conditions`` -- worth having,
         # because only a third of the block slots are real to begin with. The
@@ -651,6 +658,25 @@ class Qwen3_5SparseMoeBlock(nn.Module):
 
         out = out + self._shared_expert(norm(hidden_states))
         return self._combine(out, is_prefill=False)
+
+    def _experts_dense(self, normed: torch.Tensor, affinities: torch.Tensor) -> torch.Tensor:
+        """All local experts over all tokens, weighted by the ``[T, E_L]`` affinities.
+
+        For few local experts (EP 64: 8 per rank) this is cheaper than
+        ``moe_cte``, whose block count there exceeds what ``shard_on_block`` runs
+        without a PSUM collision on SDK 2.34 (see ``contrib/models/mimo_v2_5``).
+        """
+        gate_up, down = self.experts_gate_up_weight, self.experts_down_weight
+        if self.fp8:
+            gate_up = (gate_up.to(torch.float32) * self.experts_gate_up_scale.unsqueeze(1)).to(self.dtype)
+            down = (down.to(torch.float32) * self.experts_down_scale.unsqueeze(1)).to(self.dtype)
+        e_l, h, _, i_r = gate_up.shape
+        gu = torch.matmul(normed.unsqueeze(0), gate_up.reshape(e_l, h, 2 * i_r))  # [E_L, T, 2*I_r]
+        gu = gu.view(e_l, -1, 2, i_r)
+        act = F.silu(gu[:, :, 0]) * gu[:, :, 1]  # [E_L, T, I_r]
+        y = torch.matmul(act, down)  # [E_L, T, H]
+        weights = affinities.to(torch.float32).transpose(0, 1).unsqueeze(-1)  # [E_L, T, 1]
+        return (y.float() * weights).sum(dim=0).to(self.dtype)
 
     def _use_hits(self, num_tokens: int) -> bool:
         """Hit kernels under EP, or for top-k above the fused router's limit.
