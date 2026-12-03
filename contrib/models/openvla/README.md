@@ -38,15 +38,13 @@ differences from vLLM's class:
 
 - `timm` is not needed: `src/` builds the vision towers itself.
 - An image must come as pixel data; precomputed `image_embeds` raise an error.
-- The engine needs an `encoder_neuron_config` (below). The vision backbone runs
-  as its own compiled graph, one image in each 256-token attention block,
-  sharded over all ranks, and writes the image tokens into an on-device encoder
-  cache.
+- The engine needs an `encoder_neuron_config` (below): the vision backbone runs
+  as its own compiled graph, sharded over all ranks, and writes the image
+  tokens into an on-device encoder cache.
 - A prompt prefills in one step: the factory refuses a
   `--max-num-batched-tokens` below `--max-model-len`, segmented prefill
   (`kv_segment_size_buckets`) and prefix caching.
-- BF16 only. The other settings that the factory refuses are listed under
-  Exceptions.
+- BF16 only; Exceptions lists the other settings that the factory refuses.
 
 The tested configuration is TP 16 at LNC 1 on one `trn2.48xlarge`: 16 of the
 128 logical NeuronCores, with 12 GiB of HBM per rank and about 1 GB of the
@@ -113,8 +111,11 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 The tokenizer has no chat template. The model answers text prompts like this
-one with action tokens as well (see "Serve smoke" below). The tested image path
-is the offline API below; image requests through the server were not tested.
+one with action tokens as well (see "Serve smoke" below): each token has an id
+from 31744 to 31999, the last 256 ids of the 32,000-id Llama-2 vocabulary,
+which `predict_action` in the checkpoint's model code turns into action bins.
+The tested image path is the offline API below; image requests through the
+server were not tested.
 
 ### Offline inference with the Python API
 
@@ -183,6 +184,8 @@ To iterate without Neuron hardware, run in CPU mode by setting
 | Trn3                   | Not tested                      | Not tested       |
 | Trn2                   | Working (TP 16, LNC 1)          | Not tested       |
 
+Everything outside the tested cell is untested, not known-broken.
+
 ## Example Checkpoints
 
 - <https://huggingface.co/openvla/openvla-7b/tree/47a0ec7fc4ec123775a391911046cf33cf9ed83f>
@@ -204,22 +207,19 @@ and LNC 1 on one `trn2.48xlarge` and validates its logits against a CPU
 reference at a 2048-token model length, batch 1 and batch 4 (each prompt in 4
 sequences). It runs two text prompts, `"The color of the sky is"` and
 `"A short summary of the history of the printing press:"` (7 and 12 tokens with
-BOS), and an image prompt: the instruction
-`"In: What action should the robot take to pick up the red block and put it in the bowl?\nOut:"`
-with a 224 x 224 picture that the test draws in code (283 tokens: 27 text
-tokens and 256 image tokens). Each prompt prefills in one step and generates
-16 greedy tokens.
+BOS), and an OpenVLA robot instruction with a 224 x 224 picture that the test
+draws in code (283 tokens: 27 text tokens and 256 image tokens). Each prompt
+prefills in one step and generates 16 greedy tokens.
 
 The reference is the transformers `LlamaForCausalLM` with the checkpoint's
 `language_model.*` weights, fed the image tokens of a plain torch
 transcription of the two timm towers and the projector
 (`test/openvla_reference.py`), in FP32 and in BF16. The test asserts
 `result.passed` of `multi_prompt_logit_validation` with the template's
-tolerance map. Because `result.passed` can also hold on an aggregate score, the
-test then asserts `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt (the
-largest Neuron error against FP32 is below 1.5 × the largest CPU BF16 error),
-and that vLLM inserts the image tokens at the positions of the reference
-prompt.
+tolerance map, then `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt
+(the largest Neuron error against FP32 is below 1.5 × the largest CPU BF16
+error), and that vLLM inserts the image tokens at the positions of the
+reference prompt.
 
 The test reads the checkpoint from `OPENVLA_CHECKPOINT_PATH` (a local snapshot
 of the pinned revision) when it is set, and downloads the pinned revision
@@ -250,17 +250,15 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 - `test_registration.py` (4 tests): the entry point, `register()`, vLLM's view
-  of the factory (a multimodal text generation model with vLLM's OpenVLA
-  processor) and the pinned revision.
-- `test_config.py` (32 tests): the config of the pinned `config.json`, every
-  setting that the config and the factory refuse, the accepted setup, the patch
-  flattening and the head sharding of the fused vision QKV loaders.
-- `test_tiny_model_cpu.py` (6 tests): a tiny random checkpoint on 2 CPU ranks
-  (TP 2, encoder TP 2). It checks the weight shards and the checkpoint key
-  coverage, the image tokens of `embed_multimodal` against the vision reference
-  (including three images split into two encoder runs), and a prefill plus 6
-  decode steps against the transformers reference for an image prompt and a
-  text-only prompt, three-way (FP32 reference, BF16 reference, the model).
+  of the factory (with vLLM's OpenVLA processor) and the pinned revision.
+- `test_config.py` (32 tests): the pinned `config.json`, every setting that the
+  config and the factory refuse, the accepted setup, the patch flattening and
+  the head sharding of the fused vision QKV loaders.
+- `test_tiny_model_cpu.py` (6 tests): a tiny random checkpoint at TP 2 and
+  encoder TP 2 on CPU. It checks the weight shards and the key coverage, the
+  image tokens of `embed_multimodal` (including three images in two encoder
+  runs), and a prefill plus 6 decode steps for an image prompt and a text-only
+  prompt against FP32 and BF16 references.
 
 This folder has no module tests; `test_tiny_model_cpu.py` covers the vision
 backbone, the image merge and the decoder on the CPU paths of the kernels.
@@ -269,78 +267,48 @@ backbone, the image merge and the decoder on the CPU paths of the kernels.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-One run on one `trn2.48xlarge`, at TP 16 and LNC 1: the unit tests, the
-integration test as it ships, then the serve command under Usage.
-
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 16 (encoder TP 16) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0.
-
-Checkpoint: [openvla/openvla-7b](https://huggingface.co/openvla/openvla-7b) at
-the pinned revision `47a0ec7fc4ec123775a391911046cf33cf9ed83f`, read by the
-integration test from a local snapshot (`OPENVLA_CHECKPOINT_PATH`) and by the
-server through `--revision`. Both ran with `VLLM_NEURON_BACKEND=neuron_native`,
-`NEURON_LOGICAL_NC_CONFIG=1` and the three timeouts under Usage. Every worker
-logged `Neuron HBM: 0.93 GiB used, 11.07 GiB free (trn2, LNC 1)` (0.91 GiB of
-model weights and 0.02 GiB of encoder cache in the 12.00 GiB of its logical
-core), and the engine logged a KV cache of 108,512 tokens.
+Checkpoint: the pinned revision `47a0ec7fc4ec123775a391911046cf33cf9ed83f`
+(a local snapshot for the integration test, `--revision` for the server).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, on the host CPU | 42 passed, 0 failed, 0 skipped (23.64 s) |
-| `test_model_accuracy[1-2048]` | TP 16 and encoder TP 16, LNC 1, BF16, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | PASSED (189.049 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (116.378 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/openvla` | Passed, 3 of 3 prompts (32 tokens each) |
-| `vllm serve` long-prompt smoke | The same server, a 1,460-token text prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,972 of the 2,048 positions), `finish_reason` `length`, 7.5 s |
-
-The integration test took 306.46 s for both cases, including the CPU reference
-(30.46 s, computed by `[1-2048]` and read from the cache by `[4-2048]`).
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, on the host CPU | 42 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 16 and encoder TP 16, LNC 1, BF16, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | PASSED; two-way check 0/3 prompts, aggregate σ-ratio 0.9393 ≤ 1.0, `pp_max_linf_1.5x` 3/3, `pp_max_l2_1.5x` 3/3 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED; two-way check 0/3 prompts, aggregate σ-ratio 0.9393 ≤ 1.0, `pp_max_linf_1.5x` 3/3, `pp_max_l2_1.5x` 3/3 |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, a 1,460-token text prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 512 completion tokens (1,972 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-Both cases pass `result.passed` on the aggregate σ-ratio, 0.9393 ≤ 1.0 (the RMS
-of the Neuron errors against FP32 over every prompt, batch row and generated
-token, divided by the RMS of the CPU BF16 errors against FP32). No prompt
-passes the two-way check, and `agg_bc` fails. The asserted per-prompt checks
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 3/3 in both cases. Every token
-result of `[4-2048]` is the same in all 4 batch rows and the same as in
-`[1-2048]`, so each table below covers both cases.
+Neuron against the CPU BF16 reference over the 16 generated tokens of each
+prompt (token 0 is the first):
 
-Neuron against the CPU BF16 reference (token = generated token, 0 is the
-first):
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The color of the sky is` | FAILED | 0.0547 (> 0.03) at token 2 | 0.0690 (> 0.05) at token 2 | 0.0779 at token 2 | 0.0507 at token 2 | 0.2812 at token 8 (> 1 ULP) |
+| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` | FAILED | 0.0940 (> 0.03) at token 5 | 0.0940 (> 0.05) at token 5 | 0.1103 (> 0.08) at token 6 | 0.0655 at token 6 | 0.1562 at tokens 8 and 11 (> 1 ULP) |
+| `[1-2048]` | 3/3, the image prompt (instruction and picture) | FAILED | 0.0375 (> 0.03) at token 5 | 0.0732 (> 0.05) at token 10 | 0.0732 at token 10 | 0.0630 at token 13 | 0.2500 at token 12 (> 1 ULP) |
+| `[4-2048]` | 1/3, `The color of the sky is` | FAILED | 0.0547 (> 0.03) at token 2 | 0.0690 (> 0.05) at token 2 | 0.0779 at token 2 | 0.0507 at token 2 | 0.2812 at token 8 in all 4 rows (> 1 ULP) |
+| `[4-2048]` | 2/3, `A short summary of the history of the printing press:` | FAILED | 0.0940 (> 0.03) at token 5 | 0.0940 (> 0.05) at token 5 | 0.1103 (> 0.08) at token 6 | 0.0655 at token 6 | 0.1562 at tokens 8 and 11 in all 4 rows (> 1 ULP) |
+| `[4-2048]` | 3/3, the image prompt (instruction and picture) | FAILED | 0.0375 (> 0.03) at token 5 | 0.0732 (> 0.05) at token 10 | 0.0732 at token 10 | 0.0630 at token 13 | 0.2500 at token 12 in all 4 rows (> 1 ULP) |
 
-| Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
-|---|---|---|---|---|---|---|
-| 1/3, `The color of the sky is` | FAILED | 0.0547 (> 0.03) at token 2 | 0.0690 (> 0.05) at token 2 | 0.0779 at token 2 | 0.0507 at token 2 | 0.2812 at token 8 (> 1 ULP) |
-| 2/3, `A short summary of the history of the printing press:` | FAILED | 0.0940 (> 0.03) at token 5 | 0.0940 (> 0.05) at token 5 | 0.1103 (> 0.08) at token 6 | 0.0655 at token 6 | 0.1562 at tokens 8 and 11 (> 1 ULP) |
-| 3/3, the image prompt (instruction and picture) | FAILED | 0.0375 (> 0.03) at token 5 | 0.0732 (> 0.05) at token 10 | 0.0732 at token 10 | 0.0630 at token 13 | 0.2500 at token 12 (> 1 ULP) |
-
-The argmax divergence is the gap between the Neuron logits of Neuron's top-1
-and the reference's top-1, against 1 BF16 ULP at their magnitude; after a
-divergence the validator continues along the reference tokens. Generated
-tokens with an error over a bound or a divergence: 10 of 16 for prompt 1, 16 of
-16 for prompt 2 and 6 of 16 for prompt 3.
-
-Errors against the FP32 reference at the 4 divergences (batch row 0). At
-token 8 of prompt 1 and token 12 of prompt 3, Neuron is closer to the FP32
-reference than the CPU BF16 reference is:
-
-| Prompt, token | Gap of the Neuron logits | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 | BC |
-|---|---|---|---|---|---|---|---|---|
-| 1/3, token 8 | 0.2812 | 0.0318 | 0.0146 | 0.46x | 0.0183 | 0.0041 | 0.23x | 0.3912 |
-| 2/3, token 8 | 0.1562 | 0.0368 | 0.0413 | 1.12x | 0.0171 | 0.0141 | 0.83x | 0.9742 |
-| 2/3, token 11 | 0.1562 | 0.0483 | 0.0393 | 0.81x | 0.0242 | 0.0258 | 1.07x | 0.9805 |
-| 3/3, token 12 | 0.2500 | 0.0574 | 0.0268 | 0.47x | 0.0109 | 0.0086 | 0.79x | 0.9888 |
+Both cases pass on the aggregate σ-ratio, 0.9393 ≤ 1.0: the per-prompt two-way
+check passes for 0/3 prompts, `agg_bc` fails, and the asserted
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 3/3 in both cases. At two of the
+four argmax divergences, token 8 of prompt 1 and token 12 of prompt 3, Neuron
+is closer to the FP32 reference than CPU BF16 is (L-inf 0.0146 against 0.0318,
+and 0.0268 against 0.0574).
 
 Error against the FP32 reference per prompt, the maximum over the 16 generated
-tokens with the token where it peaks (batch row 0, the row the log prints):
+tokens with the token where it peaks (batch row 0; the same in both cases):
 
 | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
 |---|---|---|---|---|---|---|
@@ -348,77 +316,43 @@ tokens with the token where it peaks (batch row 0, the row the log prints):
 | 2/3 | 0.0520 (token 3) | 0.0714 (token 5) | 1.37x | 0.0316 (token 3) | 0.0370 (token 4) | 1.17x |
 | 3/3 | 0.0574 (token 12) | 0.0521 (token 13) | 0.91x | 0.0226 (tokens 4 and 11) | 0.0234 (token 11) | 1.04x |
 
-Token by token, the largest Neuron / CPU BF16 ratios are 2.35x for L-inf and
-5.45x for L2, both at generated token 0 of prompt 1 (Neuron L2 0.0220 against
-0.0040, Bhattacharyya coefficient 0.1711).
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt.
-Each output has 32 characters, one per completion token, shown in full as a
-Python string literal. One request with all 3 prompts at `max_tokens` 16
-returned the first 16 characters of each output.
-
-| Prompt | Output |
+| Prompt | Output (in full; action tokens, see Usage) |
 |---|---|
 | `The capital of France is` | `'ḳ➖역反ự甲料Ÿ➖ദ食Ě개개➖➖➖개➖개➖개➖➖➖개➖개➖反食➖'` |
 | `1, 2, 3, 4, 5,` | `'甲甲甲健操ḳਿਿ甲健健甲健ĚĚ反ḳ反ḳ反甲健甲健甲健甲健甲健甲健'` |
 | `def fibonacci(n):` | `'개ŸŸ식Ÿḷ嘉微微微微微微微微微微微微微現現現現微微微微微現甲甲'` |
 
-The outputs are action tokens, not text: each character is one token of the
-pinned tokenizer with an id from 31744 to 31999, the last 256 ids of the
-32,000-id Llama-2 vocabulary, which `predict_action` in the checkpoint's model
-code turns into action bins. The long-prompt completion is action tokens too;
-its first 60 characters are
+The long-prompt smoke checks only the token counts and the finish reason; its
+completion is action tokens too and starts
 `'ὺὺὺ과ὺ测ὺ과ὺ测ὺὺὺ論ὺ测ὺ과ὺ测ὺ과ὺ测ὺ과ὺ测飛ὺ测ὺ员健論员员测飛雅과员员员员员ὺ論员健論员员员员ὺ論员健論'`.
-The serve smoke checks only for a non-empty completion (and, for the long
-prompt, the token counts and the finish reason); the logit test is the accuracy
-check.
 
 ### Model configuration
 
 The architecture class is `OpenVLAForActionPrediction` (the `architectures`
 field of the checkpoint), registered through the `vllm.general_plugins` entry
 point and not in `vllm_neuron/model/registry.py`. The tested configuration is
-TP 16 at LNC 1 with encoder TP 16 on one `trn2.48xlarge`, BF16, a maximum model
-length of 2048 with a matching batched-token limit (one prefill step per
-prompt, no prefix caching), `--max-num-seqs` 1 or 4, one 224 x 224 image per
-prompt in one 256-token encoder block, greedy on-device sampling and async
-scheduling off.
+the one under Usage, with `--max-num-seqs` 1 or 4 and one 224 x 224 image per
+prompt in one 256-token encoder block.
 
 ### Exceptions
 
-- **Parallel setups.** TP 16 at LNC 1, with encoder TP 16, on one
-  `trn2.48xlarge` is the only device setup; TP 2 and encoder TP 2 run in the
-  CPU tests only. Other TP and encoder TP degrees and LNC 2 are untested. The
-  run set `NEURON_LOGICAL_NC_CONFIG=1` as well as `"logical_nc_config": 1`, so
-  an environment that presets another LNC degree is untested.
-- **Trn3 and other plugin versions** are untested.
-- **Context.** Logit accuracy is validated up to 299 positions. The long-prompt
-  serve smoke reaches 1,972 positions but checks only the lengths and the
-  finish reason. A `--max-model-len` above 2,048, the text model's
-  `max_position_embeddings`, needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and is
-  untested.
-- **Batch sizes** other than 1 and 4 are untested in the logit test.
-- **Images.** vLLM's OpenVLA processor takes at most one image per prompt. The
-  device run validated one picture in one encoder run per prompt; encoder
-  buckets other than 256 (several images in one encoder run) are untested on
-  device. Image requests through the OpenAI-compatible server are untested.
-  Precomputed image embeddings and the disaggregated encoder roles are not
-  supported.
-- **Refused or not implemented.** The factory refuses chunked or segmented
-  prefill, prefix caching, quantization, a quantized checkpoint, a KV cache
-  dtype other than BF16, speculative decoding, decode context parallelism, the
-  Neuron component data parallelism (`attention_dp_size`, `embedding_dp_size`,
-  `mlp_dp_size`, `lm_head_dp_size`) and encoder data parallelism. LoRA and
-  pipeline parallelism are not implemented.
-- **Sampling and scheduling.** Only greedy on-device sampling and synchronous
-  scheduling were tested.
-- **The offline `LLM(...)` example** was not run as written. The integration
-  test builds the same TP, LNC, lengths, buckets and encoder config, with the
-  logit-capture arguments, its own registration and one decode batch bucket per
-  case.
-- **Robot actions.** The conversion of action tokens to robot actions is not
-  part of this folder. No robot or dataset evaluation was run, and the run
-  times above are not performance measurements.
-- **Checkpoints other than `openvla/openvla-7b`** are untested.
+- Untested: TP and encoder TP other than 16 on device (the CPU tests run TP 2),
+  LNC 2, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
+- Untested: logit accuracy past 299 positions or at batch sizes other than 1
+  and 4 (the long-prompt smoke reaches 1,972 positions), and a
+  `--max-model-len` above 2,048 (needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`).
+- Refused by the factory: quantization and quantized checkpoints, a KV cache
+  dtype other than BF16 (for example FP8), prefix caching, chunked or segmented
+  prefill, speculative decoding, decode context parallelism, and component or
+  encoder data parallelism. LoRA and pipeline parallelism are not implemented.
+- Images: requests through the server are untested, and so are encoder buckets
+  other than 256 on device; more than one image per prompt, precomputed image
+  embeddings and the disaggregated encoder roles are not supported.
+- Untested: non-greedy on-device sampling, async scheduling, and robot or
+  dataset evaluation. Turning action tokens into robot actions is not part of
+  this folder.
+- Untested: other `OpenVLAForActionPrediction` checkpoints, and the offline
+  `LLM(...)` example as written (the integration test builds the same engine
+  with its own registration).
