@@ -94,15 +94,13 @@ small, which keeps the bfloat16 rounding small.
 
 ## Feature status
 
-"CPU unit tests" means a test in `test/unit/` that ran in CPU mode
-(`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the torch
-fallbacks of the kernels. The NKI kernels do not run in CPU mode. "Device
-integration test" means `test/integration/test_model.py` (batch 1 and batch 4,
-model length 2,048, prompts of 6, 11 and 2,016 tokens with 16 generated tokens
-each), and "serve smoke" means the two `vllm serve` checks of the validation
-report in `../README.md` (prompts of 5 to 10 tokens with 32 generated tokens,
-and one 1,855-token prompt with 128 generated tokens). Both ran on one
-`trn2.48xlarge` at TP 1 and LNC 1 on vLLM Neuron 0.32.0.1.3.0.
+"CPU unit tests" are the tests in `test/unit/`, run in CPU mode
+(`VLLM_NEURON_CPU_MODE=1`) through the torch fallbacks of the kernels; the NKI
+kernels do not run in CPU mode. "Device integration test" is
+`test/integration/test_model.py` (batch 1 and batch 4, model length 2,048),
+and "serve smoke" is the two `vllm serve` checks of the validation report in
+`../README.md`, both on one `trn2.48xlarge` at TP 1 and LNC 1. All ran on
+vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status | Covered by |
 |---|---|---|

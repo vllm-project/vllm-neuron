@@ -9,7 +9,7 @@ Two things live here:
   ``src/``) and ``bloom_test_utils``. pytest puts the directory of a test file
   on ``sys.path``, not the directory above it.
 * ``_worker_pool_cleanup`` shuts down the plugin's ``MPExecutor`` worker pool
-  at the end of the session, as the plugin's own test suite does.
+  at the end of the session.
 
 ``pytest_configure`` also registers the ``integration`` marker of
 ``test/integration/test_model.py``.

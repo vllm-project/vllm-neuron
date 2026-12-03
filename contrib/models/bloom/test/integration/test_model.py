@@ -14,15 +14,13 @@ registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
 straight out of this folder, through ``test/_local_src.py``.
 
-The registration reaches vLLM's engine-core and worker processes by
-inheritance: the offline ``LLM(...)`` path starts those processes with the
-``fork`` start method, so they inherit this process's ``sys.modules`` and the
-populated ``ModelRegistry``. vLLM ships its own ``BloomForCausalLM``, so a
-process that misses the registration does not report an unknown architecture:
-it resolves vLLM's class and then fails on ``from_configs``. The test therefore
-fails early, with an explanation, under ``VLLM_WORKER_MULTIPROC_METHOD=spawn``
-unless this folder is installed with ``pip install -e contrib/models/bloom``,
-whose entry point registers the model in every process.
+By default the offline ``LLM(...)`` path forks vLLM's engine-core and worker
+processes, so they inherit the populated ``ModelRegistry``. vLLM ships its own
+``BloomForCausalLM``, so a process that misses the registration resolves
+vLLM's class and fails on ``from_configs``. Under
+``VLLM_WORKER_MULTIPROC_METHOD=spawn`` the test therefore fails early unless
+this folder is installed with ``pip install -e contrib/models/bloom``, whose
+entry point registers the model in every process.
 
 Running
 -------
@@ -41,14 +39,12 @@ Logit validation
 teacher-forced along the FP32 greedy sequence. ``multi_prompt_logit_validation``
 compares the served logits with them. Its ``result.passed`` is true when every
 prompt passes the two-way check against ``TOL_MAP``, or when the aggregate
-sigma ratio is at most 1.0, or when the aggregate Bhattacharyya check passes.
-So the test also asserts the per-prompt FP32 checks of ``PER_PROMPT_CHECKS``
-for every prompt.
+sigma ratio is at most 1.0, or when the aggregate Bhattacharyya check passes,
+so the test also asserts ``PER_PROMPT_CHECKS`` for every prompt.
 
-The prompts are two short prompts and one long prompt of 1,952 to 2,016
-tokens. The long prompt fills the 2,048-token model length with its 16
-generated tokens, so the ALiBi position features of every position up to
-2,031 are exercised.
+Two short prompts and one long prompt of 1,952 to 2,016 tokens are validated.
+With its 16 generated tokens the long prompt fills the 2,048-token model
+length, so the ALiBi position features are exercised up to position 2,031.
 """
 
 import os
@@ -60,8 +56,7 @@ import torch
 import bloom_test_utils as U
 from _local_src import src_package
 
-# Two short prompts, as in the merged contrib tests. The long prompt is built
-# by _long_prompt below from fixed word lists.
+# The two short prompts. _long_prompt below builds the third, long prompt.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
@@ -193,16 +188,14 @@ def _load_hf_reference(model_checkpoint: str, dtype: torch.dtype, config=None):
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This replaces the plugin's ``create_offline_vllm_generate_fn`` for one
-    reason: the model scores 250,880 ids, but the tokenizer has 250,680. The
-    plugin helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from the largest id it gets back, so the rows get different lengths and
-    ``torch.stack`` fails. The tokenizer also has no string for the 200 padding
-    ids. This function requests all ``vocab_size`` ids with
-    ``detokenize=False`` (the comparison reads logits, never strings) and
-    builds each row with that length, the width of the HF reference.
-    ``ignore_eos=True`` decodes exactly ``output_length`` tokens, as the HF
-    reference does.
+    The model scores 250,880 ids, but the tokenizer has 250,680 and no string
+    for the 200 padding ids. The plugin's ``create_offline_vllm_generate_fn``
+    requests ``tokenizer.vocab_size`` logprobs and sizes each row from the
+    largest id it gets back, so its rows get different lengths and
+    ``torch.stack`` fails. This function requests all ``vocab_size`` ids with
+    ``detokenize=False`` and builds each row at that width, the width of the HF
+    reference. ``ignore_eos=True`` decodes exactly ``output_length`` tokens, as
+    the HF reference does.
 
     Args:
         llm: The running vLLM ``LLM``.
