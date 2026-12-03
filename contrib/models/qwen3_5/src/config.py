@@ -17,6 +17,8 @@ far more to debug than an early exception.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 
 import torch
@@ -190,7 +192,7 @@ class Qwen3_5TextConfig:
 
         The recurrent state is ``[value_heads, head_k_dim, head_v_dim]``; the conv
         state is ``[rows, conv_dim]``, of which the first ``kernel - 1`` rows are
-        the conv window and the rest padding. The state cache moves a page in
+        the conv window and the rest padding (when it pays, see below). The state cache moves a page in
         rows of the largest power of two (up to 8 KB) dividing every state's
         offset and size, so the recurrent state goes first and the conv state is
         padded to a multiple of the recurrent state's row: unpadded, the 1152
@@ -207,12 +209,23 @@ class Qwen3_5TextConfig:
         v_heads = self.linear_num_value_heads // tp_size
         conv_dim = 2 * k_heads * self.linear_key_head_dim + v_heads * self.linear_value_head_dim
         rec = (v_heads, self.linear_key_head_dim, self.linear_value_head_dim)
-        row = 8192 // self.ssm_dtype.itemsize
-        while (v_heads * self.linear_key_head_dim * self.linear_value_head_dim) % row:
-            row //= 2
+        rec_size = v_heads * self.linear_key_head_dim * self.linear_value_head_dim
         rows = self.linear_conv_kernel_dim - 1
-        while (rows * conv_dim) % row:
-            rows += 1
+
+        def row_width(size: int) -> int:  # widest power-of-two row (<= 8 KB) dividing size
+            width = 8192 // self.ssm_dtype.itemsize
+            while size % width:
+                width //= 2
+            return width
+
+        # Pad only when an unpadded page spans more than one 128-row tile of
+        # the row kernel: 2B and 397B-A17B (137 rows a page), 27B (399). At
+        # 35B-A3B TP 16 (67 rows) padding measured slower (bs1 14.5 -> 16.8 ms).
+        unpadded = row_width(math.gcd(rec_size, rows * conv_dim))
+        if (rec_size + rows * conv_dim) // unpadded > 128:
+            width = row_width(rec_size)
+            while (rows * conv_dim) % width:
+                rows += 1
         return rec, (rows, conv_dim)
 
     def state_dtypes(self) -> tuple[torch.dtype, torch.dtype]:
