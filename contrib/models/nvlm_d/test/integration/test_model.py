@@ -4,89 +4,60 @@
 
 The test serves ``nvidia/NVLM-D-72B`` through vLLM with the ``vllm-neuron``
 plugin and compares the raw per-token logits with a CPU golden reference, in
-the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+the shape of ``contrib/models/template/test/integration/test_model.py``.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``NVLM_D``; the registration replaces it. The
-registration reaches the engine core and the workers because they are forked
-from this process and inherit its registry. A spawned process would resolve
-vLLM's own class, so the test requires the ``fork`` start method.
+The test loads the factory from this folder's ``src/`` through
+``test/_local_src.py`` and registers it with vLLM's ``ModelRegistry`` before it
+builds the engine (option 1 of ``contrib/README.md``), replacing vLLM's own
+``NVLM_D`` class. The engine core and the workers inherit the registration
+because they are forked from this process, so the test requires the ``fork``
+start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
-
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: ``IMAGE_PROMPT`` with one 896x448 picture that this file
-   draws in code (``nvlm_d_reference.make_image``). vLLM's processor cuts the
-   picture into 2 tiles and a thumbnail tile, and expands the ``<image>``
-   placeholder to ``<Image>``, the tags ``<tile_1>``, ``<tile_2>`` and
-   ``<tile_global_thumbnail>`` each followed by 256 ``<|vision_pad|>`` tokens,
-   and ``</Image>``. The vision tower runs the 3 tiles of one encoder run,
-   and the prefill merges the 768 image rows into the prompt.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step and segmented prefill stays off.
-The Qwen2 decoder of the checkpoint has full causal attention on every layer
-(no sliding window, no ALiBi, no chunked or local attention), and its dynamic
-NTK RoPE equals the default RoPE below 32768 positions, so the test has no
-long-prompt case. The longest prompt (the image prompt) has fewer than 900
-tokens; logit accuracy at longer prompts is untested.
+Prompts
+-------
+The two text prompts of ``PROMPTS`` and ``IMAGE_PROMPT`` with one 896x448
+picture drawn in code (``nvlm_d_reference.make_image``). vLLM's processor cuts
+the picture into 2 tiles and a thumbnail tile and expands ``<image>`` to the
+tile tags and 768 ``<|vision_pad|>`` tokens. Each prompt prefills in one step
+at a 2048-token model length. The decoder has full causal attention on every
+layer, and its dynamic NTK RoPE equals the default RoPE below 32768 positions,
+so there is no long-prompt case; the longest prompt has fewer than 900 tokens.
 
 Golden reference
 ----------------
-The checkpoint's own model code is remote code, so
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-on the host CPU: the text reference is the transformers ``Qwen2ForCausalLM``
-with the ``language_model.*`` tensors of the checkpoint, and the image rows
-come from a plain torch transcription of the checkpoint's InternViT-6B and
-``mlp1`` projector (``test/nvlm_d_reference.py``). ``fp32_logits`` is the FP32
-greedy baseline, and ``dtype_logits`` is a BF16 pass (vision tower and text
-decoder) teacher-forced along the FP32 greedy sequence. The cache key holds
-the SHA-256 of the picture pixels, and ``golden_variant`` keeps the key apart
-from goldens of other reference code.
+The checkpoint's model code is remote code, so ``get_cached_reference_goldens``
+gets a ``compute_fn`` that runs on the host CPU: the transformers
+``Qwen2ForCausalLM`` with the ``language_model.*`` tensors, fed the image rows
+of a torch transcription of InternViT-6B and ``mlp1``
+(``test/nvlm_d_reference.py``). ``fp32_logits`` is the FP32 greedy baseline and
+``dtype_logits`` a BF16 pass teacher-forced along the FP32 sequence. The cache
+key holds the SHA-256 of the picture pixels.
 
-CPU threads
------------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. When the engine core builds its scheduler,
-it processes a dummy image of the largest size to size its encoder budget, on
-``OMP_NUM_THREADS`` threads. So the test process runs torch on one thread and
-sets ``OMP_NUM_THREADS=1`` for vLLM's own threads (``_single_cpu_thread``),
-also for the tiles of the test picture, and the reference runs in a forked
-child with the default thread count (``_run_in_forked_child``).
+vLLM forks the engine core from this process, and torch's CPU threads (GNU
+OpenMP) do not survive a fork. So this process runs torch on one thread
+(``_single_cpu_thread``), and the reference runs in a forked child on the
+default thread count (``_run_in_forked_child``).
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. It also asserts that vLLM expands the image placeholder to the
-same token ids as the reference prompt.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``, which
+is true when every prompt passes the two-way check against ``TOL_MAP``, or the
+aggregate sigma ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes. It also asserts that vLLM expands the image placeholder to the
+reference prompt ids.
 
 Running
 -------
-The test runs at TP 64 and LNC 1 (``logical_nc_config`` 1, the 0.32 default,
-set explicitly) on one trn2.48xlarge: 64 of the 128 logical NeuronCores, with
-12 GiB of HBM per rank. Run the test in its own pytest process, so that no
-earlier test has run torch on several threads in the process that vLLM forks:
+TP 64 at LNC 1 on one trn2.48xlarge (64 of the 128 logical NeuronCores, 12 GiB
+of HBM per rank). Run the test in its own pytest process:
 
     pytest contrib/models/nvlm_d/test/integration/test_model.py \\
         -v -s --timeout=28800 > /tmp/test_output.txt 2>&1
 
-Set ``NVLM_D_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 177 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU (FP32
-and BF16 passes of the 72B decoder and the vision tower) and compiles the
-graphs, which takes longer than the vLLM and compiler default timeouts, so the
-test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``NVLM_D_CHECKPOINT_PATH`` to a local snapshot of the pinned revision, or
+the test downloads it (about 177 GB). A first run computes the references on
+the host CPU and compiles the graphs, so the test raises the vLLM and compiler
+timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -131,15 +102,12 @@ REVISION = "11e9e0f8d265d65ddaa8f9445b6f55fdec9d686f"
 assert REVISION == _reference.REVISION
 
 # Text decoder: 64 Q heads and 8 KV heads. TP 64 gives each rank 1 Q head and
-# 1 KV head (each KV head is on 8 ranks). Vision tower: 25 heads and 7 zero
-# heads (32), at encoder TP 8 with encoder DP 8, so each rank holds 4 heads
-# and each encoder DP rank runs one tile block of an encoder run.
+# 1 KV head. Vision tower: 25 heads and 7 zero heads (32) at encoder TP 8 with
+# encoder DP 8, so each rank holds 4 heads.
 TENSOR_PARALLEL_SIZE = 64
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 weights are about 145 GB for the text decoder (about 2.6 GB
-# per rank at TP 64, with the KV heads replicated) and 13 GB for the vision
-# tower and mlp1 (about 1.7 GB per rank at encoder TP 8), so LNC 1 fits. The test sets the degree
-# explicitly, so another default in the environment does not change it.
+# LNC 1 (the 0.32 default, set explicitly) gives a rank 12 GiB of HBM. The
+# BF16 weights take about 2.6 GB per rank for the text decoder and 1.7 GB per
+# rank for the vision tower and mlp1.
 LOGICAL_NC_CONFIG = 1
 
 # The model length of both cases.
@@ -147,11 +115,9 @@ MAX_MODEL_LEN = 2048
 # One prefill step holds a whole prompt, so segmented prefill stays off.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
 
-# The vision tower runs one 448x448 tile (1025 rows, padded to 1152) in each
-# attention block. The 9216-row bucket compiles 8 blocks, one on each encoder
-# DP rank, which holds the 7 tiles of the largest image (6 tiles and the
-# thumbnail). The encoder DP group then has a rank stride of 8, which Trn2
-# accepts at LNC 1.
+# One 448x448 tile (1025 rows, padded to 1152) per attention block. The
+# 9216-row bucket compiles 8 blocks, one per encoder DP rank, which holds the
+# 7 tiles of the largest image (6 tiles and the thumbnail).
 ENCODER_NEURON_CONFIG = {
     "tp_size": 8,
     "num_encoder_input_buckets": [9216],
@@ -181,10 +147,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 80-layer text graphs and the 45-layer encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# vLLM's defaults (600 s for the engine start, 600 s for one graph compile,
+# 300 s for one model execution) are too short for the first start.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "10800",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -203,17 +167,12 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op when it builds
-    its scheduler: it processes a dummy image of the largest size to size its
-    encoder budget, on ``OMP_NUM_THREADS`` threads. This process cuts the test
-    picture into tiles before the engine starts, and vLLM's front end
-    processes each request image here on ``OMP_NUM_THREADS`` threads too. The
-    Neuron platform sets the variable (to at most 8) when it is unset, so the
-    batch-4 engine would hang after the batch-1 requests unless the variable
-    is 1. The Neuron workers set it to 1 themselves. Both settings are
-    restored after the test.
+    A forked child hangs in its first multi-threaded torch op once the parent
+    has run one (GNU OpenMP does not survive a fork). The engine core runs
+    such an op when it builds its scheduler (a dummy image of the largest
+    size), and vLLM's front end processes each request image in this process
+    on ``OMP_NUM_THREADS`` threads, which the Neuron platform sets to at most 8
+    when it is unset. Both settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -229,10 +188,9 @@ def _single_cpu_thread(monkeypatch):
 def _run_in_forked_child(fn):
     """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
 
-    The child starts its own OpenMP threads, and this process starts none, so
-    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
-    The child saves the result with ``torch.save`` to a temporary file, and
-    this process loads it.
+    The child starts its own OpenMP threads and this process starts none, so
+    the engine core that vLLM forks later runs normally. The result passes
+    through a temporary ``torch.save`` file.
 
     Raises:
         RuntimeError: If the child exits with an error. The child prints the
@@ -342,21 +300,15 @@ def _require_fork_start_method() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has fewer ids than the 152064 rows of the LM head,
-    so each step would return rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference. An id above the tokenizer has no token text, so
-    the request skips the detokenization (``detokenize=False``). The function
-    always decodes ``output_length`` tokens (``ignore_eos``), as the reference
-    does.
+    The plugin's ``create_offline_vllm_generate_fn`` sizes each row from the
+    largest returned id, and the tokenizer has fewer ids than the 152064 rows
+    of the LM head. This function requests all ``vocab_size`` ids and builds
+    rows of that width, the width of the reference, with ``detokenize=False``
+    (ids above the tokenizer have no text) and ``ignore_eos``.
 
-    For the image prompt it sends the prompt ids with the one ``<image>\\n``
-    placeholder and the picture; vLLM expands the placeholder again, and the
-    function checks that the expanded ids are the reference ids. A teacher
-    forced re-entry appends tokens after the prompt, and the function sends
-    them after the placeholder ids.
+    For the image prompt it sends the ids with the one ``<image>\\n``
+    placeholder and the picture, and checks that vLLM's expanded ids are the
+    reference ids. Teacher-forced tokens go after the placeholder ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,

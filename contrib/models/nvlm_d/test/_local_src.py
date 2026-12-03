@@ -2,25 +2,15 @@
 # Created by Neuron Agentic Development (NAD)
 """Load this contrib model's own code and test helpers by file location.
 
-A contrib model is not part of the ``vllm_neuron`` package, so the tests cannot
-import ``vllm_neuron.model.nvlm_d``. The implementation sits in
-``contrib/models/nvlm_d/src/``, which is not importable by name either:
-every contrib model has a folder called ``src``, and this one is on no import
-path.
+Every contrib model has a ``src`` folder on no import path, so this module
+loads ``contrib/models/nvlm_d/src/`` and the test helpers next to this file by
+location, once, under names prefixed per model. Two contrib models collected
+in one pytest session therefore cannot resolve each other's code. Each test
+module loads this file by location too (``_load_local_src()``), for the same
+reason.
 
-This module loads it from its path, once, under a name that no other contrib
-model can take. The same applies to the shared helpers next to this file: they
-are loaded by location, under names prefixed per model, so collecting two
-contrib models in one pytest session cannot resolve one model's tests against
-the other model's code.
-
-Each test module loads *this* file by file location too (a small
-``_load_local_src()``), rather than importing the bare name ``_local_src``,
-for the same reason: a plain import would bind the first ``_local_src`` that
-any contrib model put in ``sys.modules``.
-
-The loaded modules land in ``sys.modules``, so the ``MPExecutor`` workers (which
-are forks of the test process) resolve the same classes when they unpickle a
+The loaded modules land in ``sys.modules``, so the ``MPExecutor`` workers (forks
+of the test process) resolve the same classes when they unpickle a
 ``model_load`` callable.
 
 Example::

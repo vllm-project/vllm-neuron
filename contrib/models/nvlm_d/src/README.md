@@ -128,8 +128,8 @@ the prefill graph keeps the base level.
   encoder roles (`mm_encoder_only`, `mm_language_model_only`) are refused.
 - Precomputed image embeddings (`image_embeds`) raise an error.
 - An image takes whole encoder-cache blocks of 1152 rows, while the scheduler
-  budgets the cache in image tokens; many distinct small images cached at
-  once can fill the blocks first (see the Exceptions of `README.md`).
+  budgets the cache in image tokens, so many distinct small images cached at
+  once can fill the blocks first.
 - The KV cache is BF16. A chunked prefill needs segmented prefill: the factory
   refuses `max_num_batched_tokens` below `max_model_len` when segmented
   prefill is off.
@@ -138,10 +138,11 @@ the prefill graph keeps the base level.
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts, and an image prompt with one 3-tile image (2 tiles and the thumbnail) | Yes, on device (vLLM Neuron 0.32.0.1.3.0) | `test/integration/test_model.py` (TP 64, LNC 1; batch 1 and 4) |
-| Images of 1 tile or of 4 to 7 tiles | CPU only (1 to 3 tiles in the tiny model); untested on device | `test/unit/test_tiny_model_cpu.py` |
-| Image merge with tile tags between the image rows, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 4) |
-| Encoder DP scatter and gather, cross-rank QK norm, zero heads | CPU only | `test/unit/test_tiny_model_cpu.py` (encoder TP 2, encoder DP 2) |
+| Text prompts, and an image prompt with one 3-tile image (2 tiles and the thumbnail) | On device (vLLM Neuron 0.32.0.1.3.0) | `test/integration/test_model.py` (TP 64, LNC 1; batch 1 and 4) |
+| Images of 1 or 2 tiles | CPU only | `test/unit/test_tiny_model_cpu.py` |
+| Images of 4 to 7 tiles | Untested | - |
+| Image merge with tile tags between the image rows, prefill with padding slots, decode | On device (the image prompt) and on CPU | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 4) |
+| Encoder DP scatter and gather, cross-rank QK norm, zero heads | On device (encoder TP 8, encoder DP 8) and on CPU | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` (encoder TP 2, encoder DP 2) |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Untested | - |
 | Context up to 2048 tokens | Logits checked up to 807 positions (a 791-token prompt and 16 generated tokens); one 1,447-token text prompt with 512 generated tokens (1,959 positions) served without a logit check | `test/integration/test_model.py`; the long-prompt serve smoke in the README validation report |
