@@ -43,8 +43,7 @@ classes renamed and these changes:
 - **`checkpoint_mappings`.** The checkpoint key mapping of `load_weights` is a
   static method, so the tests check it against the checkpoint index.
 
-The folder imports no other model package: the Llama3 code it needs is in
-`model.py`.
+The folder imports no other model package.
 
 ## Files
 
@@ -94,41 +93,31 @@ serve example use TP 8 at LNC 2.
 
 ## Feature status
 
-The statuses come from the code in this folder and from what the tests in
-`test/` run. The device results are in the validation report of the model
-folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, one `trn2.48xlarge`, TP 8 at
-LNC 2, a 2048-token model length). "Device integration test" means that
-`test/integration/test_model.py` runs the feature on Neuron and validates its
-logits (two short prompts of 6 and 11 tokens, 16 validated tokens each, batch
-1 and 4). "Serve smoke" means the three short `/v1/completions` requests
-against the serve example of the model folder's `README.md`. "Serve
-long-prompt smoke" means one `/v1/completions` request against the same
-server with a 1,450-token prompt and 512 generated tokens (1,962 of the 2,048
-positions); it checks the prompt and completion lengths, and compares no
-logits.
+"Device integration test" means `test/integration/test_model.py` runs the
+feature on Neuron and validates its logits (TP 8, LNC 2, two short prompts,
+16 tokens each, batch 1 and 4). "Serve smoke" means the `/v1/completions`
+requests of the validation report in the model folder's `README.md`,
+including one 1,450-token prompt with 512 generated tokens (no logit check).
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Device integration test |
 | TP 8, LNC 2, single node | Device integration test; serve smoke |
-| TP 1, 2, 4 | Valid head layouts, not validated on device. CPU mode covers TP 1 and TP 2 with a tiny random-weight model, and TP 2 with one tiny decoder layer. |
-| Single-step (flash-attention) prefill | Device integration test (each prompt prefills in one 2048-token step); serve long-prompt smoke (the 1,450-token prompt in one step, no logit check) |
-| Segmented (chunked) prefill | Untested on device. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model. |
-| Fused decode attention kernel | Device integration test (16 decode steps per prompt); serve long-prompt smoke (512 decode steps after the 1,450-token prompt, no logit check) |
+| TP 1, 2, 4 | Valid head layouts, not run on device. CPU mode covers TP 1 and TP 2 with tiny random-weight models |
+| Single-step (flash-attention) prefill | Device integration test; serve smoke |
+| Segmented (chunked) prefill | CPU mode only: a 600-token prompt in two chunks of at most 512 tokens with a tiny model |
+| Fused decode attention kernel | Device integration test; serve smoke (512 decode steps) |
 | On-device greedy sampling | Device integration test; serve smoke |
-| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False`; the tokenizer cannot decode the padding ids 75885 to 76799. Logprobs through the OpenAI server are untested |
-| Plugin entry point (`pip install -e`) | Serve smoke, after the install (the installed environment lists `iquestcoder_neuron.plugin:register` among the `vllm.general_plugins` entry points, and the server log shows the factory building `iquestcoder_neuron.model.IQuestCoderForCausalLM`); a CPU unit test calls `plugin.register()` |
-| Context up to 27 positions (prompt plus 16 generated tokens) | Device integration test |
-| Context up to 1,962 positions (a 1,450-token prompt plus 512 generated tokens) | Serve long-prompt smoke only, no logit check |
-| Context beyond 1,962 positions, up to the 2048-token model length | Untested |
-| Context beyond 2048 tokens (up to 131072) | Untested |
-| Decode batch sizes 1 and 4 | Device integration test; the server warms up one decode batch bucket (4), and one serve smoke request carried 3 prompts. Other batch sizes untested |
+| Full-vocabulary logprobs (76800 ids) | Device integration test, with `detokenize=False` (the tokenizer cannot decode the padding ids 75885 to 76799). Untested through the OpenAI server |
+| Plugin entry point (`pip install -e`) | Serve smoke; a CPU unit test calls `plugin.register()` |
+| Context up to 27 positions | Device integration test |
+| Context up to 1,962 positions | Serve smoke only, no logit check |
+| Longer context (up to 131072) | Untested |
+| Decode batch sizes 1 and 4 | Device integration test; other sizes untested |
 | Prefix caching | Untested (the tests and the serve example turn it off) |
-| FP8 KV cache (`--kv-cache-dtype`) | Kept from the Llama3 code, untested |
-| Data parallelism, decode context parallelism | Kept from the Llama3 code, untested |
-| Speculative decoding | Code path kept from the Llama3 code, untested |
-| `clip_qkv`, sliding window, attention or MLP bias, other RoPE types | Rejected by `config.py` (the pinned checkpoint uses none of them) |
-| Quantized checkpoints, non-BF16 checkpoints | Rejected by `config.py` (BF16 only) |
+| FP8 KV cache, data parallelism, decode context parallelism, speculative decoding | Kept from the Llama3 code, untested |
+| `clip_qkv`, sliding window, attention or MLP bias, other RoPE types | Rejected by `config.py` |
+| Quantized or non-BF16 checkpoints | Rejected by `config.py` |
 | LoRA, multimodal input, pooling | Not implemented |
 | Trn3 | Untested |
 
@@ -136,25 +125,16 @@ logits.
 
 The tests are in the folder above this one:
 
-- `test/unit/test_iquestcoder_cpu.py`: CPU-mode registration contract, vLLM
-  model resolution, config parse and rejected options, the factory's prefill
-  check, the transformers Llama reference against the checkpoint's remote
-  modeling code, the RoPE tables, a tiny decoder layer at TP 2 (prefill and
-  decode through the KV cache, with the PyTorch functionals and with the NKI
-  kernels in the CPU simulator) against the HF `LlamaDecoderLayer`, the
-  tokenizer's padding ids, the integration-test prompts and its
-  `generate_fn`.
+- `test/unit/test_iquestcoder_cpu.py`: CPU-mode registration contract, config
+  parse and rejected options, the factory's prefill check, the Llama reference
+  against the remote modeling code, the RoPE tables and a tiny decoder layer
+  at TP 2 against the HF `LlamaDecoderLayer`.
 - `test/unit/test_iquestcoder_weight_loading.py`: the weight mapping against
-  the checkpoint index, the TP 8 parameter shapes, the TP 8 loaders against
-  independent slices of random tensors and (with the full checkpoint) of the
-  checkpoint tensors, and the TP 8 rank-7 load of every parameter.
+  the checkpoint index and the TP 8 loaders.
 - `test/unit/test_tiny_iquestcoder_e2e.py`: the whole vLLM pipeline in CPU
-  mode at TP 2 and TP 1 on a random-weight tiny IQuestCoder checkpoint with
-  the real vocabulary and tokenizer, against HF.
-- `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and LNC 2 with a 2048-token model length, and compares the raw logits
-  of 16 generated tokens for two short prompts with a HuggingFace golden
-  reference at batch 1 and batch 4.
+  mode at TP 2 and TP 1 on a tiny random-weight IQuestCoder checkpoint.
+- `test/integration/test_model.py`: serves the model through vLLM on Neuron
+  and compares the raw logits with a HuggingFace golden reference.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_iquestcoder_src`.
