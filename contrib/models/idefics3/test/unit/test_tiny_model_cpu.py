@@ -25,9 +25,11 @@ The image has 5 tiles (845 image tokens) in one 5408-patch encoder bucket of
    (with the shared KV heads), the padded vocabulary, the vision layers (with
    the padded MLP) and the connector.
 2. ``test_image_encoder_matches_reference``: ``embed_multimodal`` writes the
-   image tokens into 5 encoder-cache blocks, and they match the image
-   features of the transformers model in FP32 and BF16 (three-way). The free
-   block stays zero.
+   image tokens into 2 encoder-cache blocks of 676 rows, the block size that
+   vLLM Neuron gives this model, and the rows that the model runner reads
+   (``encoder_cache_item_rows``) match the image features of the
+   transformers model in FP32 and BF16 (three-way). The free block and the
+   unused rows of the last image block stay zero.
 3. ``test_image_prefill_matches_reference``: one prefill step of the image
    prompt, padded to the bucket with the write slot -1, with the image tokens
    merged through the encoder slot mapping. The logits at every 32nd prompt
@@ -110,10 +112,13 @@ IMAGE_TOKENS = TILES * TOKENS_PER_TILE
 # The bucket of the tested setup: 8 tiles of 676 patches.
 ENCODER_BUCKET = 8 * PATCHES_PER_TILE
 
-# Encoder cache blocks of one tile (169 rows): blocks 0-4 get the image,
-# block 5 stays free, block 6 is the scratch block of the padding rows.
-CACHE_BLOCK_SIZE = TOKENS_PER_TILE
-CACHE_BLOCKS = TILES + 2
+# Encoder cache blocks of 676 rows, as vLLM Neuron gives this model
+# (``test_config.test_engine_cache_block_size``). Blocks 0-1 get the 845 image
+# tokens (676 + 169), block 2 stays free, block 3 is the scratch block of the
+# padding rows.
+CACHE_BLOCK_SIZE = PATCHES_PER_TILE
+IMAGE_BLOCKS = -(-IMAGE_TOKENS // CACHE_BLOCK_SIZE)
+CACHE_BLOCKS = IMAGE_BLOCKS + 2
 
 KV_BLOCK_SIZE = 32
 # Block 0 is the null block of the padding writes. The image prompt uses
@@ -167,7 +172,12 @@ class _Harness(nn.Module):
                 mm_hashes=["image"],
             )
             block_ids = self.encoder_cache.get_block_ids("image")
-            return torch.tensor(block_ids), self.encoder_cache.buffer.clone()
+            tokens_per_block = self.encoder_cache.get_tokens_per_block("image")
+            return (
+                torch.tensor(block_ids),
+                torch.tensor(tokens_per_block),
+                self.encoder_cache.buffer.clone(),
+            )
         if kind == "step":
             input_ids, positions, metadata, sampling_positions, slot_mapping = args
             return self.model(
@@ -266,7 +276,11 @@ def executor(tiny_checkpoint):
 
 @pytest.fixture(scope="module")
 def embedded(executor, image_inputs):
-    """Run ``embed_multimodal`` once. Return the block ids and the cache buffer."""
+    """Run ``embed_multimodal`` once.
+
+    Returns the image's block ids, its ``tokens_per_block`` and the cache
+    buffer.
+    """
     return _run(
         executor,
         "embed",
@@ -460,6 +474,15 @@ def test_weight_shards_reconstruct_checkpoint(tiny_checkpoint, executor):
         same_on_each_rank(f"{ours}.mlp.fc2_bias", tensors[f"{hf}.mlp.fc2.bias"])
 
 
+def _image_rows(block_ids: torch.Tensor, tokens_per_block: torch.Tensor):
+    """Return the cache rows of the image tokens, as the model runner reads them."""
+    from vllm_neuron.vllm.worker.neuron_model_runner import encoder_cache_item_rows
+
+    return encoder_cache_item_rows(
+        block_ids.tolist(), tokens_per_block.tolist(), CACHE_BLOCK_SIZE
+    )
+
+
 def _reference_image_features(checkpoint_dir, image_inputs, dtype):
     model = _hf(checkpoint_dir, dtype)
     with torch.no_grad():
@@ -473,8 +496,12 @@ def _reference_image_features(checkpoint_dir, image_inputs, dtype):
 @pytest.mark.timeout(1800)
 def test_image_encoder_matches_reference(tiny_checkpoint, image_inputs, embedded):
     """The image tokens in the encoder cache match the reference image features."""
-    block_ids, buffer = embedded
-    assert len(block_ids) == TILES
+    block_ids, tokens_per_block, buffer = embedded
+    assert len(block_ids) == IMAGE_BLOCKS == 2
+    assert tokens_per_block.tolist() == [
+        CACHE_BLOCK_SIZE,
+        IMAGE_TOKENS - CACHE_BLOCK_SIZE,
+    ]
     free = sorted(set(range(CACHE_BLOCKS - 1)) - set(block_ids.tolist()))
     assert len(free) == 1
 
@@ -483,7 +510,8 @@ def test_image_encoder_matches_reference(tiny_checkpoint, image_inputs, embedded
         for dtype in (torch.float32, torch.bfloat16)
     }
     assert ref[torch.float32].shape == (IMAGE_TOKENS, HIDDEN)
-    got = buffer[block_ids].reshape(-1, HIDDEN).float()
+    rows = _image_rows(block_ids, tokens_per_block)
+    got = buffer.reshape(-1, HIDDEN)[rows].float()
     assert_close_three_way(
         [ref[torch.float32]],
         [ref[torch.bfloat16]],
@@ -491,6 +519,7 @@ def test_image_encoder_matches_reference(tiny_checkpoint, image_inputs, embedded
         name="tiny/image_encoder",
     )
     assert torch.all(buffer[free[0]] == 0)
+    assert torch.all(buffer[block_ids[-1], int(tokens_per_block[-1]) :] == 0)
 
 
 def _slots(blocks: list[int], positions: torch.Tensor) -> torch.Tensor:
@@ -517,7 +546,7 @@ def _attn_metadata(block_table, slot_mapping, max_query_len):
     return {f"layers.{i}.self_attn": dict(entry) for i in range(NUM_LAYERS)}
 
 
-def _prefill_inputs(ids, blocks, bucket, image_block_ids=None):
+def _prefill_inputs(ids, blocks, bucket, image_rows=None):
     """Return the inputs of one prefill step, padded to ``bucket``."""
     prompt_len = len(ids)
     assert prompt_len < bucket
@@ -527,16 +556,13 @@ def _prefill_inputs(ids, blocks, bucket, image_block_ids=None):
     input_ids = torch.zeros(bucket, dtype=torch.long)
     input_ids[:prompt_len] = torch.tensor(ids)
     # A text position holds num_slots, which the merge skips. The image
-    # tokens read the cache rows of the image's blocks, in order.
+    # tokens read ``image_rows``, the cache rows of the image in order.
     num_slots = CACHE_BLOCKS * CACHE_BLOCK_SIZE
     encoder_slots = torch.full((bucket,), num_slots, dtype=torch.int32)
-    if image_block_ids is not None:
-        rows = torch.tensor([p for p, t in enumerate(ids) if t == IMAGE_TOKEN_ID])
-        j = torch.arange(len(rows))
-        blocks_t = image_block_ids[j // CACHE_BLOCK_SIZE]
-        encoder_slots[rows] = (blocks_t * CACHE_BLOCK_SIZE + j % CACHE_BLOCK_SIZE).to(
-            torch.int32
-        )
+    if image_rows is not None:
+        image_positions = [p for p, t in enumerate(ids) if t == IMAGE_TOKEN_ID]
+        assert len(image_positions) == len(image_rows)
+        encoder_slots[torch.tensor(image_positions)] = image_rows.to(torch.int32)
     meta = _attn_metadata(_block_table(blocks), slots, bucket)
     return input_ids, positions, meta, encoder_slots
 
@@ -557,12 +583,12 @@ def _reference_logits(checkpoint_dir, ids, image_inputs, dtype):
 @pytest.fixture(scope="module")
 def image_prefill(executor, embedded):
     """Run the prefill step of the image prompt once."""
-    block_ids, _ = embedded
+    block_ids, tokens_per_block, _ = embedded
     ids = IMAGE_PROMPT
     image_rows = [p for p, t in enumerate(ids) if t == IMAGE_TOKEN_ID]
     sample_rows = sorted(set(range(0, len(ids), 32)) | {image_rows[-1], len(ids) - 1})
     input_ids, positions, meta, encoder_slots = _prefill_inputs(
-        ids, SEQ_A_BLOCKS, PREFILL_BUCKET, block_ids
+        ids, SEQ_A_BLOCKS, PREFILL_BUCKET, _image_rows(block_ids, tokens_per_block)
     )
     logits = _run(
         executor,

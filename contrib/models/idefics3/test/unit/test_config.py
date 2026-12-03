@@ -8,7 +8,10 @@
    RoPE of the checkpoint config at positions up to the 131072 of the config.
 3. The factory and the config reject what the model does not implement,
    including a chunked prefill without segmented prefill and an FP8 KV cache.
-4. The encoder budget and cache layout follow the tile geometry.
+4. The encoder budget and cache layout follow the tile geometry. vLLM
+   Neuron gives this model cache blocks of 676 rows, and for that and other
+   block sizes the image rows that ``embed_multimodal`` writes are the rows
+   that the model runner reads.
 5. The HF processor turns the test image into 5 full tiles, and vLLM's
    Idefics3 prompt replacement expands the ``<image>`` token to the same ids.
 
@@ -257,6 +260,68 @@ def test_encoder_budget_and_cache_layout(config_dir):
         factory.get_encoder_cache_block_size(
             hf_config, _encoder_config(encoder_cache_block_size=0)
         )
+
+
+def test_engine_cache_block_size(config_dir):
+    """vLLM Neuron gives this model cache blocks of 676 rows (4 tiles of tokens).
+
+    The plugin reads the cache layout hooks only for the models of its own
+    registry, so for this contrib model a block has
+    ``encoder_attention_block_size`` rows. ``test_tiny_model_cpu.py`` runs
+    ``embed_multimodal`` and the image prefill at this block size.
+    """
+    from transformers import AutoConfig
+
+    from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
+
+    hf_config = AutoConfig.from_pretrained(config_dir)
+    block_size = get_encoder_cache_block_size(hf_config, _encoder_config())
+    assert block_size == _reference.PATCHES_PER_TILE == 676
+
+
+@pytest.mark.parametrize("block_size", [1, 13, 169, 200, 676, 1000])
+def test_image_cache_rows_are_the_rows_the_runner_reads(block_size):
+    """``embed_multimodal`` writes each image token to the row the runner reads.
+
+    Two images of 5 and 3 tiles get their blocks as ``embed_multimodal``
+    allocates them. ``image_cache_rows`` gives the row of each token of each
+    tile, and ``encoder_cache_item_rows`` of the model runner gives the rows
+    that the prefill reads for the image, from the stored
+    ``tokens_per_block``. The two agree token by token, no two tokens share a
+    row, and no token row is in the scratch block.
+    """
+    from vllm_neuron.vllm.worker.encoder_cache_blocks import EncoderCacheBlocks
+    from vllm_neuron.vllm.worker.neuron_model_runner import encoder_cache_item_rows
+
+    model_module = _local_src.load("model")
+    merged = _reference.TOKENS_PER_TILE
+    tiles = [5, 3]
+    needed = sum(-(-n * merged // block_size) for n in tiles)
+    cache = EncoderCacheBlocks(
+        num_blocks=needed + 1,
+        block_size=block_size,
+        fat_dim=8,
+        dtype=torch.bfloat16,
+        device="cpu",
+        min_hold_time_ms=0,
+    )
+    written = []
+    for i, n_tiles in enumerate(tiles):
+        mm_hash = f"image{i}"
+        tokens_per_block = cache.dense_tokens_per_block(n_tiles * merged, block_size)
+        ids = cache.allocate(mm_hash, tokens_per_block)
+        rows = model_module.image_cache_rows(ids, n_tiles, merged, block_size)
+        assert rows.shape == (n_tiles, merged)
+        read = encoder_cache_item_rows(
+            cache.get_block_ids(mm_hash),
+            cache.get_tokens_per_block(mm_hash),
+            block_size,
+        )
+        assert torch.equal(rows.reshape(-1), read)
+        written.append(read)
+    rows = torch.cat(written)
+    assert rows.unique().numel() == rows.numel() == sum(tiles) * merged
+    assert not torch.any(rows // block_size == cache.scratch_block_id)
 
 
 def test_image_prompt_expansion(config_dir):

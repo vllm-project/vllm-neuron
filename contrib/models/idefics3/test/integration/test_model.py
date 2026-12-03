@@ -118,7 +118,9 @@ MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
 
 # The vision encoder holds one 364 x 364 tile (676 patches) in each attention
 # block. One bucket of 8 tiles holds the 5 tiles of the test image, at encoder
-# TP 4 x encoder DP 4 (2 tiles on each encoder DP rank).
+# TP 4 x encoder DP 4 (2 tiles on each encoder DP rank). The engine sizes the
+# encoder-cache blocks of this model at the same 676 rows, so the 845 image
+# tokens take 2 blocks.
 ENCODER_NEURON_CONFIG = {
     "num_encoder_input_buckets": [8 * _reference.PATCHES_PER_TILE],
     "encoder_attention_block_size": _reference.PATCHES_PER_TILE,

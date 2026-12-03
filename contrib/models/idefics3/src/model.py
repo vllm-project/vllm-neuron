@@ -54,6 +54,37 @@ from .vision_encoder import Idefics3VisionModel, padded_patch_dim, unfold_patche
 HF_TEXT_PREFIX = "model.text_model"
 
 
+def image_cache_rows(
+    block_ids: list[int], num_tiles: int, merged: int, block_size: int
+) -> torch.Tensor:
+    """Return the flat encoder-cache rows of the tokens of one image.
+
+    The ``num_tiles * merged`` image tokens fill the image's blocks in order,
+    ``block_size`` rows per block, so the last block can end in unused rows.
+    This is the dense layout that the model runner reads back
+    (``tokens_per_block`` of ``EncoderCacheBlocks.dense_tokens_per_block``),
+    for any block size.
+
+    Args:
+        block_ids: The image's cache blocks, in order.
+        num_tiles: Tiles of the image.
+        merged: Image tokens per tile (169).
+        block_size: Rows per cache block.
+
+    Returns:
+        int64 ``[num_tiles, merged]``: ``block_id * block_size + offset`` of
+        each token of each tile.
+
+    Example:
+        >>> image_cache_rows([3, 7], 2, 3, 4).tolist()
+        [[12, 13, 14], [15, 28, 29]]
+    """
+    k = torch.arange(num_tiles * merged, dtype=torch.int64)
+    blocks = torch.as_tensor(block_ids, dtype=torch.int64)
+    rows = blocks[k // block_size] * block_size + k % block_size
+    return rows.reshape(num_tiles, merged)
+
+
 def _check_text_neuron_config(nc: NeuronConfig | None) -> None:
     """Reject the text features that this model does not implement."""
     if nc is None:
@@ -358,7 +389,11 @@ class Idefics3ForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
         One image has ``num_patches[i]`` tiles of 364x364. Each tile gives 169
         embeddings. The method allocates the cache blocks of each image, cuts
         the tiles into patches on CPU, and runs the vision graph. The graph
-        writes each embedding row directly into the cache.
+        writes each embedding row directly into the cache. The embeddings of
+        an image fill its blocks in order, so any ``encoder_cache.block_size``
+        works: vLLM Neuron 0.32 gives this model blocks of
+        ``encoder_attention_block_size`` rows (676), and a 5-tile image (845
+        embeddings) takes 2 of them.
 
         Args:
             pixel_values: ``[num_tiles, 3, 364, 364]`` for all images.
@@ -415,20 +450,14 @@ class Idefics3ForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
 
         merged = vc.merged_tokens_per_tile
         cbs = cache.block_size
-        if merged % cbs != 0:
-            raise ValueError(
-                f"Merged tokens per tile ({merged}) is not a multiple of "
-                f"encoder_cache_block_size ({cbs}). Set encoder_cache_block_size "
-                f"to a divisor of {merged}."
-            )
-        blocks_per_tile = merged // cbs
 
-        # 1. Allocate the cache blocks of each image.
-        tile_blocks: list[list[int]] = []
+        # 1. Allocate the cache blocks of each image. The image tokens fill
+        #    the blocks in order (``image_cache_rows``), for any block size.
+        tile_rows: list[torch.Tensor] = []
         for i, n_tiles in enumerate(tiles_per_image):
-            ids = cache.allocate(mm_hashes[i], [cbs] * (n_tiles * blocks_per_tile))
-            for t in range(n_tiles):
-                tile_blocks.append(ids[t * blocks_per_tile : (t + 1) * blocks_per_tile])
+            tokens_per_block = cache.dense_tokens_per_block(n_tiles * merged, cbs)
+            ids = cache.allocate(mm_hashes[i], tokens_per_block)
+            tile_rows.extend(image_cache_rows(ids, n_tiles, merged, cbs))
 
         # 2. Cut the tiles into patches on CPU.
         patches = unfold_patches(
@@ -456,8 +485,7 @@ class Idefics3ForConditionalGeneration(nn.Module, SupportsEncoderWarmup):
             )
             write_indices = write_indices + (row % cbs)
             for slot in range(chunk):
-                ids = torch.as_tensor(tile_blocks[start + slot], dtype=torch.int64)
-                write_indices[slot] = ids[row // cbs] * cbs + row % cbs
+                write_indices[slot] = tile_rows[start + slot]
 
             with self._scoped_compiler_args("encoder"):
                 self.visual(

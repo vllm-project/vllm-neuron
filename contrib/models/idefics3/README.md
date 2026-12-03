@@ -78,7 +78,10 @@ The model-specific arguments:
   patches (8 tiles of 676 patches), one tile per attention block, at encoder
   TP 4 x encoder DP 4. The factory rejects an engine without
   `num_encoder_input_buckets`, an attention block size other than 676, and a
-  bucket smaller than one tile.
+  bucket smaller than one tile. vLLM Neuron 0.32 sizes the encoder-cache
+  blocks of this model at `encoder_attention_block_size` rows (676) and
+  ignores `encoder_cache_block_size`; the model fills the blocks of an image
+  in order, so a 5-tile image (845 tokens) takes 2 blocks.
 - `--mm-processor-kwargs '{"size": {"longest_edge": 728}}'` resizes each image
   to a longest edge of 728 pixels, which gives at most 2 x 2 tiles plus one
   global tile (5 tiles, 845 image tokens) and fits the 8-tile bucket. The
@@ -226,24 +229,27 @@ processor files of the checkpoint:
 - `test_config.py`: the config parse, the `llama3` RoPE against
   `transformers` up to position 131071, the rejected configurations, the
   prefill chunking and KV cache dtype checks, the encoder budget and cache
-  layout, and the expansion of the test image (5 full tiles, and vLLM's
-  `<image>` replacement gives the HF processor's token ids).
+  layout, the 676-row encoder-cache block that vLLM Neuron gives this model,
+  the image cache rows against the rows that the model runner reads at six
+  block sizes from 1 to 1000, and the expansion of the test image (5 full
+  tiles, and vLLM's `<image>` replacement gives the HF processor's token
+  ids).
 - `test_reference.py`: the reference's FP32 patch positions equal the
   `transformers` FP32 ones, and the `transformers` BF16 path moves the
   positions of a full tile.
 - `test_tiny_model_cpu.py`: a tiny random checkpoint (2 text layers, 2 SigLIP
   layers of the 364 x 364 tile geometry) on 4 CPU ranks (TP 4, encoder TP 2 x
   encoder DP 2), with the NKI kernels in the NKI CPU simulator. It checks that
-  the weight shards reconstruct the checkpoint, and compares the image
-  tokens, an image prefill and two decode steps at batch 3 with the FP32 and
-  BF16 references.
+  the weight shards reconstruct the checkpoint, and compares the image tokens
+  (in 676-row encoder-cache blocks, as the engine sizes them), an image
+  prefill and two decode steps at batch 3 with the FP32 and BF16 references.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/idefics3/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 31 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 38 passed, 0 failed, 0 skipped.
 
 There are no module tests; `test_tiny_model_cpu.py` covers the vision
 encoder, the image merge and the decoder on the NKI CPU simulator.

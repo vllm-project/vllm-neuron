@@ -47,13 +47,20 @@ one image into at most 2 x 2 tiles and one global tile.
 ## Image path
 
 `embed_multimodal` gets the tiles of each image from vLLM's processor. It
-allocates one encoder-cache block of 169 rows for each tile, cuts the tiles
-into flat patches on the CPU, and runs the vision graph on a bucket of
+allocates the encoder-cache blocks of each image, cuts the tiles into flat
+patches on the CPU, and runs the vision graph on a bucket of
 `num_encoder_input_buckets` patches (8 tiles in the tested setup). The graph
 writes each image token into its cache row; the rows of the padding tiles of
 the bucket go to the scratch block. During prefill,
 `merge_multimodal_embeddings` reads the cache rows and writes them at the
 `<image>` token positions.
+
+The image tokens fill the blocks of the image in order, 169 per tile, so the
+last block of an image can end in unused rows, and any cache block size
+works (`image_cache_rows`). vLLM Neuron 0.32 reads the cache layout hooks of
+`factory.py` only for the models of its own registry, so for this model it
+sizes a block at `encoder_attention_block_size` rows (676): a 5-tile image
+(845 tokens) takes 2 blocks.
 
 The vision encoder holds one tile in each attention block. The block pads the
 676 rows to 768, and the bounds mask keeps the pad rows out of the attention.
@@ -133,6 +140,7 @@ factory or the code refuses it.
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
 | Fused decode attention kernel | Exercised (16 tokens per prompt); CPU-tested (batch 3 with a padding row) |
 | Encoder bucket padding (unused tiles to the scratch block) | Exercised (3 of 8 tiles); CPU-tested (3 of 8 tiles) |
+| Encoder-cache blocks of 676 rows (an image's tokens in order, 2 blocks for 5 tiles) | Exercised; CPU-tested (the tiny model at 676 rows; the row layout at block sizes 1 to 1000) |
 | Images of other sizes, a processor `longest_edge` other than 728 | Implemented, not covered |
 | More than one image in a prompt | Not covered |
 | Partial tiles, precomputed image embeddings | Not supported (the model raises an error) |

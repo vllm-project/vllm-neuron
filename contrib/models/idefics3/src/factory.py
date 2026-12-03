@@ -241,6 +241,10 @@ class Idefics3ForConditionalGeneration(
         )
 
     # ── Encoder layout (SupportsSpatialMerge and the budget interfaces) ──
+    # vLLM Neuron 0.32 calls these hooks only for the models of its own
+    # registry (vllm_neuron/model/registry.py). For this contrib class it uses
+    # its defaults: a merge factor of 1, no cap on the encoder budget, and
+    # cache blocks of encoder_attention_block_size rows (676).
 
     @classmethod
     def get_vision_token_merge_factor(cls, hf_config: PretrainedConfig) -> int:
@@ -269,7 +273,8 @@ class Idefics3ForConditionalGeneration(
     ) -> int:
         """Return the cache block size. The default is one tile (169 rows)."""
         # Each tile gives 169 embeddings, so a block of 169 rows packs with no
-        # padding. embed_multimodal checks that the size divides 169.
+        # padding. embed_multimodal fills the blocks of an image in order, so
+        # it takes the block size of the cache it gets, whatever its value.
         block_size = encoder_neuron_config.encoder_cache_block_size
         if block_size is None:
             return _merged_tokens_per_tile(hf_config)
