@@ -12,7 +12,8 @@
    ``ModelConfig`` for the pinned ``config.json`` with the transformers
    ``LagunaConfig``, and builds one with the config class of ``src/``.
    ``test_checkpoint_is_pinned_revision``: the integration test pins the same
-   40-character checkpoint revision, and keeps the argmax bound at 1e-5.
+   40-character checkpoint revision, keeps the argmax bound at 1e-5, and
+   keeps the template upper bounds except K5 0.04.
    ``test_readmes_pin_the_tested_setup``: both READMEs name that revision and
    the tested setup.
 2. ``test_config_parse``: the config of ``src/`` keeps the fields of the
@@ -296,6 +297,13 @@ def test_checkpoint_is_pinned_revision():
     # The tolerance map has the four keys, and the argmax bound stays 1e-5.
     assert set(integration.TOL_MAP) == {"5", "50", "1000", "all"}
     assert all(atol == 1e-5 for atol, _ in integration.TOL_MAP.values())
+    # The upper bounds are the template's, except K5 (see the TOL_MAP comment).
+    assert {key: rtol for key, (_, rtol) in integration.TOL_MAP.items()} == {
+        "5": 0.04,
+        "50": 0.05,
+        "1000": 0.08,
+        "all": 0.09,
+    }
     assert integration.TENSOR_PARALLEL_SIZE == DEVICE_TP
     assert integration.LOGICAL_NC_CONFIG == 2
     assert integration.OUTPUT_LENGTH == 16
