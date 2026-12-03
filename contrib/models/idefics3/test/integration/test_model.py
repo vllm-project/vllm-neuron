@@ -1,96 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the Idefics3 contrib model on Neuron.
+"""Integration test for the Idefics3 contrib model, served through vLLM on Neuron.
 
-The test serves ``HuggingFaceM4/Idefics3-8B-Llama3`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU
-golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+The test serves ``HuggingFaceM4/Idefics3-8B-Llama3`` with the implementation in
+``contrib/models/idefics3/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference computed on the host CPU, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Idefics3ForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry.
-A spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own
+``Idefics3ForConditionalGeneration`` and reaches the engine core and the
+workers because they are forked from this process. A spawned process would
+resolve vLLM's class, so the test requires the ``fork`` start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
+Prompts
+-------
+The two text prompts of ``PROMPTS`` (7 and 12 tokens) and one image prompt:
+the chat-template turn with ``IMAGE_QUESTION`` and the 728 x 728 picture that
+``idefics3_reference.make_image`` draws. The processor cuts the picture into
+2 x 2 tiles and one global tile (5 x 169 = 845 image tokens, 904 prompt
+tokens), and the vision encoder runs the 5 tiles in one 8-tile bucket. Each
+prompt generates ``OUTPUT_LENGTH`` tokens at a 2048-token model length and
+prefills in one step. The text decoder has full causal attention on every
+layer, so there is no long-prompt case; logit accuracy beyond 904 prompt
+tokens is untested.
 
-1. and 2. The two short text prompts of ``PROMPTS`` (7 and 12 tokens).
-3. An image prompt: the chat-template text of one user turn with one image
-   and ``IMAGE_QUESTION``, and the 728 x 728 picture that
-   ``idefics3_reference.make_image`` draws in code. The image processor
-   (``size={"longest_edge": 728}``) cuts it into 2 x 2 tiles of 364 x 364 and
-   one global tile, and vLLM's processor expands the one ``<image>`` of the
-   prompt to the 5 x 169 = 845 image tokens and the tile tags (904 prompt
-   tokens). The vision encoder runs the 5 tiles in one 5408-patch bucket (8
-   tiles, 3 of them padding), and the prefill merges the image tokens into
-   the prompt.
-
-Both cases use a 2048-token model length. ``max_num_batched_tokens`` is also
-2048, so each prompt prefills in one step and segmented prefill stays off. The
-text decoder has full causal attention on every layer, with no sliding window,
-no ALiBi and no chunked or local attention, so the test has no long-prompt
-case. The longest prompt has 904 tokens; logit accuracy at longer prompts is
-untested.
-
-Golden reference
+Logit validation
 ----------------
-``get_cached_reference_goldens`` gets a ``compute_fn`` of this file, which runs
-the transformers ``Idefics3ForConditionalGeneration`` of the pinned checkpoint
-on the host CPU (``idefics3_reference.compute_goldens``). ``fp32_logits`` is
-the FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced
-along the FP32 greedy sequence. The image prompt gets the pixels of the
-checkpoint's processor, the same pixels that vLLM's processor gives the model.
-Both reference passes compute the patch position coordinates of the vision
-embeddings in FP32; ``idefics3_reference`` explains why. The cache key holds
-the SHA-256 of the picture, and ``golden_variant`` keeps the key apart from
-goldens of other reference code.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. The generate function also asserts that vLLM expands the image
-placeholder to the token ids of the reference prompt.
+``idefics3_reference.compute_goldens`` runs the transformers model of the
+pinned checkpoint: ``fp32_logits`` is the FP32 greedy baseline, and
+``dtype_logits`` a BF16 pass teacher-forced along the FP32 sequence. The image
+prompt gets the pixels of the checkpoint's processor, the same pixels that
+vLLM's processor gives the model, and both passes compute the vision patch
+position coordinates in FP32 (``idefics3_reference`` explains why). The test
+asserts ``result.passed`` of ``multi_prompt_logit_validation``: every prompt
+passes the two-way check against ``TOL_MAP``, or the aggregate sigma ratio is
+at most 1.0, or the aggregate Bhattacharyya check passes.
 
 CPU threads
 -----------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. When the engine core builds its scheduler,
-it processes a dummy image of the largest size through the HF processor to
-size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the test process
-runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for vLLM's own threads
-(``_single_cpu_thread``), and the reference runs in a forked child with the
-default thread count (``_run_in_forked_child``).
+A process forked after its parent ran a multi-threaded torch op hangs in GNU
+OpenMP, and the engine core runs one when it processes a dummy image to size
+its encoder budget. So this process runs torch on one thread
+(``_single_cpu_thread``), and the reference runs in a forked child
+(``_run_in_forked_child``).
 
 Running
 -------
-The test runs at TP 16 and LNC 2 (``logical_nc_config`` 2) on one
-trn2.48xlarge: 16 of the 64 logical NeuronCores, which are 32 physical
-NeuronCores, with 24 GiB of HBM per rank. The vision encoder runs at encoder
-TP 4 x encoder DP 4 on the same 16 ranks. Run the test in its own pytest
-process, so that no earlier test has run torch on several threads in the
-process that vLLM forks:
+The test needs 16 logical NeuronCores at LNC 2 on one trn2.48xlarge. Run it in
+its own pytest process:
 
     pytest contrib/models/idefics3/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Set ``IDEFICS3_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 17 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU (FP32
-and BF16 passes of the 8B model) and compiles the graphs, which takes longer
-than the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``IDEFICS3_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+otherwise the test downloads it (about 17 GB) from the HuggingFace Hub. A first
+run computes the references and compiles the graphs, so the test raises the
+vLLM and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -129,8 +99,7 @@ ARCHITECTURE = "Idefics3ForConditionalGeneration"
 
 MODEL_ID = "HuggingFaceM4/Idefics3-8B-Llama3"
 # The HF revision that the tests and the README pin. Without
-# IDEFICS3_CHECKPOINT_DIR, the test downloads this revision and serves the
-# local snapshot.
+# IDEFICS3_CHECKPOINT_DIR, the test downloads this revision.
 REVISION = "fddb4ff79181e55a994674777e06cd5456ce3dc3"
 assert (MODEL_ID, REVISION) == (_reference.MODEL_ID, _reference.REVISION)
 
@@ -138,10 +107,8 @@ assert (MODEL_ID, REVISION) == (_reference.MODEL_ID, _reference.REVISION)
 # 1 KV head, and 2 ranks share each KV head. Vision encoder: 16 heads at
 # encoder TP 4, 4 on each rank.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree, set explicitly: vLLM Neuron 0.32 defaults to 1. At LNC 2 a
-# rank has 2 physical NeuronCores and 24 GiB of HBM; the BF16 weights are
-# 17 GB, about 1.1 GB per rank at TP 16. The encoder DP groups have a rank
-# stride of 4.
+# LNC 2, set explicitly: vLLM Neuron 0.32 defaults to LNC 1. The encoder DP
+# groups have a rank stride of 4.
 LOGICAL_NC_CONFIG = 2
 
 # The model length of both cases.
@@ -173,10 +140,10 @@ IMAGE_QUESTION = "Describe the shapes in the picture."
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -206,16 +173,11 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op when it builds
-    its scheduler: it processes a dummy image of the largest size to size its
-    encoder budget, on ``OMP_NUM_THREADS`` threads. vLLM's front end processes
-    each request image in this process on ``OMP_NUM_THREADS`` threads too, and
-    the Neuron platform sets the variable (to at most 8) when it is unset. So
-    the batch-4 engine would hang after the batch-1 requests unless the
-    variable is 1. The Neuron workers set it to 1 themselves. Both settings are
-    restored after the test.
+    vLLM's front end processes each request image in this process on
+    ``OMP_NUM_THREADS`` threads, and the Neuron platform sets the variable (to
+    at most 8) when it is unset. Unless it is 1, the engine core forked for the
+    batch-4 case hangs after the batch-1 requests (see "CPU threads" above).
+    Both settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -226,10 +188,9 @@ def _single_cpu_thread(monkeypatch):
 def _run_in_forked_child(fn):
     """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
 
-    The child starts its own OpenMP threads, and this process starts none, so
-    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
-    The child saves the result with ``torch.save`` to a temporary file, and
-    this process loads it.
+    Only the child starts OpenMP threads, so the engine core that vLLM forks
+    from this process later does not hang. The result comes back through
+    ``torch.save`` to a temporary file.
 
     Raises:
         RuntimeError: If the child exits with an error. The child prints the
@@ -283,18 +244,16 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer reports 128000 base ids, and the LM head scores
-    128259 ids, so each step would return rows of different lengths. This
-    function requests all ``vocab_size`` ids and builds each row with that
-    length, the width of the reference. The request skips the detokenization
-    (``detokenize=False``), and it always decodes ``output_length`` tokens
-    (``ignore_eos``), as the reference does.
+    gets back. The tokenizer reports 128000 base ids and the LM head scores
+    128259, so this function requests all ``vocab_size`` ids and builds each
+    row at that width, the width of the reference. It skips detokenization and
+    always decodes ``output_length`` tokens (``ignore_eos``), as the reference
+    does.
 
-    For the image prompt it sends the prompt ids with the one ``<image>`` and
-    the picture; vLLM expands the placeholder again, and the function checks
-    that the expanded ids are the reference ids. A teacher-forced re-entry
-    appends tokens after the prompt, and the function sends them after the
-    placeholder ids.
+    The image prompt goes in with the one ``<image>`` and the picture, plus
+    any teacher-forced tokens after the expanded prompt; vLLM expands the
+    placeholder again, and the function checks the expanded ids against the
+    reference ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
@@ -360,7 +319,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 at the 2048-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.usefixtures("_single_cpu_thread")
 @pytest.mark.parametrize(

@@ -19,11 +19,11 @@ layers and the BF16 weights of the checkpoint.
 | `weight_loaders.py` | The fused and sharded vision QKV loaders, the patch-embedding loader and a transpose loader |
 
 `llama_text.py` copies the parts of the plugin's Llama 3 model that this
-model needs, because a contrib folder must not import another model package.
-It leaves out the quantization, LoRA, attention and MLP data parallelism,
-decode context parallelism and FP8 KV cache paths of the source, and its
-prefill KV write maps the padding slots through `paged_slot_indices`. The KV
-helpers come from the plugin's shared `vllm_neuron.model.kv_cache` module.
+model needs, so the folder imports no other model package. It leaves out the
+quantization, LoRA, attention and MLP data parallelism, decode context
+parallelism and FP8 KV cache paths of the source, and its prefill KV write
+maps the padding slots through `paged_slot_indices`. The KV helpers come from
+the plugin's shared `vllm_neuron.model.kv_cache` module.
 
 ## Architecture
 
@@ -111,10 +111,9 @@ in CPU mode without the NKI simulator, or with
 ## Feature status
 
 "Exercised" means that the device integration test
-(`test/integration/test_model.py`: vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`,
-TP 16, LNC 2, batch 1 and 4, a 2048-token model length, two short text
-prompts and one 904-token image prompt) runs the path; its results are
-pending in the validation report of the model folder's `README.md`.
+(`test/integration/test_model.py`: TP 16, LNC 2, batch 1 and 4, a 2048-token
+model length, two short text prompts and one 904-token image prompt) runs the
+path; see the validation report in the model folder's `README.md`.
 "CPU-tested" means that a CPU-mode test in `test/unit/` covers it, with the
 kernels in the NKI CPU simulator. "Implemented, not covered" means that the
 code path is here but no test covers it. "Not supported" means that the
