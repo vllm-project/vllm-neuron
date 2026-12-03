@@ -8,6 +8,9 @@ a grid for each KV-head chunk (see ``scale_row_index``). The model computes in
 bf16. The reader dequantizes each weight at load time as
 ``fp8.float() * scale`` and rounds the result to bf16 one time. It reads only
 the rows and the columns that one tensor-parallel rank holds.
+
+The reader needs a local directory. ``local_checkpoint_dir`` gives one for a
+Hugging Face Hub id, the form of ``vllm serve XiaomiMiMo/MiMo-V2-Flash``.
 """
 
 import json
@@ -17,6 +20,40 @@ import torch
 from safetensors import safe_open
 
 SCALE_SUFFIX = "_scale_inv"
+
+# The checkpoint files that the reader opens: model.safetensors.index.json and
+# the safetensors shards. The tokenizer and config files are also JSON.
+CHECKPOINT_PATTERNS = ["*.json", "*.safetensors"]
+
+
+def local_checkpoint_dir(
+    model: str, revision: str | None = None, cache_dir: str | None = None
+) -> str:
+    """Return a local directory that holds the checkpoint ``model``.
+
+    vLLM passes the ``model`` argument of the engine to ``load_weights``: a
+    local directory, or a Hugging Face Hub id. A local directory is returned
+    unchanged. For a Hub id, the function returns the snapshot of
+    ``revision`` (the ``--revision`` of the engine; the default branch when
+    it is None) in the Hugging Face cache, ``cache_dir`` or the default cache.
+    It downloads the files of ``CHECKPOINT_PATTERNS`` that are not in the
+    cache yet. With a 40-hex revision and a complete cached snapshot, it
+    makes no network request.
+
+    Example:
+        >>> local_checkpoint_dir("/path/to/MiMo-V2-Flash")
+        '/path/to/MiMo-V2-Flash'
+    """
+    if os.path.isdir(model):
+        return model
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(
+        model,
+        revision=revision,
+        cache_dir=cache_dir,
+        allow_patterns=CHECKPOINT_PATTERNS,
+    )
 
 
 def dequantize_fp8_block(

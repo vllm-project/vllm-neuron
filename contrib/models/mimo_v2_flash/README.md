@@ -85,6 +85,10 @@ curl http://127.0.0.1:8000/v1/completions \
 
 Model-specific serving arguments:
 
+- `--revision`: each worker reads the weights from the snapshot of this
+  revision in the Hugging Face cache and downloads the checkpoint files that
+  are not in the cache yet. A local snapshot directory in place of the Hub id
+  is read as given.
 - `--tensor-parallel-size 64` at LNC 2 uses all 64 logical NeuronCores of a
   `trn2.48xlarge` (128 physical NeuronCores). MiMo-V2-Flash has 64 Q heads, 4
   KV heads in its 9 full-attention layers and 8 KV heads in its 39
@@ -243,23 +247,25 @@ prompts above 400 tokens is untested.
 write a seeded 3-layer FP8 checkpoint in the layout of the published one (a
 full-attention dense layer and two sliding-window MoE layers, head_dim 192
 with 64 rotary channels, the per-chunk scale grid of the full-layer `k_proj`,
-and an 8-token window). There are 53 tests; on vLLM Neuron
-0.32.0.1.3.0 the run gives 53 passed, 0 failed, 0 skipped:
+and an 8-token window). There are 55 tests; on vLLM Neuron
+0.32.0.1.3.0 the run gives 55 passed, 0 failed, 0 skipped:
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/mimo_v2_flash/test/unit/ -v
 ```
 
-- `test_loading.py` (36 tests): the plugin entry point and the
+- `test_loading.py` (38 tests): the plugin entry point and the
   registration contract, the replacement of vLLM's own registry entry, the
   pins of the integration test and both READMEs, the config mapping of the
   published `config.json` (remote-code keys and the transformers config), the
   TP 64 head, KV head and expert layout, the factory and engine rejections,
   the FP8 block dequant against the transformers `Fp8Dequantize` (bit for
   bit), the per-chunk scale grid, the FP8 reference loader of the integration
-  test in FP32 and BF16 (bit for bit), and the per-rank QKV slots, O, sink,
-  MLP, expert, embedding and LM head shards at TP 1 and TP 4.
+  test in FP32 and BF16 (bit for bit), the per-rank QKV slots, O, sink,
+  MLP, expert, embedding and LM head shards at TP 1 and TP 4, and the load
+  from a local directory and from a Hub id at the engine's `--revision`
+  (with the Hub download replaced by the tiny checkpoint).
 - `test_components.py` (14 tests): the head slot layout and the
   slot RoPE against the transformers partial RoPE, the RMSNorm (bit for bit),
   the router, the attention of a full and a sliding layer (prefill and decode
@@ -302,7 +308,7 @@ Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC on one
 
 | Test | Configuration | Result |
 |---|---|---|
-| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 53 passed, 0 failed, 0 skipped |
+| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 55 passed, 0 failed, 0 skipped |
 | `test_model_accuracy[1-2048]` | TP 64, LNC 2, batch 1, model length 2,048 | Device results pending |
 | `test_model_accuracy[4-2048]` | TP 64, LNC 2, batch 4, model length 2,048 | Device results pending |
 

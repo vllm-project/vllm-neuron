@@ -452,6 +452,63 @@ def test_rank_shards_reconstruct_checkpoint(tiny_dir, tp):
                 )
 
 
+def test_local_checkpoint_dir_keeps_a_local_directory(tiny_dir, monkeypatch):
+    """A local directory is used as given, without a Hugging Face Hub call."""
+    import huggingface_hub
+
+    def no_hub_call(*args, **kwargs):
+        raise AssertionError("snapshot_download was called for a local directory.")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", no_hub_call)
+    assert weights_mod.local_checkpoint_dir(tiny_dir, "f" * 40, None) == tiny_dir
+
+
+def test_load_weights_resolves_a_hub_id_at_the_engine_revision(tiny_dir, monkeypatch):
+    """``vllm serve <Hub id> --revision R`` loads the snapshot of R.
+
+    vLLM passes the Hub id to ``load_weights``. The model takes the revision
+    from the vLLM config of the worker and the cache directory from the
+    engine, and loads the same weights as from the local directory.
+    """
+    import huggingface_hub
+    import vllm.config
+
+    revision = "f" * 40
+    calls = []
+
+    def fake_snapshot_download(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        return tiny_dir
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    engine_config = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(revision=revision)
+    )
+    monkeypatch.setattr(
+        vllm.config, "get_current_vllm_config_or_none", lambda: engine_config
+    )
+
+    hub_id = "example-org/example-checkpoint"
+    model = model_mod.MiMoV2FlashForCausalLM(_tiny_cfg(), tp_state=(None, 1, 0))
+    model.load_weights(hub_id, "cpu", "/hf-cache")
+    assert calls == [
+        (
+            hub_id,
+            {
+                "revision": revision,
+                "cache_dir": "/hf-cache",
+                "allow_patterns": ["*.json", "*.safetensors"],
+            },
+        )
+    ]
+    local = model_mod.MiMoV2FlashForCausalLM(_tiny_cfg(), tp_state=(None, 1, 0))
+    local.load_weights(tiny_dir, "cpu", None)
+    assert len(calls) == 1
+    expected = dict(local.named_parameters())
+    for name, param in model.named_parameters():
+        assert torch.equal(param, expected[name]), name
+
+
 def test_kv_spec_and_bind(tiny_dir):
     """One full-length KV spec for each layer with the 256-channel head slot."""
     model = model_mod.MiMoV2FlashForCausalLM(_tiny_cfg(), tp_state=(None, 4, 0))

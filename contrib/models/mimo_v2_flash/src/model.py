@@ -18,6 +18,7 @@ bf16 at load time (see ``weights.py``).
 """
 
 import logging
+import os
 
 import torch
 import torch.nn.functional as F
@@ -32,6 +33,7 @@ from .attention import MiMoV2FlashAttention, padded_head_dim, rope_tables
 from .config import MiMoV2FlashConfig
 from .loader import build_rank_state_dict
 from .moe import MiMoV2FlashMLP, MiMoV2FlashMoE
+from .weights import local_checkpoint_dir
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,19 @@ def spmd_rank(group, rank: int, device: torch.device) -> torch.Tensor:
     if tensor is not None:
         return tensor.to(device=device, dtype=torch.int32).reshape(())
     return torch.tensor(rank, dtype=torch.int32, device=device)
+
+
+def _engine_revision() -> str | None:
+    """Return the checkpoint revision of the running engine, or None.
+
+    The worker loads the weights inside the vLLM config context, so the
+    ``--revision`` of ``vllm serve`` is ``model_config.revision`` there.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    model_config = getattr(vllm_config, "model_config", None)
+    return getattr(model_config, "revision", None)
 
 
 class MiMoV2FlashRMSNorm(nn.Module):
@@ -319,8 +334,17 @@ class MiMoV2FlashForCausalLM(nn.Module):
     ) -> None:
         """Load and convert the weights of this TP rank from the checkpoint.
 
+        ``checkpoint_path`` is the ``model`` argument of the engine: a local
+        directory, or a Hugging Face Hub id. A Hub id loads from the snapshot
+        of the engine's ``revision`` (``--revision``) in the Hugging Face
+        cache (see ``weights.local_checkpoint_dir``).
+
         Example:
             >>> model.load_weights("/path/to/MiMo-V2-Flash", "cpu", None)
         """
+        if not os.path.isdir(checkpoint_path):
+            checkpoint_path = local_checkpoint_dir(
+                checkpoint_path, _engine_revision(), cache_dir
+            )
         sd = build_rank_state_dict(self, checkpoint_path, self.rank, device)
         self.load_state_dict(sd, strict=False, assign=True)

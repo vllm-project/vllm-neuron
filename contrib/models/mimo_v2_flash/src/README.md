@@ -48,6 +48,12 @@ each head (`weights.scale_row_index`). The loader converts each FP8 weight to
 bf16 at load time as `(fp8.float() * scale).to(bfloat16)`, and it reads only
 the rows and columns that one rank holds.
 
+vLLM passes the `model` argument of the engine to `load_weights`. A local
+directory is read as given. A Hugging Face Hub id (`vllm serve
+XiaomiMiMo/MiMo-V2-Flash`) is read from the snapshot of the engine's
+`--revision` in the Hugging Face cache (`weights.local_checkpoint_dir`). The
+files of that snapshot that are not in the cache yet are downloaded first.
+
 ## Head slot layout
 
 The decode kernel accepts a head dimension of 128 or less, or a multiple of
@@ -134,6 +140,7 @@ mask removes the padded positions.
 | TP 8, 16 and 32; LNC 1; more than one node | Untested on a device |
 | TP 4 (tiny checkpoint, CPU) | Covered by `test_tiny_tp4_matches_tp1` and `test_tp4_engine_logits_match_hf` |
 | FP8 checkpoint dequantization, including the chunk grids | Covered by `test/unit/test_loading.py` |
+| A Hub id as the `model` argument, read at `--revision` | Covered by `test_load_weights_resolves_a_hub_id_at_the_engine_revision` (CPU) |
 | Head slot layout and the slot RoPE | Covered by `test_slot_rope_equals_partial_rope` and `test_rank_shards_reconstruct_checkpoint` |
 | Segmented prefill (`kv_segment_size_buckets`) | CPU only (`test_attention_segmented_prefill_matches_hf`); untested on a device |
 | Prefix caching, chunked prefill without segments | Untested; the factory rejects a chunked prefill without segments |
