@@ -34,7 +34,10 @@ LM head (``test/bagel_reference.py``).
 
 The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: every
 prompt passes the two-way check against ``TOL_MAP``, or the aggregate sigma
-ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
+ratio is at most 1.0, or the aggregate Bhattacharyya check passes. It also
+asserts the per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt: the
+largest L-inf and L2 errors of the Neuron logits against FP32 are below 1.5x
+those of the CPU BF16 reference.
 
 Running
 -------
@@ -119,6 +122,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. The test asserts them for every prompt in
+# addition to ``result.passed``.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Keeps the golden cache key of this reference apart from goldens of other
 # reference code for the same checkpoint.
@@ -323,6 +332,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
