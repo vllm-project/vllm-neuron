@@ -249,7 +249,8 @@ Checkpoint: `zai-org/GLM-4.5-Air` at revision `a24ceef6ce4f3536971efe9b778bdaa1b
 Neuron against the CPU BF16 reference; token is the generated token (0 is the
 first) and row is the batch row of `[4-2048]`. Both cases pass on the
 per-prompt two-way check (2/2 prompts, in all 4 rows of `[4-2048]`); the
-aggregate σ-ratio is 0.8925 and 0.9000 (≤ 1.0), and `agg_bc` is FAIL in both.
+aggregate σ-ratio is 0.8925 and 0.9000 (≤ 1.0), `pp_max_linf_1.5x` is 2/2 and
+2/2, `pp_max_l2_1.5x` is 2/2 and 2/2, and `agg_bc` is FAIL in both.
 
 #### Serve smoke
 
