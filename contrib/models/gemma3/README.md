@@ -247,7 +247,8 @@ Checkpoint: `EssentialAI/rnj-1-instruct` at the pinned revision `5ef96d7a82b2bff
 Neuron against the CPU BF16 reference over the 16 generated tokens (token 0
 is the first); the `[4-2048]` maxima are the same in all 4 batch rows. Both
 cases pass on the per-prompt two-way check (2/2 prompts); the aggregate
-σ-ratio is 1.0645 (> 1.0) and `agg_bc` fails.
+σ-ratio is 1.0645 (> 1.0), `agg_bc` fails, and `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` are 2/2 in each case.
 
 #### Serve smoke
 
