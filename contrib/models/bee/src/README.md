@@ -113,12 +113,14 @@ layer stay BF16.
 
 | Feature | Status |
 |---|---|
-| Text prompts, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (two text prompts of 6 and 11 tokens, 16 generated tokens). Device results pending. |
-| One image per prompt, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (one 1920 x 1080 image: 16 tiles, unpad and downscale, 5,090 image tokens, in the 40-tile bucket). Device results pending. |
+| Text prompts, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (two text prompts of 6 and 11 tokens, 16 generated tokens); passed on vLLM Neuron 0.32.0.1.3.0 (README validation report). |
+| One image per prompt, batch 1 and batch 4, TP 16, LNC 1 | Covered by `test/integration/test_model.py` (one 1920 x 1080 image: 16 tiles, unpad and downscale, 5,090 image tokens, in the 40-tile bucket); passed on vLLM Neuron 0.32.0.1.3.0. Through `LLM.generate` only; no image request went through `vllm serve`. |
 | Image layout (tile grid, unpad, downscale, newline rows, token count) | Covered by `test/unit/test_anyres.py` on CPU for 7 image sizes. |
 | Vision tower, projector, image merge, prefill with padding slots, decode | Covered by `test/unit/test_tiny_model_cpu.py` on CPU (tiny random checkpoint, TP 2, encoder TP 2). |
 | Weight loading and TP sharding | Covered by `test/unit/test_tiny_model_cpu.py` (tiny checkpoint) and `test/unit/test_config.py` (the mappings against the tensor names of the pinned checkpoint). |
-| Contexts above 5,135 tokens | Untested. |
+| `vllm serve` with text prompts, TP 16, LNC 1 | Ran on vLLM Neuron 0.32.0.1.3.0: three short `/v1/completions` requests and one 5,095-token prompt with 512 generated tokens (5,607 positions), with no reference comparison. |
+| Logit accuracy above 5,135 positions | Untested; the long-prompt serve smoke reached 5,607 positions with no reference comparison. |
+| Contexts above 5,607 tokens | Untested. |
 | The 4-tile encoder bucket, other image sizes on the device | Untested. |
 | More than one image per prompt | Untested. |
 | Segmented prefill | Untested. |
