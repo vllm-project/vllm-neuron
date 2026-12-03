@@ -2,46 +2,39 @@
 # Created by Neuron Agentic Development (NAD)
 """Integration test for the Qianfan-OCR contrib model, served through vLLM on Neuron.
 
-The test serves the text decoder of ``baidu/Qianfan-OCR`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a CPU golden
-reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``. The model of this
-folder serves text prompts only (see the model README).
+The test serves the text decoder of ``baidu/Qianfan-OCR`` with the
+implementation in ``contrib/models/qianfan_ocr/src/`` and compares the raw
+per-token logits with a CPU golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. The model
+serves text prompts only.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``QianfanOCRForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry. A
-spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``QianfanOCRForConditionalGeneration``. It reaches the engine core and the
+workers because they are forked from this process and inherit its registry; a
+spawned process would resolve vLLM's class, so the test requires the ``fork``
+start method.
 
 Prompts and lengths
 -------------------
 The two short text prompts of ``PROMPTS`` (6 and 11 tokens), each followed by
 ``OUTPUT_LENGTH`` generated tokens, at a 2048-token model length.
 ``max_num_batched_tokens`` is also 2048, so each prompt prefills in one step
-and segmented prefill stays off. The text decoder has full causal attention on
-every layer (``use_sliding_window`` is false, and there is no ALiBi and no
-chunked or local attention), so the test has no long-prompt case. Logit
-accuracy at longer prompts is untested.
+and segmented prefill stays off. Logit accuracy at longer prompts is untested.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` gets a ``model_loader`` that builds the
-``Qwen3ForCausalLM`` class of transformers from the checkpoint's
-``text_config``, with the text weights of the checkpoint
+The ``model_loader`` builds the transformers ``Qwen3ForCausalLM`` from the
+checkpoint's ``text_config`` with the checkpoint's text weights
 (``test/qianfan_ocr_reference.py``). For a text prompt with no image, that is
-the computation of the checkpoint's own transformers class (its language model
-and LM head). ``fp32_logits`` is the FP32 greedy baseline, and
-``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
-``golden_variant`` keeps the cache key apart from goldens of other reference
-code.
+the computation of the checkpoint's own transformers class. ``fp32_logits`` is
+the FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced
+along the FP32 greedy sequence. ``golden_variant`` keeps the cache key apart
+from goldens of other reference code.
 
 The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
 true when every prompt passes the two-way check against ``TOL_MAP``, or when
@@ -50,18 +43,17 @@ check passes.
 
 Running
 -------
-The test runs at TP 8 and LNC 1 (``logical_nc_config`` 1, the default of vLLM
-Neuron 0.32) on one trn2.48xlarge: 8 of the 128 logical NeuronCores, which are
-8 physical NeuronCores, with 12 GiB of HBM per rank:
+The test runs at TP 8 and LNC 1 on one trn2.48xlarge (8 of its 128 logical
+NeuronCores):
 
     pytest contrib/models/qianfan_ocr/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Set ``QIANFAN_OCR_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 9.5 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU and
-compiles the graphs, which can take longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``QIANFAN_OCR_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it, the test downloads that revision (about 9.5 GB) from the
+HuggingFace Hub. A first run can take longer than the vLLM and compiler
+default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they
+are set.
 """
 
 import importlib.util
@@ -100,8 +92,8 @@ ARCHITECTURE = _reference.ARCHITECTURE
 
 MODEL_ID = _reference.MODEL_ID
 # The HF revision that the tests and the README pin. Without
-# QIANFAN_OCR_CHECKPOINT_DIR, the test downloads this revision and serves the local
-# snapshot.
+# QIANFAN_OCR_CHECKPOINT_DIR, the test downloads this revision and serves the
+# local snapshot.
 REVISION = _reference.REVISION
 
 # 32 Q heads and 8 KV heads. TP 8 gives each rank 4 Q heads and 1 KV head.
@@ -120,10 +112,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -162,10 +154,8 @@ def _text_reference_loader(model_checkpoint, dtype, config=None):
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``QianfanOCRForConditionalGeneration`` class, which
-    has no ``from_configs``.
+    A spawned child does not inherit the registration and resolves vLLM's own
+    ``QianfanOCRForConditionalGeneration`` class, which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -183,12 +173,11 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
     gets back. The tokenizer has 151,643 base ids, fewer than the 153,678
     vocabulary ids of the model, so each step would return rows of different
-    lengths. This
-    function requests all ``vocab_size`` ids and builds each row with that
-    length, the width of the reference. An id above the tokenizer has no token
-    text, so the request skips the detokenization (``detokenize=False``). The
-    function always decodes ``output_length`` tokens (``ignore_eos``), as the
-    reference does.
+    lengths. This function requests all ``vocab_size`` ids and builds each row
+    with that length, the width of the reference. An id above the tokenizer
+    has no token text, so the request skips the detokenization
+    (``detokenize=False``). The function always decodes ``output_length``
+    tokens (``ignore_eos``), as the reference does.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -294,10 +283,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         model_loader=_text_reference_loader,
     )
 
-    # Four of these arguments are required by logit validation (see the
-    # template): max_logprobs=-1, logprobs_mode="raw_logits",
-    # async_scheduling=False and on_device_sampling_config all_greedy. The two
-    # bucket lists pin compilation to the one shape this case uses.
+    # Four of these arguments are required by logit validation:
+    # max_logprobs=-1, logprobs_mode="raw_logits", async_scheduling=False and
+    # on_device_sampling_config all_greedy. The two bucket lists pin
+    # compilation to the one shape this case uses.
     llm = LLM(
         model=model_path,
         dtype="bfloat16",
