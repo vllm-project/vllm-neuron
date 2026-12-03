@@ -5,8 +5,8 @@ MiniMax-M3 Norm, RoPE and Attention
 ===================================
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep for another model.
+  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change for another model.
 
 The attention uses the plugin's attention ops:
 

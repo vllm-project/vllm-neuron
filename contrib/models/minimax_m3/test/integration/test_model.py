@@ -1,69 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib MiniMax-M3 text model on Neuron.
+"""Integration test for the MiniMax-M3 contrib model, served through vLLM on Neuron.
 
-The test serves ``MiniMaxAI/MiniMax-M3`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``MiniMaxAI/MiniMax-M3`` with the implementation in
+``contrib/models/minimax_m3/src/`` and compares the raw per-token logits with
+a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Scope
 -----
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  NeuronCores). MiniMax-M3 has 64 Q heads and 4 KV heads, so TP 64 gives 1 Q
-  head (padded with 1 zero head) and 1 KV head per rank, and each KV head is
-  on 16 ranks. Expert parallelism inside the TP group puts 2 of the 128
-  routed experts on each rank. The BF16 text weights are about 852 GB, about
-  14 GB per rank, and LNC 2 gives each rank 24 GiB of HBM. The test sets
-  ``logical_nc_config`` to 2.
-* Text prompts only. The model does not implement the vision tower.
-* A model length of 2,048 tokens, at batch 1 and batch 4.
-  ``max_num_batched_tokens`` equals the model length, so each prompt
-  prefills in one step. The checkpoint's sparse attention keeps the top 16
-  key blocks of 128 tokens for each query, which is every block of a context
-  of 2,048 tokens or less, so the model runs dense causal attention and
-  refuses a longer model length. No long-prompt case can cross that
-  boundary, so the test has two short prompts. Logit accuracy at longer
-  prompts is untested.
-* 16 decoded tokens for each prompt and the template tolerance map.
+One trn2.48xlarge at TP 64 and LNC 2 (the test sets ``logical_nc_config``),
+text prompts only, a 2,048-token model length at batch 1 and batch 4, and 16
+decoded tokens for each of two short prompts. The model runs dense causal
+attention, which equals the checkpoint's sparse attention up to 2,048 tokens,
+and refuses a longer model length, so there is no long-prompt case.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes. The test then asserts the per-prompt
-checks ``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and L2 error
-of the Neuron logits against FP32 is at most 1.5 times that of the CPU BF16
-reference.
+The test asserts ``result.passed`` (every prompt passes its two-way check
+against ``TOL_MAP``, or ``agg_sigma_ratio`` is at most 1.0, or ``agg_bc``
+passes), then ``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and
+L2 error of the Neuron logits against FP32 is at most 1.5 times that of the
+CPU BF16 reference.
 
 HF reference
 ------------
-The reference is the transformers ``MiniMaxM3SparseForConditionalGeneration``
-(the native transformers class, not the remote code of the checkpoint),
-loaded on CPU with eager attention and eager experts. At the prompt lengths of
-this test its sparse attention indexer keeps every key block. The loader
-(``_SingleLoadReference``) loads the checkpoint one time in FP32 for the FP32
-pass, then casts that copy in place to BF16 for the BF16 pass. The router
-weight and the score correction bias, which the checkpoint stores in FP32,
-stay in FP32 in both passes, as the Neuron model keeps them. The FP32 copy of
-the 427B-parameter checkpoint needs about 1.71 TB of host memory; a
-trn2.48xlarge has 2 TiB.
+The transformers ``MiniMaxM3SparseForConditionalGeneration`` (not the remote
+code of the checkpoint), on CPU with eager attention and eager experts. At
+these prompt lengths its sparse attention indexer keeps every key block.
+``_SingleLoadReference`` loads the checkpoint one time in FP32 (about 1.71 TB
+of host memory; a trn2.48xlarge has 2 TiB) and casts that copy to BF16 for
+the second pass. The router weights and score correction biases, which the
+checkpoint stores in FP32, stay in FP32 in both passes, as in the Neuron
+model.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the factory from ``src/`` (loaded through ``test/_local_src.py``)
+with vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM ships its own
 ``MiniMaxM3SparseForConditionalGeneration``, so a spawned child would build
-vLLM's class instead. The test therefore skips unless
-``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+vLLM's class; the test skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset
+or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the HF
-reference on CPU and compiles the Neuron graphs, so raise the engine-start,
-compile and first-step time limits::
+The first run computes the HF reference and compiles the Neuron graphs, so
+raise the engine-start, compile and first-step time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \\
@@ -72,8 +55,8 @@ compile and first-step time limits::
         -v -s --timeout=36000
 
 Set ``MINIMAX_M3_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision from the Hugging Face Hub
-(about 869 GB of BF16 weights).
+Otherwise the test downloads the pinned revision from the Hugging Face Hub
+(about 869 GB).
 """
 
 import importlib.util
@@ -115,9 +98,8 @@ REVISION = "8f11016727d9e05be3ca12d45ce8ad88ccb2bafe"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "MINIMAX_M3_CHECKPOINT_DIR"
 
-# One trn2.48xlarge, TP 64 at LNC 2: 64 Q heads and 4 KV heads, so each rank
-# has 1 Q head (padded with 1 zero head) and 1 KV head (each KV head on 16
-# ranks), and 2 of the 128 experts.
+# One trn2.48xlarge at TP 64 and LNC 2: each rank has 1 Q head (plus 1 zero
+# head), 1 KV head and 2 of the 128 experts.
 TENSOR_PARALLEL_SIZE = 64
 LOGICAL_NC_CONFIG = 2
 
@@ -172,11 +154,9 @@ def _checkpoint_path() -> str:
 def _require_fork_start_method() -> None:
     """Skip unless vLLM's child processes inherit this process's registry.
 
-    The registration below reaches the engine core and the workers only when
-    they are forks of this process. vLLM ships its own
-    ``MiniMaxM3SparseForConditionalGeneration``, so a spawned child would
-    resolve that class, which has no ``from_configs``, and fail with an error
-    that does not name the cause.
+    A spawned child would resolve vLLM's own class for the architecture,
+    which has no ``from_configs``, and fail with an error that does not name
+    the cause.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -204,13 +184,10 @@ class _SingleLoadReference:
     """Load the HF model one time in FP32, then cast that copy for the BF16 pass.
 
     ``get_cached_reference_goldens`` calls the loader once in FP32 and once in
-    the target dtype, and frees the FP32 model between the two calls. This
-    loader keeps the FP32 model, casts its parameters and persistent buffers in
-    place to the target dtype, and returns it for the second call. The
-    tensors that the checkpoint stores in FP32 (the router weight and the
-    score correction bias) stay in FP32, and so do the non-persistent buffers
-    (the RoPE ``inv_freq``), as in a BF16 load. The FP32 load of the
-    checkpoint is done once.
+    the target dtype. This loader keeps the FP32 model and casts its
+    parameters and persistent buffers in place for the second call. The router
+    weight and the score correction bias stay in FP32, and so do the
+    non-persistent buffers (the RoPE ``inv_freq``), as in a BF16 load.
     """
 
     def __init__(self):

@@ -9,8 +9,8 @@ use expert parallelism inside the TP group (see moe.py). The full model runs
 at TP 64 on one trn2.48xlarge at LNC 2.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep for another model.
+  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change for another model.
 
 LOAD-TIME CONVERSIONS:
   - Q, K and V fuse into one TP-sharded QKV weight. The loader permutes the

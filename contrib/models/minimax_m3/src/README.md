@@ -59,10 +59,9 @@ only TP 64 at LNC 2 is part of the device test.
 - The expert kernels compute `act(gate + b_gate) * (up + b_up)`. The model
   sets `b_gate = 0`, `b_up = 1` and the up clamp to `[-6, 8]`, which gives
   `(clamp(up, -7, 7) + 1)`.
-- `vllm_neuron.functional.mlp` sends a prefill-size call to the nkilib CTE MLP
-  kernel, which refuses a gate or up clamp ("Gate projection clamp is only
-  supported in TKG mode."), and its torch fallback has no clamp. The folder
-  therefore carries its own NKI kernel for the clamped SwiGLU MLP
+- `vllm_neuron.functional.mlp` has no prefill path with a gate or up clamp
+  (the nkilib CTE MLP kernel refuses one, and the torch fallback has none), so
+  the folder carries its own NKI kernel for the clamped SwiGLU MLP
   (`kernels/clamped_swiglu_mlp.py`) and its dispatch with a torch fallback of
   the same math (`clamped_swiglu_mlp.py`). The kernel computes the clamps and
   the activation in FP32 on the PSUM values and gives the FP32 PSUM value of

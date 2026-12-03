@@ -5,8 +5,8 @@ MiniMax-M3 MLP and MoE
 ======================
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep for another model.
+  # <-- MODEL-SPECIFIC: ...    MiniMax-M3-specific. Change for another model.
 
 PARALLELISM SHARDING:
   Dense MLP and shared expert: intermediate dim sharded across TP. The

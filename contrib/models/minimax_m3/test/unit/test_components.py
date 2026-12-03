@@ -17,9 +17,9 @@ per rank and 8 local experts.
 
 The modules run in fp32 here, so the comparison checks the math and the
 layouts and not the BF16 rounding. The TP sum tests at the end run in BF16
-and check that the TP collectives add FP32 partials. CPU mode runs the torch fallbacks of the
-NKI kernels, so these tests check the model code and the checkpoint layout,
-not the kernels.
+and check that the TP collectives add FP32 partials. CPU mode runs the torch
+fallbacks of the NKI kernels, so these tests check the model code and the
+checkpoint layout, not the kernels.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native pytest \\
