@@ -1,9 +1,9 @@
 # Isaac text decoder on vLLM Neuron
 
 This directory holds the native-route (`neuron_native`) implementation of the
-text path of Isaac: the dense Qwen3 text decoder and the `lm_head`. It is
-registered for the architecture `IsaacForConditionalGeneration`. The target
-checkpoint is `PerceptronAI/Isaac-0.2-2B-Preview` at revision
+text path of Isaac: the dense Qwen3 text decoder and the `lm_head`, registered
+for the architecture `IsaacForConditionalGeneration`. The target checkpoint is
+`PerceptronAI/Isaac-0.2-2B-Preview` at revision
 `938e8b6db01f37fe4c13ff240e14151085923ca0`, which the tests pin.
 
 | File | Contents |
@@ -15,10 +15,9 @@ checkpoint is `PerceptronAI/Isaac-0.2-2B-Preview` at revision
 
 The decoder classes in `model.py` are adapted from the Qwen3-VL text decoder
 of vLLM Neuron 0.32.0.1.3.0 (`vllm_neuron/model/qwen3_vl/model_bf16.py` and
-`vllm_neuron/model/qwen3_vl/model_common.py`), which is the same dense Qwen3
-stack. A contrib folder does not import another model's package, so the
-folder has its own copy without the vision tower, the multimodal embedding
-merge and the M-RoPE frequency interleave.
+`vllm_neuron/model/qwen3_vl/model_common.py`), the same dense Qwen3 stack,
+without the vision tower, the multimodal embedding merge and the M-RoPE
+frequency interleave.
 
 ## Architecture
 
@@ -63,9 +62,8 @@ nothing else.
 - MLP: `NF.mlp`, with an all-gather and a reduce-scatter in prefill and an
   all-reduce in decode.
 - The input and post-attention RMSNorms run in the decoder layer.
-- KV cache writes of the model (prefill) map the write slots through
-  `paged_slot_indices` of `vllm_neuron.model.kv_cache`, so a padding slot (-1)
-  writes the null block.
+- Prefill KV cache writes map the write slots through `paged_slot_indices` of
+  `vllm_neuron.model.kv_cache`, so a padding slot (-1) writes the null block.
 - The embedding, the `lm_head` and the sampler use the shared
   `vllm_neuron.nn` modules.
 
@@ -82,9 +80,8 @@ nothing else.
 
 ## Limits
 
-The config and the factory refuse a configuration that the model cannot run,
-rather than loading it and producing wrong output. They reject a text model
-type other than `qwen3`, tied embeddings, a sliding window,
+The config and the factory reject a configuration that the model cannot run:
+a text model type other than `qwen3`, tied embeddings, a sliding window,
 `attention_bias=True`, a `hidden_act` other than `silu`, a RoPE type other
 than `default` or RoPE scaling, a quantization other than BF16, an engine
 dtype other than BF16, and a TP degree that does not fit the heads (see
@@ -100,12 +97,11 @@ it: the model builds no vision tower.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; logit validation on Trn2 at TP 8, LNC 1 (`test_model_accuracy[1-2048]` and `[4-2048]`, vLLM Neuron 0.32.0.1.3.0); `vllm serve` with three short prompts and one 1,447-token prompt |
-| One-step prefill (segmented prefill off) | Supported; covered by the integration test on Trn2 (prompts of 6 and 11 tokens); the serve smoke prefills prompts of up to 1,447 tokens in one step; CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_engine_cpu.py` |
-| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by `test_model_accuracy[4-2048]` on Trn2 (batch 4); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test on Trn2 (TP 8, LNC 1) |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 40960) | Untested by the logit test; the serve long-prompt smoke runs one 1,447-token prompt and checks only the token counts |
+| BF16 text generation | Supported; Trn2 at TP 8, LNC 1 (integration test and `vllm serve` smoke) |
+| One-step prefill (segmented prefill off) | Supported; Trn2 (integration test; the long-prompt serve smoke prefills 1,447 tokens in one step); CPU unit tests |
+| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`) |
+| Batch decode | Supported; Trn2 batch 4 (`test_model_accuracy[4-2048]`); CPU batch 2 (`test/unit/test_tiny_model_cpu.py`) |
+| Contexts longer than the test prompts, model length above 2048 (up to 40960) | Untested for accuracy |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |
 | Image input | Not implemented |

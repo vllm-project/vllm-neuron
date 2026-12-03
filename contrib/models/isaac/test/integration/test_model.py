@@ -4,30 +4,17 @@
 
 The test serves ``PerceptronAI/Isaac-0.2-2B-Preview`` (the text decoder)
 through vLLM with the ``vllm-neuron`` plugin and compares the raw per-token
-logits with a HuggingFace golden reference, as ``contrib/models/template``
-does.
+logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``IsaacForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
-
-Prompts
--------
-Two short prompts, defined in this file. Each case prefills every prompt in
-one step (``max_num_batched_tokens`` equals the model length) and decodes
-``OUTPUT_LENGTH`` tokens. The decoder has full attention with no sliding
-window or other position-dependent attention feature, so the test has no
-long-prompt case. Contexts longer than these prompts are not validated by
-this test.
+The test loads the factory from ``src/`` through ``test/_local_src.py`` and
+registers it with vLLM's ``ModelRegistry`` before it builds the engine
+(option 1 in ``contrib/README.md``). This replaces vLLM's own
+``IsaacForConditionalGeneration``. The engine core and the workers inherit
+the registration because they are forked from this process, so the test
+requires the ``fork`` start method.
 
 Golden reference
 ----------------
@@ -36,14 +23,8 @@ on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
 BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
 the HF ``Qwen3ForCausalLM`` built from the checkpoint's ``text_config``, with
 the ``model.text_model.*`` tensors and the separate ``lm_head``
-(``test/isaac_reference.py``). The installed transformers has no ``isaac``
-model type, and for text input the Isaac forward is the forward of this
-decoder and head: a text token has the same M-RoPE position on all three
-axes, which is 1D RoPE. ``golden_variant`` keeps its cache key apart from a
-reference of the full model. The checkpoint stores FP32 weights, and the
-engine serves BF16, so the golden config sets ``torch_dtype`` to BF16.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+(``test/isaac_reference.py``). For text input this is the Isaac forward: a
+text token has the same M-RoPE position on all three axes, which is 1D RoPE.
 
 Running
 -------
@@ -53,11 +34,8 @@ The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge:
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
 Set ``ISAAC_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the checkpoint files of the pinned revision
-(about 10 GB of FP32 weights) from the HuggingFace Hub, and the engine and the
-reference both read that snapshot. A first run computes the HF references on
-the host CPU and compiles the graphs. The test raises the vLLM and compiler
-default timeouts for that (``_COMPILE_TIMEOUTS``) unless they are set.
+Without it, the test downloads the pinned revision (about 10 GB of FP32
+weights) from the HuggingFace Hub.
 """
 
 import importlib.util
@@ -89,8 +67,7 @@ def _load_local_src():
 _local_src = _load_local_src()
 _reference = _local_src.helper("isaac_reference")
 
-# The architecture string in the checkpoint's config.json. vLLM resolves the
-# model class through this string.
+# The architecture string in the checkpoint's config.json.
 ARCHITECTURE = "IsaacForConditionalGeneration"
 
 MODEL_ID = "PerceptronAI/Isaac-0.2-2B-Preview"
@@ -101,10 +78,8 @@ CHECKPOINT_ENV = "ISAAC_CHECKPOINT_DIR"
 
 # 16 Q heads and 8 KV heads. TP 8 gives each rank 2 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 8
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and lm_head weights take about 0.5 GB per rank at TP 8.
+# vLLM Neuron 0.32 defaults to LNC 1, but a Kubernetes device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -117,10 +92,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -128,9 +103,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 28-layer graphs and computes the HF references.
-# These values raise vLLM's defaults (600 s for the engine start, 600 s for the
-# compile of one graph, 300 s for one model execution) as a margin for that.
+# The first start compiles the graphs and computes the HF references. These
+# raise vLLM's defaults (600 s engine start, 600 s per graph compile, 300 s per
+# model execution); a value already in the environment wins.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -141,18 +116,11 @@ _COMPILE_TIMEOUTS = {
 torch.manual_seed(42)
 
 
-# =============================================================================
-# Test helpers
-# =============================================================================
-
-
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``IsaacForConditionalGeneration`` class, which
-    has no ``from_configs``.
+    A spawned child would resolve vLLM's own ``IsaacForConditionalGeneration``,
+    which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -213,7 +181,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 (through ``replicate_to_batch_size``) at a 2048-token
-# model length. Each pair compiles its own graphs, so the list stays short.
+# model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -253,12 +221,11 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         ARCHITECTURE, _local_src.load().IsaacForConditionalGeneration
     )
 
-    # A local snapshot of REVISION (ISAAC_CHECKPOINT_DIR, or a download). The
-    # engine and the reference read the same files.
+    # The engine and the reference read the same local snapshot of REVISION.
     checkpoint_dir = _reference.resolve_checkpoint_dir()
 
     # The goldens take their target dtype from this config: BF16, the dtype
-    # that the engine serves, for the FP32 checkpoint.
+    # that the engine serves from the FP32 checkpoint.
     model_config = _reference.hf_text_config(checkpoint_dir)
     model_config.torch_dtype = torch.bfloat16
     vocab_size = model_config.vocab_size
@@ -267,7 +234,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
-    # ``model_id`` only builds the golden cache key.
+    # ``model_id`` only builds the golden cache key, and ``golden_variant``
+    # keeps it apart from a reference of the full model.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint_dir,
