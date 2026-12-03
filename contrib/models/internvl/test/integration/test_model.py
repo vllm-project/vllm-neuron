@@ -4,42 +4,33 @@
 
 The test serves ``OpenGVLab/InternVL3-1B-hf`` (the text decoder and its
 ``lm_head``) through vLLM with the ``vllm-neuron`` plugin and compares the raw
-per-token logits with a HuggingFace golden reference, as
-``contrib/models/template`` does.
+per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-maps ``InternVLForConditionalGeneration`` to its own multimodal class; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry. A
-spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own multimodal class
+for ``InternVLForConditionalGeneration``. It reaches the engine core and the
+workers because they are forked from this process and inherit its registry; a
+spawned process would resolve vLLM's class, so the test requires the ``fork``
+start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file, as
-text only. Each case prefills every prompt in one step
-(``max_num_batched_tokens`` equals the model length) and decodes
-``OUTPUT_LENGTH`` tokens. The decoder has full attention with no sliding
-window or other position-dependent attention feature, and its dynamic RoPE
-scaling has no effect at these lengths, so the test has no long-prompt case.
-Contexts longer than these prompts are not validated by this test.
+Prompts and reference
+---------------------
+Two short text-only prompts, each prefilled in one step
+(``max_num_batched_tokens`` equals the model length), with ``OUTPUT_LENGTH``
+decoded tokens. The decoder has full attention and its dynamic RoPE scaling
+has no effect at these lengths; longer contexts are not validated here.
 
-Golden reference
-----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
 on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
 BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the ``transformers`` ``InternVLForConditionalGeneration`` of the checkpoint
-(the plugin's default loader), which runs its Qwen2 language model and
-``lm_head`` on a text-only prompt.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+the ``transformers`` ``InternVLForConditionalGeneration`` of the checkpoint,
+which runs its Qwen2 language model and ``lm_head`` on a text-only prompt. The
+test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
 
 Running
 -------
@@ -48,11 +39,10 @@ The test needs 2 NeuronCores at LNC 1 on one trn2.48xlarge:
     pytest contrib/models/internvl/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-Set ``INTERNVL_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the snapshot (about 2 GB) from the HuggingFace
-Hub. A first run compiles the graphs, which can take longer than the vLLM and
-compiler default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``)
-unless they are set.
+Set ``INTERNVL_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it the test downloads the snapshot (about 2 GB). A first run compiles
+the graphs, so the test raises the vLLM and compiler timeouts
+(``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -113,10 +103,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the allowed top-K
+# logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),

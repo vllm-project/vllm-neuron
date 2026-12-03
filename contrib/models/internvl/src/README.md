@@ -45,7 +45,7 @@ reports `tie_word_embeddings` as true, so the config reads the field from
 | Feature | Status | Covered by |
 |---------|--------|------------|
 | Text generation, TP 2, LNC 1 | Supported | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048); `test/unit/test_tiny_model_cpu.py` on CPU |
-| Prefill in one step (model length 2048) | Supported; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 6 and 11 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,447-token prompt) checks only the token counts and the finish reason |
+| Prefill in one step (model length 2048) | Supported; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 6 and 11 tokens in the 2048-token prefill bucket |
 | Segmented (chunked) prefill | Implemented, untested on a device | `test/unit/test_tiny_model_cpu.py` on CPU (two 512-token chunks) |
 | Model lengths above 2048 | Untested | None. The factory rejects a length above 32768 |
 | TP 1 | Accepted, untested on a device | `test/unit/test_weight_mapping.py` (loaders) and `test/unit/test_config.py` (TP check) |
