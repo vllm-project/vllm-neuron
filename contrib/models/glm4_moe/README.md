@@ -219,34 +219,23 @@ This folder has no module tests.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
-One run of the code in this folder on one `trn2.48xlarge` at TP 32 and LNC 2:
-the CPU unit tests, the integration test, then the serve command under Usage.
-
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 32 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. Checkpoint:
-`zai-org/GLM-4.5-Air` at revision `a24ceef6ce4f3536971efe9b778bdaa1bab18daa`.
-Every worker logs `Neuron HBM: 6.56 GiB used, 17.44 GiB free (trn2, LNC 2)`
-and 6.55 GiB of model weights per rank, and vLLM logs a KV cache of 301,984
-tokens in both integration cases and in the server.
+Checkpoint: `zai-org/GLM-4.5-Air` at revision `a24ceef6ce4f3536971efe9b778bdaa1bab18daa`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance | 66 passed, 0 failed, 0 skipped (13.64 s) |
-| `test_model_accuracy[1-2048]` | TP 32, LNC 2, batch 1, model length 2,048, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED (546.625 s) |
-| `test_model_accuracy[4-2048]` | The same at batch 4 (each prompt in all 4 rows) | PASSED (591.486 s) |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance | 66 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 32, LNC 2, batch 1, model length 2,048, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED, 2/2 prompts within every bound |
+| `test_model_accuracy[4-2048]` | The same at batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within every bound in all 4 rows |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/glm4_moe` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server: one 1,455-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens, `finish_reason` `length`, 17.0 s |
-
-The engine start of the two integration cases took 319.79 s and 400.24 s,
-mostly graph compilation (318.48 s and 398.98 s).
+| `vllm serve` long-prompt smoke | The same server: one 1,455-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
@@ -257,27 +246,10 @@ mostly graph compilation (318.48 s and 398.98 s).
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0158 at row 2, token 12 | 0.0202 at row 3, token 9 | 0.0232 at row 2, token 9 | 0.0391 at row 3, token 9 | none in any row (max 0.0000) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0226 at row 0, token 10 | 0.0226 at row 0, token 10 | 0.0295 at row 0, token 14 | 0.0301 at row 3, token 8 | none in any row (max 0.0000) |
 
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first), row = batch row of `[4-2048]`. Both cases pass on the per-prompt
-two-way check, with no argmax divergence; in every row the Neuron greedy
-tokens equal the FP32 tokens from token 0 to token 14. The aggregate σ-ratio
-is 0.8925 in `[1-2048]` and 0.9000 in `[4-2048]`; `agg_bc` is FAIL in both.
-The 4 rows of a prompt in `[4-2048]` hold the same tokens but do not give
-identical logits (Max K5 of prompt 1 in rows 0 to 3: 0.0075, 0.0096, 0.0158
-and 0.0101); every row passes every bound.
-
-Error against the FP32 reference (batch row 0, max over the 16 generated
-tokens, with the token where it peaks):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0311 (token 1) | 0.0219 (token 12) | 0.70x | 0.0390 (token 7) | 0.0313 (token 9) | 0.80x |
-| `[1-2048]` | 2/2 | 0.0279 (token 1) | 0.0257 (token 9) | 0.92x | 0.0360 (token 1) | 0.0321 (token 9) | 0.89x |
-| `[4-2048]` | 1/2 | 0.0311 (token 1) | 0.0295 (token 9) | 0.95x | 0.0390 (token 7) | 0.0357 (token 9) | 0.92x |
-| `[4-2048]` | 2/2 | 0.0279 (token 1) | 0.0239 (token 14) | 0.86x | 0.0360 (token 1) | 0.0274 (token 1) | 0.76x |
-
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases. The test does
-not assert them.
+Neuron against the CPU BF16 reference; token is the generated token (0 is the
+first) and row is the batch row of `[4-2048]`. Both cases pass on the
+per-prompt two-way check (2/2 prompts, in all 4 rows of `[4-2048]`); the
+aggregate σ-ratio is 0.8925 and 0.9000 (≤ 1.0), and `agg_bc` is FAIL in both.
 
 #### Serve smoke
 
@@ -289,10 +261,8 @@ not assert them.
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
 | `def fibonacci(n):` | `' \n    if n <= 1: \n        return n \n    else: \n        retur'` |
 
-One request with all 3 prompts at `max_tokens` 16 returned a prefix of these
-outputs for prompts 2 and 3. For prompt 1 it returned
-`' Paris. The capital of France is Paris. The capital of France is Paris.'`,
-which differs from the single-request output after `' Paris.'`.
+The long-prompt smoke checks the token count and the finish reason only, not
+the logits or the text.
 
 ### Model configuration
 
@@ -304,24 +274,15 @@ and async scheduling off.
 
 ### Exceptions
 
-- **Untested parallelism.** TP 8 and TP 16 on Neuron (TP 8 runs only in the
-  CPU unit tests, on a tiny model), LNC 1, and more than one node.
-- **Context.** Logit accuracy is validated only for the two short prompts of
-  the integration test. The long-prompt serve smoke checks the token counts
-  and the finish reason, not the logits or the text. Model lengths other than
-  2,048, up to the 131,072 positions of the config, are untested.
-- **Batching.** Batch sizes other than 1 and 4, and batches of different
-  prompts, are untested for accuracy on Neuron. The rows of one decode batch
-  do not give identical logits for the same input, and the 3-prompt serve
-  request changed the greedy output of one prompt.
-- **Segmented prefill** runs only in the CPU unit tests, at the
-  attention-module level.
-- **Offline example.** The `LLM(...)` example under Usage was not run as
-  written. The `[4-2048]` case builds `LLM(...)` with the same parallelism,
-  length, batch, LNC and bucket arguments, plus its own registration and the
-  logit arguments (`max_logprobs=-1`, `logprobs_mode="raw_logits"`).
-- **Not tested or not supported:** quantization (refused), the FP8 KV cache,
-  prefix caching, LoRA, the MTP layer and speculative decoding, non-greedy
-  on-device sampling, asynchronous scheduling, chat-template prompts and the
-  chat endpoint, a dataset accuracy evaluation, Trn3, other vLLM Neuron
-  versions and other checkpoints.
+- **Untested setups:** TP 8 and 16 on Neuron (TP 8 runs only in the CPU unit
+  tests), LNC 1, more than one node, Trn3, and other vLLM Neuron versions.
+- **Context:** logits are validated only for the two short prompts; model
+  lengths other than 2,048 (the config has 131,072 positions) are untested.
+- **Batching:** batch sizes other than 1 and 4, and mixed-prompt batches, are
+  untested; a 3-prompt serve request changed the greedy output of prompt 1.
+- **Prefill and caching:** prefix caching, the FP8 KV cache, and chunked or
+  segmented prefill (CPU unit tests only) are untested on Neuron.
+- **Not supported:** quantization (refused), QK-norm checkpoints (GLM-4.5,
+  GLM-4.6, GLM-4.7), LoRA, the MTP layer and speculative decoding.
+- **Not tested:** non-greedy sampling, the chat endpoint, a dataset accuracy
+  evaluation, other checkpoints, and the `LLM(...)` example as written.
