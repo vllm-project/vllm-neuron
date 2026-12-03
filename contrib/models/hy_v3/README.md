@@ -230,31 +230,19 @@ on CPU, and the integration test checks the assembled model on device.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 | 64, with EP 64 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `tencent/Hy3-preview-Base` at revision
-`54a62bb00a50195423bffb6b55e91aa28b6a8ce2`. The integration test read a local
-snapshot of it through `HY_V3_CHECKPOINT_PATH`; the server loaded it by its
-Hub id with `--revision`. In both, the workers log `Compiling at logical NC
-config 2`.
+The checkpoint is revision `54a62bb00a50195423bffb6b55e91aa28b6a8ce2`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 64 passed, 0 failed, 0 skipped (28.97 s) |
-| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, batch 1, model length 2,048, single-step prefill, 2 prompts × 16 greedy tokens | PASSED (3202.240 s, including the HuggingFace reference) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (2062.210 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/hy_v3` | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, a 1,446-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,958 of the 2,048 positions), `finish_reason` `length`, 28.7 s |
-
-Each integration case includes its graph compilation and warmup (1889.81 s
-and 1891.77 s); `[1-2048]` also computed the HuggingFace reference (1212.03 s),
-which `[4-2048]` read from the cache. The server's graph compilation and
-warmup took 1785.67 s.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 64 passed |
+| `test_model_accuracy[1-2048]` | TP 64 with EP 64, LNC 2, batch 1, model length 2,048, 2 prompts × 16 greedy tokens | PASSED, 1/2 prompts within the bounds |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within the bounds |
+| `vllm serve` smoke | The serve command under Usage | Passed, 3 of 3 prompts, 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, a 1,446-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,958 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
-
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first).
 
 | Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
 |---|---|---|---|---|---|---|---|
@@ -263,19 +251,14 @@ first).
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0253 at token 14 | 0.0300 at token 14 | 0.0548 at token 1 | 0.0869 at token 1 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0207 at token 15 | 0.0398 at token 15 | 0.0494 at token 15 | 0.0494 at token 15 | 0.0000 at token 7, accepted |
 
-`[1-2048]` passes `result.passed` on the aggregate σ-ratio (0.8669 ≤ 1.0):
-prompt 1 is over K1000 and All at token 1, where the CPU BF16 reference is
-furthest from FP32 (L-inf 0.1588; Neuron 0.1606), and over K50 at token 15.
-`[4-2048]` passes on the two-way check of both prompts (σ-ratio 0.8425). At
-token 7 of prompt 2, in both cases and in all 4 rows of `[4-2048]`, the Neuron
-greedy token differs from the CPU BF16 reference token with a Neuron logit gap
-of Δ 0.0000, within 1 ULP; the validator accepts it and teacher-forces the
-reference token. The `[4-2048]` maxima are the same in all 4 batch rows.
-Informational checks, both cases: `agg_bc` and `agg_l2_1.2x` FAIL;
-`agg_l2_1.5x`, `agg_linf_1.2x` and `agg_linf_1.5x` PASS.
+Neuron against the CPU BF16 reference; token 0 is the first generated token,
+and the 4 rows of `[4-2048]` have the same maxima. `[1-2048]` passes on the
+aggregate σ-ratio (0.8669 ≤ 1.0) and `[4-2048]` on the per-prompt two-way
+check (2/2 prompts; σ-ratio 0.8425), with `agg_bc` FAIL in both and the
+asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 2/2 in both.
 
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens; batch row 0 for `[4-2048]`, the only row the log prints):
+Error against the FP32 reference, max over the 16 generated tokens (batch row
+0 for `[4-2048]`):
 
 | Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
 |---|---|---|---|---|---|---|---|
@@ -284,66 +267,41 @@ tokens; batch row 0 for `[4-2048]`, the only row the log prints):
 | `[4-2048]` | 1/2 | 0.1588 | 0.1741 | 1.10x | 0.1477 | 0.1834 | 1.24x |
 | `[4-2048]` | 2/2 | 0.0690 | 0.0373 | 0.54x | 0.1271 | 0.0703 | 0.55x |
 
-The asserted checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both
-cases; the largest ratio is 1.29x.
-
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. First 60 characters of each output, as a Python string literal:
-
-| Prompt | Output |
+| Prompt | Output, first 60 characters (`max_tokens` 32, `temperature` 0) |
 |---|---|
 | `The capital of France is` | `' Paris.\nThe capital of France is Paris.\nThe capital of Franc'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
 
-The long-prompt smoke sends a synthetic ledger of 53 trade records and a
-request for a report. It checks the prompt length, the completion length and
-the finish reason only. Its greedy completion starts
-`' Here is a detailed report summarizing the ledger above, dep'`.
+The long-prompt smoke (a synthetic ledger of 53 trade records and a request
+for a report) checks the lengths and the finish reason only; its completion
+starts `' Here is a detailed report summarizing the ledger above, dep'`.
 
 ### Model configuration
 
 The architecture class is `HYV3ForCausalLM` (`src/factory.py` validates the
-config and selects `src/model.py`). Layer 0 has a dense MLP, and layers 1 to
-79 have a MoE block: a sigmoid router in FP32 with an expert bias that affects
-only the expert selection, 192 routed experts (top 8, renormalized weights
-scaled by 2.826) and one shared expert. The routed experts use expert
-parallelism over the TP group. The checkpoint's multi-token prediction layer
-(layer 80) is not loaded.
-
-The tested configuration is TP 64 with EP 64 at LNC 2 on one
-`trn2.48xlarge`, BF16, a 2,048-token model length with a matching
-2,048-token batched-token limit, `--max-num-seqs` 1 or 4, prefix caching off,
-async scheduling off and greedy on-device sampling.
+config and selects `src/model.py`). Layer 0 has a dense MLP and layers 1 to 79
+a MoE block: an FP32 sigmoid router whose expert bias affects only the
+selection, 192 routed experts (top 8, renormalized weights scaled by 2.826)
+with expert parallelism over the TP group, and one shared expert. The
+multi-token prediction layer (layer 80) is not loaded. The tested
+configuration is TP 64 with EP 64 at LNC 2, BF16, a 2,048-token model length
+and batched-token limit (single-step prefill), `--max-num-seqs` 1 or 4, greedy
+on-device sampling, and prefix caching and asynchronous scheduling off.
 
 ### Exceptions
 
-- **Other parallel layouts:** TP degrees other than 64, other EP degrees,
-  LNC 1, data parallelism and more than one node are untested on device.
-  Other TP and EP degrees, and the data-parallel expert path, run only in the
-  CPU unit tests. Pipeline parallelism is not supported.
-- **Trn3 and other plugin versions:** untested. The code in this folder has
-  run on vLLM Neuron 0.32.0.1.3.0 only.
-- **Quantization:** weight quantization is not supported. The FP8 KV cache path is in the code and is
-  untested.
-- **Prefix caching, chunked and segmented prefill:** untested. Every run
-  prefills each prompt in one step.
-- **Context:** the logits are validated for two short prompts at a 2,048-token
-  model length. Logit accuracy at longer prompts, up to 2,048 tokens, is
-  untested, and so is any model length above 2,048, up to the 262,144 tokens of
-  `max_position_embeddings`. The long-prompt serve smoke reaches 1,958 of the
-  2,048 positions, but its output is not compared with a reference.
-- **Batch sizes:** the logit test runs batch 1 and batch 4 only. The serve
-  smoke sends at most 3 prompts in one request, with `--max-num-seqs 4`.
-- **Multi-token prediction and LoRA:** not supported.
-- **Other speculative decoding, sampled (non-greedy) on-device sampling and
-  asynchronous scheduling:** untested.
-- **The offline `LLM(...)` example under Usage** was not run as written. The
-  integration test builds `LLM(...)` with the same parallelism, length,
-  prefill and LNC arguments, from a local snapshot of the pinned revision and
-  with its own registration.
-- **Other checkpoints** of the `HYV3ForCausalLM` architecture: not run.
-- **No dataset evaluation and no performance figures.**
+- **Parallelism:** only TP 64 with EP 64 at LNC 2 on one node ran on device; LNC 1 is untested, and
+  other TP and EP degrees and data-parallel EP run only in the CPU unit tests; no pipeline parallelism.
+- **Context and batch:** the logits are validated for two short prompts, batch 1 and 4, at a 2,048-token
+  model length; longer prompts and lengths above 2,048 (up to 262,144) are untested.
+- **Untested on device:** prefix caching, chunked and segmented prefill, the FP8 KV cache path,
+  non-greedy sampling, asynchronous scheduling, and speculative decoding other than MTP.
+- **Not supported:** quantization, LoRA, and the checkpoint's multi-token prediction layer (not
+  built, so no MTP speculative decoding).
+- **The offline `LLM(...)` example** was not run as written; the integration test builds `LLM(...)`
+  with the same parallelism, length, prefill and LNC arguments.
+- **Not covered:** Trn3, other Neuron SDK and plugin versions, other `HYV3ForCausalLM` checkpoints,
+  dataset evaluation and performance figures.
