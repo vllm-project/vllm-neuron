@@ -138,14 +138,11 @@ PROMPTS = [
 # stays at the strict 1e-5: a nonzero divergence is a real correctness bug and
 # must not be widened to hide it.
 TOL_MAP = {
-    # K5 is 0.04 on vLLM Neuron 0.32.0.1.3.0 (the template uses 0.03). At TP 64
-    # each attention, MLP and MoE output is a sum of 64 BF16 partial results.
-    # One teacher-forced token of the second prompt (generated token 12) is
-    # numerically sensitive: the measured K5 error there is 0.0386 at batch 1
-    # and 0.0298 at batch 4, and the CPU BF16 reference is itself 0.0131
-    # (L-inf) from FP32 there. The K50, K1000 and All errors of that token are
-    # the same 0.0386, inside the template bounds. The other bounds are the
-    # template's.
+    # K5 is 0.04 (template 0.03). Measured on vLLM Neuron 0.32.0.1.3.0 at TP 64,
+    # LNC 2: at generated token 12 of the second prompt the K5 error is 0.0386
+    # at batch 1 and 0.0298 at batch 4 (K50, K1000 and All are the same there),
+    # and the L-inf error against FP32 is 0.0131 for the CPU BF16 reference and
+    # 0.0437 (batch 1) and 0.0350 (batch 4) for Neuron.
     "5": (1e-5, 0.04),
     "50": (1e-5, 0.05),
     "1000": (1e-5, 0.08),

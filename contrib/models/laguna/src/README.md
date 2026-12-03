@@ -100,8 +100,9 @@ slot of -1 goes to the null block.
 
 | Feature | Status |
 |---------|--------|
-| TP 64 with EP 64, LNC 2, one trn2.48xlarge, 2,048-token model length, batch 1 and 4, prompts of 7 and 12 tokens | Device results pending (`test/integration/test_model.py`) |
-| Prompts above 12 tokens, model lengths above 2,048 (up to the 262,144 of the config) | Untested |
+| TP 64 with EP 64, LNC 2, one trn2.48xlarge, 2,048-token model length, batch 1 and 4, prompts of 7 and 12 tokens | Working on vLLM Neuron 0.32.0.1.3.0: `test_model_accuracy[1-2048]` and `[4-2048]` passed |
+| `vllm serve` with a 1,467-token prompt and 512 completion tokens | Ran in the serve smoke; logits not validated |
+| Logit accuracy for prompts above 12 tokens, model lengths above 2,048 (up to the 262,144 of the config) | Untested |
 | Other TP sizes, TP without EP, LNC 1, more than one node | Untested on a device |
 | TP 2 with EP 2 and without EP (tiny checkpoint, CPU) | Covered by `test_tiny_model_logits_vs_hf` and `test_full_model_load` |
 | Batched decode of two sequences in their own blocks (tiny checkpoint, CPU) | Covered by `test_tiny_model_batched_decode_vs_hf` |
