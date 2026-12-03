@@ -352,15 +352,19 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   weights. The shards of the production `load_weights` put back together give
   the checkpoint; `embed_multimodal` writes the packed tokens of two images
   (3 and 5 crops, two encoder runs) that match the reference; a prefill with
-  the merged image tokens and padding slots (-1), then 3 decode steps, give
-  the logits of the reference, and so does a text-only prompt; a video, image
-  embeddings, a wrong cache block size, a missing mm_hash and too few crops
-  raise before any cache block is allocated. The comparisons are three-way
+  the merged image tokens and padding slots (-1), then 15 teacher-forced
+  decode steps, give the logits of the reference at all 16 steps, and so does
+  a text-only prompt; a video, image embeddings, a wrong cache block size, a
+  missing mm_hash and too few crops raise before any cache block is
+  allocated. The comparisons are three-way
   (FP32 reference, BF16 reference, the model). The image token comparison uses
   a Bhattacharyya floor of 0.98 instead of 0.99, with the measured values in
   the test (BC 0.9896, sigma ratio 1.243, worst L-inf ratio 1.54x, worst L2
   ratio 1.30x); the prefill comparisons that read these tokens use the
-  defaults.
+  defaults. The prefill comparisons check 16 logit rows, so that each
+  Bhattacharyya coefficient bins 8192 errors: with 4 rows (2048 errors) the
+  histograms are too sparse to reach 0.99 reliably even for two samples of
+  one error distribution (the test gives the measured values).
 
 On vLLM Neuron 0.32.0.1.3.0, in the image of the validation report below, on
 a host CPU without Neuron devices, with the command above: 41 passed, 0

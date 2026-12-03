@@ -22,9 +22,10 @@ encoder DP 2 (the layout of the device test, at a smaller degree).
    three-way).
 3. ``test_image_prefill_and_decode_match_reference``: one prefill step of a
    prompt with one image, padded to a 64-token bucket with the write slot -1,
-   with the image tokens merged through the encoder slot mapping, then 3
-   decode steps on the paged KV cache. The logits match the HF model
-   (three-way), and the padding writes do not reach the last KV block.
+   with the image tokens merged through the encoder slot mapping, then 15
+   teacher-forced decode steps on the paged KV cache. The logits of the 16
+   steps match the HF model (three-way), and the padding writes do not reach
+   the last KV block.
 4. ``test_text_prefill_and_decode_match_reference``: the same for a text-only
    prompt, without the encoder inputs.
 5. ``test_bad_inputs_are_rejected``: a video input, image embeddings, a
@@ -98,7 +99,25 @@ NUM_KV_BLOCKS = 8
 MAX_BLOCKS_PER_SEQ = 8
 SEQ_BLOCKS = [1, 2, 3, 4]
 BUCKET = 64
-DECODE_TOKENS = [11, 503, 99]
+# The prefill and decode comparisons check 16 logit rows: the prefill and 15
+# teacher-forced decode steps, the 16 tokens of the integration test. The
+# tokens are a seeded draw above the special ids (pad 0, eos 1, image 7).
+# The three-way check bins the 512 x 16 = 8192 absolute errors of each side
+# into 100 bins for the Bhattacharyya coefficient (BC). With 4 rows (2048
+# errors) the histograms are too sparse: two independent samples of one
+# half-normal distribution give a BC of 0.9871 on average (standard deviation
+# 0.0021), below the 0.99 floor. Measured on this tiny checkpoint, over 5
+# image seeds, 3 token draws and both encoder layouts (30 runs each), the
+# image prefill passed in 13 of 30 runs with 4 rows (BC 0.9809 to 0.9936)
+# and in 30 of 30 with 16 rows (BC 0.9950 to 0.9983, sigma ratio 0.91 to
+# 1.09). The bounds are the defaults.
+DECODE_STEPS = 15
+DECODE_TOKENS = torch.randint(
+    IMAGE_TOKEN_ID + 1,
+    VOCAB,
+    (DECODE_STEPS,),
+    generator=torch.Generator().manual_seed(0),
+).tolist()
 
 #: (encoder TP, encoder DP) of the two layouts.
 ENCODER_LAYOUTS = {"encoder_tp2": (2, 1), "encoder_dp2": (1, 2)}
@@ -531,7 +550,7 @@ def _prefill_and_decode(executor, ids, encoder_slots):
 
 @pytest.mark.timeout(1800)
 def test_image_prefill_and_decode_match_reference(executor, hf_models):
-    """A prefill with the image merged, then 3 decode steps, match the HF model."""
+    """A prefill with the image merged, then 15 decode steps, match the HF model."""
     size = IMAGE_SIZES[0]
     num_tokens = _layout(size).num_tokens
     crops = _random_crops([size], seed=11)
@@ -568,7 +587,7 @@ def test_image_prefill_and_decode_match_reference(executor, hf_models):
 
 @pytest.mark.timeout(1800)
 def test_text_prefill_and_decode_match_reference(executor, hf_models):
-    """A text-only prefill and 3 decode steps match the HF model."""
+    """A text-only prefill and 15 decode steps match the HF model."""
     ids = [17, 230, 45, 301, 12, 88, 140, 9, 255, 61]
     ours = _prefill_and_decode(executor, ids, None)
     ref = {
