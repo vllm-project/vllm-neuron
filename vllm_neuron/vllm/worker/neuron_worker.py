@@ -3450,6 +3450,22 @@ class NeuronWorker(WorkerBase):
             return
         super().synchronize_device()
 
+    def reset_encoder_cache(self) -> None:
+        """Drop the encoder outputs that this worker has cached.
+
+        The engine calls this on every worker when a pause clears the caches
+        (``pause_generation(clear_cache=True)``, for example before a weight
+        refresh), after the scheduler resets its encoder cache manager. A worker
+        without an encoder cache, such as a text-only model or a multimodal
+        checkpoint served language-model-only, has nothing to drop.
+
+        Example:
+            >>> worker.reset_encoder_cache()  # doctest: +SKIP
+        """
+        encoder_cache = getattr(self.model_runner, "encoder_cache", None)
+        if encoder_cache is not None:
+            encoder_cache.clear()
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Get KV cache specifications for all model layers.
