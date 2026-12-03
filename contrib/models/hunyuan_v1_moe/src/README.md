@@ -113,10 +113,10 @@ dimensions that divide by TP. For the checkpoint that leaves TP 8 and TP 16.
 
 ## Feature Status
 
-"Device test" means that the integration test of this folder runs the path
-on Neuron (TP 16 with expert parallelism at LNC 2 on one `trn2.48xlarge`); its
-results are pending (see the Validation report in the model folder's
-`README.md`). "CPU tests only" means that only the CPU unit tests run it.
+"Device test" means that the integration test runs the path on Neuron (TP 16
+with expert parallelism at LNC 2 on one `trn2.48xlarge`); its results are
+pending (see the Validation report in the model folder's `README.md`). "CPU
+tests only" means that only the CPU unit tests run it.
 
 | Feature | Status |
 |---|---|

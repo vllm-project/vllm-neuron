@@ -9,45 +9,29 @@ with a HuggingFace golden reference, as the template in
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM maps
-``HunYuanMoEV1ForCausalLM`` to its own Transformers backend, and this
-registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/hunyuan_v1_moe``), its plugin entry point
-registers the same implementation in every process.
+The test registers the architecture with ``ModelRegistry.register_model``
+before it builds the engine (option 1 in ``contrib/README.md``), loading the
+factory from this folder through ``test/_local_src.py``. This replaces vLLM's
+own Transformers-backend entry for ``HunYuanMoEV1ForCausalLM``. The engine
+core and the workers inherit the registration through the ``fork`` start
+method, the default for a Python script, so the test stops early when
+``VLLM_WORKER_MULTIPROC_METHOD`` names another method.
 
 Prompt tokens
 -------------
-The checkpoint's tokenizer adds no BOS token, and the model expects its BOS
-``<|startoftext|>`` at the start of a sequence. The serve command of the
-README selects the ``hunyuan_v1_moe`` tokenizer mode (``src/tokenizer.py``),
-which loads the tokenizer with ``add_bos_token=True``. This test loads the
-reference tokenizer the same way, so both prompts start with the BOS token, as
-a ``/v1/completions`` request to that server does. The engine gets the token
-ids of the reference directly, so the test does not run the tokenizer mode
-itself; the CPU unit tests do.
-
-Checkpoint
-----------
-``HUNYUAN_A13B_CHECKPOINT_PATH`` points at a local copy of the checkpoint.
-Without it, the test downloads the pinned revision (``HF_REVISION``) from the
-HuggingFace hub, about 161 GB. The HF reference loads the model in FP32 on the
-host CPU (about 322 GB of host memory), then in BF16.
+The checkpoint's tokenizer adds no BOS token, and the model expects
+``<|startoftext|>`` at the start of a sequence. The reference tokenizer is
+loaded with ``add_bos_token=True``, as the ``hunyuan_v1_moe`` tokenizer mode
+(``src/tokenizer.py``) does, and the engine gets those token ids directly.
 
 Running
 -------
-The engine runs at TP 16 with expert parallelism and at LNC 2
-(``logical_nc_config`` 2), so it uses 16 of the 64 logical NeuronCores of one
-trn2.48xlarge (32 physical NeuronCores, 24 GiB of HBM per rank):
+The engine runs at TP 16 with expert parallelism and LNC 2 on one
+trn2.48xlarge (16 of its 64 logical NeuronCores, 24 GiB of HBM per rank).
+``HUNYUAN_A13B_CHECKPOINT_PATH`` points at a local copy of the checkpoint;
+without it, the test downloads the pinned revision (``HF_REVISION``, about
+161 GB). The HF reference runs on the host CPU in FP32 (about 322 GB of host
+memory), then in BF16:
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/hunyuan_v1_moe/test/integration/test_model.py \\
@@ -58,11 +42,11 @@ Logit validation
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits of every
-vocabulary id, and ``multi_prompt_logit_validation`` compares the three. The
-test asserts ``result.passed``, which is true when every prompt passes the
-two-way check against ``TOL_MAP`` and the argmax bound, or when the aggregate
-sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya check passes.
+returns the Neuron logits of every vocabulary id, and
+``multi_prompt_logit_validation`` compares the three. The test asserts
+``result.passed``: every prompt within ``TOL_MAP`` and the argmax bound, or an
+aggregate sigma-ratio of at most 1.0, or a passing aggregate Bhattacharyya
+check.
 """
 
 import os
@@ -80,20 +64,8 @@ from hunyuan_moe_test_utils import (
 )
 
 # Prompts to validate. The HF reference logits come from these same prompts,
-# so no expected text or logits are hard-coded here. They are two single
-# sentences of 25 and 28 tokens with the BOS token; the first is also a prompt
-# of contrib/models/{granite,exaone4,seed_oss}.
-# The pair "The color of the sky is" / "A short summary of the history of the
-# printing press:" is not used. With this MoE checkpoint the BF16 reference of
-# each is off FP32 by an L-inf above 0.04 at 3 of its 16 decoded tokens (up to
-# 0.069 and 0.057), which is consistent with near ties in the top-8 expert
-# routing. On Neuron at TP 16 and LNC 2, the two-way check against that
-# reference failed at one token of each prompt in both cases: decoded token 12
-# of the first (K5 0.0302 at batch 1 and 0.0405 at batch 4; the reference is
-# off FP32 by 0.069 there and the Neuron run by 0.045) and decoded token 0 of
-# the second (K5 0.1027; the Neuron run is off FP32 by 0.072 and the reference
-# by 0.005). The largest Neuron error of each prompt stayed within 1.5x of the
-# largest error of its BF16 reference.
+# so no expected text or logits are hard-coded here. With the BOS token they
+# are 25 and 28 tokens.
 PROMPTS = [
     "The human genome contains approximately three billion base pairs of DNA, "
     "encoding the genetic instructions for building and maintaining a human "
@@ -179,23 +151,16 @@ def _builtin_hunyuan_loader(model_checkpoint, dtype, config=None):
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes,
-    all needed for this checkpoint:
+    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes:
 
-    * The model scores 128,167 ids, but the tokenizer reports a base
-      ``vocab_size`` of 127,957 (and 128,166 entries with the added tokens).
-      The plugin helper requests ``tokenizer.vocab_size`` logprobs and sizes
-      each row from the largest id it gets back, so the rows would get
-      different lengths. This function requests all ``vocab_size`` ids of the
-      model config and builds each row with that width, the width of the HF
-      reference.
-    * ``detokenize=False``: vLLM would otherwise decode every one of the
-      128,167 logprob ids to a string at each step, including id 128166, which
-      has no token in the tokenizer. The comparison reads only the logits.
+    * Each row has the model's ``vocab_size`` (128,167) columns, the width of
+      the HF reference. The tokenizer reports a base ``vocab_size`` of 127,957
+      (128,166 entries with the added tokens), and the plugin helper sizes each
+      row from the largest id it gets back.
+    * ``detokenize=False``: id 128166 has no token in the tokenizer, and the
+      comparison reads only the logits.
     * ``ignore_eos=True``: the HF reference decodes exactly ``output_length``
-      tokens, so the vLLM run must not stop early on an end-of-sequence token.
-
-    ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
+      tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
