@@ -96,11 +96,10 @@ multiple of the 4 KV heads.
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 The tested setup is TP 4 at LNC 2: 4 of the 64 logical NeuronCores of a
-`trn2.48xlarge` (8 physical cores), with 24 GiB of HBM per rank. In the
-validation run the workers log 3.01 GiB of BF16 model weights per rank, and
-no `[lnc1-fallback]` warning. vLLM Neuron 0.32.0.1.3.0 defaults to
-LNC 1, where the BF16 `moe_cte` and `moe_block_tkg` kernels take their
-PyTorch fallbacks, because they need 2 physical cores for each logical core.
+`trn2.48xlarge` (8 physical cores), with 24 GiB of HBM per rank. vLLM Neuron
+0.32.0.1.3.0 defaults to LNC 1, where the BF16 `moe_cte` and `moe_block_tkg`
+kernels take their PyTorch fallbacks, because they need 2 physical cores for
+each logical core.
 
 ## Kernel paths
 
@@ -145,13 +144,11 @@ without segmented prefill.
 ## Feature status
 
 "Exercised" means that the device integration test
-(`test/integration/test_model.py`: vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`,
-TP 4, LNC 2, batch 1 and 4, a 2048-token model length, two one-sentence
-prompts of 6 and 11 tokens) ran the path, and with it the `vllm serve` smokes
-of the same run; the validation report of the model folder's `README.md` has
-their results. "CPU-tested" means that a CPU-mode test in `test/unit/` covers
-it. "Implemented, not covered" means that the code path is here but no test
-covers it. "Not supported" means that the factory or the code refuses it.
+(`test/integration/test_model.py`) and the `vllm serve` smokes ran the path;
+the validation report in the model folder's `README.md` has their results.
+"CPU-tested" means that a CPU-mode test in `test/unit/` covers it.
+"Implemented, not covered" means that no test covers the code path. "Not
+supported" means that the factory or the code refuses it.
 
 | Feature | Status |
 |---|---|
@@ -160,13 +157,13 @@ covers it. "Not supported" means that the factory or the code refuses it.
 | TP 1 and TP 2 | CPU-tested with a tiny model (the tiny end-to-end test); not run on device |
 | One KV head per rank (the TP 4 decode branch) | Exercised; CPU-tested |
 | More than one KV head per rank (the TP 1 and 2 decode branch) | CPU-tested; not run on device |
-| Context length | Exercised at a 2048-token model length with two one-sentence prompts (6 and 11 tokens) and the logits of their first 16 generated tokens. The long-prompt serve smoke ran one 1,448-token prompt with 512 generated tokens (1,960 of the 2,048 positions) and checks only the lengths and the finish reason. Logit accuracy at longer prompts, and model lengths above 2048 (up to the checkpoint's 4096 positions), are untested |
+| Context length | Exercised at a 2048-token model length: logits for two one-sentence prompts (6 and 11 tokens), and a 1,448-token serve smoke that checks only the lengths and the finish reason. Logit accuracy at longer prompts, and model lengths above 2048 (up to the checkpoint's 4096 positions), are untested |
 | Full prefill (`NF.flash_attention`), one step per prompt | Exercised (integration test, serve smokes including the 1,448-token prompt); CPU-tested |
 | Padding slots (`-1`) in the prefill KV write | CPU-tested (the attention component test) |
 | Segmented prefill (a token budget below the model length) | Implemented, not covered |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Router kernel (`router_topk`) | Exercised (the 2048-token prefill bucket gives 512-token shards at TP 4, which the gate admits); the gate is CPU-tested, and CPU mode runs the PyTorch path |
-| Routed and shared experts | Exercised (the prefill log of the run shows `moe_cte` with `shard_on_block`); CPU-tested three-way against HF (prefill and decode) |
+| Router kernel (`router_topk`) | Exercised (at TP 4 the 2048-token prefill bucket gives 512-token shards, which the gate admits); the gate is CPU-tested, and CPU mode runs the PyTorch path |
+| Routed and shared experts | Exercised (`moe_cte` with `shard_on_block` in prefill); CPU-tested three-way against HF (prefill and decode) |
 | Prefix caching | Not covered: every test disables prefix caching |
 | On-device greedy sampling | Exercised (integration test and serve smokes); CPU-tested |
 | Structured outputs, prompt embeddings | Not supported |

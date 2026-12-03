@@ -12,27 +12,20 @@ does.
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own
-``GraniteMoeSharedForCausalLM``; the registration replaces it.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default.
-``_require_fork_start_method`` fails the test early when
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. With
-``pip install -e contrib/models/granitemoeshared`` the plugin entry point
-registers the architecture in every process instead, and the test still works.
+loads the factory from this folder through ``test/_local_src.py`` and
+registers it with ``ModelRegistry.register_model`` before it builds the engine
+(option 1 in ``contrib/README.md``), replacing vLLM's own
+``GraniteMoeSharedForCausalLM``. The engine-core and worker processes inherit
+the registration because the offline ``LLM(...)`` path forks them from this
+process; ``_require_fork_start_method`` fails the test early under another
+start method. With ``pip install -e contrib/models/granitemoeshared`` the
+plugin entry point registers the architecture in every process instead.
 
 Running
 -------
-The configuration below needs 4 logical NeuronCores at LNC 2 (8 physical
-cores) on one trn2.48xlarge node. The compile of the 40 MoE layers can take
-longer than vLLM's default engine start timeout and the default graph compile
-timeout (600 seconds each):
+The test needs 4 logical NeuronCores at LNC 2 (8 physical cores) on one
+trn2.48xlarge node. The compile of the 40 MoE layers can take longer than
+vLLM's default engine start and graph compile timeouts (600 seconds each):
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \\
@@ -44,29 +37,21 @@ Without ``GRANITEMOESHARED_CHECKPOINT_DIR`` the test downloads the pinned
 revision (about 25.5 GB of FP32 weights) from the Hugging Face Hub. The HF
 reference runs the 7B model on the host CPU, in FP32 and in BF16.
 
-Prompts and context length
---------------------------
-Two short prompts of one sentence each, defined below. Each case configures a
-2048-token model length, and every prompt prefills in one step
-(``max_num_batched_tokens`` equals the model length), so the prefill runs the
-full-prefill branch of ``GraniteMoeSharedAttention.forward_prefill``. The
-model has full attention with standard RoPE in every layer (no sliding
-window, no chunked or local attention, no ALiBi), so there is no
-position-dependent boundary for a longer prompt to cross. Longer prompts and
-longer contexts are not validated by this test.
-
 Logit validation
 ----------------
+Each case configures a 2048-token model length with ``max_num_batched_tokens``
+equal to it, so every prompt prefills in one step. Longer prompts and longer
+contexts are not validated by this test.
+
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-returns the vLLM logits of all 50257 vocabulary ids at each step (see its
-docstring), and ``multi_prompt_logit_validation`` compares them three ways.
-The test asserts ``result.passed``, which is true when every prompt passes the
-two-way check against the BF16 reference (no argmax divergence and every top-K
-error within ``TOL_MAP``), OR the aggregate sigma-ratio is at most 1.0, OR the
-aggregate Bhattacharyya check passes. So ``TOL_MAP`` alone does not gate the
-test.
+returns the vLLM logits of all 50257 vocabulary ids at each step, and
+``multi_prompt_logit_validation`` compares them three ways. ``result.passed``
+is true when every prompt passes the two-way check against the BF16 reference
+(no argmax divergence and every top-K error within ``TOL_MAP``), or the
+aggregate sigma-ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes.
 """
 
 import os
@@ -82,15 +67,12 @@ from granitemoeshared_test_utils import (
     resolve_checkpoint,
 )
 
-# The tensor parallel degree of the test, on one trn2.48xlarge node: 12 Q
-# heads and 4 KV heads give 3 Q heads and one KV head on each rank.
+# 12 Q heads and 4 KV heads give 3 Q heads and one KV head on each rank.
 TENSOR_PARALLEL_SIZE = 4
 
-# The Logical NeuronCore degree. vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1,
-# where the BF16 MoE kernels (moe_cte in prefill, moe_block_tkg in decode)
-# take their PyTorch fallbacks, because they need 2 physical cores for each
-# logical core. LNC 2 runs them. At LNC 2 a rank has 24 GiB of HBM, and TP 4
-# puts about 3.2 GB of BF16 weights on each rank.
+# vLLM Neuron 0.32.0.1.3.0 defaults to LNC 1, where the BF16 MoE kernels
+# (moe_cte in prefill, moe_block_tkg in decode) take their PyTorch fallbacks,
+# because they need 2 physical cores for each logical core.
 LOGICAL_NC_CONFIG = 2
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -123,13 +105,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
     That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from the largest id it gets back. The tokenizer of this checkpoint has
-    49152 tokens, and the model scores 50257 ids. So that helper would get a
-    different top-49152 subset at each step, the rows would get different
-    lengths, and the ids outside each subset would have no value to compare
-    with the HF reference. This function requests all ``vocab_size`` ids and
-    builds each row with that length, so a row has the same width as the HF
-    reference. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
+    from the largest id it gets back. This tokenizer has 49152 tokens and the
+    model scores 50257 ids, so each step would return a different top-49152
+    subset and rows of different lengths. This function requests all
+    ``vocab_size`` ids, so every row has the width of the HF reference.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -204,8 +183,8 @@ def _register_model() -> None:
     ModelRegistry.register_model(ARCHITECTURE, getattr(src_package(), ARCHITECTURE))
 
 
-# Batch 1 and batch 4 at a 2048-token model length. Batch 4 runs each prompt
-# as four identical sequences. Each pair compiles its own graphs.
+# Batch 1 and batch 4 (each prompt as four identical sequences) at a
+# 2048-token model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -237,10 +216,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     checkpoint = resolve_checkpoint()
 
     # Compute (or load from cache) the HuggingFace reference logits for
-    # PROMPTS. The checkpoint stores FP32 weights and its config.json has no
-    # torch_dtype; the engine serves BF16, so the same-dtype reference must be
-    # BF16. The checkpoint has no remote code; the built-in transformers
-    # GraniteMoeShared class loads it.
+    # PROMPTS. The checkpoint stores FP32 weights and the engine serves BF16,
+    # so the same-dtype reference must be BF16. The built-in transformers
+    # GraniteMoeShared class loads the checkpoint.
     model_config = AutoConfig.from_pretrained(checkpoint)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
@@ -278,11 +256,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     # weights, and the weight load casts each tensor to the served BF16 dtype.
     #
     # The two bucket lists pin compilation to the one shape this case uses.
-    # Without them the defaults compile a power-of-2 ladder up to each limit
-    # (for example batch 4 compiles decode graphs for 1, 2 and 4), which costs
-    # compile time that the test never uses. ``logical_nc_config`` is a
-    # top-level key of ``additional_config`` and sets the LNC degree of the
-    # engine and its workers.
+    # ``logical_nc_config`` is a top-level key of ``additional_config`` and
+    # sets the LNC degree of the engine and its workers.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
