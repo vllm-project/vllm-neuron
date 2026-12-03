@@ -12,24 +12,22 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own ``Gemma3ForCausalLM``; the
-registration replaces it.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. vLLM ships its
+own ``Gemma3ForCausalLM``; the registration replaces it.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default.
-``_require_fork_start_method`` fails the test early when
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. With
-``pip install -e contrib/models/gemma3`` the plugin entry point registers the
-architecture in every process instead, and the test still works.
+The registration reaches vLLM's engine-core and worker processes by
+inheritance: the offline ``LLM(...)`` path starts them with the default
+``fork`` start method, so they inherit this process's ``sys.modules`` and the
+populated ``ModelRegistry``. ``_require_fork_start_method`` fails the test
+early when ``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method.
+With ``pip install -e contrib/models/gemma3`` the plugin entry point registers
+the architecture in every process instead, and the test still works.
 
 Running
 -------
-The configuration below needs 8 logical NeuronCores at LNC 1 (8 physical
-cores) on one trn2.48xlarge node:
+The configuration below needs 8 logical NeuronCores at LNC 1 on one
+trn2.48xlarge node:
 
     GEMMA3_CHECKPOINT_PATH=/path/to/rnj-1-instruct \\
     pytest contrib/models/gemma3/test/integration/test_model.py \\
@@ -41,13 +39,11 @@ the 8B model on the host CPU, in FP32 and in BF16.
 
 Prompts and context length
 --------------------------
-Two short prompts of one sentence each, defined below. Each case configures
-a 2048-token model length, and every prompt prefills in one step
-(``max_num_batched_tokens`` equals the model length), so the prefill runs the
-full-prefill branch of ``Gemma3Attention.forward_prefill``. The checkpoint
-has full attention in every layer (its ``sliding_window`` of 32768 applies
-to no layer), so there is no window boundary for a longer prompt to cross.
-Longer prompts and longer contexts are not validated by this test.
+Two short prompts, defined below. Each case configures a 2048-token model
+length with ``max_num_batched_tokens`` equal to it, so every prompt prefills
+in one step through the full-prefill branch of
+``Gemma3Attention.forward_prefill``. Longer prompts and longer contexts are
+not validated by this test.
 
 Logit validation
 ----------------
@@ -58,9 +54,8 @@ teacher-forced along the FP32 greedy sequence.
 dense per-token logits, and ``multi_prompt_logit_validation`` compares them
 three ways. The test asserts ``result.passed``, which is true when every
 prompt passes the two-way check against the BF16 reference (no argmax
-divergence and every top-K error within ``TOL_MAP``), OR the aggregate
-sigma-ratio is at most 1.0, OR the aggregate Bhattacharyya check passes. So
-``TOL_MAP`` alone does not gate the test.
+divergence and every top-K error within ``TOL_MAP``), or the aggregate
+sigma-ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
 """
 
 import os
@@ -84,8 +79,7 @@ TENSOR_PARALLEL_SIZE = 8
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron
 # 0.32.0.1.3.0; it is set here so that an inherited NEURON_LOGICAL_NC_CONFIG
-# does not change it. At LNC 1 a rank has 12 GiB of HBM, and TP 8 puts about
-# 2.1 GB of BF16 weights on each rank.
+# does not change it.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -124,12 +118,7 @@ def _checkpoint() -> str:
 
 
 def _require_fork_start_method() -> None:
-    """Fail unless the engine's child processes will inherit this registry.
-
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model"
-    above). Under ``spawn`` the architecture is absent in those processes.
-    """
+    """Fail unless the engine's child processes are forked and so inherit this registry."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
         pytest.fail(
@@ -222,10 +211,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     # weights, the implementation supports only the BF16 served dtype, and
     # its weight load casts each tensor to it.
     #
-    # The two bucket lists pin compilation to the one shape this case uses.
-    # Without them the defaults compile a power-of-2 ladder up to each limit
-    # (for example batch 4 compiles decode graphs for 1, 2 and 4), which costs
-    # compile time that the test never uses.
+    # The two bucket lists pin compilation to the one shape this case uses,
+    # instead of a power-of-2 ladder up to each limit.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,

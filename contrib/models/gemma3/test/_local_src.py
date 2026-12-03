@@ -3,21 +3,17 @@
 """Load this contrib model's ``src/`` package by file location.
 
 A contrib model is not part of the ``vllm_neuron`` package, so there is no
-``vllm_neuron.model.gemma3`` to import. Two obvious alternatives both fail:
-
-* a plain ``import src`` would collide with every other contrib model, and
-* an absolute ``contrib.models.gemma3.src`` path resolves only while the
-  repository root is on ``sys.path``, which stops holding the moment the folder
-  is copied into an application — and "simple to copy into an application" is
-  the whole rationale of the self-containment rule in ``contrib/README.md``.
+``vllm_neuron.model.gemma3`` to import. A plain ``import src`` would collide
+with every other contrib model, and an absolute ``contrib.models.gemma3.src``
+path resolves only while the repository root is on ``sys.path``, which stops
+holding once the folder is copied into an application.
 
 So load ``src/`` once, by file location, under a name that is unique to this
 model. Relative imports inside the package (``from .config import ...``)
 resolve, because the spec carries ``submodule_search_locations`` and the
-package is in ``sys.modules`` before ``exec_module`` runs. Nothing here reads
-the repository root, and the package stays in ``sys.modules``, so a forked
-child process (an ``MPExecutor`` worker, or the vLLM engine core) resolves the
-same classes.
+package is in ``sys.modules`` before ``exec_module`` runs. The package stays
+in ``sys.modules``, so a forked child process (an ``MPExecutor`` worker, or
+the vLLM engine core) resolves the same classes.
 
 Every test in this folder reaches the implementation through this module.
 ``test/conftest.py`` puts this directory on ``sys.path`` so that
