@@ -7,68 +7,35 @@ The test serves ``arcee-ai/AFM-4.5B`` with the implementation in
 HuggingFace golden reference, as the template in
 ``contrib/models/template/test/integration/test_model.py`` does.
 
-Long prompts and chunked prefill
---------------------------------
-Each prompt has 8000 to 8192 tokens, and the engine has a 9216-token model
-length (8192 prompt tokens and 1024 generated tokens). The prompts are built in
-this file from fixed text and cut with the checkpoint's tokenizer (see
-``_long_prompts``), so they are the same in every run.
+Each prompt has 8000 to 8192 tokens, built in this file from fixed text and
+cut with the checkpoint's tokenizer (``_long_prompts``), and the engine has a
+9216-token model length. The engine prefills in chunks of
+``PREFILL_CHUNK_TOKENS`` tokens with segmented prefill
+(``kv_segment_size_buckets``), so each prompt takes two prefill steps and the
+second attends to the KV cache that the first wrote.
 
-The engine prefills in chunks of ``PREFILL_CHUNK_TOKENS`` tokens (chunked
-prefill), so each prompt takes two prefill steps. ``kv_segment_size_buckets``
-turns on segmented prefill: every prefill step runs the segmented-attention
-branch of ``ArceeAttention.forward_prefill``, and the second step attends to
-the KV cache that the first step wrote. Each case compiles one prefill graph
-(4096 tokens, KV segment 4096) and one decode graph.
+The test registers the architecture with ``ModelRegistry.register_model``
+before it builds the engine (option 1 in ``contrib/README.md``), loading the
+factory from ``src/`` through ``test/_local_src.py``. This replaces vLLM's own
+``ArceeForCausalLM`` entry (its Transformers backend class). The engine core
+and the workers inherit the registration only when vLLM forks them, so the
+test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` names another method.
 
-Registering the model
----------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM registers
-``ArceeForCausalLM`` itself (its Transformers backend class), and this
-registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/arcee``), its plugin entry point registers the
-same implementation in every process.
-
-Checkpoint
-----------
-``AFM_4_5B_CHECKPOINT`` points at a local copy of the checkpoint. Without it,
-the test downloads the pinned revision (``HF_REVISION``) from the HuggingFace
-hub, about 9.3 GB.
-
-Running
--------
-The engine runs at TP 4 and LNC 1 (``logical_nc_config`` 1), so it uses 4
-logical NeuronCores, which are 4 physical NeuronCores, of one trn2 node. The HF
-reference runs on the host CPU, in FP32 and in BF16, over two 8k-token prompts,
-so allow a long timeout:
+``AFM_4_5B_CHECKPOINT`` points at a local copy of the checkpoint; without it
+the test downloads the pinned revision (``HF_REVISION``, about 9.3 GB). The
+engine runs at TP 4 and LNC 1 on one trn2 node. The HF reference runs on the
+host CPU in FP32 and BF16 over both 8k-token prompts, so allow a long timeout:
 
     VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/arcee/test/integration/test_model.py \\
         -v -s --timeout=14400
 
-Logit validation
-----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence.
-``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that it returns
-dense per-token logits, and ``multi_prompt_logit_validation`` compares the
-three. Its ``result.passed`` is true when every prompt passes the two-way
-check against ``TOL_MAP`` and the argmax bound, or when the aggregate
-sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya check passes.
-So the test also asserts ``PER_PROMPT_CHECKS`` on every prompt: the largest
-L-inf and L2 errors of Neuron against FP32 must be smaller than 1.5x those of
-the BF16 HF reference.
+``multi_prompt_logit_validation`` compares Neuron with the BF16 HF reference
+(teacher-forced along the FP32 greedy sequence) and the FP32 baseline. Its
+``result.passed`` is true when every prompt passes the two-way check against
+``TOL_MAP``, or when an aggregate score passes, so the test also asserts
+``PER_PROMPT_CHECKS`` on every prompt: the largest L-inf and L2 errors of
+Neuron against FP32 must be smaller than 1.5x those of the BF16 HF reference.
 """
 
 import pytest
@@ -100,10 +67,10 @@ PREFILL_CHUNK_TOKENS = 4096
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the template. The argmax
-# (divergence) lower bound stays strict at 1e-5 — a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5 — a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -116,13 +83,10 @@ TOL_MAP = {
 # reference for the same prompt.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
-# Single-node TP. 20 Q heads and 4 KV heads: TP 4 gives 5 Q heads and 1 KV
-# head on each rank, and the decode kernel writes the new K/V itself.
+# TP 4 gives 5 Q heads and 1 KV head on each rank.
 TENSOR_PARALLEL_SIZE = DEVICE_TP
 
-# The LNC degree, set explicitly. It is the 0.32.0.1.3.0 default. At LNC 1 a
-# rank has 12 GiB of HBM; AFM-4.5B has about 2.3 GB of BF16 weights per rank
-# at TP 4.
+# The LNC degree, set explicitly (it is also the default).
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -132,9 +96,9 @@ torch.manual_seed(42)
 # Fixed text of the two long prompts
 # -----------------------------------------------------------------------------
 
-# Prompt 1: a warehouse log, then a question about shelves near the start of
-# the log. The answer is about 8000 tokens before the question, in the first
-# prefill chunk, so the second chunk has to read it from the KV cache.
+# Prompt 1: a warehouse log, then a question about shelves near its start.
+# The answer is in the first prefill chunk, so the second chunk has to read it
+# from the KV cache.
 _LOG_HEADER = (
     "The warehouse log below has one line for each shelf. Each line gives the "
     "shelf number, the item on the shelf and the color of the item.\n\n"
@@ -365,11 +329,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     and deterministic, so a rerun compares the same token sequence.
     #
     # Chunked prefill with max_num_batched_tokens=PREFILL_CHUNK_TOKENS splits
-    # each prompt into two prefill steps. kv_segment_size_buckets selects the
-    # segmented-attention prefill for every step. The bucket lists pin
-    # compilation to the one prefill shape and the one decode shape of this
-    # case. logical_nc_config sets the LNC degree of the engine and its
-    # workers.
+    # each prompt into two segmented-attention prefill steps. The bucket lists
+    # pin compilation to the one prefill shape and the one decode shape of
+    # this case.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,

@@ -30,21 +30,19 @@ covers the BF16 checkpoint.
   its intermediate columns into equal chunks of at most 4096 columns, the
   range of the prefill MLP kernel (2 chunks of 2304 at TP 4, 3 chunks of 3072
   at TP 2), and adds the partial outputs in FP32.
-- `mlp.py` makes that call. When an NKI kernel can run (on Neuron, or in the
-  NKI simulator) it calls `NF.mlp`, which runs the kernel. Otherwise (CPU mode)
-  it runs a torch implementation, because the torch fallback of `NF.mlp` has
-  no ReLU. `_get_activation_fn` in `mlp.py` is adapted from the function of
-  the same name in `vllm_neuron/functional/mlp.py`, with the ReLU and
-  SquaredReLU arms added, and `_torch_mlp` repeats the no-norm, no-bias steps
-  of `_torch_mlp_impl` of that module. They are the only plugin code that this
-  folder copies, and only CPU mode runs them.
+- `mlp.py` makes that call: `NF.mlp`, which runs the kernel, when an NKI
+  kernel can run (on Neuron, or in the NKI simulator), and otherwise (CPU
+  mode) a torch implementation, because the torch fallback of `NF.mlp` has no
+  ReLU. Its `_get_activation_fn` (with ReLU and SquaredReLU added) and
+  `_torch_mlp` are adapted from `vllm_neuron/functional/mlp.py`; they are the
+  only plugin code that this folder copies, and only CPU mode runs them.
 - YaRN RoPE. The cos/sin tables follow `_compute_yarn_parameters` of the HF
   `modeling_rope_utils` and include the YaRN attention factor
-  (`0.1 * ln(20) + 1`), the same as the HF rotary embedding. The prefill QKV
-  kernel and the decode attention kernel apply the tables. The config sets
-  the factor to 20, while `max_position_embeddings /
-  original_max_position_embeddings` is 16. transformers 5.17.0 warns about the
-  difference and uses 20, and so does this implementation.
+  (`0.1 * ln(20) + 1`), as the HF rotary embedding does; the prefill QKV
+  kernel and the decode attention kernel apply them. The config sets the
+  factor to 20, while `max_position_embeddings /
+  original_max_position_embeddings` is 16; transformers 5.17.0 warns and uses
+  20, and so does this implementation.
 - The vocabulary (128005) is not a multiple of the TP size. Each rank holds
   `ceil(128005 / TP)` rows of the embedding and of the LM head. The padding
   logits are masked before sampling and cut from the returned logits.
@@ -73,13 +71,13 @@ covers the BF16 checkpoint.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The code supports TP sizes that divide the 20 Q heads, the 4 KV heads and the 18432 MLP columns: TP 1, 2 and 4. The integration test and the serve smokes ran TP 4 at LNC 1 on vLLM Neuron 0.32.0.1.3.0. TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after, in every prefill step at TP > 1. Ran in the integration test and the serve smokes at TP 4. |
-| Context length | At a 9216-token model length, the integration test ran 8000- to 8192-token prompts, and the long-prompt serve smoke an 8114-token prompt with 1024 generated tokens (9138 positions). Both reach positions past the 4096 original YaRN positions. Longer contexts, up to the 65536 positions of the config, are untested on Neuron. The CPU RoPE test checks the cos/sin tables to position 65535. |
-| Chunked prefill with segmented prefill | Ran in the integration test, where each prompt prefills in two 4096-token chunks and the second chunk reads the first from the KV cache, and in the long-prompt serve smoke. |
-| Single-step prefill (segmented prefill off) | Runs in the CPU unit tests only. The factory refuses segmented prefill off with `max_num_batched_tokens < max_model_len`. |
-| On-device sampling | The integration test and the serve smokes ran greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test ran batch 1 and batch 4. Other batch sizes are untested in the logit test. |
+| Tensor parallelism | TP sizes that divide the 20 Q heads, the 4 KV heads and the 18432 MLP columns: TP 1, 2 and 4. Only TP 4 at LNC 1 ran on Neuron. TP 2 runs only in the CPU unit tests, and TP 1 is only built there (on the meta device). |
+| Sequence parallelism (prefill) | Attention and MLP all-gather before and reduce-scatter after, in every prefill step at TP > 1. Ran on Neuron at TP 4. |
+| Context length | Ran on Neuron at a 9216-token model length, past the 4096 original YaRN positions (see the validation report). Longer contexts, up to the 65536 positions of the config, are untested on Neuron; the CPU RoPE test checks the cos/sin tables to position 65535. |
+| Chunked prefill with segmented prefill | Ran on Neuron: each prompt of the integration test prefills in two 4096-token chunks, and the second chunk reads the first from the KV cache. |
+| Single-step prefill (segmented prefill off) | CPU unit tests only. The factory refuses segmented prefill off with `max_num_batched_tokens < max_model_len`. |
+| On-device sampling | Greedy (`all_greedy`) ran on Neuron. Other sampling settings are untested. |
+| Batch size | Batch 1 and batch 4 ran in the logit test. Other batch sizes are untested. |
 | Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
 | FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16. |
 | Tied embeddings | Present in the code (`lm_head.weight` loads from the embedding), untested. AFM-4.5B has an untied LM head. |
