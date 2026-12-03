@@ -119,8 +119,8 @@ fits one encoder block. The factory declares none of these hooks.
   token count that is larger than the TP degree and a multiple of it.
 - Data parallelism of the vision encoder over the attention blocks: in the
   tested setup the 8 ranks of the text decoder run the encoder at DP 8, one
-  block each, and each rank holds the full encoder. Tensor parallelism of the vision encoder
-  over its heads, the MLP width and the projector width
+  block each, and each rank holds the full encoder. Tensor parallelism of the
+  vision encoder over its heads, the MLP width and the projector width
   (`encoder_neuron_config.tp_size`) is in the code; the CPU unit tests run
   encoder DP 2 only.
 
@@ -144,18 +144,21 @@ error.
 
 ## Feature status
 
+The statuses come from the code in this folder and the validation report in
+the model folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, TP 8, LNC 1).
+
 | Feature | Status |
 |---|---|
-| OCR request (one image and the task prompt), BF16 | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 at TP 8 and LNC 1 (a 448 x 448 page, 1024 patches, 256 image tokens, a 269-token prompt, sent through `LLM.generate`): within every two-way bound at batch 1 and batch 4; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 448 x 448 and 448 x 308 images). No image request went through the server |
-| Text prompt, model length 2048 | Covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (6- and 11-token prompts; the 6-token prompt is over K5 at one generated token in both cases and within the per-prompt FP32 checks `PER_PROMPT_CHECKS`, which the test asserts); the serve smoke checks only that a completion comes back, and the 242-token long-prompt smoke only the token counts and the finish reason |
-| Contexts above 285 tokens (the OCR prompt plus 16 generated tokens), model length above 2048 | Untested |
+| OCR request (one image and the task prompt), BF16 | Exercised: the integration test (a 448 x 448 page, 256 image tokens, sent through `LLM.generate`) at batch 1 and 4; the CPU unit tests (448 x 448 and 448 x 308 images). No image request went through the server |
+| Text prompt, model length 2048 | Exercised: the integration test (6- and 11-token prompts) and the serve smoke |
+| Contexts above 285 tokens, model length above 2048 | Untested |
 | Images larger than 1024 patches (`max_pixels` above 448 x 448) | Untested; needs a larger `encoder_attention_block_size` |
-| One-step prefill (segmented prefill off) | Used by the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0 |
-| Batch decode | Covered by the batch-4 integration case on vLLM Neuron 0.32.0.1.3.0 (each prompt in 4 rows); other batch sizes are untested in the logit test |
+| One-step prefill (segmented prefill off) | Exercised |
+| Batch decode | Exercised at batch 4; other batch sizes untested |
 | Segmented (chunked) prefill | In the code, untested |
 | More than one image in one prompt | Untested |
 | Encoder TP (`encoder_neuron_config.tp_size` > 1) | In the code, untested |
-| On-device greedy sampling | Used by the integration test and the serve smoke |
+| On-device greedy sampling | Exercised |
 | Non-greedy on-device sampling | Untested |
 | Video input, disaggregated encoder | Not supported |
 | Quantization, FP8 KV cache | Not implemented |

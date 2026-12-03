@@ -4,83 +4,73 @@
 
 The test serves ``PaddlePaddle/PaddleOCR-VL-1.6`` through vLLM with the
 ``vllm-neuron`` plugin and compares the raw per-token logits with a
-HuggingFace golden reference, as ``contrib/models/template`` does.
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``PaddleOCRVLForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry. A
-spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``PaddleOCRVLForConditionalGeneration``. It reaches the engine core and the
+workers because they are forked from this process; a spawned process would
+resolve vLLM's class, so the test requires the ``fork`` start method.
 
 Prompts
 -------
-Three prompts, all built in this file and in ``test/paddleocr_vl_reference.py``:
-
 1. ``"The color of the sky is"`` (text, no chat template).
 2. ``"A short summary of the history of the printing press:"`` (text).
-3. An OCR request in the checkpoint's chat format: the 448 x 448 test page
-   of ``paddleocr_vl_reference.make_ocr_image`` (two lines of text drawn in
-   code) and the task prompt ``"OCR:"``. The processor keeps the size, so the
-   vision encoder runs 32 x 32 = 1024 patches in one 1024-row block and the
-   prompt has 256 image tokens and ``OCR_PROMPT_TOKENS`` tokens in all.
+3. An OCR request in the checkpoint's chat format: the 448 x 448 page of
+   ``paddleocr_vl_reference.make_ocr_image`` and the task prompt ``"OCR:"``.
+   The vision encoder runs 32 x 32 = 1024 patches in one 1024-row block, and
+   the prompt has 256 image tokens and ``OCR_PROMPT_TOKENS`` tokens in all.
 
-With the 16 generated tokens the OCR prompt reaches a context of
-``OCR_PROMPT_TOKENS + 16`` tokens at the model length of 2048. Longer contexts
-are untested. Each prompt prefills in one step: ``max_num_batched_tokens``
-equals the model length, so segmented prefill is off.
+Each prompt prefills in one step (``max_num_batched_tokens`` equals the model
+length) and generates 16 tokens.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` caches the reference logits, which a
-``compute_fn`` of this file computes on the host CPU with the transformers
-``PaddleOCRVLForConditionalGeneration``. Its loader unties the LM head and
-sets the half-pixel position grid of the checkpoint's own code (see
+``get_cached_reference_goldens`` caches the reference logits, which
+``_make_compute_fn`` computes on the host CPU with the transformers
+``PaddleOCRVLForConditionalGeneration``, with the LM head untied and the
+half-pixel position grid of the checkpoint's own code (see
 ``test/paddleocr_vl_reference.py``). ``fp32_logits`` is the FP32 greedy
 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32
-greedy sequence. The cache key holds the SHA-256 of the page pixels, and
-``golden_variant`` keeps the key apart from other references.
+greedy sequence. The cache key holds the SHA-256 of the page pixels.
 
 CPU threads
 -----------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. At startup the engine core processes a
-dummy image of the largest size to size its encoder budget, on
-``OMP_NUM_THREADS`` threads. So the test process runs torch on one thread and
-sets ``OMP_NUM_THREADS=1`` for vLLM's own threads (``_single_cpu_thread``),
-and the HF reference runs in a forked child with the default thread count
-(``_run_in_forked_child``).
+Torch runs its CPU threads on GNU OpenMP, which does not survive a fork: once
+the parent has run a multi-threaded torch op, a forked child that runs one
+hangs. vLLM forks the engine core from this process, and the engine core
+processes a dummy image at startup. So this process runs torch on one thread
+(``_single_cpu_thread``), and the HF reference runs in a forked child with the
+default thread count (``_run_in_forked_child``).
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. Because that can pass on the aggregate alone, the test then
-asserts the per-prompt FP32 checks of ``PER_PROMPT_CHECKS`` for every prompt.
-Its ``generate_fn`` also asserts that vLLM expands the image placeholder to the
-token ids of the HF processor.
+Validation
+----------
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``, which
+is true when every prompt passes the two-way check against ``TOL_MAP``, or
+when the aggregate sigma ratio or the aggregate Bhattacharyya check passes.
+Because that can pass on the aggregate alone, the test also asserts the
+per-prompt FP32 checks ``PER_PROMPT_CHECKS`` for every prompt. Its
+``generate_fn`` asserts that vLLM expands the image placeholder to the token
+ids of the HF processor.
 
 Running
 -------
 The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge. Run it in its
-own pytest process, so that no earlier test has run torch on several threads
-in the process that vLLM forks:
+own pytest process:
 
     pytest contrib/models/paddleocr_vl/test/integration/test_model.py \
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
-Set ``PADDLEOCR_VL_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 1.9 GB) from the
-HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which can take longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``PADDLEOCR_VL_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it the test downloads that revision (about 1.9 GB) from the
+HuggingFace Hub. The first run compiles the graphs, which can exceed the vLLM
+and compiler default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``)
+unless they are set.
 """
 
 import importlib.util
@@ -128,9 +118,6 @@ REVISION = "132c45f52c0a26ed5a6b2f6bd8e3985794cc27dd"
 TENSOR_PARALLEL_SIZE = 8
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
 # plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM. The BF16
-# weights take about 1.0 GB per rank: one eighth of the text decoder (0.93 GB
-# in all) and the full vision encoder and projector (0.88 GB) on every rank.
 LOGICAL_NC_CONFIG = 1
 
 # The model length of both cases. The checkpoint's max_position_embeddings is
@@ -158,7 +145,7 @@ OCR_PROMPT_TOKENS = 269
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
+# The bf16 dense-golden tolerance map. The argmax
 # (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
 # real correctness bug and must not be widened to hide it. The per-K upper
 # bounds bound the allowed top-K logit drift.
@@ -195,15 +182,11 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op at startup: it
-    processes a dummy image of the largest size on ``OMP_NUM_THREADS``
-    threads. vLLM's front end processes each request image in this process on
-    ``OMP_NUM_THREADS`` threads too, and the Neuron platform sets the variable
-    (to at most 8) when it is unset. So the batch-4 engine would hang after the
-    batch-1 requests unless the variable is 1. The Neuron workers set it to 1
-    themselves. Both settings are restored after the test.
+    The engine core is forked from this process (see "CPU threads" in the
+    module docstring). vLLM's front end also processes each request image in
+    this process on ``OMP_NUM_THREADS`` threads, and the Neuron platform sets
+    that variable (to at most 8) when it is unset, so the test sets it to 1.
+    Both settings are restored after the test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
