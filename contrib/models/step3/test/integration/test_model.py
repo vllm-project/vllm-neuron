@@ -8,18 +8,16 @@ in the shape of the contrib template.
 
 Scope
 -----
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  cores) with expert parallelism 16. Step3 has 64 Q heads and 1 KV head: TP 64
-  gives each rank 1 Q head and a copy of the KV head. EP 16 gives each rank 3
-  of the 48 experts, with 1280 of their 5120 intermediate columns. The BF16
-  text weights take about 11.3 GiB per rank, and LNC 2 gives each rank 24 GiB
-  of HBM. The test sets ``logical_nc_config`` to 2.
-* A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
-  equals the model length, so each prompt prefills in one step.
+* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores) with expert
+  parallelism 16. Each rank holds 1 Q head, a copy of the 1 KV head, and 3 of
+  the 48 experts with 1280 of their 5120 intermediate columns: about 11.3 GiB
+  of BF16 weights of the 24 GiB of HBM of a rank at LNC 2.
+* A 2,048-token model length at batch 1 and batch 4, with one-step prefill
+  (``max_num_batched_tokens`` equals the model length).
 * Two short prompts (6 and 24 tokens) and 16 decoded tokens for each, with
-  the template tolerance map. Step3 uses full attention with default RoPE on
-  every layer, so the short prompts take the same attention path as a longer
-  prompt. Logit accuracy at longer prompts is untested.
+  the template tolerance map. Every layer uses full attention with default
+  RoPE, so the short prompts take the attention path of a longer prompt.
+  Logit accuracy at longer prompts is untested.
 
 The test asserts ``result.passed`` and then ``PER_PROMPT_CHECKS``.
 ``result.passed`` is true when every prompt passes its two-way check against
@@ -31,35 +29,30 @@ BF16 reference (L-inf and L2).
 
 Reference
 ---------
-transformers 5.17 has no class for ``model_type`` ``step3_vl`` (the
-checkpoint ships its model code as remote code), and an FP32 copy of the 321B
-parameters would need about 1.3 TB of host memory. The reference is therefore
-the independent torch implementation of the Step3 text model in
+transformers 5.17 has no class for ``model_type`` ``step3_vl``, and an FP32
+copy of the 321B parameters would need about 1.3 TB of host memory. The
+reference is the independent torch implementation of the Step3 text model in
 ``test/step3_reference.py``, passed to ``get_cached_reference_goldens`` as
 its ``compute_fn``. It keeps the BF16 weights (about 640 GB of host memory)
-and casts each weight to the compute dtype when it uses it, so one load
-serves the FP32 baseline and the BF16 pass, which is teacher-forced along the
-FP32 greedy sequence. ``GOLDEN_VARIANT`` keeps its goldens apart from the
-default loader in the golden cache.
+and casts each weight to the compute dtype on use, so one load serves the
+FP32 baseline and the BF16 pass, which is teacher-forced along the FP32
+greedy sequence.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own
-``Step3VLForConditionalGeneration``, so a spawned child would build vLLM's
-class instead. The test therefore fails early unless
-``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+The test loads the factory from this folder's ``src/`` through
+``test/_local_src.py`` and registers the class with vLLM's ``ModelRegistry``
+before it builds the engine (Option 1 of ``contrib/README.md``). The engine
+core and the workers inherit the registration because they are forked from
+this process; a spawned child would build vLLM's own
+``Step3VLForConditionalGeneration`` instead. The test therefore fails early
+unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the
-reference on the host CPU and compiles the Neuron graphs, which takes longer
-than the default engine-start, compile and first-step time limits, so the test
-raises them (``_COMPILE_TIMEOUTS``) unless they are set::
+The first run computes the reference on the host CPU and compiles the Neuron
+graphs, so the test raises the engine-start, compile and first-step time
+limits (``_COMPILE_TIMEOUTS``) unless they are set::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/step3/test/integration/test_model.py \\
@@ -118,20 +111,8 @@ EP_DEGREE = 16
 # The model length of both cases.
 CONTEXT_LENGTH = 2048
 
-# The prompts to validate. The reference logits come from these same prompts,
-# so no expected text or logits are hard-coded here. The first (6 tokens) is a
-# prompt of contrib/models/{olmo2,phi3}; the second (24 tokens) is a prompt of
-# contrib/models/{exaone4,granite,seed_oss}.
-# The printing press prompt of olmo2 and phi3 is not used. With this
-# checkpoint its own CPU BF16 reference is off FP32 at decoded token 5 by an
-# L-inf of 0.078 and an L2 of 0.153, against 0.012 to 0.040 and 0.016 to 0.050
-# at its other 15 decoded tokens. With that prompt, this test on vLLM Neuron
-# 0.32.0.1.3.0 at TP 64, LNC 2 and EP 16 failed the two-way check at that
-# token on all four K bounds in both cases (K5 0.0590 at batch 1 and 0.0631 at
-# batch 4), while the L2 of the Neuron logits against FP32 there (0.093 and
-# 0.145) was below that of the reference. The batch-1 case passed on
-# agg_sigma_ratio 0.8074, and the batch-4 case failed with 1.0205. The sky
-# prompt passed the two-way check in both cases.
+# The prompts to validate (6 and 24 tokens). The reference logits come from
+# these same prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
     "The human genome contains approximately three billion base pairs of DNA, "
@@ -154,10 +135,9 @@ TOL_MAP = {
 
 # Per-prompt checks of the three-way validation. Each one compares the
 # largest error of one prompt against 1.5x the largest error of the CPU BF16
-# reference for the same prompt. ``result.passed`` alone also passes on an
-# aggregate score, as the batch-1 case with the printing press prompt did, so
-# the test asserts these checks for every prompt as well. Both were 2/2 in
-# both cases of that run.
+# reference for the same prompt. Both cases pass ``result.passed`` on the
+# aggregate sigma ratio (the second prompt is over K5 at one decoded token),
+# so the test also asserts these checks for every prompt.
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The golden cache key of this reference (the torch implementation of
