@@ -262,7 +262,8 @@ Both cases pass on the per-prompt two-way check: 2/2 prompts within every bound
 (Neuron against the CPU BF16 reference, token 0 the first generated token), and
 no argmax divergence in any batch row. They do not pass on the aggregate score:
 the aggregate σ-ratio is 1.1618 (`[1-2048]`) and 1.4294 (`[4-2048]`), above
-1.0, and `agg_bc` is FAIL in both.
+1.0, `agg_bc` is FAIL in both, `pp_max_linf_1.5x` is 2/2 in both, and
+`pp_max_l2_1.5x` is 2/2 (`[1-2048]`) and 1/2 (`[4-2048]`).
 
 #### Serve smoke
 
