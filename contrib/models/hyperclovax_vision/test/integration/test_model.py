@@ -5,45 +5,32 @@
 The test serves ``naver-hyperclovax/HyperCLOVAX-SEED-Vision-Instruct-3B`` (the
 text decoder and its tied ``lm_head``) through vLLM with the ``vllm-neuron``
 plugin and compares the raw per-token logits with a HuggingFace golden
-reference, as ``contrib/models/template`` does.
+reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). It also
-registers the config class of ``src/hf_config.py`` for the ``hyperclovax_vlm``
-model type, so that vLLM and the tokenizer parse the checkpoint config without
-the checkpoint's remote code, as ``src/plugin.py`` does in an installed
-package. The registrations reach the engine core and the workers because they
-are forked from this process and inherit them, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the factory from ``src/`` (loaded through ``test/_local_src.py``)
+with ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). It also registers the config class of
+``src/hf_config.py`` for the ``hyperclovax_vlm`` model type, so that the
+checkpoint config parses without its remote code. vLLM's engine core and
+workers inherit both registrations only when they are forked, so the test
+requires the ``fork`` start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file, as
-text only. Each case prefills every prompt in one step
-(``max_num_batched_tokens`` equals the model length) and decodes
-``OUTPUT_LENGTH`` tokens. The decoder has full attention with unscaled RoPE and
-no sliding window or other position-dependent attention feature, so the test
-has no long-prompt case. Contexts longer than these prompts are not validated
-by this test.
-
-Golden reference
-----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model
-is the ``transformers`` ``LlamaForCausalLM`` with the ``language_model.*``
-tensors of the checkpoint and the ``lm_head`` tied to the token embedding
-(``hcx_reference.load_hf_text_model``): for a text-only prompt the checkpoint's
-own model runs this Llama language model. The checkpoint's modeling code is
-remote code, so the test does not load it. ``golden_variant`` keeps the cache
-key apart from goldens of other reference loaders.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+Prompts and golden reference
+----------------------------
+Two short text prompts; each case prefills every prompt in one step and
+decodes ``OUTPUT_LENGTH`` tokens. ``get_cached_reference_goldens`` computes
+(and caches) the HF reference logits on the host CPU: ``fp32_logits`` is the
+FP32 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the
+FP32 greedy sequence. The reference model is ``transformers``'
+``LlamaForCausalLM`` with the checkpoint's ``language_model.*`` tensors and the
+``lm_head`` tied to the token embedding (``hcx_reference.load_hf_text_model``),
+which is what the checkpoint's own model runs on a text-only prompt.
+``golden_variant`` keeps the cache key apart from goldens of other reference
+loaders. The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
 
 Running
 -------
@@ -54,9 +41,8 @@ The test needs 4 NeuronCores at LNC 1 on one trn2.48xlarge:
 
 Set ``HCX_VISION_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, the test downloads the snapshot (about 15 GB, FP32) from the
-HuggingFace Hub. A first run compiles the graphs, which can take longer than
-the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+HuggingFace Hub. A first run compiles the graphs, so the test raises the vLLM
+and compiler timeouts (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -100,10 +86,8 @@ CHECKPOINT_ENV = "HCX_VISION_CHECKPOINT_DIR"
 
 # 24 Q heads and 8 KV heads. TP 4 gives each rank 6 Q heads and 2 KV heads.
 TENSOR_PARALLEL_SIZE = 4
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and lm_head weights take about 1.8 GB per rank at TP 4.
+# Set LNC 1 explicitly: a Kubernetes device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -116,10 +100,9 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug. The
+# per-K upper bounds bound the allowed top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
