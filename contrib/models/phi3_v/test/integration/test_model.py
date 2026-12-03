@@ -35,9 +35,11 @@ targets an older ``transformers``), with the checkpoint's own
 ``get_cached_reference_goldens`` caches it: ``fp32_logits`` is the FP32 greedy
 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32
 greedy sequence. The cache key holds the SHA-256 of the image pixels.
-``multi_prompt_logit_validation`` flags any argmax divergence and any top-K
-logit error outside ``TOL_MAP``, and ``generate_fn`` asserts that vLLM expands
-the ``<|image_1|>`` placeholder to the HF processor's token ids.
+``multi_prompt_logit_validation`` passes a case when every prompt is within the
+argmax and top-K bounds of ``TOL_MAP`` (the per-prompt two-way check), or when
+the aggregate σ-ratio is at most 1.0 or ``agg_bc`` passes. ``generate_fn``
+asserts that vLLM expands the ``<|image_1|>`` placeholder to the HF
+processor's token ids.
 
 The test process runs torch on one thread and the reference runs in a forked
 child (``_single_cpu_thread``, ``_run_in_forked_child``), so that the engine
