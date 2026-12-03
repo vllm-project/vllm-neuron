@@ -11,18 +11,14 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-``Qwen2ForCausalLM``, and this registration replaces that entry.
+it builds the engine (option 1 in ``contrib/README.md``), replacing vLLM's own
+``Qwen2ForCausalLM``. It loads the factory straight out of this folder,
+through ``test/_local_src.py``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/qwen2``), its plugin entry point registers the
-same implementation in every process.
+The offline ``LLM(...)`` path starts the engine core and the workers with the
+``fork`` start method, the default for a Python script, so they inherit this
+process's ``sys.modules`` and the populated ``ModelRegistry``. The test stops
+early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set to another method.
 
 Checkpoint
 ----------
@@ -32,8 +28,8 @@ hub, about 15 GB.
 
 Running
 -------
-The engine runs at TP 4 and LNC 1 (``logical_nc_config`` 1), so it uses 4
-logical NeuronCores, which are 4 physical NeuronCores, of one trn2.48xlarge:
+The engine runs at TP 4 and LNC 1 (``logical_nc_config`` 1), on 4
+NeuronCores of one trn2.48xlarge:
 
     VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/qwen2/test/integration/test_model.py \\
@@ -136,7 +132,6 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     ids, so each step would return a different top-k subset and the rows
     would get different lengths. This function requests all ``vocab_size``
     ids and builds each row with that length, the width of the HF reference.
-    ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
 
     Args:
         llm: The running vLLM ``LLM``.
