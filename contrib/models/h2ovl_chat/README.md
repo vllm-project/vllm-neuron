@@ -247,7 +247,15 @@ The test reads the checkpoint from `H2OVL_CHAT_CHECKPOINT_PATH` (a local
 snapshot of the pinned revision) when it is set, and downloads the pinned
 revision (about 4.3 GB) otherwise. It registers the architecture in its own
 process and fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or
-`fork`:
+`fork`.
+
+vLLM forks the engine core from the test process, and a forked process hangs
+in its first multi-threaded torch op once its parent has run one (torch's CPU
+threads use GNU OpenMP, which does not survive a fork). The engine core runs
+such an op at startup, when it processes a dummy image of the largest size.
+So the test process runs torch on one thread with `OMP_NUM_THREADS=1`, and the
+reference runs in a forked child on all threads. Run the integration test in
+its own pytest process:
 
 ```bash
 H2OVL_CHAT_CHECKPOINT_PATH=/path/to/h2ovl-mississippi-2b VLLM_NEURON_BACKEND=neuron_native \
