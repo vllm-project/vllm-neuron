@@ -15,16 +15,11 @@ registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
 straight out of this folder, through ``test/_local_src.py``.
 
-The registration reaches vLLM's engine-core and worker processes by
-inheritance: the offline ``LLM(...)`` path starts those processes with the
-``fork`` start method, so they inherit this process's ``sys.modules`` and the
-populated ``ModelRegistry``. vLLM ships its own ``Step1ForCausalLM``, so a
-process that misses the registration does not report an unknown architecture:
-it resolves vLLM's class, which has no ``from_configs``, and the Neuron model
-runner fails. The test therefore fails early, with an explanation, under
-``VLLM_WORKER_MULTIPROC_METHOD=spawn`` unless this folder is installed with
-``pip install -e contrib/models/step1``, whose entry point registers the model
-in every process.
+The engine-core and worker processes inherit the registration because the
+offline ``LLM(...)`` path forks them. A process that misses it resolves vLLM's
+own ``Step1ForCausalLM``, which has no ``from_configs``, so under
+``VLLM_WORKER_MULTIPROC_METHOD=spawn`` the test fails early unless this folder
+is installed with ``pip install -e contrib/models/step1``.
 
 Running
 -------
@@ -39,23 +34,17 @@ the Hub download.
 
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
+``get_cached_reference_goldens`` computes (and caches) the HF reference logits
+with the checkpoint's remote code (``modeling_step1.py``) on the CPU:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. The reference is the remote
-code of the checkpoint (``modeling_step1.py``) on the CPU.
-``multi_prompt_logit_validation`` compares the served logits with them. Its
-``result.passed`` is true when every prompt passes the two-way check against
-``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when the
-aggregate Bhattacharyya check passes. The test asserts ``result.passed``.
+teacher-forced along the FP32 greedy sequence.
+``multi_prompt_logit_validation`` compares the served logits with them, and
+the test asserts ``result.passed``.
 
-The prompts are two short prompts (7 and 12 tokens with the pinned tokenizer)
-and one long prompt, which ``_long_prompt`` builds to 1,952 to 2,016 tokens
-(2,002 with the pinned tokenizer). Step1 has no RoPE: its position signal is
-a square-root ALiBi bias of the query-key distance, which the short prompts
-reach only up to a distance of 26. With its 16 generated tokens the long
-prompt nearly fills the 2,048-token model length, so the bias of every
-distance up to 2,015 is exercised, in all 16 query tiles of 128 rows of the
-prefill and in the decode steps.
+Step1 has no RoPE: its position signal is a square-root ALiBi bias of the
+query-key distance. Besides two short prompts, ``_long_prompt`` builds a
+prompt that nearly fills the 2,048-token model length, so the bias is
+exercised in all 16 query tiles of the prefill and in the decode steps.
 """
 
 import os
@@ -67,8 +56,7 @@ import torch
 import step1_test_utils as U
 from _local_src import src_package
 
-# Two short prompts, as in the merged contrib tests. The long prompt is built
-# by _long_prompt below from fixed word lists.
+# The two short prompts. The long prompt is built by _long_prompt below.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
@@ -82,10 +70,8 @@ OUTPUT_LENGTH = 16
 MAX_LONG_PROMPT_TOKENS = 2016
 MIN_LONG_PROMPT_TOKENS = 1952
 
-# The bf16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5: a nonzero divergence is a real
-# correctness bug and must not be widened to hide it. The per-K upper bounds
-# bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5; the per-K upper bounds bound the top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -93,18 +79,14 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Single node. Step-Audio-EditX has 48 Q heads and 4 KV heads. TP 8 gives
-# 6 Q heads and 1 KV head per rank (each KV head on 2 ranks): 8 logical
-# NeuronCores at LNC 1.
+# Single node: 6 Q heads and 1 KV head per rank, 8 logical NeuronCores.
 TENSOR_PARALLEL_SIZE = 8
-# vLLM Neuron 0.32 defaults to LNC 1. Set it explicitly, because a Neuron
-# device plugin can preset NEURON_LOGICAL_NC_CONFIG to another degree.
+# Explicit, because the environment can preset NEURON_LOGICAL_NC_CONFIG.
 LOGICAL_NC_CONFIG = 1
 
 # The HF reference loads with eager attention: the remote Step1 classes do
-# not declare SDPA support, so transformers rejects attn_implementation="sdpa".
-# Their attention module computes the ALiBi bias and calls SDPA itself either
-# way. The variant keeps these goldens apart from other cache entries.
+# not declare SDPA support (their attention module calls SDPA itself). The
+# variant keeps these goldens apart from other cache entries.
 GOLDEN_VARIANT = f"eager-rev-{U.HF_REVISION[:7]}"
 
 # Deterministic results across runs.
@@ -198,14 +180,10 @@ def _load_hf_reference(model_checkpoint: str, dtype: torch.dtype, config=None):
 def _greedy_generate_fn(llm, output_length: int):
     """Return a ``generate_fn`` that decodes exactly ``output_length`` tokens.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with one change:
-    ``ignore_eos=True``. The HF reference decodes ``output_length`` greedy
-    tokens and does not stop at an end-of-sequence token. vLLM stops at the
-    tokenizer's ``</s>`` (id 2), and at ``<|EOT|>`` (id 3), the
-    ``eos_token_id`` of the generation config that vLLM derives from
-    ``config.json`` (the checkpoint has no ``generation_config.json``). A
-    greedy sequence that reached one of them would end early, and its logits
-    would not line up with the reference.
+    This is the plugin's ``create_offline_vllm_generate_fn`` with
+    ``ignore_eos=True``: the HF reference decodes ``output_length`` greedy
+    tokens without stopping, and vLLM would otherwise stop at ``</s>`` (id 2)
+    or ``<|EOT|>`` (id 3, the ``eos_token_id`` of ``config.json``).
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -252,9 +230,8 @@ def _greedy_generate_fn(llm, output_length: int):
     return generate_fn
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 at the 2,048-token
-# model length. Each pair compiles its own graphs. Each case runs the three
-# prompts, replicated to the batch size.
+# Batch 1 and batch 4 at the 2,048-token model length. Each pair compiles its
+# own graphs and runs the three prompts, replicated to the batch size.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -287,9 +264,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     checkpoint = U.get_checkpoint()
 
     # Compute (or load from cache) the HuggingFace reference logits. The
-    # checkpoint stores BF16 weights and the engine computes in BF16, so the
-    # same-dtype reference is BF16. The config and the model are remote code
-    # of the checkpoint.
+    # checkpoint and the engine are BF16, so the same-dtype reference is BF16.
     model_config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -320,8 +295,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     and deterministic, so a rerun compares the same token sequence.
     #
     # max_num_batched_tokens equals max_model_len, so each prompt prefills in
-    # one step (src/factory.py rejects a smaller budget, because Step1 has no
-    # segmented prefill), and prefix caching stays off.
+    # one step (Step1 has no segmented prefill), and prefix caching stays off.
     #
     # The two bucket lists pin compilation to the one shape this case uses.
     llm = LLM(

@@ -3,10 +3,9 @@
 This directory holds the `Step1ForCausalLM` implementation for the native
 route (`neuron_native`) of vLLM Neuron 0.32.0.1.3.0. The target checkpoint is
 the LLM of `stepfun-ai/Step-Audio-EditX` (`model_type: step1`). The model
-takes token IDs and returns next-token logits. Step-Audio-EditX feeds it text
-tokens and discrete audio tokens (the `<audio_N>` ids of the tokenizer); the audio
-tokenizer and the audio decoder of Step-Audio-EditX are not part of this
-folder, and the tests send text prompts only.
+takes token IDs (text tokens and the `<audio_N>` tokens of the tokenizer) and
+returns next-token logits. The audio tokenizer and the audio decoder are not
+part of this folder, and the tests send text prompts only.
 
 | File | Content |
 |---|---|
@@ -59,8 +58,7 @@ function of it:
   128-row query tile of a kernel batch item: each 128-row query group goes to
   rows 128-255 of its own kernel batch item, after a zero pad group, and the
   pad rows are dropped from the output. This doubles the kernel work of the
-  bias path. It is the layout that the integration test runs; the kernel with
-  real query rows in the first tile is not tested.
+  bias path, and it is the only layout that the integration test runs.
 - The kernel runs on the grid of the process's LNC degree
   (`get_logical_nc_config()`), as the plugin's `NF.flash_attention` does.
 - Other inputs, and CPU mode, use a PyTorch fallback that keeps the scores,
@@ -113,15 +111,10 @@ request, which also masks the null block (-1 entries of the block table).
 
 ## Feature status
 
-"CPU unit tests" means a test in `test/unit/` that ran in CPU mode
-(`VLLM_NEURON_CPU_MODE=1`) on vLLM Neuron 0.32.0.1.3.0, through the PyTorch
-fallbacks of the kernels. The NKI kernels do not run in CPU mode. "Device
-integration test" means both cases of `test/integration/test_model.py`
-(batch 1 and batch 4, 2,048-token model length, prompts of 7, 12 and 2,002
-tokens with 16 generated tokens each) at TP 8 and LNC 1 on one
-`trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0. "Serve smoke" means the
-`vllm serve` requests of the validation report in `../README.md`, on the
-same instance and version.
+"CPU unit tests" are the tests in `test/unit/` in CPU mode, through the
+PyTorch fallbacks of the kernels (the NKI kernels do not run in CPU mode).
+"Device integration test" and "serve smoke" are the runs in the validation
+report of `../README.md` (TP 8, LNC 1, one `trn2.48xlarge`).
 
 | Feature | Status | Covered by |
 |---|---|---|
