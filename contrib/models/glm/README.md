@@ -254,7 +254,8 @@ the 128 logical NeuronCores of the instance at LNC 1.
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0094 at token 5 | 0.0112 at token 11 | 0.0112 at token 11 | 0.0153 at token 11 | 0.0000 (none) |
 
 Both cases pass on the per-prompt two-way check (2/2 prompts within every
-bound); the aggregate σ-ratio is 1.0745 (> 1.0) and `agg_bc` is FAIL in both.
+bound); the aggregate σ-ratio is 1.0745 (> 1.0), `agg_bc` is FAIL,
+`pp_max_linf_1.5x` is 2/2 and `pp_max_l2_1.5x` is 2/2 in both.
 Values are Neuron against the CPU BF16 reference over the 16 generated tokens
 (token index from 0), and all 4 batch rows of `[4-2048]` match `[1-2048]`.
 
