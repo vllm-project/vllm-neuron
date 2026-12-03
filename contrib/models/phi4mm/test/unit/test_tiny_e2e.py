@@ -32,7 +32,7 @@ twice: once through the NKI kernels in the simulator (``NKI_SIMULATOR=1``,
 the device code path) and once through the torch fallbacks
 (``NKI_SIMULATOR=0``).
 
-Accuracy rule: the test feeds the vLLM tokens back into the reference in FP32
+Accuracy check: the test feeds the vLLM tokens back into the reference in FP32
 and in BF16 (teacher forcing). On every vocabulary id, the error of vLLM
 against FP32 must be at most 5x the BF16 reference error, the default
 ``max_linf_ratio`` of ``vllm_neuron.accuracy.testing.assert_close_three_way``.

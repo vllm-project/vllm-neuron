@@ -112,16 +112,13 @@ once. The attention output projection reduces in BF16. At TP 1 there is no
 reduction, and the MLP returns BF16.
 
 `vllm_neuron.functional.mlp` lets the nkilib kernel choose its CTE or TKG path
-by the token count, and a decode step takes TKG. TKG cannot write a float32
-output from BF16 weights: in the NKI simulator of vLLM Neuron 0.32.0.1.3.0,
-`vllm_neuron.functional.mlp.mlp(..., output_dtype="float32")` with 4 tokens
-and the TP 8 shapes of a rank stops with
-`AssertionError: nc_matmul: if one input is tfloat32/float32, both must be. Got stationary=float32, moving=bfloat16`.
-`mlp_fp32_out.py` therefore calls the same nkilib kernel (`wrapped_mlp`) with
-`ComputationMode.PREFILL`, which selects CTE at any token count, and pads the
-tokens to a multiple of the LNC degree. It copies only the arguments of an
-unquantized, bias-free, norm-free call from `vllm_neuron/functional/mlp.py`,
-and imports the shipped `wrapped_mlp` and `_cte_i_tiles_fit`.
+by the token count, and a decode step takes TKG, which cannot write a float32
+output from BF16 weights (`nc_matmul: if one input is tfloat32/float32, both
+must be`). `mlp_fp32_out.py` therefore calls the same nkilib kernel
+(`wrapped_mlp`) with `ComputationMode.PREFILL`, which selects CTE at any token
+count, and pads the tokens to a multiple of the LNC degree. It copies only the
+arguments of an unquantized, bias-free, norm-free call from
+`vllm_neuron/functional/mlp.py`.
 
 ## Kernels
 
@@ -144,12 +141,11 @@ through `paged_slot_indices` of `vllm_neuron.model.kv_cache`.
 
 | Feature | Status |
 |---------|--------|
-| BF16 text generation, single-step prefill, TP 8, LNC 1 | Validated on Neuron with vLLM Neuron 0.32.0.1.3.0 on one `trn2.48xlarge`: integration test (`test/integration/test_model.py`), both cases PASSED |
-| Batch 1 and 4, 4096-token model length, LongRoPE short factors, short prompts (6 and 11 tokens, 16 generated tokens) | Validated on Neuron: `test_model_accuracy[1-4096]` and `test_model_accuracy[4-4096]` PASSED (batch 4 holds the same prompt in every row) |
-| `vllm serve` through the plugin entry point, TP 8, LNC 1 | Serve smoke on Neuron: 3 short prompts and one 3,769-token prompt completed; no comparison with a reference |
-| TP 2, single-step prefill, short and long LongRoPE factors | CPU unit tests only (`test/unit/test_tiny_e2e.py`, tiny checkpoint) |
-| LongRoPE long factors (`max_model_len` above 4096) | CPU unit tests only (`test/unit/test_components.py`, `test/unit/test_tiny_e2e.py`); untested on Neuron |
-| Context beyond the short test prompts | Accuracy untested (one 3,769-token serve request completed with 256 tokens, with no logit or text check) |
+| BF16 text generation, TP 8, LNC 1, batch 1 and 4, 4096-token model length, LongRoPE short factors, single-step prefill | Validated on Neuron (integration test, both cases PASSED) |
+| `vllm serve` through the plugin entry point | Serve smoke on Neuron, no comparison with a reference |
+| TP 2, short and long LongRoPE factors | CPU unit tests only (`test/unit/test_tiny_e2e.py`, tiny checkpoint) |
+| LongRoPE long factors (`max_model_len` above 4096) | CPU unit tests only; untested on Neuron |
+| Accuracy beyond the short test prompts | Untested |
 | Segmented prefill (`kv_segment_size_buckets`) | Code path present, untested |
 | Prefix caching | Untested (needs segmented prefill) |
 | Image and audio input, LoRA adapters | Not implemented |

@@ -11,32 +11,18 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-multimodal ``Phi4MMForCausalLM``, and this registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/phi4mm``), its plugin entry point registers the
-same implementation in every process.
-
-Checkpoint
-----------
-``PHI4MM_CHECKPOINT_PATH`` points at a local copy of the checkpoint. Without
-it, the test downloads the weight files and the configuration files of the
-pinned revision (``HF_REVISION`` in ``test/phi4mm_test_utils.py``) from the
-HuggingFace hub, about 11 GB. The engine reads ``config.json`` through the
-configuration code of the checkpoint repository, so it runs with
-``trust_remote_code=True``.
+it builds the engine (option 1 in ``contrib/README.md``), loading the factory
+from this folder through ``test/_local_src.py``. The registration replaces
+vLLM's own multimodal ``Phi4MMForCausalLM``. The engine core and the workers
+inherit it because vLLM forks them from this process, so the test fails early
+when ``VLLM_WORKER_MULTIPROC_METHOD`` names another start method.
 
 Running
 -------
-The engine runs at TP 8 and LNC 1 (``logical_nc_config`` 1), so it uses 8
-logical NeuronCores, which are 8 physical NeuronCores, of one trn2.48xlarge:
+``PHI4MM_CHECKPOINT_PATH`` points at a local copy of the checkpoint. Without
+it, the test downloads the pinned revision (``HF_REVISION`` in
+``test/phi4mm_test_utils.py``), about 11 GB. The engine runs at TP 8 and LNC 1
+on one trn2.48xlarge:
 
     pytest contrib/models/phi4mm/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
@@ -47,17 +33,9 @@ Logit validation
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. The reference is the
 transformers ``Phi3ForCausalLM`` with the base weights of the checkpoint
-(``load_reference_model``), the text path of the HF model.
-``_full_vocab_generate_fn`` wraps the vLLM ``LLM`` so that it returns dense
+(``load_reference_model``). ``_full_vocab_generate_fn`` returns dense
 per-token logits of every vocabulary id, and ``multi_prompt_logit_validation``
-compares the three. The test asserts ``result.passed``, which is true when
-every prompt passes the two-way check against ``TOL_MAP`` and the argmax
-bound, or when the aggregate sigma-ratio is at most 1.0, or when the
-aggregate Bhattacharyya check passes.
-
-The prompts are short (6 and 11 tokens), and each generates 16 tokens. With
-``max_model_len`` 4096, the engine uses the LongRoPE short factors, as the
-reference does for these lengths.
+compares them with the reference against ``TOL_MAP`` and the argmax bound.
 """
 
 import os
@@ -103,9 +81,7 @@ TOL_MAP = {
 # head on each rank.
 TENSOR_PARALLEL_SIZE = DEVICE_TP
 
-# The LNC degree, set explicitly. It is the 0.32.0.1.3.0 default. At LNC 1 a
-# rank has 12 GiB of HBM; the text decoder has about 7.7 GB of BF16 weights,
-# about 1 GB per rank at TP 8.
+# The LNC degree, set explicitly (the vLLM Neuron 0.32.0.1.3.0 default).
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -142,15 +118,11 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
-    That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from the largest id it gets back. The tokenizer of the checkpoint has
-    200,019 base tokens (200,029 with the special tokens), and the model
-    scores 200,064 ids, so each step could return a different top-k subset
-    and the rows could get different lengths. This function requests all
-    ``vocab_size`` ids and builds each row with that length, the width of the
-    HF reference. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not
-    change.
+    Same as the plugin's ``create_offline_vllm_generate_fn``, except for the
+    row width. That helper requests ``tokenizer.vocab_size`` logprobs (200,019
+    for this tokenizer) and sizes each row from the largest id it gets back,
+    while the model scores 200,064 ids. This function requests all
+    ``vocab_size`` ids, so every row has the width of the HF reference.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -231,12 +203,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16. The reference loader reads config.json itself.
+    # is BF16; the reference loader reads config.json itself. ``model_id`` and
+    # ``golden_variant`` only build the golden cache key.
     model_config = SimpleNamespace(torch_dtype=torch.bfloat16)
     tokenizer = load_tokenizer(checkpoint)
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` keys the cache on the
-    # reference and the pinned revision.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -258,12 +228,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # trust_remote_code=True lets vLLM read config.json through the
-    # configuration code of the checkpoint repository (model_type "phi4mm").
-    # max_num_batched_tokens equals the model length, so a whole prompt
-    # prefills in one step and segmented prefill stays off. The two bucket
-    # lists pin compilation to the one shape this case uses.
-    # logical_nc_config sets the LNC degree of the engine and its workers.
+    # trust_remote_code=True reads config.json through the configuration code
+    # of the checkpoint repository (model_type "phi4mm"). max_num_batched_tokens
+    # equals the model length, so each prompt prefills in one step. The two
+    # bucket lists pin compilation to the one shape this case uses.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
