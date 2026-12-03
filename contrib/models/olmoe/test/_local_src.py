@@ -2,13 +2,12 @@
 # Created by Neuron Agentic Development (NAD)
 """Load this contrib model's ``src/`` package by file location.
 
-A contrib folder should keep working when it is copied into an application
-(``contrib/README.md``, "Modeling code must be self-contained"). A test that
-imports ``contrib.models.olmoe.src`` works only while the repository root is
-on ``sys.path``, and a plain ``import src`` collides with every other contrib
-model. This helper loads the sibling ``src/`` directory from its own file
-location instead, under the module name :data:`SRC_PACKAGE`, which is unique to
-this model.
+A test that imports ``contrib.models.olmoe.src`` works only while the
+repository root is on ``sys.path``, and a plain ``import src`` collides with
+every other contrib model. This helper loads the sibling ``src/`` directory from
+its own file location instead, under the module name :data:`SRC_PACKAGE`, which
+is unique to this model, so the folder keeps working when it is copied into an
+application.
 
 Load the helper itself by file location too, under a name unique to this
 model::

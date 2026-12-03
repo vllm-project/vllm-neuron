@@ -1,55 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib OLMoE model on Neuron.
+"""Integration test for the OLMoE contrib model, served through vLLM on Neuron.
 
-The test serves ``allenai/OLMoE-1B-7B-0924`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``allenai/OLMoE-1B-7B-0924`` with the implementation in
+``contrib/models/olmoe/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Scope
 -----
-* One trn2.48xlarge, TP 8 at LNC 2 (16 physical NeuronCores). OLMoE-1B-7B has
-  16 Q heads and 16 KV heads, so TP 8 gives 2 Q heads and 2 KV heads per rank.
-  The BF16 MoE kernels (``moe_cte`` shard_on_block and ``moe_block_tkg``) need
-  2 physical NeuronCores, so the test sets ``logical_nc_config`` to 2.
-* A model length of 4,096 tokens (``max_position_embeddings`` of the
-  checkpoint), at batch 1 and batch 4. ``max_num_batched_tokens`` equals the
-  model length, so each prompt prefills in one step.
-* Two short prompts and 16
-  decoded tokens for each prompt, with the template tolerance map. OLMoE has full causal attention
-  with RoPE and no sliding window, ALiBi or chunked attention, so the test has
-  no long-prompt case. Logit accuracy at longer prompts is untested.
+One trn2.48xlarge at TP 8 and LNC 2: each rank holds 2 of the 16 Q heads and
+2 of the 16 KV heads, and the BF16 MoE kernels (``moe_cte`` shard_on_block and
+``moe_block_tkg``) need the 2 physical NeuronCores of LNC 2. Both cases use the
+checkpoint's 4,096-token ``max_position_embeddings`` as the model length, with
+single-step prefill, and validate 16 decoded tokens for each of two short
+prompts. OLMoE has full causal attention with RoPE and no sliding window, ALiBi
+or chunked attention, so there is no long-prompt case; logit accuracy at longer
+prompts is untested.
 
-The test asserts ``result.passed``. It is true when every prompt passes its
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
-(``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
-check (``agg_bc``) passes.
+``result.passed`` is true when every prompt passes its two-way check against
+``TOL_MAP``, or the aggregate sigma ratio is at most 1.0, or the aggregate
+Bhattacharyya check passes.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM also ships an ``OlmoeForCausalLM``, so
-a spawned child would build vLLM's class instead. The test therefore fails
-early with an explanation unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
-``fork``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM also ships an
+``OlmoeForCausalLM``, so a spawned child would build vLLM's class instead; the
+test fails early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs Neuron hardware (16 physical NeuronCores). The first
-run compiles the Neuron graphs, so raise the engine-start and compile time
-limits::
+The first run compiles the Neuron graphs, so raise the engine-start and compile
+time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
         pytest contrib/models/olmoe/test/integration/test_model.py \
         -v -s --timeout=14400
 
-Set ``OLMOE_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision from the Hugging Face Hub.
+Set ``OLMOE_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it the test downloads that revision from the Hugging Face Hub.
 """
 
 import importlib.util
@@ -90,8 +84,7 @@ REVISION = "6d84c48581ece794365f2b8e9cfb043c68ade9c5"
 # A local snapshot of REVISION. When unset, the test downloads REVISION.
 CHECKPOINT_ENV = "OLMOE_CHECKPOINT_DIR"
 
-# One trn2.48xlarge, TP 8 at LNC 2: 16 Q heads and 16 KV heads, so each rank
-# has 2 Q heads and 2 KV heads.
+# One trn2.48xlarge, TP 8 at LNC 2 (see the module docstring).
 TENSOR_PARALLEL_SIZE = 8
 LOGICAL_NC_CONFIG = 2
 
@@ -108,8 +101,8 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The template tolerance map. The argmax (divergence) lower bound stays at the
-# strict 1e-5: a nonzero divergence is a real correctness bug and must not be
+# The template tolerance map. The argmax (divergence) lower bound stays strict
+# at 1e-5: a nonzero divergence is a real correctness bug and must not be
 # widened to hide it.
 TOL_MAP = {
     "5": (1e-5, 0.03),
