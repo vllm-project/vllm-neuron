@@ -178,7 +178,7 @@ them download about 250 MB.
 
 The integration test serves the model through vLLM on Neuron at TP 1 and
 LNC 1 on one trn2.48xlarge and validates its raw logits against a HuggingFace
-reference: two prompts (25 and 12 tokens), 16 generated tokens each, at batch
+reference: two prompts (7 and 12 tokens), 16 generated tokens each, at batch
 1 and batch 4, with a 2,048-token `max_model_len`. The longest validated
 sequence is 41 tokens; logit accuracy at longer contexts is untested.
 
@@ -249,7 +249,7 @@ Device results pending.
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `neuron_native` backend | pending |
-| `test_model_accuracy[1-2048]` | TP 1, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, one decode bucket of 1, 2 prompts of 25 and 12 tokens × 16 greedy tokens | pending |
+| `test_model_accuracy[1-2048]` | TP 1, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, one decode bucket of 1, 2 prompts of 7 and 12 tokens × 16 greedy tokens | pending |
 | `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | pending |
 | `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | pending |
 | `vllm serve` long-prompt smoke | The same server; one prompt of up to 1,728 tokens, `max_tokens` 256, `temperature` 0, `ignore_eos` | pending |

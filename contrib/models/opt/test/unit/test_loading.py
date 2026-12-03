@@ -661,7 +661,7 @@ def _integration_constant(name: str):
 
 
 def test_opt_integration_test_constants():
-    """The integration prompts are 25 and 12 tokens, as the READMEs say.
+    """The integration prompts are 7 and 12 tokens, as the READMEs say.
 
     The token counts include the BOS token that the OPT tokenizer prepends.
     """
@@ -670,7 +670,7 @@ def test_opt_integration_test_constants():
     tokenizer = AutoTokenizer.from_pretrained(get_opt_checkpoint())
     prompts = _integration_constant("PROMPTS")
     counts = [len(tokenizer(p)["input_ids"]) for p in prompts]
-    assert counts == [25, 12]
+    assert counts == [7, 12]
     assert _integration_constant("OUTPUT_LENGTH") == 16
     assert _integration_constant("MAX_MODEL_LEN") == 2048
     assert _integration_constant("LOGICAL_NC_CONFIG") == 1

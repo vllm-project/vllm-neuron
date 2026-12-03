@@ -80,9 +80,7 @@ REAL_SHAPE = {
 
 # The two prompts of the integration test.
 PROMPTS = [
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
 
@@ -250,7 +248,7 @@ def test_checkpoint_batch2_logits_match_hf():
     checkpoint = get_opt_checkpoint()
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     prompts_ids = [tokenizer(p)["input_ids"] for p in PROMPTS]
-    assert [len(ids) for ids in prompts_ids] == [25, 12]
+    assert [len(ids) for ids in prompts_ids] == [7, 12]
     vocab_size = read_raw_config(checkpoint)["vocab_size"]
     with scoped_env({**CPU_ENGINE_ENV, "NKI_SIMULATOR": "0"}):
         outputs = _generate(

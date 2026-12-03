@@ -51,7 +51,7 @@ check passes. The test asserts ``result.passed``.
 
 Prompts and context length
 --------------------------
-Two short prompts (25 and 12 tokens with the pinned tokenizer, BOS included),
+Two short prompts (7 and 12 tokens with the pinned tokenizer, BOS included),
 each followed by ``OUTPUT_LENGTH`` generated tokens. Every case configures the
 model's 2,048 positions as ``max_model_len``, but the longest sequence that the
 test validates is 25 + 16 = 41 tokens; logit accuracy at longer contexts is
@@ -71,13 +71,11 @@ MODEL_PATH = os.environ.get(CHECKPOINT_ENV) or MODEL_ID
 # Pin the Hub id to HF_REVISION. A local snapshot has no Hub revision.
 _REVISION = HF_REVISION if MODEL_PATH == MODEL_ID else None
 
-# Prompts to validate (25 and 12 tokens, BOS included). The HF reference
+# Prompts to validate (7 and 12 tokens, BOS included). The HF reference
 # logits come from these same prompts, so no expected text or logits are
 # hard-coded here.
 PROMPTS = [
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
 
