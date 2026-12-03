@@ -289,16 +289,18 @@ The image also has NKI 0.8.0+44686950052.g5b291982 and libtorch-neuronx-lite
 2.13.0.1.0.4452+284c23a0. The checkpoint is `stepfun-ai/Step-3.5-Flash` at
 revision `ab446a3de5e171ea341227e24bb1f090e1b771f7`: the integration test read
 a local snapshot of it through `STEP3P5_CHECKPOINT_DIR`, and the server loaded
-it by its Hub id with `--revision`. The workers log 24.00 GiB of HBM per
-logical NeuronCore and 8.36 GiB of model weights per rank.
+it by its Hub id with `--revision`. The integration test loaded the FP32 and
+CPU BF16 reference logits from `VLLM_NEURON_GOLDEN_CACHE_DIR`, so the case
+times do not include the CPU reference passes. The workers log 24.00 GiB of
+HBM per logical NeuronCore and 8.36 GiB of model weights per rank.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 23 passed, 0 failed, 0 skipped (99.56 s) |
-| `test_model_accuracy[1-2048]` | TP 64 with EP 16, LNC 2, BF16, batch 1, model length 2,048, single-step prefill, 3 prompts (7, 12 and 718 tokens) × 16 greedy tokens | PASSED (683.881 s) on the aggregate σ-ratio, 0.8733 ≤ 1.0. Prompts 1 and 2 pass the two-way check; prompt 3 is over K5 and K50 |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (839.588 s) on the aggregate σ-ratio, 0.8953 ≤ 1.0. Prompts 1 and 2 pass the two-way check; prompt 3 is over K5 |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 23 passed, 0 failed, 0 skipped (103.93 s) |
+| `test_model_accuracy[1-2048]` | TP 64 with EP 16, LNC 2, BF16, batch 1, model length 2,048, single-step prefill, 3 prompts (7, 12 and 718 tokens) × 16 greedy tokens | PASSED (699.816 s) on the aggregate σ-ratio, 0.8733 ≤ 1.0, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3. Prompts 1 and 2 pass the two-way check; prompt 3 is over K5 and K50 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (846.853 s) on the aggregate σ-ratio, 0.8953 ≤ 1.0, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3. Prompts 1 and 2 pass the two-way check; prompt 3 is over K5 |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/step_3_5_flash` | Passed, 3 of 3 prompts, 32 completion tokens each |
 | `vllm serve` long-prompt smoke | The same server, one 1,452-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,964 of the 2,048 positions), `finish_reason` `length`, 23.4 s |
 
@@ -333,11 +335,10 @@ prints batch row 0):
 
 Both cases pass `result.passed` on the aggregate σ-ratio, 0.8733
 (`[1-2048]`) and 0.8953 (`[4-2048]`), ≤ 1.0: prompt 3 fails its two-way check
-against `TOL_MAP`, and `agg_bc` fails. The test also asserts
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt; the device run of
-the test with these assertions is pending. Every prompt is within 1.5x of the CPU BF16 error against FP32 in both cases
-(`pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3), and for prompt 3 the largest
-Neuron error is below that of the CPU BF16 reference (0.72x L-inf, 0.70x L2).
+against `TOL_MAP`, and `agg_bc` fails. The asserted per-prompt checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` pass for 3 of 3 prompts in both
+cases, and for prompt 3 the largest Neuron error is below that of the CPU
+BF16 reference (0.72x L-inf, 0.70x L2).
 Other informational checks, both cases: `pp_max_linf_2.0x` and
 `pp_max_l2_2.0x` 3/3; `pp_static_0.03` and `pp_static_0.05` 1/3;
 `agg_linf_1.5x` and `agg_l2_1.5x` pass; `agg_linf_1.2x` and `agg_l2_1.2x`
