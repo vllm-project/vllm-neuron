@@ -242,8 +242,9 @@ in the server) and prefix caching off.
   the projector), quantized weights, FP8 KV cache, LoRA. vLLM Neuron
   0.32.0.1.3.0 reads the encoder-cache layout of a multimodal model only for
   the models in `vllm_neuron/model/registry.py`.
-- **Device:** TP 8 at LNC 1 only (CPU unit tests check the TP 1, 4 and 16 head
-  layouts); LNC 2, Trn3, other vLLM Neuron and Neuron SDK versions untested.
+- **Device:** TP 8 at LNC 1 only. The CPU unit tests run a tiny model at TP 8
+  and TP 2 and check the TP 1, 4 and 16 head layouts; LNC 2, Trn3, other vLLM
+  Neuron and Neuron SDK versions are untested.
 - **Context and batches:** the logit test validates two short prompts (6 and
   11 tokens, 16 generated tokens each, 27 positions at most) at model length
   2,048, batch 1 and 4. Logit accuracy for longer contexts, model lengths
