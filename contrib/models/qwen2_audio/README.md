@@ -270,7 +270,7 @@ kernels.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | Device results pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | Device results pending (CPU container of the same image: 28 passed, 0 failed, 0 skipped) |
 | `test_model_accuracy[1-2048]` | TP 4, LNC 1, audio encoder TP 4, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | Device results pending |
 | `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | Device results pending |
 | `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Device results pending |
