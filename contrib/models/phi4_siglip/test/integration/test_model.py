@@ -9,38 +9,27 @@ does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Phi4ForCausalLMV``; the registration replaces it. The
-registration reaches the engine core and the workers because they are forked
-from this process and inherit its registry. A spawned process would resolve
-vLLM's own class, so the test requires the ``fork`` start method. The test also
-registers the native ``phi4-siglip`` HF config class (``src/hf_config.py``),
-because the checkpoint's remote config code does not import on transformers 5.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``), replacing vLLM's own ``Phi4ForCausalLMV``. The
+registration reaches the engine core and the workers only through the ``fork``
+start method. The test also registers the native ``phi4-siglip`` HF config
+class (``src/hf_config.py``), because the checkpoint's remote config code does
+not import on transformers 5.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file, as
-text only. Each case prefills every prompt in one step
-(``max_num_batched_tokens`` equals the model length) and decodes
-``OUTPUT_LENGTH`` tokens. The decoder has full attention with no sliding window
-or other position-dependent attention feature, so the test has no long-prompt
-case. Contexts longer than these prompts are not validated by this test.
-
-Golden reference
-----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the transformers ``Phi3ForCausalLM`` with a ``Phi3Config`` built from the text
-fields of the checkpoint config, loaded from the text tensors of the checkpoint
+Prompts and golden reference
+----------------------------
+Two short text prompts, each prefilled in one step (``max_num_batched_tokens``
+equals the model length), then ``OUTPUT_LENGTH`` decoded tokens. The test has
+no long-prompt case. ``get_cached_reference_goldens`` computes (and caches) the
+HF reference logits on the host CPU: ``fp32_logits`` is the FP32 baseline, and
+``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
+The reference model is the transformers ``Phi3ForCausalLM`` built from the
+text fields and the text tensors of the checkpoint
 (``test/phi4_siglip_test_utils.py``). ``golden_variant`` keeps its cache key
-apart from a reference of the full multimodal model.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+apart from a reference of the full multimodal model. The test asserts
+``result.passed`` of ``multi_prompt_logit_validation``.
 
 Running
 -------
@@ -49,11 +38,11 @@ The test needs 2 logical NeuronCores at LNC 2 on one trn2.48xlarge:
     pytest contrib/models/phi4_siglip/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Set ``PHI4_SIGLIP_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, vLLM and the reference download the checkpoint (about 31 GB) from
-the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+Set ``PHI4_SIGLIP_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+without it, vLLM and the reference download the checkpoint from the
+HuggingFace Hub. A first run computes the HF references and compiles the
+graphs, which takes longer than the vLLM and compiler default timeouts, so the
+test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -66,12 +55,7 @@ import torch
 
 
 def _load_local_src():
-    """Load this model folder's ``test/_local_src.py`` by file location.
-
-    Every contrib model ships a file with this name, so a plain
-    ``import _local_src`` would bind whichever copy entered ``sys.modules``
-    first. The per-model name used here cannot collide.
-    """
+    """Load this model folder's ``test/_local_src.py`` under a per-model name."""
     name = "contrib_phi4_siglip_local_src"
     if name not in sys.modules:
         path = pathlib.Path(__file__).resolve().parents[1] / "_local_src.py"
@@ -99,9 +83,8 @@ _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 
 # 40 Q heads and 10 KV heads. TP 2 gives each rank 20 Q heads and 5 KV heads.
 TENSOR_PARALLEL_SIZE = 2
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, which gives each rank 12 GiB
-# of HBM. The BF16 text weights take about 15 GB per rank at TP 2, so the test
-# runs at LNC 2 (24 GiB per rank) and sets the degree explicitly.
+# The BF16 text weights take about 15 GB per rank at TP 2, more than the 12 GiB
+# per rank at the vLLM Neuron 0.32 default of LNC 1, so the test runs at LNC 2.
 LOGICAL_NC_CONFIG = 2
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -146,9 +129,7 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``Phi4ForCausalLMV`` class, which has no
+    A spawned child resolves vLLM's own ``Phi4ForCausalLMV``, which has no
     ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
@@ -230,7 +211,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * async_scheduling=False keeps logprobs available. The async path returns
     #     before it computes logprobs, so generate_fn gets no logits.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic, so every run compares the same token sequence.
     #
     # max_num_batched_tokens equals seq_len, so each prompt prefills in one
     # step. The two bucket lists pin compilation to the one shape this case

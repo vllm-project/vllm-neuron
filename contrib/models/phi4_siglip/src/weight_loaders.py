@@ -74,8 +74,8 @@ def phi3_gate_up_weight_loader(
 ) -> SafetensorsWeightLoader:
     """Shard one half of the fused Phi-3 gate/up weight for one rank.
 
-    The checkpoint weight is ``[2 * I, H]`` with gate rows first. The
-    upstream math is ``up * silu(gate)``. Rank ``r`` takes rows
+    The checkpoint weight is ``[2 * I, H]`` with gate rows first. The MLP
+    computes ``up * silu(gate)``. Rank ``r`` takes rows
     ``[r * I / n, (r + 1) * I / n)`` of the selected half. The result is
     transposed to ``[H, I / n]``.
 

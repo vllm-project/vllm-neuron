@@ -61,8 +61,7 @@ The checkpoint fuses `self_attn.qkv_proj.weight` (`[q | k | v]` rows) and
 `mlp.gate_up_proj.weight` (`[gate | up]` rows). A contiguous row slice would
 give rank 0 only Q (or only gate), so `weight_loaders.py` takes the head slice
 of Q, K and V, and the intermediate slice of the gate half and of the up half,
-for each rank. The
-other weights use the shared `sharding_weight_loader` and
+for each rank. The other weights use the shared `sharding_weight_loader` and
 `sharding_weight_loader_with_padding` of `vllm_neuron.utils.weight_loader`.
 
 ## KV cache
@@ -101,8 +100,8 @@ per rank and needs LNC 2 (24 GiB per logical NeuronCore).
 | Backend | `neuron_native` only. |
 | Text generation | The integration test (TP 2, LNC 2, model length 4096, two short prompts, batch 1 and 4) has device results pending. The CPU tiny end-to-end test runs the full pipeline at TP 2. |
 | Image input | Not supported. The vision tower and the projector are not part of this directory. |
-| Tensor parallelism | TP 2 at LNC 2 is the integration test configuration (device results pending). TP 1 is only built in the CPU tests. |
-| Context length | The integration test uses two prompts of 6 and 11 tokens at a 4096-token model length; the long-prompt serve smoke (device results pending) sends a prompt of up to 3008 tokens. Contexts past 4096 tokens, up to the 32768 positions of the config, are untested. |
+| Tensor parallelism | TP 2 at LNC 2 is the integration test configuration. TP 1 is only built in the CPU tests. |
+| Context length | The integration test uses two prompts of 6 and 11 tokens at a 4096-token model length; the long-prompt serve smoke sends a prompt of up to 3008 tokens. Contexts past 4096 tokens, up to the 32768 positions of the config, are untested. |
 | Single-step prefill | The integration test configuration. Runs in the CPU tiny end-to-end test. |
 | Chunked prefill with segmented prefill | The code path is present. No test covers it. |
 | Weight dtype | BF16. Quantization is refused. |
