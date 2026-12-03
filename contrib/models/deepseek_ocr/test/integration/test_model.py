@@ -3,45 +3,32 @@
 """Integration test for the DeepSeek-OCR text decoder contrib model on Neuron.
 
 The test serves ``deepseek-ai/DeepSeek-OCR`` (the text decoder and the LM
-head) through vLLM with the ``vllm-neuron`` plugin and compares the raw
-per-token logits with a golden reference, as ``contrib/models/template``
-does.
+head) through vLLM on Neuron and compares the raw per-token logits with a
+golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. Each prompt
+prefills in one step and decodes ``OUTPUT_LENGTH`` tokens. The decoder has
+full attention only, so there is no long-prompt case.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``DeepseekOCRForCausalLM``; the registration replaces
-it. The registration reaches the engine core and the workers because they are
-forked from this process and inherit its registry. A spawned process would
-resolve vLLM's own class, so the test requires the ``fork`` start method.
-
-Prompts
--------
-The two short text prompts of the merged contrib tests, defined in this file.
-Each case prefills every prompt in one step (``max_num_batched_tokens`` equals
-the model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test. The test sends no image.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). This replaces vLLM's own multimodal class for
+``DeepseekOCRForCausalLM``. The engine core and the workers inherit the
+registration because they are forked from this process; a spawned child would
+resolve vLLM's class, so the test requires the ``fork`` start method.
 
 Golden reference
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the reference logits on
 the host CPU: ``fp32_logits`` is the FP32 greedy baseline, and
 ``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
-The HF modeling code of the checkpoint is remote code with no
-``AutoModelForCausalLM`` entry, and the transformers ``DeepseekV2ForCausalLM``
-implements only the latent-attention variant, so the test passes the
-``model_loader`` of ``test/deepseek_ocr_reference.py``: an independent
-PyTorch transcription of the upstream DeepseekV2 text decoder without latent
-attention, which reads the checkpoint directly. ``GOLDEN_VARIANT`` keeps its
-goldens apart in the golden cache.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+The checkpoint's HF modeling code has no ``AutoModelForCausalLM`` entry, and
+the transformers ``DeepseekV2ForCausalLM`` implements only the latent-attention
+variant, so the test passes the ``model_loader`` of
+``test/deepseek_ocr_reference.py``, an independent PyTorch transcription of the
+upstream DeepseekV2 text decoder without latent attention.
 
 Running
 -------
@@ -51,11 +38,8 @@ The test needs 2 NeuronCores at LNC 1 on one trn2.48xlarge:
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
 Set ``DEEPSEEK_OCR_CHECKPOINT_DIR`` to a local snapshot of the pinned
-revision. Without it, the test downloads the pinned revision (about 6.7 GB)
-from the HuggingFace Hub and serves the local snapshot. A first run computes
-the references on the host CPU and compiles the graphs, which can take longer
-than the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+revision; without it, the test downloads that revision (about 6.7 GB) from the
+HuggingFace Hub.
 """
 
 import importlib.util
@@ -93,20 +77,13 @@ _reference = _local_src.helper("deepseek_ocr_reference")
 ARCHITECTURE = "DeepseekOCRForCausalLM"
 
 MODEL_ID = "deepseek-ai/DeepSeek-OCR"
-# The HF revision that the tests and the README pin. Without
-# DEEPSEEK_OCR_CHECKPOINT_DIR, the test downloads this revision and serves the
-# local snapshot.
+# The HF revision that the tests and the README pin.
 REVISION = "9f30c71f441d010e5429c532364a86705536c53a"
 
-# 10 Q heads and 10 KV heads of head_dim 128. TP 2 gives each rank 5 Q heads
-# and 5 KV heads, half of the dense MLP and the shared experts, and half of
-# the intermediate dimension of each of the 64 routed experts.
+# TP 2 gives each rank 5 Q heads, 5 KV heads and half of the intermediate
+# dimension of every MLP and expert.
 TENSOR_PARALLEL_SIZE = 2
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and LM head weights (about 5.9 GB) take about 3 GB per rank at
-# TP 2.
+# Set explicitly: a Kubernetes device plugin can set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The reference logits are computed from these same
@@ -119,10 +96,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -130,9 +107,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the graphs and computes the references, and vLLM's
-# defaults (600 s for the engine start, 600 s for the compile of one graph,
-# 300 s for one model execution) can be too short for that.
+# The first start compiles the graphs and computes the references, which can
+# exceed vLLM's default timeouts. Applied only where the variable is unset.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -169,16 +145,11 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The DeepSeek-OCR tokenizer has 128,000 base tokens (128,827 with
-    the added tokens), and the model scores 129,280 ids, so each step would
-    return a different subset and rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference.
-
-    The reference decodes ``output_length`` tokens without stopping at an
-    end-of-sequence token, so this function sets ``ignore_eos`` to decode the
-    same number of tokens.
+    ``tokenizer.vocab_size`` logprobs, but the DeepSeek-OCR tokenizer has
+    128,000 base tokens and the model scores 129,280 ids. This function
+    requests all ``vocab_size`` ids and builds every row at that width, the
+    width of the reference. ``ignore_eos`` matches the reference, which decodes
+    ``output_length`` tokens without stopping.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -227,7 +198,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 (through ``replicate_to_batch_size``) at a 2048-token
-# model length. Each pair compiles its own graphs, so the list stays short.
+# model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -256,30 +227,27 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     for key, value in _COMPILE_TIMEOUTS.items():
         os.environ.setdefault(key, value)
 
-    # Register the contrib architecture before the engine builds the model.
     # Pass the class, not a "module:Class" string: vLLM inspects a string
-    # entry by importing the module in a new subprocess, which cannot import a
-    # module loaded from a file location.
+    # entry by importing it in a new subprocess, which cannot import a module
+    # loaded from a file location.
     ModelRegistry.register_model(ARCHITECTURE, _local_src.load().DeepseekOCRForCausalLM)
 
     # A local snapshot of REVISION: DEEPSEEK_OCR_CHECKPOINT_DIR, or a download.
     assert _reference.REVISION == REVISION
     model_path = _reference.resolve_checkpoint_dir()
     text_config = _reference.text_config_dict(model_path)
-    # The checkpoint is BF16, the dtype that the engine serves. The reference
-    # reads config.json itself, so the goldens need the target dtype only.
+    # The reference reads config.json itself; the goldens need only the dtype.
     assert text_config["torch_dtype"] == "bfloat16"
     model_config = SimpleNamespace(torch_dtype=torch.bfloat16)
     vocab_size = text_config["vocab_size"]
-    # The tokenizer is a plain LlamaTokenizerFast. trust_remote_code=False
-    # keeps transformers from asking about the remote code of the config.
+    # A plain LlamaTokenizerFast; trust_remote_code=False skips the prompt
+    # about the config's remote code.
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # Compute (or load from cache) the reference logits for PROMPTS.
-    # ``model_id`` only builds the golden cache key, so it stays the Hub id
-    # while the checkpoint is a local snapshot.
+    # ``model_id`` only keys the golden cache.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=model_path,

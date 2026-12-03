@@ -331,16 +331,9 @@ def test_weight_shards_reconstruct_checkpoint(tiny_checkpoint, executor):
 def test_router_matches_reference_gate(tiny_checkpoint, executor):
     """The router gives the dense top-k affinities of the reference gate.
 
-    The comparison is exact, so both sides must sum the float32 gate logits
-    (a dot product over the 1280 hidden values) in the same order. The ranks
-    run with the intra-op thread count of the executor workers (one), and
-    this process runs with the default count of the host, which follows its
-    CPU count. The BLAS does not promise the same float32 GEMM bits at another
-    thread count: with many threads it can split the sum over the hidden dim
-    and add the partial sums in another order, which changes the last bits of
-    the affinities. Whether it does depends on the host CPU and its CPU count.
-    So the reference gate runs here with the thread count of the ranks, and
-    both sides make the same GEMM call on any host.
+    The comparison is exact, so the reference gate runs at the intra-op thread
+    count of the ranks: the BLAS can sum the float32 gate logits in another
+    order at another thread count, which changes their last bits.
     """
     torch.manual_seed(0)
     hidden = torch.randn(64, HIDDEN).to(torch.bfloat16)

@@ -83,8 +83,7 @@ vision tensors stay on disk.
 Each `NF.*` call picks the NKI kernel or its PyTorch fallback itself. At
 LNC 1, the plugin's gates send `NF.moe_cte` (`shard_on_block`) and
 `NF.moe_block_tkg` to their PyTorch fallbacks, because those kernels need 2
-cores for BF16 weights, and the plugin logs an `[lnc1-fallback]` warning for
-each (the validation run logged both).
+cores for BF16 weights, and log an `[lnc1-fallback]` warning for each.
 
 ## Parallelism
 
@@ -96,8 +95,8 @@ each (the validation run logged both).
   token count that is larger than the TP degree and a multiple of it.
 - The TP degree must divide the Q heads, the intermediate sizes (6848, 896
   and 1792) and the vocabulary, and must divide the KV heads or be a
-  multiple of them. For DeepSeek-OCR that leaves TP 1 and 2. Only TP 2 is
-  the tested setup.
+  multiple of them. For DeepSeek-OCR that leaves TP 1 and 2; TP 2 is the
+  tested one.
 - Expert parallelism is not implemented; the factory rejects
   `--enable-expert-parallel`.
 
@@ -111,28 +110,26 @@ normalization, a routed scale other than 1.0, `moe_layer_freq` other than 1,
 attention bias, an activation other than SiLU, tied embeddings, a RoPE type
 other than `default`, a dtype other than BF16, a quantization other than
 BF16, expert parallelism, and a TP degree that does not fit the sizes (see
-Parallelism). Without segmented prefill, the
-prefill attention sees only the tokens of the current step, so the factory
-rejects `max_num_batched_tokens` smaller than `max_model_len` in that case.
+Parallelism). Without segmented prefill, the prefill attention sees only the
+tokens of the current step, so the factory rejects `max_num_batched_tokens`
+smaller than `max_model_len` in that case.
 The forward raises an error for speculative decoding metadata, prompt
 embeddings and LoRA adapter ids.
 
 ## Feature status
 
-The rows below say which test covers each path. The rows that name the
-integration test or the serve smoke ran on vLLM Neuron 0.32.0.1.3.0 on one
-trn2.48xlarge at TP 2 and LNC 1 (see the validation report in
-`../README.md`).
+"Device" means the integration test or the serve smoke of the validation
+report in `../README.md` (vLLM Neuron 0.32.0.1.3.0, one `trn2.48xlarge`, TP 2,
+LNC 1); "CPU" means a unit test under `../test/unit/`.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 at TP 2 and LNC 1 (two short prompts, within every two-way bound at batch 1 and batch 4). CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (prompts of 7 and 12 tokens). The serve smoke and the long-prompt serve smoke (a 1,452-token prompt in one step) used it and check only the token counts. CPU: `test/unit/test_tiny_model_cpu.py` |
-| Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the integration case `[4-2048]` on vLLM Neuron 0.32.0.1.3.0 (each prompt in 4 rows); other batch sizes are untested in the logit test. CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (7 and 12 tokens plus 16 generated tokens) |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 8192) | Logits untested beyond 28 tokens (the 12-token prompt plus 16 generated tokens). The long-prompt serve smoke reached 1,964 tokens (1,452 prompt and 512 generated tokens) and checks only the token counts and the finish reason. Model lengths above 2048 are untested |
-| On-device greedy sampling | Used by the integration test (`all_greedy`) on vLLM Neuron 0.32.0.1.3.0. CPU: `test/unit/test_engine_cpu.py` |
+| BF16 text generation | Device: two short prompts at batch 1 and batch 4, within every two-way bound. CPU: `test_tiny_model_cpu.py`, `test_engine_cpu.py` |
+| One-step prefill (segmented prefill off) | Device: prompts of 7 and 12 tokens; the long-prompt serve smoke prefilled 1,452 tokens in one step (token counts checked only). CPU: `test_tiny_model_cpu.py` |
+| Segmented prefill | Implemented; CPU only (`test_tiny_model_cpu.py`) |
+| Batch decode | Device: batch 4 (`[4-2048]`). CPU: batch 2 in `test_tiny_model_cpu.py` |
+| Contexts beyond 28 tokens; model lengths above 2048 (up to 8192) | Logits untested beyond 28 tokens. The long-prompt serve smoke reached 1,964 tokens and checks only the token counts and the finish reason. Model lengths above 2048 are untested |
+| On-device greedy sampling | Device: integration test (`all_greedy`). CPU: `test_engine_cpu.py` |
 | Non-greedy on-device sampling | Untested |
 | Image input (the SAM and CLIP vision encoder), OCR | Not implemented |
 | Expert parallelism | Not implemented (the factory rejects it) |
