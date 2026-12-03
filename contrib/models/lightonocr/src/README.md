@@ -128,14 +128,15 @@ the image as pixel data.
 
 | Feature | Status |
 |---|---|
-| OCR request (one image and an instruction), BF16 | Supported; covered by the integration test (a 1176 x 1540 page, 9240 patches, 2310 image tokens), device results pending; CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 392 x 504 image) |
-| Text prompt, model length 4096 | Covered by the integration test, device results pending |
-| Contexts above 2,345 tokens (the OCR prompt plus 16 generated tokens), model length above 4096 | Untested |
-| One-step prefill (segmented prefill off) | Used by the integration test, device results pending |
-| Batch decode | Covered by the batch-4 integration case, device results pending |
+| OCR request (one image and an instruction), BF16 | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 at TP 8 and LNC 1, batch 1 and 4 (a 1176 x 1540 page, 9240 patches, 2310 image tokens, 16 generated tokens), through `LLM.generate`; not run through `vllm serve`. CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, 392 x 504 image) |
+| Text prompt, model length 4096 | Covered by the integration test on 0.32.0.1.3.0 (`The color of the sky is`, 16 generated tokens); the serve smokes on 0.32.0.1.3.0 ran three short prompts and one 2,311-token prompt with no reference comparison |
+| Contexts above 2,345 tokens (the OCR prompt plus 16 generated tokens) | No logit check; the long-prompt serve smoke reached 2,823 positions with no reference comparison |
+| Contexts above 2,823 tokens, model length above 4096 | Untested |
+| One-step prefill (segmented prefill off) | Used by the integration test and the serve smokes on 0.32.0.1.3.0 (prompts of up to 2,329 tokens) |
+| Batch decode | Covered by the batch-4 integration case on 0.32.0.1.3.0 (decode graph for 4 sequences) |
 | Segmented (chunked) prefill | In the code, untested |
 | More than one image in one prompt | Untested |
-| On-device greedy sampling | Used by the integration test |
+| On-device greedy sampling | Used by the integration test and the serve smokes on 0.32.0.1.3.0 |
 | Non-greedy on-device sampling | Untested |
 | Precomputed image embeddings, disaggregated encoder | Not supported |
 | Quantization, FP8 KV cache | Not implemented |
