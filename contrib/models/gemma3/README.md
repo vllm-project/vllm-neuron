@@ -223,28 +223,19 @@ in Docker, raise the limit (for example `docker run --shm-size=1g`).
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `EssentialAI/rnj-1-instruct` at the pinned revision
-`5ef96d7a82b2bff8009192979432c9bc64e870cd` (a local snapshot through
-`GEMMA3_CHECKPOINT_PATH` for the integration test, the Hub id with
-`--revision` for the server). The environment set
-`NEURON_LOGICAL_NC_CONFIG=2`; the test and the server both logged that
-`additional_config.logical_nc_config` is 1 and ran at LNC 1. Each worker
-logged 12.00 GiB of HBM per logical NeuronCore and 2.06 GiB of model weights.
+Checkpoint: `EssentialAI/rnj-1-instruct` at the pinned revision `5ef96d7a82b2bff8009192979432c9bc64e870cd`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 26 passed, 0 skipped (18.63 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, max model length 2,048, 2 prompts of 7 and 12 tokens × 16 greedy tokens | PASSED (177.223 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (238.664 s) |
-| `vllm serve` smoke | The serve command under Usage, with `VLLM_NEURON_BACKEND=neuron_native`, after `pip install --no-deps -e contrib/models/gemma3` (the server log names `gemma3_neuron.model` as the model module) | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, a 1,454-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,966 of the 2,048 positions), `finish_reason` `length`, 9.7 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 26 passed |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, max model length 2,048, 2 prompts of 7 and 12 tokens × 16 greedy tokens | PASSED, 2/2 prompts within bounds |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within bounds |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/gemma3` | Passed, 3 of 3 prompts, 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, a 1,454-token prompt (a synthetic ledger of 54 trade records), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 512 completion tokens (1,966 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
-
-Neuron against the CPU BF16 reference; token = generated token (0 is the
-first).
 
 | Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
 |---|---|---|---|---|---|---|---|
@@ -253,29 +244,15 @@ first).
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0076 at token 7 | 0.0105 at token 11 | 0.0124 at token 1 | 0.0168 at token 2 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0190 at token 15 | 0.0190 at token 15 | 0.0190 at token 15 | 0.0192 at token 13 | 0.0000 (none) |
 
-Every generated token of every batch row passed, and the per-row maxima of
-`[4-2048]` are the same in all 4 rows. Both cases pass on the per-prompt
-two-way check (2/2 prompts); the aggregate checks do not pass (σ-ratio
-1.0645 > 1.0, and `agg_bc` FAIL: the cross-prompt Bhattacharyya coefficient
-is below 0.99 at generated tokens 11 (0.9843) and 15 (0.9394)).
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0 (the same in both cases):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]`, `[4-2048]` | 1/2 | 0.0155 | 0.0163 | 1.05x | 0.0352 | 0.0375 | 1.07x |
-| `[1-2048]`, `[4-2048]` | 2/2 | 0.0163 | 0.0179 | 1.10x | 0.0313 | 0.0319 | 1.02x |
-
-The informational per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
-(Neuron maximum below 1.5 × the CPU BF16 maximum, over every batch row and
-generated token) are 2/2 in both cases.
+Neuron against the CPU BF16 reference over the 16 generated tokens (token 0
+is the first); the `[4-2048]` maxima are the same in all 4 batch rows. Both
+cases pass on the per-prompt two-way check (2/2 prompts); the aggregate
+σ-ratio is 1.0645 (> 1.0) and `agg_bc` fails.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. First 60 characters of each output, as a Python string literal:
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt.
+First 60 characters of each output, as a Python string literal:
 
 | Prompt | Output |
 |---|---|
@@ -288,26 +265,15 @@ completion starts `' The ledger contains 54 records of trade activities at vario
 
 ### Exceptions
 
-- **Untested on Neuron:** TP sizes other than 8 (TP 1 and TP 2 run only in
-  the CPU unit tests, with a tiny model; TP 4 and TP 16 only as head splits),
-  LNC 2, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
-- **Context.** Logits are validated only for the first 16 generated tokens
-  of the two short prompts (sequences of at most 28 tokens), at a 2048-token
-  model length and batch sizes 1 and 4; the 512-token completion of the
-  long-prompt smoke is not checked against a reference. Model lengths above
-  2048 (the checkpoint has 32768 positions) are untested. The CPU RoPE test
-  checks the YaRN table to position 32767, but no Neuron run goes past 1,966
-  positions, so none reaches the 8192 of the YaRN
-  `original_max_position_embeddings`.
-- **Segmented prefill** (a token budget below the model length) is CPU-tested
-  only. The factory refuses chunked prefill without segmented prefill.
-- **Not tested:** quantized checkpoints, the FP8 KV cache, prefix caching,
-  LoRA, speculative decoding, pipeline or data parallelism, non-greedy
-  on-device sampling (every smoke request set `temperature` 0), asynchronous
-  scheduling, and dataset evaluation (for example GSM8K or MMLU).
-- **The offline `LLM(...)` example was not run as written.** The integration
-  test builds `LLM(...)` with the same parallelism, length, prefill and LNC
-  arguments, plus its own registration, the logit arguments and one decode
-  batch bucket per case.
-- **Sliding-window checkpoints are not supported:** the factory rejects
-  `sliding_attention` layers (see [Example Checkpoints](#example-checkpoints)).
+- **Untested on Neuron:** TP other than 8 (TP 1 and TP 2 run only in the CPU unit tests, with a
+  tiny model), LNC 2, pipeline or data parallelism, Trn3, and other vLLM Neuron versions.
+- **Context:** logits are validated only for sequences of at most 28 tokens; model lengths above
+  2048 and positions past 1,966 (so YaRN's 8192-token original context) are untested on Neuron.
+- **Prefill:** segmented prefill (a token budget below the model length) is CPU-tested only; the
+  factory rejects chunked prefill without it.
+- **Not tested:** quantized checkpoints, the FP8 KV cache, prefix caching, LoRA, speculative
+  decoding, non-greedy sampling, asynchronous scheduling, and dataset evaluation (GSM8K, MMLU).
+- **The offline `LLM(...)` example was not run as written;** the integration test builds
+  `LLM(...)` with the same parallelism, length, prefill and LNC arguments.
+- **Not supported:** sliding-window layers (so the Google Gemma 3 text checkpoints) and the
+  multimodal `Gemma3ForConditionalGeneration`.

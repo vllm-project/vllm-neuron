@@ -79,8 +79,7 @@ rank two, and TP 16 gives each rank one KV head that two ranks share
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 The device run used TP 8 at LNC 1, the default LNC of vLLM Neuron
-0.32.0.1.3.0: 8 of the 128 logical NeuronCores of a `trn2.48xlarge`, with
-12 GiB of HBM per rank.
+0.32.0.1.3.0: 8 of the 128 logical NeuronCores of a `trn2.48xlarge`.
 
 ## Prefill attention
 
