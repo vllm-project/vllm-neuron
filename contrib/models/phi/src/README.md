@@ -129,7 +129,7 @@ covers it. "Not run" means the code path exists but no test runs it.
 | Dense and fc2 biases added before the residual (BF16 add order) | CPU: `test_decoder_layer_adds_biases_before_residual` (prefill and decode). |
 | LM head bias on every rank | CPU: `test_lm_head_keeps_presharded_bias`, and the TP 2 end-to-end test. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Device: the integration test uses both. CPU: the tiny end-to-end test. |
-| Registration through the plugin entry point | Device: the `vllm serve` smokes, after `pip install --no-deps -e contrib/models/phi`. CPU: `test_plugin_entry_point_and_lazy_registration`. |
+| Registration through the plugin entry point | Device: the `vllm serve` smokes. CPU: `test_plugin_entry_point_and_lazy_registration`. |
 | Prefix caching | Not run. Every test and command disables it. |
 | Speculative decoding | Not run. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`. |
 | `qk_layernorm`, tied embeddings, GQA | Not implemented; the factory refuses them. |
