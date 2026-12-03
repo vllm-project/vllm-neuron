@@ -4,59 +4,48 @@
 
 The test serves ``dots-studio/dots.ocr`` (the vision tower and the Qwen2 text
 stack) through vLLM with the ``vllm-neuron`` plugin and compares the raw
-per-token logits with a HuggingFace golden reference, as
-``contrib/models/template`` does.
+per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``DotsOCRForCausalLM``; the registration replaces it.
-The registration reaches the engine core and the workers because they are
-forked from this process and inherit its registry. A spawned process would
-resolve vLLM's own class, so the test requires the ``fork`` start method.
-
-The checkpoint ships its config class as remote code
-(``configuration_dots.py``), so the engine runs with ``trust_remote_code``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The registration replaces vLLM's own class for
+``DotsOCRForCausalLM``. It reaches the engine core and the workers because
+they are forked from this process; a spawned process would resolve vLLM's
+class, so the test requires the ``fork`` start method. The checkpoint ships
+its config class as remote code, so the engine runs with
+``trust_remote_code``.
 
 Prompts
 -------
-Three prompts, all defined in this file and in ``test/dots_ocr_reference.py``:
+1. and 2. Two short text prompts, ``PROMPTS`` (6 and 11 tokens).
+3. An OCR request: a 448 x 448 document page drawn in code and the
+   instruction ``OCR_QUESTION`` in the checkpoint's chat template (both from
+   ``test/dots_ocr_reference.py``). The processor keeps the size, so the
+   vision tower runs 1024 patches (32 x 32) in its 2048-row attention block,
+   and the 268-token prompt has 256 image tokens.
 
-1. and 2. Two short text prompts, ``PROMPTS``.
-3. An OCR request: a document page of 448 x 448 pixels, drawn in code, and
-   the instruction ``OCR_QUESTION`` in the checkpoint's chat template. The
-   processor keeps the size, so the vision tower runs 1024 patches (32 x 32)
-   in its 2048-row attention block, and the prompt has 256 image tokens.
-
-Each case prefills every prompt in one step (``max_num_batched_tokens``
-equals the model length, so segmented prefill is off) and decodes
-``OUTPUT_LENGTH`` tokens. The text stack has full attention with no sliding
-window or other position-dependent attention feature, so the test has no
-long-prompt case. The text prompts have 6 and 11 tokens and the OCR prompt has
-268 tokens; longer contexts are not validated by this test.
+Each prompt prefills in one step and decodes ``OUTPUT_LENGTH`` tokens.
+Contexts longer than these prompts are not validated by this test.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` caches the HF reference logits, which a
-``compute_fn`` of this file computes on the host CPU: the transformers
-``Qwen2ForCausalLM`` class for the text stack, and the remote-code
-``DotsVisionTransformer`` of the checkpoint for the image embeddings (the
-remote-code ``DotsOCRForCausalLM`` is not used). ``fp32_logits`` is the FP32
-greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the
-FP32 greedy sequence. The cache key holds the SHA-256 of the page pixels, and
-``golden_variant`` keeps the key apart from a text-only reference.
+``get_cached_reference_goldens`` caches the HF reference logits, which
+``_reference.compute_goldens`` computes on the host CPU: the transformers
+``Qwen2ForCausalLM`` for the text stack and the checkpoint's remote-code
+``DotsVisionTransformer`` for the image embeddings. ``fp32_logits`` is the
+FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along
+the FP32 greedy sequence. The cache key holds the SHA-256 of the page pixels,
+and ``golden_variant`` keeps it apart from a text-only reference.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It
-is true when every prompt passes the two-way check against ``TOL_MAP``, or
-when the aggregate sigma ratio is at most 1.0, or when the aggregate
-Bhattacharyya check passes. Because that can pass on the aggregate alone, the
-test then asserts the per-prompt FP32 checks of ``PER_PROMPT_CHECKS`` for
-every prompt. It also asserts that vLLM expands the image placeholder to the
-same token ids as the HF prompt.
+``result.passed`` of ``multi_prompt_logit_validation`` holds when every prompt
+passes the two-way check against ``TOL_MAP`` or when an aggregate check
+passes, so the test also asserts the per-prompt FP32 checks of
+``PER_PROMPT_CHECKS`` for every prompt, and that vLLM expands the image
+placeholder to the same token ids as the HF prompt.
 
 Running
 -------
@@ -66,11 +55,10 @@ The test needs 2 NeuronCores at LNC 1 on one trn2.48xlarge:
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
 Set ``DOTS_OCR_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 6.1 GB) from the
-HuggingFace Hub and serves the local snapshot. A first run computes the HF
-references on the host CPU and compiles the graphs, which can take longer than
-the vLLM and compiler default timeouts, so the test raises them
-(``_COMPILE_TIMEOUTS``) unless they are set.
+Without it, the test downloads that revision (about 6.1 GB) from the
+HuggingFace Hub. The first run computes the HF references and compiles the
+graphs, which can take longer than the vLLM and compiler default timeouts, so
+the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -150,10 +138,10 @@ PAGE_IMAGE_TOKENS = 256
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),

@@ -69,17 +69,17 @@ the three interfaces, with the values of this model.
 
 | Feature | Status |
 |---|---|
-| Text stack (28 Qwen2 layers, GQA 12 Q / 2 KV) | Implemented; device test `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (TP 2, LNC 1, batch 1 and 4: `result.passed` on the aggregate σ-ratio, then the asserted `PER_PROMPT_CHECKS` at 3/3) |
+| Text stack (28 Qwen2 layers, GQA 12 Q / 2 KV) | Implemented; device test `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (TP 2, LNC 1, batch 1 and 4) |
 | Vision tower (42 layers), one image per prompt | Implemented; device test: the OCR prompt of `test/integration/test_model.py`, one 448 x 448 page sent through `LLM.generate`. Image requests through the server are untested |
 | Bias on Q, K and V | Implemented; CPU unit tests (`test_tiny_model_cpu.py`) and the device test |
 | Untied LM head | Implemented; CPU unit tests and the device test |
 | Tensor parallelism | TP 2 at LNC 1 is the only device setup (integration test and serve smoke). The CPU unit tests run TP 1 and TP 2 with a tiny checkpoint |
 | Encoder tensor parallelism | Encoder TP 2 is the only device setup (integration test). The CPU unit tests run encoder TP 1 and 2 with a tiny checkpoint |
-| LNC | LNC 1 on a device. LNC 2 is untested on a device. The tiny CPU end-to-end test (`test_tiny_e2e_cpu.py`) sets LNC 1 for its engine. The other CPU unit tests run at the LNC of the host, LNC 2 in the validation run |
+| LNC | LNC 1 on a device; LNC 2 is untested on a device. `test_tiny_e2e_cpu.py` sets LNC 1 for its engine; the other CPU unit tests run at the LNC of the host |
 | Sequence-parallel prefill | Implemented (TP > 1) |
-| One-step prefill (`--max-num-batched-tokens` = `--max-model-len`) | Device test (prompts of up to 268 tokens) and serve smoke (text prompts of up to 248 tokens) |
+| One-step prefill (`--max-num-batched-tokens` = `--max-model-len`) | Device test and serve smoke |
 | Segmented (chunked) prefill | Implemented; untested |
-| Context length | 2048-token model length; the logit test validates up to 284 positions (268 + 16). The long-prompt serve smoke runs 760 positions (248 + 512) and checks only the token counts and the finish reason. Logit accuracy at longer contexts is untested |
+| Context length | 2048-token model length; the logit test validates up to 284 positions (268 + 16). Logit accuracy at longer contexts is untested |
 | On-device greedy sampling | Device test and serve smoke (`"all_greedy": true`) |
 | BF16 | The only dtype |
 | Video input | Not implemented |
