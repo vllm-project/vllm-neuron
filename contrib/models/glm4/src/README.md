@@ -101,40 +101,34 @@ LNC 2.
 
 ## Feature status
 
-The statuses come from the code in this folder and from what the tests in
-`test/` run. The device results are in the validation report of the model
-folder's `README.md` (vLLM Neuron 0.32.0.1.3.0, one `trn2.48xlarge`, TP 8 at
-LNC 2, a 9216-token model length with 1024-token prefill chunks). "Device
-integration test" means that `test/integration/test_model.py` runs the
-feature on Neuron and validates its logits (two short prompts of 6 and 11
-tokens, 16 validated tokens each, batch 1 and 4). "Serve smoke" means the
-three short `/v1/completions` requests against the serve example of the model
-folder's `README.md`. "Serve long-prompt smoke" means one `/v1/completions`
-request against the same server with an 8,116-token prompt and 1,024
-generated tokens (9,140 of the 9,216 positions); it checks the prompt length,
-the completion length and the finish reason, and compares no logits.
+The statuses come from the code in this folder and the tests in `test/`; the
+device results are in the validation report of the model folder's `README.md`
+(TP 8 at LNC 2, a 9216-token model length, 1024-token prefill chunks).
+"Device integration test" means `test/integration/test_model.py` validates the
+logits on Neuron (two short prompts, 16 tokens each, batch 1 and 4). "Serve
+smoke" means the three short `/v1/completions` requests against the serve
+example. "Long-prompt smoke" means one request on the same server with an
+8,116-token prompt and 1,024 generated tokens (9,140 of the 9,216 positions),
+checked for lengths and finish reason only.
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Device integration test |
 | TP 8 at LNC 2, single node | Device integration test; serve smoke |
 | TP 2, 4, 16, and LNC 1 | Implemented, not validated on device. CPU mode covers TP 4 with a tiny random-weight model and TP 2 with one tiny decoder layer. |
-| Segmented (chunked) prefill, 1024-token chunks | Device integration test with one chunk per prompt. A prompt that spans several chunks (each chunk after the first attends to the earlier chunks in the paged KV cache): serve long-prompt smoke only (8,116 tokens in 8 chunks), no logit check. CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model, against HF. |
-| Full prefill in one step | Implemented, not validated on device: the device configuration sets `max_num_batched_tokens` 1024 below `max_model_len` 9216. CPU mode covers it with a tiny model. |
-| Chunked prefill without segmented prefill | Rejected by the factory. CPU mode covers the rejection with a tiny model and the check itself with unit cases. |
-| Padding slot (-1) in the prefill KV write | Sent to the null block. A CPU unit test covers the full-prefill write. |
-| Fused decode attention kernel | Device integration test (16 decode steps after each short prompt); serve long-prompt smoke (1,024 decode steps after the 8,116-token prompt, no logit check) |
+| Segmented (chunked) prefill, 1024-token chunks | Device integration test with one chunk per prompt. Several chunks per prompt: long-prompt smoke only (8,116 tokens in 8 chunks). CPU mode covers a 600-token prompt in two chunks of at most 512 tokens with a tiny model, against HF. |
+| Full prefill in one step | Implemented, not validated on device. CPU mode covers it with a tiny model. |
+| Chunked prefill without segmented prefill | Rejected by the factory (covered in CPU mode) |
+| Padding slot (-1) in the prefill KV write | Sent to the null block (CPU unit test) |
+| Fused decode attention kernel | Device integration test; long-prompt smoke (1,024 decode steps) |
 | On-device greedy sampling | Device integration test; serve smoke |
-| Plugin entry point (`pip install -e`) | Serve smoke, after the install (the installed environment lists `glm4_neuron.plugin:register` among the `vllm.general_plugins` entry points); a CPU unit test calls `plugin.register()` |
-| Logit accuracy beyond the two short prompts | Untested |
-| Prompts up to 8,116 tokens with 1,024 generated tokens (9,140 positions) | Serve long-prompt smoke only, no logit check |
-| Prompts longer than 8,116 tokens, context beyond 9,140 positions (the model length is 9216; the checkpoint has 32768 positions) | Implemented, untested |
-| Decode batch sizes 1 and 4 | Device integration test; the server warms up one decode batch bucket (4), and one serve smoke request carried 3 prompts. Other batch sizes not validated |
-| Prefix caching | Not validated (the tests and the serve example disable it). The plugin requires segmented prefill for it. |
+| Plugin entry point (`pip install -e`) | Serve smoke after the install; a CPU unit test calls `plugin.register()` |
+| Context up to 9,140 positions | Long-prompt smoke only, no logit check |
+| Context beyond 9,140 positions (the checkpoint has 32768) | Implemented, untested |
+| Decode batch sizes other than 1 and 4 | Not validated |
+| Prefix caching | Not validated (disabled in the tests and the serve example). The plugin requires segmented prefill for it. |
 | `inputs_embeds` | Not supported, pass `input_ids` |
-| Attention bias | Rejected by the factory (GLM-4-0414 checkpoints have none) |
-| RoPE types other than the default | Rejected by the factory |
-| Quantized checkpoints, non-BF16 checkpoints | Rejected by the factory (BF16 only) |
+| Attention bias, RoPE types other than the default, quantized or non-BF16 checkpoints | Rejected by the factory |
 | FP8 KV cache | Not validated |
 | Speculative decoding | Code path present (`rejection_sampler`), not validated |
 | Disaggregated prefill and decode (KV transfer) | Prefill and decode use the same KV layout; not validated |
@@ -143,22 +137,17 @@ the completion length and the finish reason, and compares no logits.
 
 ## Tests
 
-The tests are in the folder above this one:
+The tests are in the folder above this one; the model folder's `README.md`
+describes each file:
 
-- `test/unit/test_glm4_cpu.py`: CPU-mode registration contract, config parse,
-  factory checks, the prefill chunking check, the prefill KV write of a
-  padding slot, the RoPE layout against HF, and a tiny decoder layer at TP 2
-  (prefill and decode through the KV cache) against the HF `Glm4DecoderLayer`.
-- `test/unit/test_glm4_weight_loading.py`: the weight mapping against the
-  checkpoint index and (with the full checkpoint) the TP 8 rank-7 loaders
-  against independent slices of the checkpoint tensors.
+- `test/unit/test_glm4_cpu.py`: registration, config, factory checks, the
+  prefill KV write, the RoPE layout and a tiny decoder layer at TP 2 against
+  the HF `Glm4DecoderLayer`.
+- `test/unit/test_glm4_weight_loading.py`: the weight mapping and the TP 8
+  rank-7 loaders against the checkpoint.
 - `test/unit/test_tiny_glm4_e2e.py`: the whole vLLM pipeline in CPU mode at
-  TP 4 on a random-weight tiny GLM-4, against HF, with full and segmented
-  prefill, and the rejection of chunked prefill without segmented prefill.
-- `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 8 and LNC 2 with a 9216-token model length and 1024-token prefill
-  chunks, and compares the raw logits of 16 generated tokens for two short
-  prompts with a HuggingFace golden reference at batch 1 and batch 4.
+  TP 4 on a tiny GLM-4 against HF, with full and segmented prefill.
+- `test/integration/test_model.py`: the logit test on Neuron at TP 8 and LNC 2.
 
 All of them reach this directory through `test/_local_src.py`, which loads it
 by file location under the module name `contrib_glm4_src`.
