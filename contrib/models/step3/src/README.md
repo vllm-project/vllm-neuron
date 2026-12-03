@@ -106,16 +106,16 @@ runs in the CPU unit tests only.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported. Device validation on Trn2 at TP 64, LNC 2 and EP 16 with vLLM Neuron 0.32.0.1.3.0 is pending. CPU: a tiny checkpoint through the vLLM engine at TP 8 and EP 2 in `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported. Used by the integration test (prompts of 6 and 24 tokens); device results pending. CPU: `test/unit/test_engine_cpu.py`, `test/unit/test_tiny_model.py` |
+| BF16 text generation | Supported. Trn2 at TP 64, LNC 2 and EP 16 with vLLM Neuron 0.32.0.1.3.0: the integration test and the serve smoke. CPU: a tiny checkpoint through the vLLM engine at TP 8 and EP 2 in `test/unit/test_engine_cpu.py` |
+| One-step prefill (segmented prefill off) | Supported. Trn2: the integration test (prompts of 6 and 24 tokens, logits validated) and the long-prompt serve smoke (1,451 tokens, lengths only). CPU: `test/unit/test_engine_cpu.py`, `test/unit/test_tiny_model.py` |
 | Segmented prefill | Supported. CPU only (a 700-token prompt in 512-token chunks in `test/unit/test_engine_cpu.py`); untested on a device |
-| Batch decode | Supported. Used by the batch-4 integration case (4 copies of each prompt); device results pending. CPU: batch 2 in `test/unit/test_engine_cpu.py` |
-| Expert parallelism (EP 16 at TP 64) | Used by the integration test; device results pending. CPU: EP 2 at TP 8 in `test/unit/test_engine_cpu.py` and `test/unit/test_components.py` |
-| Two short prompts, model length 2048 | Used by the integration test (batch 1 and 4, 16 generated tokens per prompt); device results pending |
-| Contexts longer than the test prompts | Logit accuracy untested |
+| Batch decode | Supported. Trn2: the batch-4 integration case (4 copies of each prompt). CPU: batch 2 in `test/unit/test_engine_cpu.py` |
+| Expert parallelism (EP 16 at TP 64) | Trn2: the integration test and the serve smoke. CPU: EP 2 at TP 8 in `test/unit/test_engine_cpu.py` and `test/unit/test_components.py` |
+| Two short prompts, model length 2048 | Trn2: the integration test (batch 1 and 4, 16 generated tokens per prompt) passed on the aggregate σ-ratio, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2 |
+| Contexts longer than the test prompts | Logit accuracy untested. The long-prompt serve smoke (1,963 positions) checks only the lengths |
 | Model length beyond 2048 tokens (up to 65536) | Untested |
 | Padded vocabulary LM head | Supported. CPU: `test/unit/test_engine_cpu.py` (the last of 8 ranks has 1 pad row) and `test/unit/test_weight_mapping.py` (the TP 64 layout) |
-| On-device greedy sampling | Used by the integration test (`all_greedy`) |
+| On-device greedy sampling | Trn2: the integration test and the serve smoke (`all_greedy`) |
 | Non-greedy on-device sampling | Untested |
 | Image input | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
