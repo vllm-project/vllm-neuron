@@ -1,16 +1,16 @@
-# Kimi-VL text decoder: architecture and feature status
+# Kimi-VL text decoder on vLLM Neuron
 
-This card describes the implementation in this folder. Everything in it was
-read out of `config.py`, `factory.py` and `model.py`, or out of the tests under
-`../test/`. Nothing here is a plan or an expectation.
+This directory holds the native-route (`neuron_native`) implementation of the
+text decoder of `moonshotai/Kimi-VL-A3B-Thinking-2506`, registered as
+`KimiVLForConditionalGeneration`. The model takes text only.
 
 ## Architecture
 
-The text decoder of `moonshotai/Kimi-VL-A3B-Thinking-2506` (`text_config` in
-the checkpoint, `model_type` `deepseek_v3`) is a DeepSeek-V3 style decoder.
-The checkpoint stores its tensors under `language_model.`. The MoonViT vision
-encoder (`vision_tower.`) and the projector (`multi_modal_projector.`) are not
-implemented; their tensors stay unused.
+The text decoder (`text_config` in the checkpoint, `model_type`
+`deepseek_v3`) is a DeepSeek-V3 style decoder. The checkpoint stores its
+tensors under `language_model.`. The MoonViT vision encoder (`vision_tower.`)
+and the projector (`multi_modal_projector.`) are not implemented; their
+tensors stay unused.
 
 | Parameter | Value |
 | --- | --- |
@@ -29,12 +29,12 @@ implemented; their tensors stay unused.
 
 | File | Contents |
 | --- | --- |
-| `config.py` | `KimiVLTextConfig` dataclass and `from_configs`, which accepts a `PretrainedConfig` (the top-level Kimi-VL config or its `text_config`), a `config.json` path or a dict, and unpacks `rope_parameters` with `hoist_rope_parameters` from `vllm_neuron.model.config_utils`. |
-| `factory.py` | The `KimiVLForConditionalGeneration` factory that vLLM resolves. It validates the configs and builds the text decoder. It takes the `text_neuron_config` that the model runner gives for a config with a `vision_config`, and ignores the encoder config. |
-| `model.py` | RMSNorm, RoPE, MLA attention (full prefill, segmented prefill, decode), the dense MLP, the MoE block with the router, the decoder layer, the backbone, and `KimiVLForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `get_weight_mappings` and `load_weights`. |
-| `plugin.py` | The `vllm.general_plugins` entry point that registers the factory with vLLM in every process. |
+| `config.py` | `KimiVLTextConfig` and `from_configs`, which accepts a `PretrainedConfig` (the top-level Kimi-VL config or its `text_config`), a `config.json` path or a dict. |
+| `factory.py` | The `KimiVLForConditionalGeneration` factory that vLLM resolves. It validates the configs and builds the text decoder from the `text_neuron_config` that the model runner gives for a config with a `vision_config`. |
+| `model.py` | RMSNorm, RoPE, MLA attention (full prefill, segmented prefill, decode), the dense MLP, the MoE block with the router, the decoder layer, and `KimiVLForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `get_weight_mappings` and `load_weights`. |
+| `plugin.py` | The `vllm.general_plugins` entry point that registers the factory in every vLLM process. |
 
-### Parallelism
+## Parallelism
 
 Attention shards the heads across tensor-parallel ranks: `q_proj`,
 `kv_b_proj` and `o_proj` hold the rows or columns of the rank's heads, and
@@ -49,7 +49,7 @@ degree must divide the 16 heads, the 64 routed experts, the MLP sizes and the
 vocabulary; the model raises `ValueError` otherwise. At TP 16 each rank holds
 1 head and 4 routed experts of each MoE layer.
 
-### Kernels
+## Kernels
 
 The model calls these `vllm_neuron.functional` (NF) APIs. Each one runs its
 NKI kernel when the kernel's constraints hold and the tensors are on a Neuron
@@ -64,62 +64,47 @@ device, and a PyTorch implementation otherwise (CPU mode).
 | Prefill and decode | Dense MLP (layer 0) and shared experts | `NF.mlp` (no fused norm) |
 | Prefill and decode | Routed experts: every local expert for every token, scaled by the dense routing weight (zero for an expert the token did not choose) | `NF.moe_tkg` with `is_all_expert=True` and `POST_SCALE` |
 
-The norms, RoPE, the cache write and read, the router, the embedding
-(`VocabDimShardedEmbedding`), the LM head (`ColumnParallelLinear`) and the
-sampler (`vllm_neuron.nn.sampler.Sampler`) are torch ops or `vllm_neuron.nn`
-modules. The router computes in fp32, as the HF model does.
+The norms, RoPE, the cache write and read, the router (in fp32, as in the HF
+model), the embedding, the LM head and the sampler are torch ops or
+`vllm_neuron.nn` modules.
 
-### KV cache
+## KV cache
 
 Each layer has one key-only cache (`LayerSpec(key_only=True)`, one KV head)
 with a row of 576 values per token: `kv_a_layernorm(compressed_kv)` (512) and
 the roped `k_pe` (64). The attention expands the latent context through
-`kv_b_proj` at each step (no weight absorption), as the HF model does.
+`kv_b_proj` at each step (no weight absorption), as the HF model does. The
+cache write sends a padding slot (-1) to the null block, and the cache read
+sends a block-table entry of -1 to the null block; the attention bounds remove
+those positions.
 
-The cache write takes the block and the position of each token from
-`paged_slot_indices` (`vllm_neuron.model.kv_cache`), which sends a padding slot
-(-1) to the null block. The cache read sends a block-table entry of -1 to the
-null block; the attention bounds remove those positions.
-
-### Checkpoint revision
+## Checkpoint revision
 
 `load_weights` calls `resolve_checkpoint_dir` first. For a Hub id with a
 revision in the vLLM config (`--revision`), it downloads the safetensors files
-of that revision and loads them from their snapshot directory. The plugin's
-`SafetensorsCheckpoint` alone reads a Hub id at its default branch.
+of that revision and loads them from their snapshot directory, so the weights
+match the config and tokenizer that vLLM read.
 
 ## Feature status
 
-"Covered by" names a test in `../test/` that runs the feature. The CPU unit
-tests, the integration test and the serve smoke ran on vLLM Neuron
-0.32.0.1.3.0, the device runs on one `trn2.48xlarge` at TP 16 and LNC 1 (see
-the README's validation report).
+The device runs are TP 16 at LNC 1 on one `trn2.48xlarge` with vLLM Neuron
+0.32.0.1.3.0 (see the validation report in the model folder's `README.md`).
 
 | Feature | Status |
 | --- | --- |
-| Text generation | Covered on CPU by `test/unit/test_tiny_model.py` and `test/unit/test_tiny_e2e.py`. On device by `test/integration/test_model.py` (TP 16, LNC 1, two single-sentence prompts of 27 and 24 tokens and 16 decoded tokens each, `max_model_len` 2,048, batch 1 and batch 4): both cases passed. `vllm serve` with the README command passed the serve smoke. |
-| Image and video input | Not implemented. The class does not declare multimodal support to vLLM (covered by `test/unit/test_registration.py`), and `forward` rejects `inputs_embeds`. |
-| Registration through the plugin entry point | Covered by `test/unit/test_registration.py`. |
-| Config parsing and the factory checks | Covered by `test/unit/test_registration.py` (the pinned `config.json` through vLLM's `KimiVLConfig`, and 9 rejected settings). |
-| Checkpoint mappings | Covered by `test/unit/test_loading.py`: at the pinned size and TP 16, every parameter has a mapping, every text decoder tensor of the pinned revision is read once, and every parameter has the shape and dtype that its sharding gives. |
-| `load_weights` and the shards of every rank (TP and EP) | Covered by `test/unit/test_loading.py` on a tiny checkpoint at TP 4 on CPU (every shard against the HF layout), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
-| Router (top-k choice and weights) | Covered by `test/unit/test_components.py`: 6 of 64 experts, against the HF router at TP 4. |
-| MoE block (routed experts with EP, shared experts) | Covered by `test/unit/test_components.py`: three-way against the HF block at TP 4. |
-| Full prefill (segmented prefill off) and decode | Covered on CPU by `test/unit/test_tiny_model.py` (a 250-token prompt in one step, then 16 decode steps, three-way against HF). Not used on device: the tested configuration turns segmented prefill on. |
-| Segmented prefill and decode | Covered on CPU by `test/unit/test_tiny_model.py` (two 128-token steps, then 16 decode steps, three-way against HF) and by `test/unit/test_tiny_e2e.py` (the vLLM offline pipeline at TP 4, batch 2, 512-token steps; the 700-token prompt takes two steps). On device by `test/integration/test_model.py` (each prompt fits in one 1,024-token step): passed. On device, a prompt that takes more than one step ran only in the long-prompt serve smoke of the validation report (1,467 prompt tokens, 512 generated tokens), which checks the lengths and the finish reason, not the logits. |
-| Prompts longer than the two single-sentence prompts | Untested for accuracy, up to the 2,048-token model length. The long-prompt serve smoke (1,467 prompt tokens, 1,979 of the 2,048 positions) checks only the lengths. The decoder has no sliding window, no ALiBi and no chunked attention, so the integration test has no long-prompt case. |
-| Padding slots in the KV write | Covered by `test/unit/test_tiny_model.py`: the prefill pads to 256 tokens with slot -1, and the unused last cache block stays zero. |
-| Rejection of chunked prefill without segmented prefill, and of an FP8 KV cache | Covered by `test/unit/test_registration.py`. |
-| Revision of the weight files | Covered by `test/unit/test_registration.py`, with `snapshot_download` replaced by a stub. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py`: passed. |
-| NKI kernels | The NF calls above. The CPU tests run their PyTorch implementations. On device, the integration test and the serve smoke run these calls at TP 16 and LNC 1; their logs do not record which calls ran the NKI kernel and which the PyTorch implementation. No log of the run has an `[lnc1-fallback]` warning. |
-| Prefix caching | Untested. The tested configurations turn it off. |
-| Speculative decoding | Not implemented. `forward` rejects `spec_decode_metadata`. |
-| Non-greedy on-device sampling | Untested. |
-| Model lengths above 2,048 | Untested. |
-| Quantization, FP8 KV cache | Not implemented. The factory rejects a `quantization_config`, a dtype other than bfloat16 and an FP8 KV cache dtype. |
-| LoRA, data parallelism, prompt embeddings | Not implemented. |
-| Trn3 | Not tested. |
+| Text generation | Exercised on device (integration test and `vllm serve`) and on CPU (`test_tiny_model.py`, `test_tiny_e2e.py`) |
+| Segmented prefill | Exercised on device and on CPU. On device, every logit-test prompt fits in one 1,024-token step; a multi-step prefill ran only in the long-prompt serve smoke, which checks lengths only |
+| Full prefill (segmented prefill off) | CPU only (`test_tiny_model.py`) |
+| Router and MoE block with EP | Checked on CPU against the HF modules at TP 4 (`test_components.py`) |
+| Checkpoint mappings and `load_weights` | Checked on CPU (`test_loading.py`: the mappings at TP 16 on the meta device, every shard of a tiny checkpoint at TP 4) |
+| Greedy on-device sampling, full-vocabulary raw logits | Exercised on device and on CPU |
+| Model lengths above 2,048 | Untested |
+| Prefix caching, non-greedy on-device sampling | Untested |
+| Image and video input | Not implemented; the class does not declare multimodal support, and `forward` rejects `inputs_embeds` |
+| Speculative decoding | Not implemented; `forward` rejects `spec_decode_metadata` |
+| Quantization, FP8 KV cache | Not supported (the factory rejects them) |
+| LoRA, data parallelism | Not implemented |
+| Trn3 | Not tested |
 
 ## Configurations the factory rejects
 
@@ -130,5 +115,5 @@ RoPE type other than `default` in `rope_scaling` or `rope_parameters`,
 dtype other than bfloat16 and a `quantization_config`.
 `validate_engine_config` raises `ValueError` for a KV cache dtype other than
 `auto` or `bfloat16`, and when `max_num_batched_tokens` is less than
-`max_model_len` and `kv_segment_size_buckets` is unset (segmented prefill off):
-full prefill would then not attend to the tokens of the earlier prefill steps.
+`max_model_len` without `kv_segment_size_buckets`: full prefill would then
+not attend to the tokens of the earlier prefill steps.

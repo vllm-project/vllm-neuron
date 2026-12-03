@@ -4,74 +4,46 @@
 
 The test serves the text decoder of ``moonshotai/Kimi-VL-A3B-Thinking-2506``
 with the implementation in ``contrib/models/kimi_vl/src/`` and compares the
-raw per-token logits with a HuggingFace golden reference, in the shape of
-``contrib/models/template/test/integration/test_model.py``. The prompts are
-text only. This implementation has no vision encoder.
+raw per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. The prompts
+are text only.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own
-``KimiVLForConditionalGeneration``, so the registration replaces the built-in
-entry.
-
-The registration reaches vLLM's engine-core and worker processes by
-inheritance: the offline ``LLM(...)`` path starts them with the ``fork`` start
-method, so they inherit this process's ``sys.modules`` and the populated
-``ModelRegistry``. ``_require_fork_start_method`` stops the test if
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another method. If this folder is also
-installed (``pip install -e contrib/models/kimi_vl``), its plugin entry point
-registers the same implementation in every process.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+from this folder through ``test/_local_src.py``. The registration replaces
+vLLM's built-in ``KimiVLForConditionalGeneration`` entry, and it reaches the
+engine-core and worker processes because the offline ``LLM(...)`` path starts
+them with the ``fork`` start method. ``_require_fork_start_method`` stops the
+test if ``VLLM_WORKER_MULTIPROC_METHOD`` selects another method.
 
 Checkpoint
 ----------
 ``KIMI_VL_CHECKPOINT_PATH`` points at a local copy of the checkpoint. Without
-it, the test downloads the config, tokenizer and safetensors files of the
-pinned revision (``HF_REVISION`` in ``test/kimi_vl_test_utils.py``) from the
-HuggingFace Hub, about 33 GB. The tokenizer is remote code, so the test passes
-``trust_remote_code=True``. vLLM reads the ``kimi_vl`` config with its own
-config class.
+it, the test downloads the pinned revision (``HF_REVISION`` in
+``test/kimi_vl_test_utils.py``) from the HuggingFace Hub, about 33 GB. The
+tokenizer is remote code, so the test passes ``trust_remote_code=True``.
 
 Running
 -------
-The configuration runs on one trn2.48xlarge node: TP 16 at LNC 1 uses 16 of
-its 128 logical NeuronCores. The HF FP32 and BF16 references of the two
-prompts run on the host CPU first, which takes a while:
+The configuration runs on one trn2.48xlarge node at TP 16 and LNC 1:
 
     pytest contrib/models/kimi_vl/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
-Scope
------
-The two prompts are single sentences, so the logits are checked at the first
-few dozen positions only. The cases configure a 2048-token model length, but
-positions past the prompt and its 16 decoded tokens are not checked by this
-test. The decoder uses RoPE with full causal attention (no sliding window, no
-ALiBi, no chunked attention), so no position boundary needs a long prompt.
-
-Prefill runs in steps of at most ``PREFILL_CHUNK`` (1024) tokens with
-segmented prefill on (``kv_segment_size_buckets``): each prefill step reads the
-latent KV rows of the prompt from the paged cache. Each prompt of this test
-fits in one step.
-
 Logit validation
 ----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
-``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. The checkpoint's remote modeling
-code does not import with transformers 5.17, so the reference is the
-``DeepseekV3ForCausalLM`` class of transformers (``reference_loader`` in
-``test/kimi_vl_test_utils.py``) with the ``language_model.*`` weights of the
-checkpoint. ``_full_vocab_generate_fn`` wraps the vLLM ``LLM`` so that it
-returns dense per-token logits of the model's 163,840 ids, and
-``multi_prompt_logit_validation`` compares the two. ``result.passed`` is true
-when every prompt passes the two-way check (no argmax divergence beyond 1 BF16
-ULP and every top-K error within ``TOL_MAP``), or when an aggregate three-way
-check passes (``agg_sigma_ratio`` at most 1.0, or ``agg_bc``). The test asserts
-``result.passed``.
+``get_cached_reference_goldens`` computes (and caches) the HF reference logits
+on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is
+a BF16 pass teacher-forced along the FP32 greedy sequence. The reference is
+the ``DeepseekV3ForCausalLM`` class of transformers (``reference_loader`` in
+``test/kimi_vl_test_utils.py``), because the checkpoint's remote modeling code
+does not import with transformers 5.17. ``_full_vocab_generate_fn`` wraps the
+vLLM ``LLM`` so that it returns dense per-token logits, and
+``multi_prompt_logit_validation`` compares the two. It flags any argmax
+divergence and any top-K logit error outside ``TOL_MAP``.
 """
 
 import importlib.util
@@ -103,19 +75,12 @@ def _load_local_src():
 _local_src = _load_local_src()
 utils = _local_src.helper("kimi_vl_test_utils")
 
-# The prompts to validate. The HF reference logits are computed from these
-# same prompts, so no expected text or logits are hard-coded here. They are
-# two single sentences of 27 and 24 tokens with the pinned tokenizer; the
-# second is also a prompt of contrib/models/{granite,exaone4,seed_oss}. The
-# pair "The color of the sky is" / "A short summary of the history of the
-# printing press:" is not used.
-# With this checkpoint the FP32 greedy continuation of the first has near ties
-# at decoded tokens 1 and 3 (top-2 logit gaps 0.12 and 0.04, about two and
-# under one BF16 step), so a BF16 run takes either token there. The BF16
-# reference of the second is off FP32 at decoded token 14 (about 6x its error
-# at the other tokens), and the two-way check against it failed in every
-# measured BF16 run of the model, on Neuron and in CPU emulations of the TP 16
-# numerics.
+# Prompts to validate: two single sentences of 27 and 24 tokens. The HF
+# reference logits come from these same prompts, so no expected text or logits
+# are hard-coded here. The template prompts are not used: with this checkpoint
+# the FP32 greedy continuation of "The color of the sky is" has near ties at
+# decoded tokens 1 and 3 (top-2 logit gaps 0.12 and 0.04), and the BF16
+# reference of the printing-press prompt is off FP32 at decoded token 14.
 PROMPTS = [
     "The Sahara is the largest hot desert in the world, covering most of North "
     "Africa and stretching from the Atlantic Ocean to the Red Sea.",
@@ -138,8 +103,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# One trn2.48xlarge node at TP 16 (``TP_SIZE`` in test/kimi_vl_test_utils.py,
-# which gives the head split) and LNC 1.
+# One trn2.48xlarge node at TP 16 (``TP_SIZE`` in test/kimi_vl_test_utils.py)
+# and LNC 1.
 TENSOR_PARALLEL_SIZE = utils.TP_SIZE
 LOGICAL_NC_CONFIG = 1
 
@@ -165,9 +130,9 @@ def _require_fork_start_method() -> None:
 def _register_model() -> None:
     """Load the factory from ``src/`` and register it with vLLM.
 
-    Pass the class object, not vLLM's ``"module:Class"`` string form: vLLM
-    inspects a string registration by importing it in a fresh interpreter,
-    which cannot import a package that ``_local_src`` loaded by file location.
+    The class object is passed rather than the ``"module:Class"`` string form,
+    because vLLM imports a string registration in a fresh interpreter, which
+    cannot import a package that ``_local_src`` loaded by file location.
     """
     from vllm import ModelRegistry
 
@@ -179,14 +144,11 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with one change.
-    That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    with that value. The Kimi-VL tokenizer reports 163,842 ids (163,584 base
-    tokens and 258 reserved special tokens), and the model scores 163,840 ids,
-    so the rows would be wider than the HF reference rows. This function
-    requests all ``vocab_size`` ids and builds each row with that length, so a
-    row has the same width as the HF reference. ``multi_prompt_logit_validation``
-    and ``TOL_MAP`` do not change.
+    This is the plugin's ``create_offline_vllm_generate_fn``, except that each
+    row has the model's ``vocab_size`` (163,840) instead of
+    ``tokenizer.vocab_size``: the Kimi-VL tokenizer reports 163,842 ids
+    (163,584 base tokens and 258 reserved special tokens), which would make the
+    rows wider than the HF reference rows.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -265,8 +227,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights, so the same-dtype reference
-    # is BF16. model_config is the transformers DeepseekV3Config of the
-    # checkpoint's text_config.
+    # is BF16. model_config is the DeepseekV3Config of the text_config.
     model_config = utils.reference_config(checkpoint)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
@@ -299,11 +260,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     and deterministic, so a rerun compares the same token sequence.
     #
     # Prefill runs in steps of PREFILL_CHUNK tokens with segmented prefill on
-    # (kv_segment_size_buckets), so a prompt longer than one step reads the
-    # cached tokens of its earlier steps. The bucket lists pin compilation to
-    # the one prefill shape and the one decode batch this case uses.
-    # logical_nc_config sets the LNC degree of the run, whatever
-    # NEURON_LOGICAL_NC_CONFIG the environment holds.
+    # (kv_segment_size_buckets). The bucket lists pin compilation to the one
+    # prefill shape and the one decode batch this case uses. logical_nc_config
+    # overrides NEURON_LOGICAL_NC_CONFIG.
     llm = LLM(
         model=checkpoint,
         trust_remote_code=True,
