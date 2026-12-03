@@ -24,7 +24,7 @@ off. The factory accepts that configuration (see ``test_loading.py``).
 simulator (``NKI_SIMULATOR=1``, the device code path) and once through the
 torch fallbacks (``NKI_SIMULATOR=0``).
 
-Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
+Accuracy criterion: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing). On every vocabulary id, the error of vLLM against FP32 must
 be at most 5x the BF16 reference error. The BF16 reference error has a floor
 of 1% of the largest FP32 logit, which is about one BF16 ULP at the logit

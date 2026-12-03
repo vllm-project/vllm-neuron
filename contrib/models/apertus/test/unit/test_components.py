@@ -32,7 +32,7 @@
    at TP 2 through the NKI kernels in the simulator and through the torch
    fallbacks.
 
-Accuracy rule (5, 6 and 7): against the FP32 HF module, the L-inf error of the
+Accuracy criterion (5, 6 and 7): against the FP32 HF module, the L-inf error of the
 output must be at most 5x that of the BF16 HF module, with a floor of 1% of
 the largest FP32 value (``assert_within_bf16_error``).
 

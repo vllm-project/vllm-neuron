@@ -11,17 +11,11 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM has its own
-``ApertusForCausalLM`` class; the registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. A spawned child re-imports from scratch and does not see the
-registration, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to a method other than ``fork``.
+it builds the engine (option 1 in ``contrib/README.md``), loading the factory
+from this folder through ``test/_local_src.py``. The registration replaces
+vLLM's own ``ApertusForCausalLM`` entry. vLLM's engine-core and worker
+processes inherit it only when they are forked from this process, so the test
+fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` names another start method.
 
 Checkpoint
 ----------
@@ -30,28 +24,15 @@ Checkpoint
 downloads the pinned revision (about 16 GB) from the HuggingFace hub. The HF
 reference is the transformers ``ApertusForCausalLM`` (no remote code).
 
-Prompts and configuration
--------------------------
-The test validates the two short prompts in ``PROMPTS``. Apertus has no
-sliding window, ALiBi or chunked attention, so no position-dependent feature
-needs a longer prompt. The engine runs a 2048-token model length with
-2048-token prefill steps, so each prompt prefills in one step. Logit accuracy
-for longer prompts, including positions past the 8192-token original context
-of the Llama3 RoPE scaling, is not tested here.
-
 Running
 -------
-The test runs TP 8 at LNC 1 on one trn2.48xlarge node: 8 of the 128 logical
-NeuronCores of the instance at LNC 1 (8 physical NeuronCores). It sets
-``logical_nc_config`` 1 itself (see ``LOGICAL_NC_CONFIG``):
+The test runs TP 8 at LNC 1 on one trn2.48xlarge node (8 NeuronCores):
 
     pytest contrib/models/apertus/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
-A first run computes the HuggingFace references on the host CPU and compiles
-the 32-layer graphs. The test raises three vLLM and compiler timeouts as a
-margin for that compile (see ``_COMPILE_TIMEOUTS``) unless they are already
-set in the environment.
+It raises three vLLM and compiler timeouts for the first compile of the
+32-layer graphs (``_COMPILE_TIMEOUTS``) unless they are already set.
 
 Logit validation
 ----------------
@@ -60,11 +41,9 @@ Logit validation
 teacher-forced along the FP32 greedy sequence. ``create_offline_vllm_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits, and
 ``multi_prompt_logit_validation`` compares the Neuron logits with both
-references.
-
-The test asserts ``result.passed``. It is true when every prompt passes the
-two-way check against ``TOL_MAP``, or when the aggregate sigma ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+references. ``result.passed`` is true when every prompt passes the two-way
+check against ``TOL_MAP``, or when an aggregate check (sigma ratio at most 1.0,
+or Bhattacharyya) passes.
 """
 
 import os
@@ -108,23 +87,19 @@ TOL_MAP = {
 }
 
 # 32 query heads and 8 KV heads: TP 8 gives each rank 4 query heads and 1 KV
-# head, and 2688 of the 21504 MLP columns. The serve example in README.md uses
-# the same TP 8.
+# head, and 2688 of the 21504 MLP columns.
 TENSOR_PARALLEL_SIZE = 8
 
-# Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32.0.1.3.0,
-# where a rank has 12 GiB of HBM. The BF16 weights are about 16.1 GB, about
-# 2 GB per rank at TP 8. The test sets the degree explicitly, because a
-# Kubernetes Neuron device plugin can set NEURON_LOGICAL_NC_CONFIG=2. The
-# serve example in README.md sets the same degree.
+# Logical NeuronCore degree. LNC 1 is the vLLM Neuron 0.32.0.1.3.0 default; it
+# is set explicitly because a Kubernetes Neuron device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The golden cache key names the pinned checkpoint revision.
 GOLDEN_VARIANT = f"rev_{HF_REVISION[:12]}"
 
-# Engine-start, per-graph compile and model-execution timeouts, set high as a
-# margin for the first compile of the 32-layer graphs. vLLM's defaults for the
-# first and the third are 600 s and 300 s.
+# Engine-start, per-graph compile and model-execution timeouts for the first
+# compile of the 32-layer graphs.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -161,8 +136,8 @@ def _register_model() -> None:
 
 
 # Batch 1 and batch 4 at the 2048-token model length. Batch 4 runs four copies
-# of each prompt and checks the batched decode graph. Each pair compiles its
-# own graphs.
+# of each prompt through the batched decode graph. Each pair compiles its own
+# graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",

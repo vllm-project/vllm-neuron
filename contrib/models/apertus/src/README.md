@@ -16,17 +16,16 @@ xIELU is an activation with four learned scalars in each layer.
 |---|---|
 | `config.py` | `ApertusConfig`: reads the HF config (also the transformers 5 `rope_parameters` and `dtype` layout, through `hoist_rope_parameters` of `vllm_neuron.model.config_utils`). |
 | `factory.py` | The registered `nn.Module`. It refuses the settings that the code does not implement, then builds the model. |
-| `model.py` | The model. `ApertusAttention` is adapted from `Qwen3Attention` in `vllm_neuron/model/qwen3/model.py`, and `ApertusRotaryEmbedding` from `LlamaRotaryEmbedding` in `vllm_neuron/model/llama3/model.py` (both at 0.32.0.1.3.0). They are copies and not imports, because a contrib folder does not import another model's package. |
+| `model.py` | The model. `ApertusAttention` is adapted from `Qwen3Attention` in `vllm_neuron/model/qwen3/model.py`, and `ApertusRotaryEmbedding` from `LlamaRotaryEmbedding` in `vllm_neuron/model/llama3/model.py` (both at 0.32.0.1.3.0, copied rather than imported). |
 | `xielu_mlp.py` | The torch entry point of the xIELU MLP of one TP rank: the NKI kernel when it can run, a torch path otherwise. |
 | `o_proj_fp32_out.py` | The torch entry point of the decode output projection with an FP32 output: the NKI kernel when it can run, a torch path otherwise. |
 | `kernels/xielu_mlp.py` | NKI kernel: up projection, xIELU and down projection on chip, FP32 output. |
 | `kernels/fp32_out_projection.py` | NKI kernel: `x.T @ w` with FP32 accumulation and an FP32 output. |
 | `plugin.py` | The `vllm.general_plugins` entry point (`pyproject.toml` in the folder above). |
 
-vLLM Neuron 0.32.0.1.3.0 has no xIELU activation (the activation types of
-the shared MLP kernel do not include it), so the MLP and its kernel live in
-this folder. The folder copies no other plugin code; every other kernel is a
-plugin `NF` API (see "Kernel paths").
+vLLM Neuron 0.32.0.1.3.0 has no xIELU activation in its shared MLP kernel,
+so the MLP and its kernel live in this folder. Every other kernel is a plugin
+`NF` API (see "Kernel paths").
 
 ## Architecture
 
@@ -85,23 +84,23 @@ The FP32 collectives move twice the bytes of BF16 collectives.
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | The model accepts TP sizes that divide the 32 Q heads, the 21504 MLP columns and the 131072-entry vocabulary, and that divide or are a multiple of the 8 KV heads (TP 1, 2, 4, 8, 16 and 32), and refuses others. The integration test and the serve smoke run TP 8 at LNC 1 on one `trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0: 4 Q heads, 1 KV head and 2688 MLP columns per rank. On a tiny checkpoint with the same per-rank head split and MLP size at TP 2, the CPU unit tests run the attention at TP 1, 2 and 4, the MLP and the vLLM offline pipeline at TP 2, and the weight load at TP 2 and TP 4. They build a decoder layer of the real config at TP 1, 2, 4, 8 and 16 on the meta device. Only TP 8 runs on Neuron. |
-| Sequence parallelism (prefill) | Supported by the code: attention and MLP all-gather before and reduce-scatter after. Runs in the integration test and the serve smoke at TP 8. |
-| Context length | The logit test runs two short prompts (7 and 12 tokens, 16 generated tokens each) at a 2048-token model length. The serve smoke sends one 1,444-token prompt with 512 generated tokens (1,956 of the 2,048 positions) and checks only the token counts and the finish reason, not the logits or the text. Accuracy of longer prompts, and model lengths other than 2048 up to the 65536 positions of the config, are untested on Neuron. No Neuron run reaches the 8192-token original context of the Llama 3 RoPE scaling; the CPU unit tests check the RoPE tables against the HF tables at every position below 65536. |
-| Single-step prefill (segmented prefill off) | Runs in the integration test and the serve smoke: each prompt prefills in one step, padded to the 2048-token prefill bucket (the server warms up that bucket with no KV segments). |
-| Chunked prefill with segmented prefill | Runs in the CPU unit tests only (attention layer, NKI kernels in the simulator and torch fallbacks), not on Neuron. |
-| xIELU MLP kernel | Runs in the integration test and the serve smoke (H 4096, 2688 columns per rank at TP 8). The CPU unit tests check it in the NKI simulator against its torch reference at that shape. The kernel accepts at most 4096 columns per rank, so at TP 1, 2 and 4 the MLP takes its torch path; those TP sizes are untested on Neuron. |
-| On-device sampling | The integration test and the serve smoke run greedy on-device sampling (`all_greedy`). Other sampling settings are untested. |
-| Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row of batch 4. The serve smoke sends one request with 3 different prompts and does not compare its outputs with a reference. Other batch sizes are untested. |
-| Quantization | Not supported. The factory refuses a non-BF16 checkpoint, a `quantization_config` and a `neuron_config` quantization other than `bf16`. |
-| FP8 KV cache | Not supported. The factory refuses a KV cache dtype other than BF16 and `fp8_packed_kv`. |
-| Bias, tied embeddings, `post_norm`, no QK-norm | Not supported. The factory refuses `attention_bias`, `mlp_bias`, `post_norm`, `qk_norm: false` and `tie_word_embeddings`. |
-| Activation | `xielu` only. The factory refuses other `hidden_act` values. |
-| RoPE types | `default` and `llama3`. The factory refuses other types. |
-| Prefix caching | Untested. The integration test and the serve command run with prefix caching off. |
+| Tensor parallelism | TP sizes that divide the 32 Q heads, the 21504 MLP columns and the vocabulary, and that divide or are a multiple of the 8 KV heads (TP 1, 2, 4, 8, 16 and 32). Only TP 8 (LNC 1) runs on Neuron: 4 Q heads, 1 KV head and 2688 MLP columns per rank. The CPU unit tests run TP 1, 2 and 4 on a tiny checkpoint and build TP 16 on the meta device. |
+| Sequence parallelism (prefill) | Supported: attention and MLP all-gather before and reduce-scatter after. Tested at TP 8. |
+| Context length | Tested at a 2048-token model length. Logit accuracy is checked on short prompts only; model lengths up to the 65536 positions of the config are untested on Neuron. |
+| Single-step prefill (segmented prefill off) | Tested: each prompt prefills in one step, padded to the 2048-token prefill bucket. |
+| Chunked prefill with segmented prefill | CPU unit tests only. |
+| xIELU MLP kernel | Tested at TP 8 (H 4096, 2688 columns per rank). The kernel accepts at most 4096 columns per rank, so at TP 1, 2 and 4 the MLP takes its torch path. |
+| On-device sampling | Greedy (`all_greedy`) tested. Other sampling settings are untested. |
+| Batch size | Batch 1 and 4 tested. Other batch sizes are untested. |
+| Quantization | Not supported (refused by the factory). |
+| FP8 KV cache | Not supported (refused by the factory). |
+| Bias, tied embeddings, `post_norm`, no QK-norm | Not supported (refused by the factory). |
+| Activation | `xielu` only. |
+| RoPE types | `default` and `llama3`. |
+| Prefix caching | Untested. |
 | Prompt embeddings | Not supported. The model raises a `ValueError` for `inputs_embeds`. |
 | Speculative decoding | Untested. The forward keeps the plugin's rejection-sampling step. |
-| Data parallelism, decode context parallelism, LoRA, pipeline parallelism | Not supported. The factory refuses the `neuron_config` data-parallel sizes above 1 and decode context parallelism; the implementation has no code for LoRA or pipeline parallelism. |
+| Data parallelism, decode context parallelism, LoRA, pipeline parallelism | Not supported. |
 
 ## Kernel paths
 
