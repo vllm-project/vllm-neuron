@@ -97,7 +97,7 @@ Neuron 0.32.0.1.3.0 are pending; the validation report in the folder's
 | BF16 checkpoint and compute | Integration test (TP 2, LNC 1) |
 | TP 2 | Integration test (single node, LNC 1) |
 | TP 1 | Implemented, not run on device |
-| Short text prompts at a 2048-token model length | Integration test (prompts of 6 and 11 tokens plus 16 generated tokens) |
+| Short text prompts at a 2048-token model length | Integration test (prompts of 24 and 11 tokens plus 16 generated tokens) |
 | Longer prompts, model lengths above 2048 (up to 32768) | Implemented, untested |
 | One-step flash-attention prefill | Integration test |
 | Segmented (chunked) prefill | Implemented; CPU unit test on a tiny random-weight model only, not run on device |

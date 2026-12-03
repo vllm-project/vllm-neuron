@@ -186,7 +186,7 @@ contrib folder has a `test/integration/test_model.py`.
 ### Integration test
 
 The integration test serves the text decoder with the offline `LLM(...)` API
-and validates the raw logits of 16 decoded tokens for 2 short text prompts (6
+and validates the raw logits of 16 decoded tokens for 2 short text prompts (24
 and 11 tokens) against a HuggingFace reference: an FP32 baseline and a BF16
 pass teacher-forced along the FP32 tokens. The reference is `transformers`'
 `Qwen2ForCausalLM` built from the checkpoint's `llm_config` with its `llm.*`
@@ -199,6 +199,15 @@ OVIS2_CHECKPOINT_DIR=/path/to/Ovis2-1B \
     -v -s --timeout=7200
 ```
 
+- The prompts are `"The human genome contains approximately three billion
+  base pairs of DNA, encoding the genetic instructions for building and
+  maintaining a human organism."` (24 tokens) and `"A short summary of the
+  history of the printing press:"` (11 tokens). The template prompt
+  `"The color of the sky is"` is not used: the checkpoint answers it with
+  `" blue."` and its end-of-turn token, so 14 of the 16 checked tokens are
+  that end-of-turn token, and there the CPU BF16 reference itself is up to
+  0.05 (L∞) and 0.07 (L2) away from FP32, against about 0.02 for the two
+  prompts of the test.
 - Two cases at a 2048-token model length: `[1-2048]` (batch 1) and
   `[4-2048]` (batch 4, four copies of each prompt). Each prompt prefills in
   one step. The decoder has full causal attention on every layer (no sliding
@@ -275,7 +284,7 @@ output is not compared with a reference.
   vLLM Neuron and Neuron SDK versions, and other checkpoints of the
   architecture.
 - Untested: logit accuracy for prompts longer than the two short prompts of
-  the integration test (6 and 11 tokens), and model lengths above 2048
+  the integration test (24 and 11 tokens), and model lengths above 2048
   tokens (the checkpoint allows 32768).
 - Untested on device: segmented (chunked) prefill (`kv_segment_size_buckets`).
   It runs only in the CPU unit tests on a tiny random-weight model.

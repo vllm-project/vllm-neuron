@@ -95,10 +95,17 @@ TENSOR_PARALLEL_SIZE = 2
 # can set NEURON_LOGICAL_NC_CONFIG=2. Each rank has one physical NeuronCore.
 LOGICAL_NC_CONFIG = 1
 
-# Prompts to validate (6 and 11 tokens). The HF reference logits come from
-# these same prompts, so no expected text or logits are hard-coded here.
+# Prompts to validate (24 and 11 tokens). The HF reference logits come from
+# these same prompts, so no expected text or logits are hard-coded here. The
+# template prompt "The color of the sky is" is not used: the checkpoint answers
+# it with " blue." and its end-of-turn token, so 14 of the 16 checked tokens
+# are that end-of-turn token, and there the CPU BF16 reference itself is up to
+# 0.05 (L-inf) and 0.07 (L2) away from FP32, against about 0.02 for the two
+# prompts below.
 PROMPTS = [
-    "The color of the sky is",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
     "A short summary of the history of the printing press:",
 ]
 
