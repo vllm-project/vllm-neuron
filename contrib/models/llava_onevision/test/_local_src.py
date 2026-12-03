@@ -2,22 +2,12 @@
 # Created by Neuron Agentic Development (NAD)
 """Load this contrib model's own code and test helpers by file location.
 
-A contrib model is not part of the ``vllm_neuron`` package, so the tests cannot
-import ``vllm_neuron.model.llava_onevision``. The implementation sits in
-``contrib/models/llava_onevision/src/``, which is not importable by name
-either: every contrib model has a folder called ``src``, and this one is on no
-import path.
-
-This module loads it from its path, once, under a name that no other contrib
-model can take. The same applies to the shared helpers next to this file: they
-are loaded by location, under names prefixed per model, so collecting two
-contrib models in one pytest session cannot resolve one model's tests against
-the other model's code.
-
-Each test module loads *this* file by file location too (a small
-``_load_local_src()``), rather than importing the bare name ``_local_src``,
-for the same reason: a plain import would bind the first ``_local_src`` that
-any contrib model put in ``sys.modules``.
+The implementation in ``contrib/models/llava_onevision/src/`` is on no import
+path, and every contrib model has a folder called ``src``. This module loads it
+from its path, once, under a name that no other contrib model can take, and
+loads the shared helpers next to this file under per-model names too, so two
+contrib models collected in one pytest session cannot resolve each other's
+code. Each test module loads *this* file by location for the same reason.
 
 The loaded modules land in ``sys.modules``, so the ``MPExecutor`` workers (which
 are forks of the test process) resolve the same classes when they unpickle a

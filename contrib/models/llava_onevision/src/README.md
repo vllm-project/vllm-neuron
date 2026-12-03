@@ -85,9 +85,9 @@ The RMSNorm normalizes in FP32. The decode graph compiles at `-O3`
 
 | Feature | Status |
 |---------|--------|
-| Text generation at TP 4 and LNC 1, batch 1 and 4, two short prompts (6 and 11 tokens) plus 16 generated tokens (engine model length 2048) | `test/integration/test_model.py`: `[1-2048]` and `[4-2048]` passed on Trn2 with vLLM Neuron 0.32.0.1.3.0 |
-| `vllm serve` with the plugin entry point, `/v1/completions`, TP 4, LNC 1 | Serve smoke on Trn2 with vLLM Neuron 0.32.0.1.3.0: three short prompts (`max_tokens` 32) and one 1,447-token prompt (512 generated tokens); token counts and non-empty outputs only, no reference comparison |
-| Contexts longer than the two short test prompts plus 16 generated tokens | Accuracy untested. The long-prompt serve smoke runs a 1,447-token prompt plus 512 generated tokens and checks only the token counts and the finish reason; model lengths above 2048 untested |
+| Text generation, TP 4 at LNC 1, batch 1 and 4, model length 2048 | `test/integration/test_model.py` passed on Trn2 with vLLM Neuron 0.32.0.1.3.0 (two short prompts) |
+| `vllm serve` with the plugin entry point, `/v1/completions` | Serve smoke passed on Trn2 with vLLM Neuron 0.32.0.1.3.0 (token counts and non-empty outputs only) |
+| Accuracy beyond the short test prompts, model lengths above 2048 | Untested |
 | TP 4 on 4 CPU ranks: weight shards, padded prefill, segmented prefill, batch-2 decode against HF | CPU unit tests (`test_tiny_model_cpu.py`) |
 | vLLM pipeline in CPU mode at TP 4, full-vocabulary raw logits | CPU unit tests (`test_tiny_e2e.py`) |
 | Segmented (chunked) prefill | CPU unit tests only; untested on a device |

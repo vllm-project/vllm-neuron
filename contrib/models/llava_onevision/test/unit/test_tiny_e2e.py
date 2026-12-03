@@ -30,12 +30,9 @@ chunks).
    vLLM's text-only error, because the factory does not implement vLLM's
    multimodal interface.
 
-The distribution check of ``assert_close_three_way`` (Bhattacharyya
-coefficient at least 0.99, or sigma-ratio at most 1.0) runs in
-``test_tiny_model_cpu.py``, on 300- and 1000-token sequences of the same
-decoder geometry with a 1024-id vocabulary. On the two short prompts of this test the measured
-sigma-ratio is 1.2 to 1.24 (Bhattacharyya coefficient 0.989 to 0.992), at the
-threshold of that check, so this test asserts the guards above.
+The distribution check of ``assert_close_three_way`` runs in
+``test_tiny_model_cpu.py`` on longer sequences: on the two short prompts here
+the measured sigma-ratio is 1.2 to 1.24, at its threshold.
 
 The engine core runs in this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``)
 and the TP workers are forked from it, so the in-process registration is in
