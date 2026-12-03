@@ -117,10 +117,12 @@ in CPU mode without the NKI simulator, or with
 
 ## Feature status
 
-"Exercised" means that the device integration test
-(`test/integration/test_model.py`: TP 16, LNC 2, batch 1 and 4, a 2048-token
-model length, two short text prompts and one 904-token image prompt) runs the
-path; see the validation report in the model folder's `README.md`.
+"Exercised" means that the device run on vLLM Neuron 0.32.0.1.3.0 covers the
+path: the integration test (`test/integration/test_model.py`: TP 16, LNC 2,
+batch 1 and 4, a 2048-token model length, two short text prompts and one
+904-token image prompt) or the `vllm serve` smokes (three short text prompts
+and one 1,454-token text prompt); see the validation report in the model
+folder's `README.md`.
 "CPU-tested" means that a CPU-mode test in `test/unit/` covers it, with the
 kernels in the NKI CPU simulator. "Implemented, not covered" means that the
 code path is here but no test covers it. "Not supported" means that the
@@ -129,16 +131,17 @@ factory or the code refuses it.
 | Feature | Status |
 |---|---|
 | Image and text prompt, one image of 5 tiles (728 x 728) | Exercised; CPU-tested (5 tiles of random pixels, tiny checkpoint) |
-| Text-only prompt | Exercised; CPU-tested |
+| Text-only prompt | Exercised (integration test and serve smokes); CPU-tested |
+| `vllm serve` through the `vllm.general_plugins` entry point | Exercised (text prompts); image requests through the server not covered |
 | TP 16, single node, LNC 2; encoder TP 4 x encoder DP 4 | Exercised (batch 1 and 4) |
 | One KV head per rank shared by 2 ranks, padded vocabulary | Exercised (TP 16); CPU-tested (TP 4, vocabulary 1001) |
 | Other TP degrees, other encoder layouts, LNC 1 | Implemented, not covered |
-| Context length | Exercised for logit accuracy up to 920 tokens (the 904-token image prompt and 16 generated tokens) at a 2048-token model length. Model lengths above 2048 (up to the checkpoint's 131072 positions) are untested |
+| Context length | Exercised for logit accuracy up to 920 tokens (the 904-token image prompt and 16 generated tokens) at a 2048-token model length; the long-prompt serve smoke reached 1,966 positions with no logit check. Contexts above 1,966 tokens and model lengths above 2048 (up to the checkpoint's 131072 positions) are untested |
 | Full prefill (`NF.flash_attention`), one step per prompt | Exercised; CPU-tested |
 | Padding slots (`-1`) in the prefill KV write | Exercised (prompts padded to the 2048-token bucket); CPU-tested (the last KV block stays zero) |
 | Segmented prefill (a token budget below the model length) | Implemented, not covered |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Fused decode attention kernel | Exercised (16 tokens per prompt); CPU-tested (batch 3 with a padding row) |
+| Fused decode attention kernel | Exercised (16 tokens per prompt in the integration test, 512 in the long-prompt serve smoke); CPU-tested (batch 3 with a padding row) |
 | Encoder bucket padding (unused tiles to the scratch block) | Exercised (3 of 8 tiles); CPU-tested (3 of 8 tiles) |
 | Encoder-cache blocks of 676 rows (an image's tokens in order, 2 blocks for 5 tiles) | Exercised; CPU-tested (the tiny model at 676 rows; the row layout at block sizes 1 to 1000) |
 | Images of other sizes, a processor `longest_edge` other than 728 | Implemented, not covered |

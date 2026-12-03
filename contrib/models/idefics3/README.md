@@ -46,14 +46,14 @@ differences from vLLM's class:
 The tested configuration is TP 16 at LNC 2 on one `trn2.48xlarge` (16 of the
 64 logical NeuronCores). Each text rank holds 2 Q heads and 1 KV head, which 2
 ranks share; the vision encoder runs at encoder TP 4 x encoder DP 4 on the
-same 16 ranks. The BF16 weights (about 17 GB) take about 1.1 GB of the 24 GiB
-of HBM of each rank.
+same 16 ranks. Each rank holds 1.21 GiB of the BF16 weights (about 17 GB in
+total) in its 24 GiB of HBM.
 
 ### Serve with the OpenAI-compatible server
 
-The first start compiles the model graphs, which takes longer than the default
-timeouts of vLLM and of the Neuron compiler. The integration test uses these
-values unless they are set:
+The first start compiles the model graphs. The integration test raises vLLM's
+and the Neuron compiler's timeouts to these values unless they are set, and
+the server of the validation run used them too:
 
 ```bash
 export VLLM_ENGINE_READY_TIMEOUT_S=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600 \
@@ -165,7 +165,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)        | 2.33 and earlier |
 | ---------------------- | -------------------------------------- | ---------------- |
 | Trn3                   | Not tested                             | Not tested       |
-| Trn2                   | Device results pending (TP 16, LNC 2)  | Not tested       |
+| Trn2                   | Working (TP 16, LNC 2)                 | Not tested       |
+
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only; everything
+outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
 
@@ -249,17 +252,87 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/idefics3/test/unit -v --timeout=3600
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 38 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on the host CPU of a `trn2.48xlarge`: 38 passed,
+0 failed, 0 skipped.
 
 There are no module tests; `test_tiny_model_cpu.py` covers the vision
 encoder, the image merge and the decoder on the NKI CPU simulator.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
-The environment, results, logit validation and serve smoke of the Trn2 run
-are pending.
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 16 (vision encoder TP 4 x encoder DP 4) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `HuggingFaceM4/Idefics3-8B-Llama3` at revision
+`fddb4ff79181e55a994674777e06cd5456ce3dc3`. The unit and integration tests
+read a local snapshot of that revision through `IDEFICS3_CHECKPOINT_DIR`; the
+server loaded the Hub id with `--revision`. The integration test and the
+server ran with `VLLM_NEURON_BACKEND=neuron_native`,
+`NEURON_LOGICAL_NC_CONFIG=2` and the timeouts under Usage. Each rank logged
+`Neuron HBM: 1.24 GiB used, 22.76 GiB free (trn2, LNC 2)`, with 1.21 GiB of
+model weights and 0.03 GiB of encoder cache. The engine sized the encoder
+cache at 5 blocks of 676 rows (4 blocks and 1 scratch block).
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, `IDEFICS3_CHECKPOINT_DIR` set | 38 passed, 0 failed, 0 skipped (93.79 s) |
+| `test_model_accuracy[1-2048]` | TP 16, LNC 2, batch 1, model length 2,048, one prefill step per prompt; 2 text prompts and the 904-token image prompt (5 tiles in the 8-tile encoder bucket), 16 greedy tokens each | PASSED (171.783 s) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (135.358 s) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/idefics3`; 3 text prompts, `max_tokens` 32 | passed (3/3 prompts, 32 completion tokens each) |
+| `vllm serve` long-prompt smoke | The same server; a 1,454-token text prompt, `max_tokens` 512, `ignore_eos` | passed: 512 completion tokens (1,966 of the 2,048 positions), `finish_reason` `length`, 6.8 s |
+
+Engine start, mostly graph compilation: 91.47 s (`[1-2048]`) and 66.32 s
+(`[4-2048]`) in the integration test, 62.55 s for the server.
+
+#### Logit validation
+
+| Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|
+| 1/3, `The color of the sky is` | PASSED | 0.0084 at token 3 | 0.0084 at token 3 | 0.0087 at token 0 | 0.0109 at token 14 | 0.0000 (none) |
+| 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0068 at token 14 | 0.0094 at token 0 | 0.0094 at token 12 | 0.0097 at token 12 | 0.0000 (none) |
+| 3/3, the image request (904 tokens, `Describe the shapes in the picture.`) | PASSED | 0.0116 at token 1 | 0.0150 at token 6 | 0.0194 at token 0 | 0.0286 at token 0 | 0.0000 (none) |
+
+Neuron against the CPU BF16 reference; token 0 is the first generated token.
+`[1-2048]` and `[4-2048]` give the same maxima, in all 4 rows of `[4-2048]`.
+Both cases pass on the per-prompt two-way check (3/3 prompts). The
+informational aggregate checks: σ-ratio 0.9832 (≤ 1.0), `agg_bc` FAIL.
+
+Error against the FP32 reference, max over the 16 generated tokens (the same
+in both cases):
+
+| Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|
+| 1/3, text | 0.0077 | 0.0082 | 1.06x | 0.0101 | 0.0114 | 1.13x |
+| 2/3, text | 0.0069 | 0.0095 | 1.38x | 0.0115 | 0.0236 | 2.05x |
+| 3/3, image | 0.0248 | 0.0204 | 0.82x | 0.0461 | 0.0389 | 0.84x |
+
+The test does not assert these per-prompt FP32 checks: `pp_max_linf_1.5x` is
+3/3, and `pp_max_l2_1.5x` is 2/3 because of prompt 2 at generated token 12
+(Neuron L2 0.0236 against 0.0103 for CPU BF16); its top-K errors at that
+token (K1000 0.0094, All 0.0097) are within the bounds.
+
+#### Serve smoke
+
+`/v1/completions`, `temperature` 0, one request per prompt, text only; first
+60 characters of each output as a Python string literal. The smoke checks only
+that each request returns text.
+
+| Prompt | `max_tokens` | Output |
+|---|---|---|
+| `The capital of France is` | 32 | `' Paris. It is located in the northern part of the country, o'` |
+| `1, 2, 3, 4, 5,` | 32 | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
+| `def fibonacci(n):` | 32 | `' \n    if n <= 0: \n        return [] \n    elif n == 1: \n     '` |
+| 1,454-token synthetic ledger of 54 trade records and a request for a report (`ignore_eos`) | 512 | `' \n\n**Depot in Quito:**\n- On day 126, the depot in Quito weig'` |
+
+One request with the 3 short prompts at `max_tokens` 16 returned a prefix of
+each output.
 
 ### Model configuration
 
@@ -268,7 +341,7 @@ are pending.
 | Architecture class | `Idefics3ForConditionalGeneration` (the `architectures` field of the checkpoint) |
 | Implementation | SigLIP vision encoder, pixel-shuffle connector, and a Llama 3 text decoder, BF16 |
 | Parallelism | TP 16 at LNC 2 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder TP 4 x encoder DP 4 on the same 16 ranks (4 heads per rank) |
-| Context length | `--max-model-len 2048`; the integration test prompts are a 904-token image prompt and two short text prompts, plus 16 generated tokens; contexts above 920 tokens are untested for logit accuracy |
+| Context length | `--max-model-len 2048`; logits checked up to 920 positions (the 904-token image prompt and 16 generated tokens); the long-prompt serve smoke reached 1,966 positions with no logit check |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One bucket of 8 tiles (5408 patches) per encoder call, one tile per attention block; images resized to a longest edge of 728 pixels (at most 5 tiles) |
 | Registration | `pip install -e contrib/models/idefics3` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -279,11 +352,11 @@ are pending.
 - Only TP 16 at LNC 2 on one `trn2.48xlarge` is tested. Other TP degrees,
   LNC 1, other encoder TP and DP layouts, Trn3, and vLLM Neuron versions other
   than 0.32.0.1.3.0 are untested.
-- Contexts above 920 tokens are untested for logit accuracy (the 904-token
-  image prompt plus 16 generated tokens). The long-prompt serve smoke runs a
-  text prompt of up to 1,472 tokens with 512 generated tokens (up to 1,984
-  tokens), with no logit check. A `--max-model-len` above 2048, up to the
-  checkpoint's 131072, is untested.
+- Logits are checked up to 920 positions (the 904-token image prompt and 16
+  generated tokens), at batch 1 and 4. The long-prompt serve smoke reached
+  1,966 positions (a 1,454-token text prompt and 512 generated tokens) with no
+  reference comparison. Contexts above 1,966 tokens and a `--max-model-len`
+  above 2048, up to the checkpoint's 131072, are untested.
 - Only the 8-tile encoder bucket and one image size (728 x 728, 5 tiles) are
   tested. Other image sizes and aspect ratios, and a processor `longest_edge`
   other than 728, are untested.
@@ -292,7 +365,7 @@ are pending.
 - The offline `LLM(...)` example was not run as written; the integration test
   builds its engine with the same TP, LNC, lengths, buckets, processor resize
   and encoder config, plus its logit-validation arguments. Image requests
-  through `vllm serve` are untested; the serve smoke sends text prompts.
+  through `vllm serve` are untested; the serve smokes send text prompts.
 - Not tested: quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill, LoRA, speculative decoding, non-greedy sampling, and a
-  dataset accuracy evaluation.
+  (chunked) prefill, LoRA, speculative decoding, non-greedy on-device
+  sampling, and a dataset accuracy evaluation.
