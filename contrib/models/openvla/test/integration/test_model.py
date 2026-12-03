@@ -3,76 +3,54 @@
 """Integration test for the OpenVLA contrib model on Neuron.
 
 The test serves ``openvla/openvla-7b`` through vLLM with the ``vllm-neuron``
-plugin and compares the raw per-token logits with a CPU golden reference, in
-the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+plugin and compares the raw per-token logits with a CPU golden reference, as
+the template in ``contrib/models/template/test/integration/test_model.py``
+does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``OpenVLAForActionPrediction``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+vLLM's ``ModelRegistry`` before it builds the engine, replacing vLLM's own
+``OpenVLAForActionPrediction``. The engine core and the workers inherit that
+registration because they are forked from this process; a spawned process
+would resolve vLLM's own class, so the test requires the ``fork`` start method.
 
-Prompts and lengths
--------------------
-Three prompts, each followed by ``OUTPUT_LENGTH`` generated tokens:
-
-1. and 2. The two short text prompts of ``PROMPTS``.
-3. An image prompt: the OpenVLA instruction ``IMAGE_PROMPT`` with one
-   224 x 224 picture that ``test/openvla_reference.py`` draws in code
-   (``make_image``). vLLM's OpenVLA processor inserts the 256 image tokens
-   after BOS. The vision encoder runs the image in one 256-token attention
-   block, and the prefill merges the 256 image embeddings into the prompt.
-
-Both cases use a 2048-token model length, the ``max_position_embeddings`` of
-the Llama-2 text model. ``max_num_batched_tokens`` is also 2048, so each prompt
-prefills in one step. The text model has full causal attention on every layer
-(no sliding window, no ALiBi, no chunked or local attention), so the test has
-no long-prompt case. The longest prompt has fewer than 300 tokens; logit
-accuracy at longer prompts is untested.
+Prompts
+-------
+The two text prompts of ``PROMPTS``, and ``IMAGE_PROMPT`` with one 224 x 224
+picture that ``test/openvla_reference.py`` draws in code. vLLM's OpenVLA
+processor inserts the 256 image tokens after BOS, the vision encoder runs the
+image in one 256-token attention block, and the prefill merges the image
+embeddings into the prompt. ``max_num_batched_tokens`` equals the 2048-token
+model length, so each prompt prefills in one step. The text model has full
+causal attention on every layer, so the test has no long-prompt case.
 
 Golden reference
 ----------------
-The checkpoint's own model code is remote code that needs ``timm``, which is
-not in the image. So ``get_cached_reference_goldens`` gets a ``compute_fn`` of
-this file, which runs on the host CPU: the text reference is the transformers
-``LlamaForCausalLM`` with the ``language_model.*`` tensors of the checkpoint,
-and the image tokens come from a plain torch transcription of the timm towers
-and the projector (``test/openvla_reference.py``). ``fp32_logits`` is the FP32
-greedy baseline, and ``dtype_logits`` is a BF16 pass (vision and text)
-teacher-forced along the FP32 greedy sequence. The cache key holds the SHA-256
-of the picture pixels, and ``golden_variant`` keeps the key apart from goldens
-of other reference code.
+The checkpoint's own model code is remote code that needs ``timm``, which the
+image does not have, so ``compute_fn`` builds the reference on the host CPU:
+the transformers ``LlamaForCausalLM`` with the ``language_model.*`` tensors of
+the checkpoint, and the image tokens of a plain torch transcription of the timm
+towers and the projector (``test/openvla_reference.py``). ``fp32_logits`` is
+the FP32 greedy baseline, and ``dtype_logits`` is a BF16 pass teacher-forced
+along the FP32 greedy sequence. The cache key holds the SHA-256 of the picture
+pixels.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
-true when every prompt passes the two-way check against ``TOL_MAP``, or when
-the aggregate sigma ratio is at most 1.0, or when the aggregate Bhattacharyya
-check passes. Because that can pass on the aggregate alone, the test then
-asserts the per-prompt FP32 checks of ``PER_PROMPT_CHECKS`` for every prompt.
-It also asserts that vLLM inserts the image tokens at the same positions as
-the reference prompt.
+``result.passed`` of ``multi_prompt_logit_validation`` is true when every
+prompt passes the two-way check against ``TOL_MAP``, or when an aggregate
+check passes. The test then also asserts ``PER_PROMPT_CHECKS`` for every
+prompt, and that vLLM inserts the image tokens at the positions of the
+reference prompt.
 
 Running
 -------
-The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1) on one
-trn2.48xlarge: 16 of the 128 logical NeuronCores, with 12 GiB of HBM per rank
-(the BF16 weights are about 15 GB, about 1 GB per rank):
+The test runs at TP 16 and LNC 1 on one trn2.48xlarge. Set
+``OPENVLA_CHECKPOINT_PATH`` to a local snapshot of the pinned revision;
+without it, the test downloads that revision (about 15 GB):
 
     pytest contrib/models/openvla/test/integration/test_model.py \
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
-
-Set ``OPENVLA_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision (about 15 GB) from the
-HuggingFace Hub. A first run computes the references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -105,34 +83,26 @@ def _load_local_src():
 _local_src = _load_local_src()
 _reference = _local_src.helper("openvla_reference")
 
-# The architecture string in the checkpoint's config.json. vLLM resolves the
-# model class through this string.
+# The architecture string in the checkpoint's config.json.
 ARCHITECTURE = "OpenVLAForActionPrediction"
 
 MODEL_ID = "openvla/openvla-7b"
-# The HF revision that the tests and the README pin. Without
-# OPENVLA_CHECKPOINT_PATH, the test downloads this revision and serves the
-# local snapshot.
+# The HF revision that the tests and the README pin.
 REVISION = "47a0ec7fc4ec123775a391911046cf33cf9ed83f"
 assert REVISION == _reference.REVISION
 
-# Text model: 32 Q heads and 32 KV heads. TP 16 gives each rank 2 Q heads and
-# 2 KV heads. Vision backbone: 16 heads in each tower, so encoder TP 16 gives
-# each rank 1 head of each tower.
+# 2 Q heads and 2 KV heads of the text model per rank, and 1 head of each
+# vision tower.
 TENSOR_PARALLEL_SIZE = 16
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 weights are about 1 GB per rank at TP 16, so LNC 1 fits. The
-# test sets the degree explicitly, so that a different environment default
-# does not change the setup.
+# Set explicitly so that a different environment default does not change the
+# setup. A rank has 12 GiB of HBM at LNC 1.
 LOGICAL_NC_CONFIG = 1
 
-# The model length of both cases.
 MAX_MODEL_LEN = 2048
 # One prefill step holds a whole prompt.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
 
-# One 224 x 224 image is one 256-token attention block of the vision encoder,
-# and the encoder runs one image at a time.
+# One 224 x 224 image per 256-token encoder attention block, one image per run.
 ENCODER_NEURON_CONFIG = {
     "tp_size": TENSOR_PARALLEL_SIZE,
     "num_encoder_input_buckets": [256],
@@ -152,10 +122,8 @@ IMAGE_PROMPT = f"In: What action should the robot take to {INSTRUCTION}?\nOut:"
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5; the per-K upper bounds bound the top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -163,15 +131,12 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Per-prompt checks of the three-way validation. Each one is true for a prompt
-# when the largest Neuron error against FP32 is below 1.5x the largest CPU
-# BF16 error against FP32 for the same prompt (L-inf and L2).
+# True for a prompt when the largest Neuron error against FP32 is below 1.5x
+# the largest CPU BF16 error against FP32 (L-inf and L2).
 PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The first start compiles the 32-layer text graphs and the 49-block encoder
-# graph, and the references run first. vLLM's defaults (600 s for the engine
-# start, 600 s for the compile of one graph, 300 s for one model execution)
-# are too short for that.
+# graph after the CPU references run; vLLM's default timeouts are too short.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "10800",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -180,11 +145,6 @@ _COMPILE_TIMEOUTS = {
 
 # Deterministic results across runs.
 torch.manual_seed(42)
-
-
-# =============================================================================
-# Golden reference
-# =============================================================================
 
 
 def _make_compute_fn(config: dict, items: list[dict]):
@@ -239,17 +199,10 @@ def _make_compute_fn(config: dict, items: list[dict]):
     return compute_fn
 
 
-# =============================================================================
-# Test helpers
-# =============================================================================
-
-
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``OpenVLAForActionPrediction`` class, which
+    A spawned child resolves vLLM's own ``OpenVLAForActionPrediction``, which
     has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
@@ -273,21 +226,16 @@ def _image_prompt_ids(tokenizer) -> list[int]:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer has fewer ids than the 32064 rows of the LM head,
-    so each step would return rows of different lengths. This function
-    requests all ``vocab_size`` ids and builds each row with that length, the
-    width of the reference. An id above the tokenizer has no token text, so
-    the request skips the detokenization (``detokenize=False``). The function
-    always decodes ``output_length`` tokens (``ignore_eos``), as the reference
-    does.
+    The tokenizer has fewer ids than the 32064 rows of the LM head, so the
+    plugin's ``create_offline_vllm_generate_fn`` would return rows of
+    different lengths. This function requests all ``vocab_size`` ids and
+    builds each row at that width, skipping detokenization because the ids
+    above the tokenizer have no text. It always decodes ``output_length``
+    tokens (``ignore_eos``), as the reference does.
 
-    For the image prompt it sends the prompt ids without the image tokens and
-    the picture; vLLM inserts the image tokens again, and the function checks
-    that the resulting ids are the reference ids. A teacher-forced re-entry
-    appends tokens after the prompt, and the function sends them after the
-    prompt ids.
+    For the image prompt it sends the prompt ids without the image tokens,
+    plus the picture, and checks that the ids vLLM expands are the reference
+    ids. Teacher-forced tokens go after the prompt ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,
@@ -353,7 +301,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 at the 2048-token model length. Each pair compiles its
-# own graphs, so the list stays short.
+# own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -382,10 +330,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     for key, value in _COMPILE_TIMEOUTS.items():
         os.environ.setdefault(key, value)
 
-    # Register the contrib architecture before the engine builds the model.
-    # Pass the class, not a "module:Class" string: vLLM inspects a string
-    # entry by importing the module in a new subprocess, which cannot import a
-    # module loaded from a file location.
+    # Pass the class, not a "module:Class" string: vLLM inspects a string entry
+    # in a subprocess, which cannot import a module loaded by file location.
     ModelRegistry.register_model(
         ARCHITECTURE, _local_src.load().OpenVLAForActionPrediction
     )
@@ -393,8 +339,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     model_path = _reference.resolve_checkpoint_dir()
     config = _reference.read_config(model_path)
     assert config["architectures"] == [ARCHITECTURE]
-    # The goldens take their target dtype from this config. The checkpoint's
-    # config.json sets bfloat16, the dtype that the engine serves.
+    # The goldens take their target dtype from this config (bfloat16).
     model_config = SimpleNamespace(torch_dtype=getattr(torch, config["torch_dtype"]))
     assert model_config.torch_dtype == torch.bfloat16
     vocab_size = config["text_config"]["vocab_size"]
@@ -411,8 +356,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         f"{IMAGE_PROMPT} [image sha256 {_reference.image_digest(image)}]"
     ]
 
-    # ``model_id`` only builds the golden cache key, so it stays the Hub id
-    # even when the checkpoint is a local snapshot.
+    # ``model_id`` only builds the cache key, so it stays the Hub id.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=model_path,
@@ -438,7 +382,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * async_scheduling=False keeps logprobs available. The async path returns
     #     before it computes logprobs, so generate_fn gets no logits.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic.
     #
     # The bucket lists pin compilation to the shapes this case uses: one
     # 2048-token prefill, one decode batch size, and one 256-token vision

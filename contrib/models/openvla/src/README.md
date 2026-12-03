@@ -59,24 +59,21 @@ those keys.
    embeddings (`merge_multimodal_embeddings`). A text-only prompt gets a slot
    mapping with only text positions, which the merge leaves alone.
 
-The plugin finds the encoder hooks of a model (`SupportsSpatialMerge`,
-`SupportsEncoderBudget`, `SupportsEncoderCacheLayout`) through its own model
-registry, which does not hold contrib models. For this model it uses its
-defaults, which fit OpenVLA: a merge factor of 1, so one encoder cache block
-holds `encoder_attention_block_size` rows (256, one image), and no per-step
-encoder budget, which `embed_multimodal` handles by running several encoder
-runs when one call has more images than a bucket holds. The factory declares
-none of these hooks.
+The plugin looks up a model's encoder hooks (`SupportsSpatialMerge`,
+`SupportsEncoderBudget`, `SupportsEncoderCacheLayout`) in its own model
+registry, which does not hold contrib models, so it uses its defaults here.
+They fit OpenVLA: a merge factor of 1, so one encoder cache block holds
+`encoder_attention_block_size` rows (256, one image), and no per-step encoder
+budget; `embed_multimodal` runs several encoder runs when one call has more
+images than a bucket holds.
 
 ## Numerics
 
 Weights and activations are BF16. The matmuls run in BF16, and the TP partial
-sums are all-reduced in BF16, as in the plugin's Qwen3-VL vision encoder and
-Llama model. In the vision backbone, a linear layer whose output needs no
-all-reduce adds its bias in the matmul (`torch.addmm`), as `nn.Linear` does.
-LayerNorm, GELU and RMSNorm take a BF16 input and give a BF16 output; their
-internal arithmetic is FP32, as in the PyTorch kernels of these BF16 ops and
-in the plugin's Llama RMSNorm.
+sums are all-reduced in BF16. In the vision backbone, a linear layer whose
+output needs no all-reduce adds its bias in the matmul (`torch.addmm`), as
+`nn.Linear` does. LayerNorm, GELU and RMSNorm take a BF16 input and give a BF16
+output, with FP32 internal arithmetic.
 
 ## Kernel paths
 
@@ -101,9 +98,8 @@ prefill graph keeps the base level.
 ## Code from the plugin
 
 - `text_model.py` is adapted from the BF16 path of the plugin's Llama model,
-  `vllm_neuron/model/llama3/model.py` in vLLM Neuron 0.32.0.1.3.0. A contrib
-  folder may not import another model's package, so the Llama decoder classes
-  are copied, renamed and cut down to the paths that this model uses: the
+  `vllm_neuron/model/llama3/model.py` in vLLM Neuron 0.32.0.1.3.0. The decoder
+  classes are renamed and cut down to the paths that this model uses: the
   default RoPE, a BF16 KV cache, plain TP with sequence parallelism, the
   prefill of a whole prompt in one step, and the decode megakernel. The
   quantized variants, LoRA, decode context parallelism, the component data
@@ -124,9 +120,9 @@ The shared helpers come from the plugin: `paged_slot_indices`, `KVSpec` and
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 16 at LNC 1 on device (the integration test and the serve smoke on vLLM Neuron 0.32.0.1.3.0); TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 2 KV heads. The TP degree must divide the 32 Q heads (and so the 32 KV heads), the 11008 MLP rows and the 32064 vocabulary rows. |
+| Text TP | TP 16 at LNC 1 on device; TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 2 KV heads. The TP degree must divide the 32 Q heads (and so the 32 KV heads), the 11008 MLP rows and the 32064 vocabulary rows. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision TP | Encoder TP 16 on device (the image prompt of the integration test); encoder TP 2 in the CPU tests | The encoder TP degree must divide the 16 heads of each tower, the MLP widths 4096 and 4304 and the projector width 8704. Set `"tp_size"` in `encoder_neuron_config` to the TP degree. |
+| Vision TP | Encoder TP 16 on device; encoder TP 2 in the CPU tests | The encoder TP degree must divide the 16 heads of each tower, the MLP widths 4096 and 4304 and the projector width 8704. Set `"tp_size"` in `encoder_neuron_config` to the TP degree. |
 | Vision DP | No | The factory refuses an encoder DP degree above 1. |
 | Component DP, DCP, EP | No | The factory refuses them. The model has no experts. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
@@ -135,12 +131,12 @@ The shared helpers come from the plugin: `paged_slot_indices`, `KVSpec` and
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text prompts and an image prompt (one 224 x 224 image) | Tested on device (vLLM Neuron 0.32.0.1.3.0, `trn2.48xlarge`): both cases pass `result.passed` on the aggregate σ-ratio (0.9393) and the asserted per-prompt FP32 checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (3/3) | `test/integration/test_model.py` (TP 16, LNC 1; batch 1 and 4; README validation report) |
+| Text prompts and an image prompt (one 224 x 224 image) | Tested on device (`trn2.48xlarge`, TP 16, LNC 1, batch 1 and 4) | `test/integration/test_model.py`; results in the validation report of `../README.md` |
 | Image encoder, image merge, decode, text-only prompt | On device (one image per prompt) and on CPU | `test/integration/test_model.py` (TP 16); `test/unit/test_tiny_model_cpu.py` (tiny checkpoint, TP 2) |
 | Prefill with padding slots (-1) against the reference | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | Several images in one encoder call (2 encoder runs) | CPU only | `test/unit/test_tiny_model_cpu.py` |
 | More than one image in one prompt | Not supported by vLLM's OpenVLA processor | - |
-| Context up to 2048 tokens | Logit accuracy tested up to 299 positions (prompts of 7, 12 and 283 tokens, plus 16 generated tokens). The long-prompt serve smoke ran a 1,460-token text prompt with 512 generated tokens (1,972 positions) and checks only the lengths and the finish reason | `test/integration/test_model.py`; long-prompt serve smoke in the README validation report |
+| Context up to 2048 tokens | Logit accuracy tested up to 299 positions; a 1,972-position serve request checked for its token counts and finish reason only | `test/integration/test_model.py`; long-prompt serve smoke |
 | Logit accuracy above 299 positions | Untested | - |
 | Chunked or segmented prefill, prefix caching | Refused | `test/unit/test_config.py` |
 | FP8 KV cache, quantization, speculative decoding | Refused | `test/unit/test_config.py` |
