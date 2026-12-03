@@ -196,13 +196,12 @@ EXAONE4_5_CHECKPOINT_PATH=/path/to/EXAONE-4.5-33B VLLM_NEURON_BACKEND=neuron_nat
 
 The test has two cases, `test_model_accuracy[1-8192]` and
 `test_model_accuracy[4-8192]`: batch 1 and batch 4 (each prompt in all 4
-rows) at an 8192-token model length. It runs three prompts: `"The color of
-the sky is"`, `"A short summary of the history of the printing press:"`, and
-a long prompt of 4,480 to 4,736 tokens built in the test file (a ledger of
-seed packets with a question about its first entries). The long prompt
-crosses the 4,096-token window of the sliding layers in prefill and in every
-decode step, and the answer to its question is reachable only through the
-full-attention layers. Each prompt prefills in one step.
+rows) at an 8192-token model length, with three prompts: `"The color of the
+sky is"`, `"A short summary of the history of the printing press:"`, and a
+long prompt of 4,480 to 4,736 tokens built in the test file (a ledger of seed
+packets with a question about its first entries). The long prompt crosses the
+4,096-token window of the sliding layers in prefill and in every decode step,
+and its answer is reachable only through the full-attention layers.
 
 The test decodes 16 greedy tokens per prompt and compares the raw logits with
 FP32 and BF16 passes of the transformers `Exaone4_5_ForConditionalGeneration`
@@ -213,13 +212,12 @@ bounds 0.03, 0.05, 0.08 and 0.09 for K=5, 50, 1000 and all; argmax bound
 the aggregate σ-ratio is at most 1.0, or the aggregate Bhattacharyya check
 passes.
 
-The test does not need the `pip install`: it registers the factory itself
-before it builds the engine, and vLLM's engine-core and worker processes
-inherit that registration through the default `fork` start method, so the
-test stops early when `VLLM_WORKER_MULTIPROC_METHOD` names another method.
-Collect one contrib model folder per pytest invocation (every folder has a
-`test_model.py`), or pass `--import-mode=importlib`. `--timeout` comes from
-the `pytest-timeout` plugin.
+The test registers the factory itself, so it needs no `pip install`. vLLM's
+engine-core and worker processes inherit that registration only through the
+default `fork` start method, so the test stops early when
+`VLLM_WORKER_MULTIPROC_METHOD` names another method. Collect one contrib model
+folder per pytest invocation, or pass `--import-mode=importlib`. `--timeout`
+comes from the `pytest-timeout` plugin.
 
 ### Unit tests (CPU mode)
 
@@ -246,14 +244,13 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   segmented prefill and a batch of two, each with decode), checked against
   HF; and the HF reference path of the integration test.
 
-The tests load `src/` through `test/_local_src.py`, by file location under
-the module name `contrib_exaone4_5_src`, so they need neither the repository
-root on `sys.path` nor the folder installed. `test/exaone4_5_test_utils.py`
-holds the pinned revision and the checkpoint resolution,
-`test/exaone4_5_tiny.py` writes the tiny checkpoint, and `test/conftest.py`
-shuts down the plugin's `MPExecutor` worker pool at the end of the session.
-There is no `test/module/`; the per-component comparisons against HF are in
-`test/unit/test_components.py`.
+`test/_local_src.py` loads `src/` by file location (module name
+`contrib_exaone4_5_src`), so the tests need neither the repository root on
+`sys.path` nor the install. `test/exaone4_5_test_utils.py` holds the pinned
+revision and the checkpoint resolution, `test/exaone4_5_tiny.py` writes the
+tiny checkpoint, and `test/conftest.py` shuts down the plugin's `MPExecutor`
+worker pool at the end of the session. There is no `test/module/`; the
+per-component comparisons against HF are in `test/unit/test_components.py`.
 
 ## Validation report
 
@@ -265,29 +262,19 @@ There is no `test/module/`; the per-component comparisons against HF are in
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0; `pytest-timeout` was
-installed on top of it. The tests read a local snapshot of revision
-`570aa4b15a4f45ba1133072b45f50198f6e3b4fd`, and the server read the Hub id at
-the same revision. The integration test and the server ran with
-`NEURON_LOGICAL_NC_CONFIG=1`, `VLLM_NEURON_BACKEND=neuron_native` and the
-three timeouts under Usage. Every worker logs `trn2, LNC 1`, 7.58 GiB of HBM
-used after the weight load and a KV cache budget of 2.03 GiB (66,174
-tokens).
+The tests read a local snapshot of revision
+`570aa4b15a4f45ba1133072b45f50198f6e3b4fd`, and the server the Hub id at the
+same revision.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance, `VLLM_NEURON_BACKEND` unset (native route) | 37 passed, 0 failed, 0 skipped (31.58 s) |
-| `test_model_accuracy[1-8192]` | TP 8, LNC 1, batch 1, model length 8,192, 3 prompts (5, 8 and 4,589 tokens) × 16 greedy tokens | PASSED (272.309 s) |
-| `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (397.375 s) |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance | 37 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-8192]` | TP 8, LNC 1, batch 1, model length 8,192, 3 prompts (5, 8 and 4,589 tokens) × 16 greedy tokens | PASSED, 3/3 prompts |
+| `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 3/3 prompts |
 | `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/exaone4_5` | passed (3/3 prompts), 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server: a 7,080-token prompt (a synthetic ledger of 234 trade records and a request for a report by depot), `max_tokens` 1024, `temperature` 0, `ignore_eos` | passed: 1,024 completion tokens (8,104 of the 8,192 positions), `finish_reason` `length`, 56.1 s |
-
-pytest reports `2 passed` for the integration test in 670.59 s. The
-long-prompt smoke runs both prefill and decode past the 4,096-token window; it
-checks the token counts and the finish reason only.
+| `vllm serve` long-prompt smoke | The same server: a 7,080-token prompt (a synthetic ledger of 234 trade records), `max_tokens` 1024, `temperature` 0, `ignore_eos` | passed: 1,024 completion tokens (8,104 of the 8,192 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -300,46 +287,17 @@ checks the token counts and the finish reason only.
 | `[4-8192]` | 2/3 | PASSED | 0.0091 at token 9 | 0.0091 at token 9 | 0.0091 at token 9 | 0.0091 at token 9 | 0.0000 at token 0 in each row (within 1 ULP) |
 | `[4-8192]` | 3/3 | PASSED | 0.0240 at token 6 | 0.0240 at token 6 | 0.0240 at token 6 | 0.0272 at token 6 | none (max 0.0000) |
 
-Neuron against the CPU BF16 reference; token 0 is the first generated token.
-In `[4-8192]` all 4 batch rows give the same per-prompt maxima.
-
-Both cases pass `result.passed` on the per-prompt two-way check (3/3
-prompts); the aggregate σ-ratio, 0.7042 in `[1-8192]` and 0.6366 in
-`[4-8192]`, is also ≤ 1.0. `agg_bc` is FAIL in both cases (lowest
-cross-prompt Bhattacharyya coefficient 0.5635 and 0.6928, below 0.99).
-
-At generated token 0 of prompt 2, in both cases and every batch row, the
-Neuron greedy token is not the argmax of the CPU BF16 reference; the gap
-between the Neuron logits of the two tokens is 0.0000 at 4 decimals, within 1
-BF16 ULP. The Neuron greedy tokens follow the FP32 greedy sequence at all 16
-tokens of every prompt, so at that token it is the BF16 reference whose
-argmax differs from FP32.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens, with the token where it peaks). L-inf is max|error| / max|FP32| and L2
-is norm(error) / norm(FP32). The log prints these metrics for batch row 0
-only:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-8192]` | 1/3 | 0.0088 (token 12) | 0.0070 (token 12) | 0.80x | 0.0099 (token 12) | 0.0078 (token 12) | 0.79x |
-| `[1-8192]` | 2/3 | 0.0100 (token 13) | 0.0125 (token 13) | 1.25x | 0.0065 (token 13) | 0.0111 (token 13) | 1.71x |
-| `[1-8192]` | 3/3 | 0.0331 (token 6) | 0.0142 (token 5) | 0.43x | 0.0357 (token 6) | 0.0129 (token 6) | 0.36x |
-| `[4-8192]` | 1/3 | 0.0088 (token 12) | 0.0060 (token 5) | 0.68x | 0.0099 (token 12) | 0.0052 (token 12) | 0.53x |
-| `[4-8192]` | 2/3 | 0.0100 (token 13) | 0.0103 (token 13) | 1.03x | 0.0065 (token 13) | 0.0096 (token 13) | 1.48x |
-| `[4-8192]` | 3/3 | 0.0331 (token 6) | 0.0135 (token 5) | 0.41x | 0.0357 (token 6) | 0.0070 (token 6) | 0.20x |
-
-The per-prompt checks against FP32 are informational (the test does not
-assert `PER_PROMPT_CHECKS`): `pp_max_linf_1.5x` is 3/3 in both cases, and
-`pp_max_l2_1.5x` is 3/3 in `[4-8192]` and 2/3 in `[1-8192]`, where prompt 2
-has an L2 error of 0.0111 against 0.0065 (1.71x).
+Neuron against the CPU BF16 reference over the 16 generated tokens (token 0
+is the first); in `[4-8192]` all 4 batch rows give the same maxima. Both cases
+pass on the per-prompt two-way check (3/3 prompts), the aggregate σ-ratio is
+also ≤ 1.0 (0.7042 in `[1-8192]`, 0.6366 in `[4-8192]`), and `agg_bc` is FAIL
+in both (lowest cross-prompt Bhattacharyya coefficient 0.5635 and 0.6928,
+below 0.99).
 
 #### Serve smoke
 
 `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt (no chat template); first 60 characters of each output as a Python
-string literal. Each request returned 32 completion tokens. One more request
-with all 3 prompts at `max_tokens` 16 returned a prefix of each output.
+prompt (no chat template); first 60 characters of each output.
 
 | Prompt | Output |
 |---|---|
@@ -347,30 +305,20 @@ with all 3 prompts at `max_tokens` 16 returned a prefix of each output.
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `' \n    """\n    Helper function to calculate the nth Fibonacci'` |
 
+The long-prompt smoke runs prefill and decode past the 4,096-token window and
+checks only the token counts and the finish reason.
+
 ### Exceptions
 
-- **Text only.** Image and video input and multi-token prediction are not
-  supported (the vision tower and the `mtp.*` head are not loaded).
-  Speculative decoding and LoRA are untested.
-- **Only TP 8 at LNC 1 ran on device.** TP 2 runs in the CPU tests with a
-  tiny model. TP 1 and TP 4, LNC 2, more than one node, Trn3 and vLLM Neuron
-  versions other than 0.32.0.1.3.0 are untested.
-- **Context length.** The logit test validates 16 generated tokens after
-  prompts of up to 4,589 tokens (4,605 positions) at an 8,192-token
-  `max_model_len`. The long-prompt serve smoke reaches 8,104 positions but
-  does not check the logits or the text. Model lengths other than 8,192 (the
-  config allows 262,144) are untested.
-- **Prefill.** Every device run prefills each prompt in one step; chunked and
+- **Text only.** No image or video input and no multi-token prediction: the vision
+  tower and the `mtp.*` head are not loaded.
+- **Parallelism and hardware.** Only TP 8 at LNC 1 on Trn2 ran on device. Other TP sizes
+  (TP 2 only in CPU tests), LNC 2, multi-node, Trn3 and other vLLM Neuron versions are untested.
+- **Context length.** Logits are validated up to 4,605 positions at an 8,192-token
+  `max_model_len`; other model lengths (the config allows 262,144) are untested.
+- **Prefill and caching.** Every device run prefills each prompt in one step; chunked and
   segmented prefill run only in the CPU tests. Prefix caching is untested.
-- **Batching and sampling.** The logit test runs batch 1 and batch 4 with the
-  same prompt in every row. Other batch sizes, more than 4 sequences at once,
-  non-greedy sampling, asynchronous scheduling and the chat template
-  (`/v1/chat/completions`) are untested.
-- **Quantization.** BF16 weights and a BF16 KV cache only.
-- **The offline `LLM(...)` example** is not run as written. The integration
-  test uses the same engine arguments plus its logit-capture settings, with a
-  local snapshot and its own registration.
-- **No dataset evaluation and no performance figures.** On the sliding layers
-  the plugin logs that decode attention reduces its KV block length from 32 to
-  1 token at the 4,224-token trimmed decode context, which it says makes
-  decode slower.
+- **Features.** BF16 weights and KV cache only (no quantization, no FP8 KV cache); no LoRA.
+  Speculative decoding, non-greedy sampling and async scheduling are untested.
+- **No dataset evaluation and no performance figures.** Batch sizes other than 1 and 4, the
+  chat template and the offline `LLM(...)` example as written are untested.
