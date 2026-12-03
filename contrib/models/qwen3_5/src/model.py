@@ -244,9 +244,20 @@ class Qwen3_5Attention(nn.Module):
         self.o_size = self.q_size // self.q_replicas
         self.o_offset = (self.rank % self.q_replicas) * self.o_size
 
-        # ``q_proj`` is split at load time: its query halves go in front of K and V
-        # in ``qkv_proj_weight`` (the fused layout the decode kernel takes) and its
-        # gate halves into ``gate_proj_weight``.
+        self.q_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, 2 * self.q_size, dtype=self.dtype)
+        )
+        self.k_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, self.kv_size, dtype=self.dtype)
+        )
+        self.v_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, self.kv_size, dtype=self.dtype)
+        )
+        # The decode kernel's copies: q_proj's query halves in front of K and V
+        # (``qkv_proj_weight``, the fused layout it takes) and its gate halves
+        # (``gate_proj_weight``). The torch paths keep the separate weights: with
+        # the fused one 2B's torch decode step went 7.2 -> 14.1 ms (the compiler
+        # gathered V at 4x the instructions).
         self.qkv_proj_weight = nn.Parameter(
             torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
         )
@@ -316,6 +327,9 @@ class Qwen3_5Attention(nn.Module):
             self.gate_proj_weight,
             SafetensorsWeightLoader(transform=lambda slices, rank: q_part(slices, rank, 1)),
         )
+        set_weight_loader(self.q_proj_weight, q_loader)
+        for param in (self.k_proj_weight, self.v_proj_weight):
+            set_weight_loader(param, kv_loader)
         # ``num_heads * head_dim`` rows split contiguously across the world. With
         # replicated query heads that lands each of a head's replica ranks on a
         # different ``o_size`` window of that head's rows, matching ``o_offset``.
@@ -341,13 +355,23 @@ class Qwen3_5Attention(nn.Module):
         tokens = hidden_states.shape[0]
         hidden_states = hidden_states.to(self.dtype)
 
-        q, k, v = (hidden_states @ self.qkv_proj_weight).split(
-            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        qg = (hidden_states @ self.q_proj_weight).view(
+            tokens, self.num_heads_per_rank, 2 * self.head_dim
         )
-        gate = hidden_states @ self.gate_proj_weight
-        q = self.q_norm(q.reshape(tokens, self.num_heads_per_rank, self.head_dim)).transpose(0, 1)
-        k = self.k_norm(k.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim)).transpose(0, 1)
-        v = v.reshape(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
+        q, gate = qg.chunk(2, dim=-1)
+        gate = gate.reshape(tokens, self.q_size)
+
+        q = self.q_norm(q).transpose(0, 1)
+        k = self.k_norm(
+            (hidden_states @ self.k_proj_weight).view(
+                tokens, self.num_kv_heads_per_rank, self.head_dim
+            )
+        ).transpose(0, 1)
+        v = (
+            (hidden_states @ self.v_proj_weight)
+            .view(tokens, self.num_kv_heads_per_rank, self.head_dim)
+            .transpose(0, 1)
+        )
 
         return (
             apply_partial_rotary(q, cos, sin),
@@ -1269,6 +1293,8 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                     f"{mixer_hf}.{name}_proj.weight" for name in ("q", "k", "v")
                 ]
                 mappings[f"{mixer}.gate_proj_weight"] = f"{mixer_hf}.q_proj.weight"
+                for name in ("q", "k", "v"):
+                    mappings[f"{mixer}.{name}_proj_weight"] = f"{mixer_hf}.{name}_proj.weight"
                 mappings[f"{mixer}.o_proj_weight"] = f"{mixer_hf}.o_proj.weight"
                 mappings[f"{mixer}.q_norm.weight"] = f"{mixer_hf}.q_norm.weight"
                 mappings[f"{mixer}.k_norm.weight"] = f"{mixer_hf}.k_norm.weight"
