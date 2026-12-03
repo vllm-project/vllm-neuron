@@ -92,4 +92,5 @@ The RMSNorm normalizes in FP32. The decode graph compiles at `-O3`
 | vLLM pipeline in CPU mode at TP 4, full-vocabulary raw logits | CPU unit tests (`test_tiny_e2e.py`) |
 | Segmented (chunked) prefill | CPU unit tests only; untested on a device |
 | Image and video input | Not implemented; vLLM refuses a request with image data (`test_tiny_e2e.py`) |
-| Quantization, FP8 KV cache, prefix caching, prompt embeddings, LoRA, speculative decoding | Untested |
+| Quantization | Not supported; the factory accepts BF16 only |
+| FP8 KV cache, prefix caching, prompt embeddings, LoRA, speculative decoding | Untested |

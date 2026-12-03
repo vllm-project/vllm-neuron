@@ -37,8 +37,10 @@ Logit validation
 with text-only input: ``fp32_logits`` is the FP32 baseline, and
 ``dtype_logits`` is a BF16 pass teacher-forced along the FP32 greedy sequence.
 ``_full_vocab_generate_fn`` returns dense per-token logits from vLLM, and
-``multi_prompt_logit_validation`` compares the two. It flags any argmax
-divergence and any top-K logit error outside ``TOL_MAP``.
+``multi_prompt_logit_validation`` compares the two. The test asserts
+``result.passed``: every prompt passes the two-way check (argmax divergence
+within 1 ULP and every top-K error within ``TOL_MAP``), or the aggregate sigma
+ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
 """
 
 import importlib.util
