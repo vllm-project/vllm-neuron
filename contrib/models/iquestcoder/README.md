@@ -229,100 +229,63 @@ the shared `test/iquestcoder_test_utils.py` and shuts down the plugin's
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint revision `265a7cba7dc0a9cec7a9e8f3f1f7dc873acee206`: a local copy
-for the tests, the Hub id with `--revision` for the server. After the weights
-load, each worker logs
-`Neuron HBM: 9.27 GiB used, 14.73 GiB free (trn2, LNC 2)` and a KV cache
-budget of 6.62 GiB (173,632 tokens).
+for the tests, the Hub id with `--revision` for the server.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `IQUESTCODER_CHECKPOINT_PATH` set | 36 passed (176.92 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 2, batch 1, model length 2,048 | PASSED (314.028 s) |
-| `test_model_accuracy[4-2048]` | TP 8, LNC 2, batch 4 (each prompt in all 4 rows), model length 2,048 | PASSED (177.819 s) |
-| `vllm serve` smoke | the Usage command, after `pip install --no-deps -e contrib/models/iquestcoder` | passed (3/3 prompts) |
-| `vllm serve` long-prompt smoke | the same server, a 1,450-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 512 completion tokens, `finish_reason` `length`, 14.4 s |
-
-Both test cases and the server warmed up one prefill graph
-(`bucket_size=2048, kv_segment_size=0`) and one decode batch bucket (1 in
-`[1-2048]`, 4 in `[4-2048]` and in the server). The serve log shows the
-factory building `iquestcoder_neuron.model.IQuestCoderForCausalLM` from the
-installed package.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `IQUESTCODER_CHECKPOINT_PATH` set | 36 passed |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 2, batch 1, model length 2,048 | PASSED, 2/2 prompts |
+| `test_model_accuracy[4-2048]` | TP 8, LNC 2, batch 4 (each prompt in all 4 rows), model length 2,048 | PASSED, 2/2 prompts |
+| `vllm serve` smoke | the Usage command, after `pip install --no-deps -e contrib/models/iquestcoder`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | the same server, a 1,450-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 512 completion tokens (1,962 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-| Case | Prompt | Overall Status | Argmax divergence (≤ 1 ULP) | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) |
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
 |---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | none | 0.0123 | 0.0123 | 0.0123 | 0.0123 |
-| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | none | 0.0082 | 0.0082 | 0.0084 | 0.0106 |
-| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | none | 0.0084 | 0.0084 | 0.0098 | 0.0098 |
-| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | none | 0.0072 | 0.0105 | 0.0119 | 0.0119 |
+| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0123 at token 1 | 0.0123 at token 1 | 0.0123 at token 1 | 0.0123 at token 1 | 0.0000 (none) |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0082 at token 3 | 0.0082 at token 3 | 0.0084 at token 0 | 0.0106 at token 2 | 0.0000 (none) |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0084 at token 14 | 0.0084 at token 14 | 0.0098 at token 12 | 0.0098 at token 12 | 0.0000 (none) |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0072 at token 8 | 0.0105 at token 3 | 0.0119 at token 2 | 0.0119 at token 2 | 0.0000 (none) |
 
-16 generated tokens per prompt against the HF BF16 reference (FP32 baseline).
-The Neuron greedy tokens follow the FP32 greedy sequence for all 16 tokens of
-both prompts in every batch row, with no argmax divergence. Both cases pass on
-the per-prompt two-way check; the aggregate σ-ratio is 1.1883 (`[1-2048]`) and
-1.1179 (`[4-2048]`) and `agg_bc` is FAIL in both.
-
-Error against the FP32 reference (max over the 16 generated tokens; batch
-row 0 for `[4-2048]`). `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in
-both cases:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0166 | 0.0153 | 0.92x | 0.0313 | 0.0288 | 0.92x |
-| `[1-2048]` | 2/2 | 0.0144 | 0.0163 | 1.13x | 0.0567 | 0.0583 | 1.03x |
-| `[4-2048]` | 1/2 | 0.0166 | 0.0159 | 0.96x | 0.0313 | 0.0271 | 0.87x |
-| `[4-2048]` | 2/2 | 0.0144 | 0.0163 | 1.13x | 0.0567 | 0.0583 | 1.03x |
+Neuron against the HF BF16 reference over 16 generated tokens per prompt
+(token 0 is the first; all 4 rows of `[4-2048]` have the same maxima): both
+cases pass on the per-prompt two-way check, 2/2 prompts. The aggregate
+σ-ratio is 1.1883 (`[1-2048]`) and 1.1179 (`[4-2048]`), above 1.0, with
+`agg_bc` FAIL and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2 in both cases.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt,
-32 completion tokens each; one 3-prompt request with `max_tokens` 16 returned
-a prefix of each output.
-
-| Prompt | First 60 characters of the completion |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris.\n\nThe capital of France is Paris.\n\nThe capital of Fra'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n <= 0:\n        return 0\n    elif n == 1:\n'` (the whole output) |
 
-The long-prompt smoke (a synthetic list of 41 trade records and a request for
-a report) prefills its 1,450 tokens in one step and reaches 1,962 of the 2,048
-positions. It checks only the lengths and the finish reason; its completion
-starts `' The model should group the records by depot and provide a s'`.
+The long-prompt smoke (41 synthetic trade records and a request for a report)
+checks only the lengths and the finish reason; its completion starts
+`' The model should group the records by depot and provide a s'`.
 
 ### Model configuration
 
 The tested configuration is TP 8 at LNC 2 on one node (5 query heads and 1 KV
 head per rank), BF16, a 2048-token model length with a 2048-token
-batched-token limit so every prompt prefills in one step, `max_num_seqs` 1 or
-4, prefix caching off, async scheduling off and on-device greedy sampling.
+batched-token limit so every prompt prefills in one step (without segmented
+prefill the factory rejects a smaller limit), `max_num_seqs` 1 or 4, prefix
+caching off, async scheduling off and on-device greedy sampling.
 
 ### Exceptions
 
-- **Untested on Neuron:** TP sizes other than 8 (CPU mode covers TP 1 and 2
-  with tiny models), LNC 1, more than one node, Trn3, and vLLM Neuron versions
-  other than 0.32.0.1.3.0.
-- **Short logit check.** Logits are validated for the first 16 generated
-  tokens of the two short prompts (at most 27 positions) at batch 1 and 4.
-  Context beyond the 1,962 positions of the long-prompt smoke is untested; the
-  checkpoint has 131072 positions.
-- **Chunked and segmented prefill** run in the CPU tests only. Without
-  segmented prefill (`kv_segment_size_buckets`) the factory rejects
-  `max_num_batched_tokens` below `max_model_len`.
-- **Padding ids.** The model scores 76800 ids and the tokenizer decodes the
-  first 75885; it raises `IndexError: piece id is out of range` for a padding
-  id. Request full-vocabulary logprobs with `SamplingParams(detokenize=False)`,
-  as the integration test does. Logprobs through the OpenAI server are
-  untested.
-- **Untested features:** quantization, the FP8 KV cache, prefix caching, data
-  and context parallelism, speculative decoding, non-greedy sampling and
-  async scheduling. LoRA is not implemented.
-- **Offline example not run as written.** The integration test builds
-  `LLM(...)` with the same parallelism, length, prefill and LNC arguments, but
-  from a local checkpoint copy, with its own registration and the logit
-  arguments.
-- **No dataset evaluation** (for example HumanEval or MBPP) and no
-  performance figures.
+- **Untested on Neuron:** TP 1, 2 and 4 (CPU mode covers TP 1 and 2 with tiny models),
+  LNC 1, more than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
+- **Context and prefill:** logits are checked over at most 27 positions and the long-prompt
+  smoke reaches 1,962 positions (of 131072); chunked and segmented prefill ran on CPU only.
+- **Padding ids:** the tokenizer decodes 75885 of the 76800 ids (`IndexError: piece id is out of
+  range` past that): request logprobs with `detokenize=False`; OpenAI-server logprobs are untested.
+- **Not supported:** quantization (`src/config.py` rejects quantized checkpoints) and LoRA.
+- **Untested features:** the FP8 KV cache, prefix caching, data and context parallelism,
+  speculative decoding, non-greedy sampling and async scheduling.
+- **Not run:** dataset evaluation (for example HumanEval or MBPP), performance figures,
+  the offline `LLM(...)` example as written, and other checkpoints.
