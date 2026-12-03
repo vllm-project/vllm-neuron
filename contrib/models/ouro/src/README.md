@@ -74,12 +74,10 @@ The model takes the segmented path whenever the attention metadata has a KV
 segment size. With `kv_segment_size_buckets` set, the runner gives one for
 every prefill chunk, so every chunk, the first one included, runs
 `NF.segmented_attention`, and each later chunk attends to the KV cache of the
-earlier ones. The device configuration of the README and of the integration
-test does not set it: `max_num_batched_tokens` equals `max_model_len`, so
-every prompt prefills in one step through `NF.flash_attention`.
-`NF.flash_attention` attends only to the tokens of the current step. It runs
-when segmented prefill is off, which is correct only when every prompt
-prefills in one step. So the factory stops at startup when
+earlier ones. Otherwise `NF.flash_attention` runs, which attends only to the
+tokens of the current step and so is correct only when every prompt prefills
+in one step. The tested configuration does that (`max_num_batched_tokens`
+equals `max_model_len`). The factory stops at startup when
 `max_num_batched_tokens` is smaller than `max_model_len` and segmented prefill
 is off, or when a prefill bucket is not a multiple of 128 tokens (the runner
 gives no KV segment size for such a bucket).
@@ -88,12 +86,12 @@ gives no KV segment size for such a bucket).
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 and LNC 1 on vLLM Neuron 0.32.0.1.3.0 (`test_model_accuracy[1-2048]` and `[4-2048]` passed); CPU tests at TP 2 and 4 |
-| Maximum model length 2048 (device configuration) | Implemented | Logits: the integration test with two short prompts (6 and 11 tokens, 16 generated tokens each). Serving: one `vllm serve` request with a 1,708-token prompt and 256 generated tokens (1,964 of the 2,048 positions), without a logit check. Longer prompts and contexts above 2048 tokens are untested |
-| Segmented chunked prefill | Implemented | `test_tiny_e2e.py` (512) and `test_components_cpu.py` (64) in CPU mode only |
-| Flash prefill (one-step prompts) | Implemented | Integration test and `vllm serve` smokes on vLLM Neuron 0.32.0.1.3.0 (every prompt prefilled in one step, prompts of up to 1,708 tokens); `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
+| BF16, TP with sequence parallelism in prefill | Implemented | Integration test at TP 8 and LNC 1; CPU tests at TP 2 and 4 |
+| Maximum model length 2048 | Implemented | Integration test (two short prompts) and `vllm serve` smokes; see the validation report in [../README.md](../README.md). Contexts above 2048 tokens are untested |
+| Segmented chunked prefill | Implemented | CPU mode only: `test_tiny_e2e.py` (512-token segments) and `test_components_cpu.py` (64) |
+| Flash prefill (one-step prompts) | Implemented | Integration test and `vllm serve` smokes; `test_components_cpu.py` and `test_tiny_e2e.py` in CPU mode |
 | Padding slots in KV writes | Implemented | `test_components_cpu.py` in CPU mode |
-| Threshold early exit | Implemented | Integration test on vLLM Neuron 0.32.0.1.3.0, with the checkpoint's threshold of 1.0; `test_components_cpu.py`, `test_checkpoint_cpu.py` |
+| Threshold early exit | Implemented | Integration test (the checkpoint's threshold of 1.0); `test_components_cpu.py`, `test_checkpoint_cpu.py` |
 | Fixed `early_exit_step` | Implemented | `test_components_cpu.py` only |
 | FP8 KV cache, prompt embeddings | Implemented | Not tested |
 | Prefix caching, sampled requests | Not validated | None |

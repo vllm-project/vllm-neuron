@@ -18,8 +18,7 @@ Two cases:
   tokens) with 512-token KV segments (``max_model_len`` 1024, the
   ``max_position_embeddings`` of the tiny checkpoint). Each chunk runs the
   segmented attention path, and the second chunk attends to the KV cache of
-  the first one. This is the prefill path of the README configuration, at a
-  smaller size.
+  the first one.
 
 Registration: the test calls ``register()`` of ``src/plugin.py`` (what the
 installed ``vllm.general_plugins`` entry point runs), with the factory
