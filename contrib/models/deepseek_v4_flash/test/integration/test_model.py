@@ -22,8 +22,10 @@ Scope
   decoded tokens for each prompt and the template tolerance map. The long
   prompt crosses the 128-token sliding window of every layer, fills the HCA
   layers with 14 compressed entries (one for each 128 tokens), and the CSA
-  layers with up to 468 entries (one for each 4 tokens). Longer contexts are
-  rejected by the factory.
+  layers with up to 467 entries (one for each 4 tokens). It asks for its own
+  first line, which is outside the sliding window when the model answers, so
+  only the compressed entries carry that line. Longer contexts are rejected
+  by the factory.
 
 The test asserts ``result.passed``. It is true when every prompt passes its
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
@@ -92,8 +94,19 @@ BLOCK_SIZE = 32
 # The prompts to validate. The HF reference logits come from these same
 # prompts, so no expected text or logits are hard-coded here. The long prompt
 # is built by _long_prompt below from fixed word lists.
+#
+# The two short prompts have 24 and 11 tokens. The first is the human genome
+# sentence of contrib/models/{granite,exaone4,seed_oss}, the second the
+# printing press prompt of contrib/models/{olmo2,phi3}. The sky prompt of
+# olmo2 and phi3 ("The color of the sky is") is not used: with this
+# checkpoint its 16 FP32 greedy tokens repeat the prompt, and its BF16
+# reference is off FP32 by an L-inf above 0.04 at 4 of the 16 decoded tokens
+# (up to 0.054). On Neuron at TP 64 and LNC 2 the two-way check against that
+# reference failed at 4 of its decoded tokens at batch 1 and at 1 at batch 4.
 PROMPTS = [
-    "The color of the sky is",
+    "The human genome contains approximately three billion base pairs of DNA, "
+    "encoding the genetic instructions for building and maintaining a human "
+    "organism.",
     "A short summary of the history of the printing press:",
 ]
 
@@ -150,11 +163,22 @@ def _require_fork_start_method() -> None:
 
 
 def _long_prompt(tokenizer) -> str:
-    """Return the long prompt: a ledger of numbered records.
+    """Return the long prompt: a ledger of numbered records and a question.
 
     The records come from fixed word lists in a fixed pseudo-random order, so
     the text is the same on every run. The prompt has the most records that
     keep it at MAX_LONG_PROMPT_TOKENS tokens or fewer.
+
+    The question asks for the first line of the prompt. That line is more than
+    1,700 tokens before the answer, outside the 128-token sliding window, so
+    only the compressed entries of the CSA and HCA layers carry it to the
+    decoded tokens. The question "Which depot shipped the most units of salt?" is
+    not used: its 16 FP32 greedy tokens are a one-word answer and then a new
+    question that the model writes, and its BF16 reference is off FP32 by an
+    L-inf of 0.042 to 0.095 at every decoded token. At decoded tokens 3 and
+    10, where the two-way check on Neuron failed at both batch sizes, that
+    reference is further from FP32 than the Neuron run (0.045 against 0.031
+    to 0.034, and 0.095 against 0.049 to 0.066).
     """
     cities = ["Lisbon", "Osaka", "Nairobi", "Quito", "Tromso", "Hobart"]
     items = ["barley", "copper wire", "salt", "wool", "tea", "glass beads"]
@@ -167,7 +191,10 @@ def _long_prompt(tokenizer) -> str:
         "Prices rose slightly.",
     ]
     head = "The following is a ledger of trade records from a network of depots.\n\n"
-    tail = "\nQuestion: Which depot shipped the most units of salt?\nAnswer:"
+    tail = (
+        "\nQuestion: What is the first line of the text above? Repeat it word "
+        "for word.\nAnswer:"
+    )
     records, x = [], 2026
     for i in range(1, 400):
         values = []

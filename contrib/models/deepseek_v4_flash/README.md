@@ -232,13 +232,24 @@ The test has two cases, `test_model_accuracy[1-2048]` and
 `test_model_accuracy[4-2048]` (batch 1 and batch 4, 2,048-token model length).
 Each case validates 16 decoded tokens for three prompts with the template
 tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5): the two
-short prompts `"The color of the sky is"` and `"A short summary of the
-history of the printing press:"`, and a ledger of numbered trade records of
+short prompts `"The human genome contains approximately three billion base
+pairs of DNA, encoding the genetic instructions for building and maintaining
+a human organism."` (24 tokens) and `"A short summary of the history of the
+printing press:"` (11 tokens), and a ledger of numbered trade records of
 1,792 to 1,856 tokens. The long prompt crosses the 128-token sliding window
-of every layer and gives 14 compressed entries in each HCA layer and up to 468
-in each CSA layer. The test asserts `result.passed`: every prompt passes its
-two-way check against the tolerance map, or the aggregate sigma ratio is at
-most 1.0, or the aggregate Bhattacharyya check passes.
+of every layer and gives 14 compressed entries in each HCA layer and up to 467
+in each CSA layer. It ends with a question that asks for its first line, which
+is outside the sliding window when the model answers, so only the compressed
+entries carry that line. The test asserts `result.passed`: every prompt passes
+its two-way check against the tolerance map, or the aggregate sigma ratio is
+at most 1.0, or the aggregate Bhattacharyya check passes.
+
+The test does not use the prompt `"The color of the sky is"` of the olmo2
+and phi3 tests: with this checkpoint its FP32 greedy tokens repeat the
+prompt, and its BF16 reference is off FP32 by an L-inf above 0.04 at 4 of the
+16 decoded tokens. The comment above `PROMPTS` in the test gives the
+numbers, and the docstring of `_long_prompt` gives the reason for its
+question.
 
 ### Optional: unit tests
 
