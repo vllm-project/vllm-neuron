@@ -8,57 +8,44 @@ HuggingFace golden reference, as ``contrib/models/template`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``AudioFlamingo3ForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry. A
-spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from this folder's ``src/`` (by file location, through
+``test/_local_src.py``) and registers it with vLLM's ``ModelRegistry`` before
+it builds the engine (option 1 in ``contrib/README.md``). The registration
+replaces vLLM's own class for ``AudioFlamingo3ForConditionalGeneration``. It
+reaches the engine core and the workers because they are forked from this
+process; a spawned process would resolve vLLM's class, so the test requires
+the ``fork`` start method.
 
 The front end and the engine core each run the Whisper feature extractor
-(``torch.stft``) on the dummy audio of vLLM's multimodal budget. The engine
-core is forked after the front end ran it, and a forked process that starts
-an OpenMP parallel region after its parent ran one stops there. So the test
-sets ``OMP_NUM_THREADS=1`` and one torch thread before it builds the engine
-(``_fork_safe_threads``). The HF reference runs before that, with all host
-CPUs.
+(``torch.stft``) on the dummy audio of vLLM's multimodal budget, and a forked
+engine core that starts an OpenMP parallel region after its parent ran one
+hangs there. So the test sets ``OMP_NUM_THREADS=1`` and one torch thread
+before it builds the engine (``_fork_safe_threads``). The HF reference runs
+before that, with all host CPUs.
 
 Prompts
 -------
-Three prompts, built in this file and in ``test/audioflamingo3_reference.py``
-from fixed inputs:
-
-1. An audio prompt: the test clip (four notes of one second each, made in
-   code at 16 kHz) and the instruction ``AUDIO_INSTRUCTION`` in the chat
-   template of the checkpoint. The clip gives 400 mel frames in one 30-second
-   window, so the audio encoder runs one 1536-token block, and the prompt has
-   100 ``<sound>`` tokens.
+1. An audio prompt: the test clip (four one-second notes made in code at
+   16 kHz) and ``AUDIO_INSTRUCTION`` in the checkpoint's chat template. The
+   clip gives 400 mel frames in one 30-second window, so the audio encoder
+   runs one 1536-token block, and the prompt has 100 ``<sound>`` tokens and
+   123 tokens in all.
 2. and 3. The two short text prompts of ``TEXT_PROMPTS``.
 
-The audio prompt has 123 tokens, so with the 16 generated tokens the test
-reaches a context of 139 tokens at the model length of 1024. Longer contexts
-and clips longer than 30 seconds are untested. Each prompt prefills in one
-step: ``max_num_batched_tokens`` equals the model length, so segmented prefill
-is off. The text decoder has full attention in every layer, with no sliding
-window and no chunked or local attention, so the test has no long-prompt
-case.
+Each prompt prefills in one step: ``max_num_batched_tokens`` equals the model
+length, so segmented prefill is off.
 
 Golden reference
 ----------------
-``get_cached_reference_goldens`` caches the HF reference logits, which a
-``compute_fn`` of this file computes on the host CPU with the HF
+``get_cached_reference_goldens`` caches the HF reference logits, which
+``_make_compute_fn`` computes on the host CPU with the HF
 ``AudioFlamingo3ForConditionalGeneration``: ``fp32_logits`` is the FP32 greedy
 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the FP32
-greedy sequence. The cache key holds the SHA-256 of the clip samples, and
-``golden_variant`` keeps the key apart from a text-only reference.
+greedy sequence. The cache key holds the SHA-256 of the clip samples.
 
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It
-also asserts that vLLM expands the ``<sound>`` placeholder to the same token
-ids as the HF processor.
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation`` and
+that vLLM expands the ``<sound>`` placeholder to the HF processor's token ids.
 
 Running
 -------
@@ -69,11 +56,10 @@ trn2.48xlarge:
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
 Set ``MUSIC_FLAMINGO_CHECKPOINT_DIR`` to a local snapshot of the pinned
-revision. Without it, the test downloads the pinned revision (about 16.5 GB)
-from the HuggingFace Hub. A first run computes the HF references on the host
-CPU and compiles the graphs, which takes longer than the vLLM and compiler
-default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they
-are set.
+revision; without it, the test downloads the pinned revision (about 16.5 GB)
+from the HuggingFace Hub. A first run computes the HF references and compiles
+the graphs, which takes longer than the vLLM and compiler default timeouts, so
+the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import contextlib
@@ -111,23 +97,19 @@ _reference = _local_src.helper("audioflamingo3_reference")
 ARCHITECTURE = _reference.ARCHITECTURE
 
 MODEL_ID = _reference.MODEL_ID
-# The HF revision that the tests and the README pin
-# (e560c33247f20e2f735c87ce9adebb8e53befe69). Without
-# MUSIC_FLAMINGO_CHECKPOINT_DIR, the test downloads this revision and serves
-# the local snapshot.
+# The pinned HF revision (e560c33247f20e2f735c87ce9adebb8e53befe69). Without
+# MUSIC_FLAMINGO_CHECKPOINT_DIR, the test downloads it and serves the snapshot.
 REVISION = _reference.REVISION
 
 # Text decoder: 28 Q heads and 4 KV heads. TP 2 gives each rank 14 Q heads and
 # 2 KV heads. Audio encoder: 20 heads, so encoder TP 2 gives each rank 10 heads.
 TENSOR_PARALLEL_SIZE = 2
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, where a rank has 12 GiB of
-# HBM. The BF16 weights (16.5 GB) take about 8.3 GB per rank at TP 2, so the
-# test runs at LNC 2, where a rank has 24 GiB, and sets it explicitly.
+# The BF16 weights (16.5 GB) take about 8.3 GB per rank at TP 2. The test sets
+# LNC 2 (24 GiB of HBM per rank) rather than the vLLM Neuron 0.32 default of
+# LNC 1 (12 GiB per rank).
 LOGICAL_NC_CONFIG = 2
 
-# The model length of both cases. It holds the 123-token audio prompt and the
-# generated tokens. Contexts above the 139 tokens of the audio case are
-# untested.
+# The model length of both cases.
 MAX_MODEL_LEN = 1024
 # One prefill step holds a whole prompt, so segmented prefill stays off.
 MAX_NUM_BATCHED_TOKENS = MAX_MODEL_LEN
@@ -150,10 +132,10 @@ TEXT_PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -278,8 +260,8 @@ def _require_fork_start_method() -> None:
 def _reference_threads():
     """Run the HF reference with one torch thread for each host CPU.
 
-    ``_fork_safe_threads`` sets one thread for the engine, and a rerun of a
-    case would otherwise compute an uncached reference with one thread.
+    ``_fork_safe_threads`` sets one thread for the engine, so a later case
+    that finds no cached reference would otherwise compute it with one thread.
     """
     old = torch.get_num_threads()
     torch.set_num_threads(max(old, os.cpu_count() or 1))
@@ -303,14 +285,13 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
-    ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The tokenizer of the checkpoint has 151,643 base tokens, and the
-    model scores 151,672 ids, so each step would return a different subset and
-    rows of different lengths. This function requests all ``vocab_size`` ids
-    and builds each row with that length, the width of the HF reference. It
-    also sends the clip of the audio prompt: it collapses the ``<sound>`` run
-    of the HF prompt ids to one token, vLLM expands it again, and the function
-    checks that the expanded ids are the HF ids.
+    ``tokenizer.vocab_size`` logprobs (151,643 base tokens here) and sizes each
+    row from the largest id it gets back, while the model scores 151,672 ids.
+    This function requests all ``vocab_size`` ids and builds each row with
+    that length, the width of the HF reference. It also sends the clip of the
+    audio prompt: it collapses the ``<sound>`` run of the HF prompt ids to one
+    token, vLLM expands it again, and the function checks that the expanded
+    ids are the HF ids.
 
     Returns:
         ``generate_fn(input_ids, multimodal_inputs=None) -> (logits,

@@ -15,14 +15,7 @@ uses too. The target checkpoint is `nvidia/music-flamingo-hf` at revision
 | `model.py` | The text decoder, the `lm_head`, the audio merge into the prompt, the KV cache wiring, the weight loading, and the encoder hooks of the model runner |
 | `audio_encoder.py` | The audio encoder and the projector, which write the audio embeddings into the on-device encoder cache |
 | `weight_loaders.py` | The loaders that fuse the Q, K and V tensors and slice the MLP weights for each rank |
-| `audio_helpers.py` | Four helpers adapted from `vllm_neuron/model/qwen3_asr` at v0.32.0.1.3.0 (see below) |
-
-`audio_helpers.py` holds an exact (erf) GELU written in plain torch ops, the
-reading of an HF sub-config into a dataclass, and the merge of the cached
-audio embeddings into the prompt (a wrapper around
-`vllm_neuron.functional.merge_multimodal_embeddings`). They are small copies
-of `qwen3_asr` functions, because a contrib model does not import another
-model's package.
+| `audio_helpers.py` | Small copies of `vllm_neuron/model/qwen3_asr` helpers at v0.32.0.1.3.0: an exact (erf) GELU in plain torch ops, the reading of an HF sub-config into a dataclass, and the merge of the cached audio embeddings into the prompt |
 
 ## Architecture
 
@@ -57,14 +50,14 @@ model's package.
    mapping of the model runner and puts them in the `<sound>` rows of the
    prompt embeddings.
 
-The plugin finds the encoder hooks of a model (`SupportsSpatialMerge`,
-`SupportsEncoderBudget`, `SupportsEncoderCacheLayout`) through its own model
-registry, which does not hold contrib models. For this model it therefore
-uses its defaults: a merge factor of 1, so one encoder cache block holds
+The factory declares none of the plugin's encoder hooks
+(`SupportsSpatialMerge`, `SupportsEncoderBudget`,
+`SupportsEncoderCacheLayout`), and the plugin looks them up in its own model
+registry, which does not hold contrib models. The plugin therefore uses its
+defaults: a merge factor of 1, so one encoder cache block holds
 `encoder_attention_block_size` rows (1536), and no per-item encoder budget.
 The model packs each item densely in its blocks, so it works with any block
 size, and the block count comes from the scheduler's encoder cache budget.
-The factory declares none of these hooks.
 
 ## Kernel paths
 
@@ -74,9 +67,8 @@ The factory declares none of these hooks.
   maps the write slots through `paged_slot_indices` of
   `vllm_neuron.model.kv_cache`, so a padding slot (-1) writes the null block.
   With segmented prefill on (`kv_segment_size` in the metadata), attention is
-  `NF.segmented_attention` over the cached context and the current chunk.
-  Otherwise it is `NF.flash_attention` over the current step, which is the
-  whole prompt (see Limits).
+  `NF.segmented_attention` over the cached context and the current chunk;
+  otherwise it is `NF.flash_attention` over the whole prompt (see Limits).
 - Text decode: the fused attention block kernel (`NF.attention_decode`) with
   the input RMSNorm, QKV, the QKV bias, RoPE, the in-place KV cache write and
   the O projection, then an all-reduce. The kernel gets the bound 4D cache,
@@ -113,38 +105,38 @@ The factory declares none of these hooks.
 
 ## Limits
 
-The config and the factory refuse a configuration that the model cannot run,
-rather than loading it and producing wrong output. They reject a text
-`hidden_act` other than `silu`, `use_sliding_window=True`, a RoPE type other
-than `default`, an audio activation or a projector activation other than
-GELU, a projector without bias, `scale_embedding=True`, a window length other
-than 1500 encoder tokens, a quantization other than BF16, a quantized
-checkpoint, a missing `encoder_neuron_config`, an encoder attention block
-that is not a multiple of 512 or is smaller than one window, an encoder
-bucket that is not a block count from 1 to 20, an encoder TP size that does
-not divide the encoder, a KV cache dtype other than BF16, a serving dtype
-other than BF16, and a TP degree that does not split the heads. Without
-segmented prefill, the prefill attention sees only the tokens of the current
-step, so the factory rejects `max_num_batched_tokens` smaller than
-`max_model_len` in that case. Precomputed `audio_embeds` raise an error; send
-the audio as samples. A clip with more windows than the largest graph holds
-raises an error in `embed_multimodal`.
+The config and the factory reject a configuration that the model cannot run,
+rather than loading it and producing wrong output: a text `hidden_act` other
+than `silu`, `use_sliding_window=True`, a RoPE type other than `default`, an
+audio activation or a projector activation other than GELU, a projector
+without bias, `scale_embedding=True`, a window length other than 1500 encoder
+tokens, a quantization other than BF16, a quantized checkpoint, a missing
+`encoder_neuron_config`, an encoder attention block that is not a multiple of
+512 or is smaller than one window, an encoder bucket that is not a block count
+from 1 to 20, an encoder TP size that does not divide the encoder, a KV cache
+dtype other than BF16, a serving dtype other than BF16, and a TP degree that
+does not split the heads. Without segmented prefill, the prefill attention
+sees only the tokens of the current step, so the factory rejects
+`max_num_batched_tokens` smaller than `max_model_len` in that case.
+Precomputed `audio_embeds` raise an error; send the audio as samples. A clip
+with more windows than the largest graph holds raises an error in
+`embed_multimodal`.
 
 ## Feature status
 
+The README's validation report has the measured results and the tested
+context lengths.
+
 | Feature | Status |
 |---|---|
-| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; covered by the integration test, which passed on Trn2 at TP 2 and LNC 2 with vLLM Neuron 0.32.0.1.3.0 (one 4-second clip, 100 audio tokens, a 123-token prompt, through `LLM.generate`); CPU: `test/unit/test_tiny_e2e_cpu.py` and `test/unit/test_tiny_model_cpu.py` (tiny model, the same clip). Audio through `vllm serve` is untested |
-| Text prompt, model length 1024 | Covered by the integration test (prompts of 6 and 11 tokens, passed on Trn2 with vLLM Neuron 0.32.0.1.3.0) and by the `vllm serve` smokes of the validation report (`/v1/completions`; the smokes check the outputs as text only) |
-| Contexts above 139 tokens (the audio prompt plus 16 generated tokens) | Not logit-validated; the long-prompt serve smoke ran one 677-token text prompt with 256 generated tokens (933 positions) and checks only the lengths and the finish reason |
-| Contexts above 933 positions (up to the model length of 1024), model length above 1024 | Untested |
-| Clips longer than 30 seconds (more than one encoder block) | In the code, untested; the tested graph holds one block |
-| One-step prefill (segmented prefill off) | Used by the integration test and the serve smokes |
-| Batch decode | Covered by the batch-4 integration case (each prompt in all 4 rows) |
+| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; integration test on Trn2 (through `LLM.generate`) and the CPU unit tests. Audio through `vllm serve` is untested |
+| Text prompt, model length 1024 | Supported; integration test and `vllm serve` smokes |
+| Batch decode | Supported; batch-4 integration case |
+| One-step prefill, on-device greedy sampling | Supported; the tested setup |
+| Contexts beyond the tested lengths, model length above 1024 | Untested |
+| Clips longer than 30 seconds (more than one encoder block) | In the code, untested |
 | Segmented (chunked) prefill | In the code, untested |
-| On-device greedy sampling | Used by the integration test and the serve smokes |
-| Non-greedy on-device sampling | Untested |
-| Precomputed audio embeddings | Not supported |
 | Disaggregated encoder roles (`mm_encoder_only`, `mm_language_model_only`), encoder data parallelism | In the code, untested |
+| Non-greedy on-device sampling, prefix caching, LoRA, speculative decoding | Untested |
+| Precomputed audio embeddings | Not supported |
 | Quantization, FP8 KV cache | Not implemented |
-| Prefix caching, LoRA, speculative decoding | Untested |
