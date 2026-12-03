@@ -12,35 +12,28 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM ships its own class for
-``VoxtralForConditionalGeneration``; the registration replaces it.
+it builds the engine (option 1 in ``contrib/README.md``), replacing vLLM's own
+``VoxtralForConditionalGeneration``. It loads the factory straight out of this
+folder, through ``test/_local_src.py``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early when
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method. After
-``pip install -e contrib/models/voxtral`` the package's general-plugin entry
-point registers the same factory in every process, so either way works.
+The registration reaches vLLM's engine-core and worker processes by
+inheritance: the offline ``LLM(...)`` path forks them, so they inherit this
+process's ``sys.modules`` and the populated ``ModelRegistry``.
+``_require_fork_start_method`` fails the test early when
+``VLLM_WORKER_MULTIPROC_METHOD`` selects another start method.
 
 Checkpoint and tokenizer
 ------------------------
-The test reads ``VOXTRAL_CHECKPOINT_PATH`` when it is set (a local copy of the
-pinned revision). Otherwise it downloads the JSON files and the two
-HuggingFace safetensors shards of ``MODEL_ID`` at the 40-character
-``REVISION`` from the Hugging Face Hub (about 9 GB). The checkpoint has
-both an HF ``config.json`` and a Mistral ``params.json``; the engine reads the
-HF config (``config_format="hf"``), which the model needs. The checkpoint's
-tokenizer is ``tekken.json``, which vLLM reads with ``tokenizer_mode="mistral"``
-and transformers with its ``mistral_common`` backend.
+The test reads ``VOXTRAL_CHECKPOINT_PATH`` (a local copy of the pinned
+revision) when it is set. Otherwise it downloads the JSON files and the two
+HuggingFace safetensors shards of ``MODEL_ID`` at ``REVISION`` (about 9 GB).
+The engine reads the HF ``config.json`` (``config_format="hf"``) rather than
+the Mistral ``params.json``, and the tokenizer ``tekken.json`` with
+``tokenizer_mode="mistral"``.
 
 Running
 -------
-The configuration below runs TP 8 on one trn2.48xlarge node at LNC 1, which
-uses 8 logical (and 8 physical) NeuronCores:
+The configuration below runs TP 8 at LNC 1 on one trn2.48xlarge node:
 
     pytest contrib/models/voxtral/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
@@ -48,23 +41,15 @@ uses 8 logical (and 8 physical) NeuronCores:
 Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-of ``VoxtralForConditionalGeneration`` on text input: ``fp32_logits`` is the
-FP32 baseline, and ``dtype_logits`` is a BF16 pass teacher-forced along the
-FP32 greedy sequence. ``create_offline_vllm_generate_fn`` wraps the vLLM
-``LLM`` so that it returns dense per-token logits, and
-``multi_prompt_logit_validation`` compares the three. The test asserts
-``result.passed``, which is true when every prompt passes the two-way check
-against ``TOL_MAP``, or when the aggregate sigma ratio is at most 1.0, or when
-the aggregate Bhattacharyya check passes.
+on text input: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
+BF16 pass teacher-forced along the FP32 greedy sequence.
+``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that it returns
+dense per-token logits, and ``multi_prompt_logit_validation`` compares the
+three. ``result.passed`` is true when every prompt passes the two-way check
+against ``TOL_MAP``, or when an aggregate check passes.
 
-Prompts and context length
---------------------------
-Two short prompts (7 and 12 tokens with the pinned tokenizer, the BOS token
-included), each followed by ``OUTPUT_LENGTH`` generated tokens. Every case
-configures a 2,048-token ``max_model_len``, but the longest sequence that the
-test validates is 12 + 16 = 28 tokens. The decoder has full attention with
-no sliding window, no ALiBi and no chunked or local attention, so the test
-has no long-prompt case; logit accuracy at longer contexts is untested.
+The two prompts have 7 and 12 tokens (the BOS token included), so the longest
+validated sequence is 28 tokens; logit accuracy at longer contexts is untested.
 """
 
 import os
@@ -80,11 +65,9 @@ from voxtral_test_utils import TENSOR_PARALLEL_SIZE as _TP
 # 32 Q heads and 8 KV heads. TP 8 gives each rank 4 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = _TP
 
-# The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
-# test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 text decoder weights of one TP 8 rank
-# take about 1 GB.
+# LNC 1 is the default of vLLM Neuron 0.32. The test sets it explicitly,
+# because the Kubernetes Neuron device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # Number of tokens to decode and validate per prompt.
@@ -100,10 +83,10 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The BF16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5: a nonzero divergence is a real correctness
-# bug and must not be widened to hide it. The per-K upper bounds bound the
-# allowed top-K logit drift.
+# The BF16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -111,10 +94,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 30-layer graphs and computes the HF references
-# on the host CPU, and vLLM's defaults (600 s for the engine start, 600 s for
-# the compile of one graph, 300 s for one model execution) are too short for
-# that.
+# The first start compiles the 30-layer graphs, which takes longer than
+# vLLM's defaults (600 s for the engine start, 600 s for the compile of one
+# graph, 300 s for one model execution).
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -149,9 +131,8 @@ def _register_model() -> None:
     ModelRegistry.register_model(ARCHITECTURE, getattr(src_package(), ARCHITECTURE))
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 (through
-# replicate_to_batch_size) with the 2,048-token model length. Each pair
-# compiles its own graphs, so the list stays short.
+# Batch 1 and batch 4 (through replicate_to_batch_size) at a 2048-token model
+# length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -217,10 +198,9 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # config_format="hf" reads the HF config.json, and tokenizer_mode="mistral"
-    # reads tekken.json (see the module docstring). max_num_batched_tokens
-    # equals seq_len, so each prompt prefills in one step. The two bucket lists
-    # pin compilation to the one shape this case uses.
+    # config_format and tokenizer_mode: see the module docstring.
+    # max_num_batched_tokens equals seq_len, so each prompt prefills in one
+    # step. The two bucket lists pin compilation to the one shape this case uses.
     llm = LLM(
         model=model_path,
         config_format="hf",

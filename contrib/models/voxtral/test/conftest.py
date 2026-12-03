@@ -11,7 +11,7 @@ Three things live here:
 * ``pytest_configure`` registers the ``integration`` marker of the
   integration test.
 * ``_worker_pool_cleanup`` shuts down the plugin's worker pool at the end of
-  the session, as the plugin's own test suite does.
+  the session.
 """
 
 import os
@@ -37,8 +37,7 @@ def _worker_pool_cleanup():
 
     ``MPExecutor`` keeps its worker processes in a module-level pool so later
     tests can reuse them. Those workers outlive the last test, so without this
-    shutdown pytest prints its summary and then never exits. The plugin's own
-    test suite shuts the pool down the same way.
+    shutdown pytest prints its summary and then never exits.
     """
     pid = os.getpid()
     yield

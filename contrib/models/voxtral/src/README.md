@@ -34,13 +34,12 @@ implemented, and their tensors are not loaded.
 | `model.py` | The text decoder, the `lm_head`, the sampler, the KV cache wiring and the weight mappings |
 | `checkpoints.py` | `IndexedSafetensorsCheckpoint`, see below |
 
-`checkpoints.py` is a subclass of `SafetensorsCheckpoint` of
-`vllm_neuron/utils/checkpoints.py`. The shared class reads every
-`.safetensors` file of a checkpoint, and this checkpoint also ships
-`consolidated.safetensors`, a second copy of the weights (about 9 GB) in the
-Mistral layout that the index does not name. The subclass keeps only the
-files that `model.safetensors.index.json` names, so the loader neither
-downloads nor reads that copy. It changes nothing else of the shared class.
+`checkpoints.py` subclasses `SafetensorsCheckpoint` of
+`vllm_neuron/utils/checkpoints.py`, which reads every `.safetensors` file of
+a checkpoint. This checkpoint also ships `consolidated.safetensors`, a second
+copy of the weights (about 9 GB) in the Mistral layout that the index does
+not name. The subclass keeps only the files that `model.safetensors.index.json`
+names, so the loader neither downloads nor reads that copy.
 
 ## Parallelism
 
@@ -75,9 +74,9 @@ optimization level, the model asks for `-O3` on the decode graph
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 8 at LNC 1 | Covered by `test/integration/test_model.py`, which passed on vLLM Neuron 0.32.0.1.3.0 on a `trn2.48xlarge` at batch 1 and batch 4 (2048-token model length, prompts of 7 and 12 tokens, 16 generated tokens each) |
-| Contexts above the 28 tokens of the logit test | Untested by the logit test. The long-prompt serve smoke on vLLM Neuron 0.32.0.1.3.0 ran one 1,444-token prompt with 512 generated tokens and checks only the token counts, not the logits. Model lengths above 2048 tokens are untested |
-| `vllm serve` through the `vllm.general_plugins` entry point | Serve smoke on vLLM Neuron 0.32.0.1.3.0 (TP 8, LNC 1): three short `/v1/completions` prompts and the long prompt returned their tokens; the text is not compared with a reference |
+| Text generation, BF16, TP 8 at LNC 1 | Covered by `test/integration/test_model.py` (batch 1 and 4, 2048-token model length) |
+| Contexts above the 28 tokens of the logit test | No logit check; the long-prompt serve smoke checks only token counts. Model lengths above 2048 tokens are untested |
+| `vllm serve` through the `vllm.general_plugins` entry point | Serve smoke (see the README validation report) |
 | Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
 | Weight mappings and TP 8 shards | Covered by `test/unit/test_loading.py` |
 | Audio input | Not implemented |

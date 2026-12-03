@@ -331,7 +331,7 @@ class VoxtralTextAttention(nn.Module):
             0, 1
         )
 
-        # Step 3: Update KV cache
+        # Step 2: Update KV cache
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
         block_size = attn_metadata[layer_name]["block_size"]
@@ -341,7 +341,7 @@ class VoxtralTextAttention(nn.Module):
 
         self.write_kv_cache(k, v, slot_mapping, block_size)
 
-        # Step 4: Attention — no sinks, no sliding window
+        # Step 3: Attention — no sinks, no sliding window
         if kv_segment_size:
             attn_output = NF.segmented_attention(
                 q,
@@ -372,7 +372,7 @@ class VoxtralTextAttention(nn.Module):
                 tp_out=True,
             )
 
-        # Step 5: Output projection
+        # Step 4: Output projection
         attn_output = attn_output.unsqueeze(0)
         attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
         attn_output = attn_output.squeeze(0)
@@ -632,13 +632,13 @@ class VoxtralTextMLP(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """>>> PARALLELISM: SP all-gather/reduce-scatter for prefill, all-reduce for decode. <<<
 
-        This module owns ``post_attention_layernorm``. The caller must not normalize first.
-        Decode folds that norm into the kernel. ``fused_add_tensor`` also folds the
-        attention residual in. The return is then ``(output, sum)``. The layer uses the
-        sum as its next residual. Prefill norms before the gather, which keeps the norm on the
-        local shard, and it takes no fused add, because the residual is on the
-        shard while the kernel input is gathered.
-
+        This module owns ``post_attention_layernorm``, so the caller must not
+        normalize first. Decode folds the norm into the kernel, and with
+        ``fused_add_tensor`` also the attention residual add; it then returns
+        ``(output, sum)``, and the layer uses the sum as its next residual.
+        Prefill normalizes on the local SP shard before the gather, and takes no
+        fused add, because the residual is sharded while the kernel input is
+        gathered.
         """
         if is_prefill and fused_add_tensor is not None:
             raise ValueError(
@@ -665,8 +665,8 @@ class VoxtralTextMLP(nn.Module):
             self.gate_proj_weight,
             self.up_proj_weight,
             self.down_proj_weight,
-            # Turn the column tiling off which introduces gate-up product transpose
-            # before the down projection
+            # Column tiling off: it adds a transpose of the gate-up product
+            # before the down projection.
             column_tiling=False,
             eps=self.post_attention_layernorm.variance_epsilon,
             ln_w=ln_w,
