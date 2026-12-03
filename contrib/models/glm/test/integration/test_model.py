@@ -4,53 +4,43 @@ r"""Integration test for the GLM contrib model, served through vLLM on Neuron.
 
 The test serves ``zai-org/glm-4-9b-chat-hf`` with the implementation in
 ``contrib/models/glm/src/`` and compares the raw per-token logits with a
-HuggingFace golden reference, in the shape of the template test in
-``contrib/models/template/test/integration/test_model.py``.
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
 it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM registers
-``GlmForCausalLM`` itself (through its Transformers modeling backend); the
-registration replaces that entry.
+straight out of this folder, through ``test/_local_src.py``. The registration
+replaces vLLM's own ``GlmForCausalLM`` entry (its Transformers modeling
+backend).
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to anything other than ``fork``: a spawned child re-imports from scratch
-and resolves vLLM's own ``GlmForCausalLM`` entry instead of this folder's.
+The offline ``LLM(...)`` path forks the engine-core and worker processes, so
+they inherit this process's ``sys.modules`` and the populated
+``ModelRegistry``. The test fails early when ``VLLM_WORKER_MULTIPROC_METHOD``
+is anything other than ``fork``: a spawned child re-imports from scratch and
+resolves vLLM's own entry instead of this folder's.
 
-Checkpoint
-----------
+Checkpoint and lengths
+----------------------
 ``GLM4_CHECKPOINT_PATH`` points at a local copy of the pinned revision
 (``HF_REVISION`` in ``test/glm_test_utils.py``). Without it, the test
-downloads the pinned revision (about 19 GB) from the HuggingFace hub.
-
-Prompts and lengths
--------------------
-Both cases run the two short prompts of ``PROMPTS`` at a 2048-token model length. GLM-4 has full causal attention on every layer, with
-no sliding window, chunked or local attention and no ALiBi, so the test has no
-long-prompt case. Prefill runs with a 1024-token chunk (segmented prefill on),
-and each short prompt fits in one chunk. Logit accuracy at longer prompts is
-untested.
+downloads that revision (about 19 GB) from the HuggingFace hub. Both cases run
+the two short ``PROMPTS`` at a 2048-token model length with a 1024-token
+prefill chunk, so each prompt prefills in one chunk. GLM-4 has full causal
+attention on every layer, so the test has no long-prompt case.
 
 Running
 -------
-The test runs at TP 8 and LNC 1 (``logical_nc_config`` 1, the default of
-vLLM Neuron 0.32.0.1.3.0, set explicitly here). That is 8 logical NeuronCores,
-which are 8 physical NeuronCores of one trn2.48xlarge node:
+The test runs at TP 8 and LNC 1, on 8 NeuronCores of one trn2.48xlarge node:
 
     pytest contrib/models/glm/test/integration/test_model.py \
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
 
 A first run computes the HuggingFace references on the host CPU and compiles
-the 40-layer graphs, which can take longer than the vLLM and compiler default
-timeouts. The test raises those timeouts (see ``_COMPILE_TIMEOUTS``) unless
-they are already set in the environment.
+the 40-layer graphs. The test raises the vLLM and compiler timeouts
+(``_COMPILE_TIMEOUTS``) unless they are already set in the environment.
 
 Logit validation
 ----------------
@@ -58,10 +48,10 @@ Logit validation
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits over the whole
-model vocabulary, and ``multi_prompt_logit_validation`` compares them three
-ways. The test asserts ``result.passed``. It is true when every prompt passes
-the two-way check against ``TOL_MAP``, or when the aggregate σ-ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+model vocabulary, and ``multi_prompt_logit_validation`` compares them. The
+test asserts ``result.passed``, which holds when every prompt passes the
+two-way check against ``TOL_MAP``, or the aggregate σ-ratio is at most 1.0, or
+the aggregate Bhattacharyya check passes.
 """
 
 import os
@@ -87,10 +77,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5: a nonzero divergence is a real correctness
-# bug and must not be widened to hide it. The per-K upper bounds bound the
-# allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the allowed top-K
+# logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -99,13 +89,12 @@ TOL_MAP = {
 }
 
 # 32 query heads and 2 KV heads: TP 8 gives each rank 4 query heads and one KV
-# head (each KV head replicated on 4 ranks). The README uses the same TP 8.
+# head (each KV head replicated on 4 ranks).
 TENSOR_PARALLEL_SIZE = 8
 
-# LNC 1: one logical NeuronCore is one physical NeuronCore, with 12 GiB of HBM
-# per rank on trn2. At TP 8 the BF16 weights take about 2.4 GB per rank. The
-# value is set explicitly, because a Neuron device plugin on Kubernetes can set
-# NEURON_LOGICAL_NC_CONFIG=2 in the container.
+# LNC 1, the default of vLLM Neuron 0.32.0.1.3.0: one logical NeuronCore is one
+# physical NeuronCore, with 12 GiB of HBM per rank on trn2. Set explicitly,
+# because the environment can set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # The prefill chunk. It is smaller than the 2048-token model length and is a
@@ -129,10 +118,7 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail unless the engine's child processes will inherit this registry.
 
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model" in
-    the module docstring). Under ``spawn`` those processes resolve vLLM's own
-    ``GlmForCausalLM`` entry.
+    See "Registering the model" in the module docstring.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -157,14 +143,12 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
     That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
     from the largest id it gets back. The GLM tokenizer has 151,329 base tokens
-    (151,343 with the special tokens), and the model scores 151,552 ids, so each
+    (151,343 with the special tokens) and the model scores 151,552 ids, so each
     step would return a different top-k subset and rows of different lengths.
     This function requests all ``vocab_size`` ids and builds each row with that
-    length, the width of the HF reference. The padding ids past the tokenizer
-    decode to an empty string, so vLLM's logprob detokenizer accepts them. It
-    also sets ``ignore_eos``: the HF reference always decodes ``output_length``
-    tokens, so vLLM must not stop early at an end-of-sequence id.
-    ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
+    length, the width of the HF reference; the padding ids past the tokenizer
+    decode to an empty string. It also sets ``ignore_eos``, because the HF
+    reference always decodes ``output_length`` tokens.
 
     Args:
         llm: The running vLLM ``LLM``.

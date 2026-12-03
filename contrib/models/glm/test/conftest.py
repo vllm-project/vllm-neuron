@@ -30,8 +30,7 @@ def _worker_pool_cleanup():
 
     ``MPExecutor`` keeps its worker processes in a module-level pool so later
     tests can reuse them. Those workers outlive the last test, so without this
-    shutdown pytest prints its summary and then never exits. The plugin's own
-    test suite shuts the pool down the same way.
+    shutdown pytest prints its summary and then never exits.
     """
     pid = os.getpid()
     yield

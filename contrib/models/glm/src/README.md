@@ -60,8 +60,7 @@ keeps in-place writes out of that graph.
 The code in `src/` imports only the shared building blocks of vLLM Neuron
 (`vllm_neuron.functional`, `vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
 `vllm_neuron.model.config_utils`, `vllm_neuron.model.neuron_config`, and the
-checkpoint and weight-loader utilities) and vLLM's public APIs. It copies no
-plugin module.
+checkpoint and weight-loader utilities) and vLLM's public APIs.
 
 ## Parallelism
 
@@ -96,19 +95,18 @@ the vocabulary.
 
 ## Feature status
 
-The rows below say which test covers each path. Every row that names the
-integration test or the serve smoke ran and passed on vLLM Neuron
-0.32.0.1.3.0, on one trn2.48xlarge at TP 8 and LNC 1; the validation report in
-the folder's `README.md` has the numbers.
+Each row names the test that covers the path. The integration test and the
+serve smokes passed on vLLM Neuron 0.32.0.1.3.0, on one trn2.48xlarge at TP 8
+and LNC 1; the validation report in the folder's `README.md` has the numbers.
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Integration test (TP 8, LNC 1): passed |
 | TP 8 | Integration test (single node, LNC 1): passed |
 | Other TP sizes | Implemented, not run on device. CPU mode runs a tiny random-weight model at TP 4, and the TP size check accepts 1, 2, 4, 8, 16 and 32. |
-| Segmented (chunked) prefill, 1024-token chunks | Integration test: each prompt prefills in one chunk (passed). A prefill of more than one chunk ran only in the long-prompt serve smoke of the validation report: a 1,457-token prompt in two chunks, 512 completion tokens; the request completed, with no logit check |
-| Short prompts at a 2048-token model length | Integration test (prompts of 8 and 13 tokens plus 16 generated tokens): passed |
-| Longer prompts, model lengths above 2048 (up to 131072) | Implemented. Logits untested beyond the short prompts; no device run goes past 1,969 positions (the long-prompt serve smoke) |
+| Segmented (chunked) prefill, 1024-token chunks | Integration test, one chunk per prompt: passed. More than one chunk: long-prompt serve smoke only, no logit check |
+| Short prompts at a 2048-token model length | Integration test: passed |
+| Longer prompts, model lengths above 2048 (up to 131072) | Implemented. Logits untested beyond the short prompts of the integration test |
 | Flash-attention prefill (`max_num_batched_tokens >= max_model_len`) | Implemented, not run on device |
 | Fused decode attention kernel with QKV bias | Integration test: passed |
 | On-device greedy sampling | Integration test: passed |
@@ -126,12 +124,11 @@ the folder's `README.md` has the numbers.
 
 The tests are in the folder above this one:
 
-- `test/unit/test_glm_cpu.py`: CPU-mode registration contract, the
-  `pyproject.toml` entry point, config parse, factory and TP size checks,
-  RoPE / RMSNorm against HF, the TP 8 loaders, the weight mapping against the
-  checkpoint index, the padded-prefill KV paths, and (with the full
-  checkpoint) a 40-layer TP 8 CPU load with prefill logits compared three-way
-  against HF.
+- `test/unit/test_glm_cpu.py`: CPU-mode registration contract and entry
+  point, config parse, factory and TP size checks, RoPE / RMSNorm against HF,
+  the TP 8 loaders, the weight mapping, the padded-prefill KV paths, and (with
+  the full checkpoint) a 40-layer TP 8 CPU load with prefill logits compared
+  three-way against HF.
 - `test/unit/test_tiny_glm_e2e.py`: the whole vLLM pipeline in CPU mode at
   TP 4 on a random-weight tiny GLM, against HF.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
