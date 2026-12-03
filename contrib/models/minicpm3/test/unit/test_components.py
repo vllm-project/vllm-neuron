@@ -250,10 +250,9 @@ def test_full_model_load_and_logits_real_checkpoint():
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     text = (
-        "The human genome contains approximately three billion base pairs of "
-        "DNA, encoding the genetic instructions for building and maintaining a "
-        "human organism. A short summary of the history of the printing press "
-        "begins with movable type."
+        "The color of the sky is blue on a clear day, because air scatters the "
+        "short wavelengths of sunlight more strongly than the long ones. A short "
+        "summary of the history of the printing press begins with movable type."
     )
     input_ids = tokenizer(text)["input_ids"]
     length = math.floor((len(input_ids) - 1) / WORLD_SIZE) * WORLD_SIZE + 1
