@@ -23,7 +23,7 @@ The tiny config keeps the GLM-4.6V-specific paths of GLM-4.6V-Flash:
   4 query heads and 1 KV head. The MLP shard of a rank (1712) is the one of
   the real model at TP 8.
 
-Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
+Accuracy check: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing). The error of vLLM against FP32 must be at most 5x the BF16
 reference error, with a floor of 1% of the largest FP32 logit for the BF16
 error (about one BF16 ULP at the logit scale).

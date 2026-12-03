@@ -3,39 +3,21 @@
 """Integration test for the GLM-4.6V text decoder contrib model on Neuron.
 
 The test serves ``zai-org/GLM-4.6V-Flash`` (the text decoder of
-``Glm4vForConditionalGeneration``, text prompts only) through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits with a
-HuggingFace golden reference, as ``contrib/models/template`` does.
+``Glm4vForConditionalGeneration``, text prompts only) with the implementation
+in ``contrib/models/glm4v/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``Glm4vForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start method.
-
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention in every layer, with no sliding window or other position-dependent
-attention feature, so the test has no long-prompt case. Contexts longer than
-these prompts are not validated by this test.
-
-Golden reference
-----------------
-``get_cached_reference_goldens`` computes (and caches) the HF reference logits
-on the host CPU with the HF ``Glm4vForConditionalGeneration`` and text-only
-input: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16
-pass teacher-forced along the FP32 greedy sequence.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the architecture itself with ``ModelRegistry.register_model`` before
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
+class for ``Glm4vForConditionalGeneration``; the registration replaces it. The
+engine core and the workers are forked from this process and inherit the
+populated registry. A spawned process would resolve vLLM's own class, so the
+test requires the ``fork`` start method.
 
 Running
 -------
@@ -46,9 +28,20 @@ The test needs 8 logical NeuronCores at LNC 1 on one trn2.48xlarge:
 
 Set ``GLM4V_CHECKPOINT_PATH`` to a local snapshot of the pinned revision.
 Without it, the test downloads that revision (about 20 GB) from the
-HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs, which takes longer than the vLLM and compiler default
-timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+HuggingFace Hub. A first run computes the HF references and compiles the
+graphs, which takes longer than the vLLM and compiler default timeouts, so the
+test raises them (``_COMPILE_TIMEOUTS``) unless they are set.
+
+Logit validation
+----------------
+``get_cached_reference_goldens`` computes (and caches) the HF reference logits
+on the host CPU with the HF ``Glm4vForConditionalGeneration`` and text-only
+input: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16
+pass teacher-forced along the FP32 greedy sequence. Each case prefills every
+prompt in one step and decodes ``OUTPUT_LENGTH`` tokens.
+``multi_prompt_logit_validation`` compares the Neuron logits with both
+references and flags any argmax divergence and any top-K logit error outside
+``TOL_MAP``; the test asserts ``result.passed``.
 """
 
 import importlib.util
@@ -93,8 +86,7 @@ CHECKPOINT_ENV = "GLM4V_CHECKPOINT_PATH"
 # (each KV head on 4 ranks), and 1712 of the 13696 MLP columns.
 TENSOR_PARALLEL_SIZE = 8
 # The LNC degree. vLLM Neuron 0.32 defaults to LNC 1; the test sets it
-# explicitly, so the environment of the run does not change it. At LNC 1 each
-# rank has 12 GiB of HBM; the BF16 text weights take about 2.4 GB per rank.
+# explicitly, so the environment of the run does not change it.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -107,10 +99,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),

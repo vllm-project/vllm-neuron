@@ -1,10 +1,9 @@
 # GLM-4.6V text decoder: implementation card
 
-The vLLM Neuron implementation of the text decoder of the GLM-4.6V
-architecture (`Glm4vForConditionalGeneration`) on the native
-`torch.compile` route (`neuron_native`). The tested checkpoint is
-`zai-org/GLM-4.6V-Flash` at revision
-`411bb4d77144a3f03accbf4b780f5acb8b7cde4e`. The vision tower is not
+The text decoder of the GLM-4.6V architecture
+(`Glm4vForConditionalGeneration`) on the native `torch.compile` route
+(`neuron_native`). The tested checkpoint is `zai-org/GLM-4.6V-Flash` at
+revision `411bb4d77144a3f03accbf4b780f5acb8b7cde4e`. The vision tower is not
 implemented: the model takes text input only.
 
 ## Architecture
@@ -90,10 +89,10 @@ rounds to BF16 and then scales by the weight, as the HF RMSNorm does.
 
 | Feature | Status |
 |---------|--------|
-| Text generation, TP 8, LNC 1, 2048-token model length, batch 1 and 4 | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0: two prompts of 6 and 11 tokens, 16 generated tokens each, prefilled in one step; PASSED at batch 1 and batch 4 |
-| `vllm serve` with `/v1/completions`, TP 8, LNC 1 | Covered by the serve smoke on vLLM Neuron 0.32.0.1.3.0: three short prompts with 32 generated tokens each, and one 1,455-token prompt with 512 generated tokens (1,967 of the 2,048 positions), which checks only the prompt and completion lengths |
-| Contexts longer than the logit test (27 positions) | Untested by the logit test; the long-prompt serve smoke reaches 1,967 positions without a reference comparison; model lengths above 2048 untested |
+| Text generation, TP 8, LNC 1, 2048-token model length, batch 1 and 4 | Logit test PASSED on vLLM Neuron 0.32.0.1.3.0 (two prompts of 6 and 11 tokens, 16 generated tokens each) |
+| `vllm serve` with `/v1/completions`, TP 8, LNC 1 | Serve smoke passed on vLLM Neuron 0.32.0.1.3.0, including a 1,455-token prompt with 512 generated tokens (lengths checked only) |
+| Contexts longer than the logit test (27 positions) | No reference comparison; the long-prompt serve smoke reaches 1,967 positions; model lengths above 2048 untested |
 | Other TP degrees | Untested on a device; the CPU unit tests run TP 4 with a tiny checkpoint |
-| Segmented (chunked) prefill | Untested on a device and end to end; a CPU unit test checks only its block table |
+| Segmented (chunked) prefill | Untested end to end; a CPU unit test checks only its block table |
 | Image and video input | Not implemented |
 | Quantization, FP8 KV cache, prefix caching, LoRA, speculative decoding | Untested |
