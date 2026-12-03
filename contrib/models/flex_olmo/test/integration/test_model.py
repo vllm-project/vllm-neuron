@@ -1,48 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # Created by Neuron Agentic Development (NAD)
-"""Integration test for the contrib FlexOlmo model on Neuron.
+"""Integration test for the FlexOlmo contrib model, served through vLLM on Neuron.
 
-The test serves ``allenai/FlexOlmo-7x7B-1T`` through vLLM with the
-``vllm-neuron`` plugin and compares the raw per-token logits against a
-HuggingFace golden reference, in the shape of the contrib template.
+The test serves ``allenai/FlexOlmo-7x7B-1T`` with the implementation in
+``contrib/models/flex_olmo/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Scope
 -----
-* One trn2.48xlarge, TP 8 at LNC 2 (16 physical NeuronCores). FlexOlmo-7x7B-1T
-  has 32 Q heads and 32 KV heads, so TP 8 gives 4 Q heads and 4 KV heads per
-  rank. The BF16 weights take about 8.5 GB per rank, and LNC 2 gives each rank
-  24 GiB of HBM. The test sets ``logical_nc_config`` to 2.
+* One trn2.48xlarge, TP 8 at LNC 2 (16 physical NeuronCores). The test sets
+  ``logical_nc_config`` to 2.
 * A 4,096-token model length (``max_position_embeddings`` of the checkpoint),
   at batch 1 and batch 4. ``max_num_batched_tokens`` equals the model length,
   so each prompt prefills in one step.
-* Two short prompts, of 24 and 11 tokens with the pinned tokenizer. FlexOlmo
-  has full causal attention with RoPE, and no sliding window, ALiBi or chunked
-  attention, so the test has no long-prompt case. Logit accuracy at longer
+* Two short prompts, of 24 and 11 tokens with the pinned tokenizer, 16 decoded
+  tokens each, and the template tolerance map. Logit accuracy at longer
   prompts is untested.
-* 16 decoded tokens for each prompt and the template tolerance map.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every prompt
-passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
-ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+The test asserts ``result.passed``: every prompt passes its two-way check
+against ``TOL_MAP``, or the aggregate sigma ratio (``agg_sigma_ratio``) is at
+most 1.0, or the aggregate Bhattacharyya check (``agg_bc``) passes.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM also maps ``FlexOlmoForCausalLM`` to
-its Transformers backend, so a spawned child would build vLLM's class instead.
-The test therefore skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or
-``fork``.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
+the factory from ``src/`` through ``test/_local_src.py`` and registers it with
+``ModelRegistry`` before it builds the engine (option 1 in
+``contrib/README.md``). The engine core and the workers inherit the
+registration because they are forked from this process. vLLM also maps
+``FlexOlmoForCausalLM`` to its Transformers backend, so a spawned child would
+build vLLM's class instead; the test skips unless
+``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
 Running
 -------
-Serving the model needs Neuron hardware (16 physical NeuronCores). The first
-run compiles the Neuron graphs, so raise the engine-start and compile time
-limits::
+The first run compiles the Neuron graphs, so raise the engine-start and
+compile time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
