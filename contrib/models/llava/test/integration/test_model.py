@@ -5,54 +5,34 @@
 The test serves ``llava-hf/llava-1.5-7b-hf`` with the implementation in
 ``contrib/models/llava/src/`` and compares the raw per-token logits with a
 HuggingFace golden reference, as the template in
-``contrib/models/template/test/integration/test_model.py`` does.
-
-The prompts are text only. The engine runs with the encoder config of the
-README, so it builds, compiles and warms up the vision encoder, but no image
-goes through it in this test. The CPU unit tests compare the image path with
-HF on a tiny random checkpoint.
+``contrib/models/template/test/integration/test_model.py`` does. The prompts
+are text only: the engine builds and warms up the vision encoder, but no image
+goes through it. The CPU unit tests cover the image path.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
-registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
-``LlavaForConditionalGeneration``, and this registration replaces that entry.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/llava``), its plugin entry point registers the
-same implementation in every process.
-
-Checkpoint
-----------
-``LLAVA_CHECKPOINT_PATH`` points at a local copy of the checkpoint. Without
-it, the test downloads the pinned revision (``HF_REVISION``) from the
-HuggingFace hub, about 14 GB.
+The test registers the architecture with ``ModelRegistry.register_model``
+before it builds the engine (option 1 in ``contrib/README.md``), with the
+factory loaded from this folder through ``test/_local_src.py``. The
+registration replaces vLLM's own ``LlavaForConditionalGeneration``, and it
+reaches the engine-core and worker processes only because vLLM forks them from
+this process, so the test stops early when ``VLLM_WORKER_MULTIPROC_METHOD``
+names another start method.
 
 CPU threads
 -----------
-vLLM forks the engine core from the test process. Torch runs its CPU threads
-on GNU OpenMP, which does not survive a fork: after the parent has run a torch
-op on more than one thread, a forked child that runs one waits forever for
-threads that the fork did not copy. When the engine core builds its scheduler,
-it processes a dummy image of the largest size through the HF processor to
-size its encoder budget, on ``OMP_NUM_THREADS`` threads. So the test process
-runs torch on one thread and sets ``OMP_NUM_THREADS=1`` for vLLM's own threads
-(``_single_cpu_thread``), and the reference runs in a forked child with the
-default thread count (``_run_in_forked_child``).
+A forked child hangs in its first multi-threaded torch op once its parent has
+run one (GNU OpenMP does not survive a fork), and the engine core runs such an
+op on a dummy image when it builds its scheduler. So this process runs torch
+on one thread (``_single_cpu_thread``), and the HF reference runs in a forked
+child with the default thread count (``_run_in_forked_child``).
 
 Running
 -------
-The engine runs at TP 16 and LNC 1 (``logical_nc_config`` 1), so it uses 16
-logical NeuronCores, which are 16 physical NeuronCores, of one trn2.48xlarge.
-Run the test in its own pytest process, so that no earlier test has run torch
-on several threads in the process that vLLM forks:
+TP 16 at LNC 1 uses 16 NeuronCores of one trn2.48xlarge.
+``LLAVA_CHECKPOINT_PATH`` points at a local copy of the pinned revision
+(``HF_REVISION``); without it the test downloads it, about 14 GB. Run the test
+in its own pytest process:
 
     VLLM_NEURON_BACKEND=neuron_native \\
         pytest contrib/models/llava/test/integration/test_model.py \\
@@ -62,15 +42,9 @@ Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. Its ``compute_fn``
-(``_make_compute_fn``) runs the plugin's default
-``generate_three_way_reference_logits`` in a forked child, so the goldens and
-their cache key are those of the default path. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits of every
-vocabulary id, and ``multi_prompt_logit_validation`` compares the three. The
-test asserts ``result.passed``, which is true when every prompt passes the
-two-way check against ``TOL_MAP`` and the argmax bound, or when the aggregate
-sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya check passes.
+teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
+returns the vLLM logits of every vocabulary id, and
+``multi_prompt_logit_validation`` compares the three against ``TOL_MAP``.
 """
 
 import os
@@ -107,14 +81,12 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Single-node TP. 32 Q heads and 32 KV heads: TP 16 gives 2 Q heads and 2 KV
-# heads on each rank. The vision encoder runs at encoder TP 1 and encoder DP
-# 16 (the defaults for the 16 ranks).
+# 2 of the 32 Q heads and 2 of the 32 KV heads on each rank. The vision
+# encoder runs at its defaults for 16 ranks: encoder TP 1 and encoder DP 16.
 TENSOR_PARALLEL_SIZE = 16
 
-# The LNC degree, set explicitly. It is the 0.32.0.1.3.0 default. At LNC 1 a
-# rank has 12 GiB of HBM; llava-1.5-7b-hf has about 0.9 GB of BF16 weights per
-# rank at TP 16.
+# The 0.32.0.1.3.0 default, set explicitly. A rank has 12 GiB of HBM and holds
+# about 0.9 GB of BF16 weights.
 LOGICAL_NC_CONFIG = 1
 
 # The encoder config of the README: one 576-token bucket, which holds one
@@ -136,15 +108,10 @@ _REFERENCE_THREADS = torch.get_num_threads()
 def _single_cpu_thread(monkeypatch):
     """Run torch on one thread in this process, and vLLM's threads too.
 
-    vLLM forks the engine core from this process. A forked child hangs in its
-    first multi-threaded torch op once the parent has run one (GNU OpenMP does
-    not survive a fork), and the engine core runs such an op when it builds
-    its scheduler: it processes a dummy image of the largest size to size its
-    encoder budget, on ``OMP_NUM_THREADS`` threads. The Neuron platform sets
-    the variable (to at most 8) when it is unset, and the logit comparison
-    runs torch ops in this process before the batch-4 engine forks its engine
-    core. The Neuron workers set the variable to 1 themselves. Both settings
-    are restored after the test.
+    The Neuron platform sets ``OMP_NUM_THREADS`` (to at most 8) when it is
+    unset, and the logit comparison runs torch ops in this process before the
+    batch-4 engine forks its engine core. Both settings are restored after the
+    test.
     """
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.set_num_threads(1)
@@ -155,10 +122,8 @@ def _single_cpu_thread(monkeypatch):
 def _run_in_forked_child(fn):
     """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
 
-    The child starts its own OpenMP threads, and this process starts none, so
-    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
-    The child saves the result with ``torch.save`` to a temporary file, and
-    this process loads it.
+    The child starts its own OpenMP threads and passes the result back through
+    a ``torch.save`` file, so this process starts none.
 
     Raises:
         RuntimeError: If the child exits with an error. The child prints the
@@ -186,11 +151,10 @@ def _run_in_forked_child(fn):
 
 
 def _make_compute_fn(model_config):
-    """Return the ``compute_fn`` of ``get_cached_reference_goldens``.
+    """Return a ``compute_fn`` that runs the default reference in a forked child.
 
-    It runs ``generate_three_way_reference_logits``, the function and the
-    arguments of the default path of ``get_cached_reference_goldens``, in a
-    forked child (``_run_in_forked_child``).
+    It calls ``generate_three_way_reference_logits`` with the arguments of the
+    default path of ``get_cached_reference_goldens``.
 
     Args:
         model_config: The HF config of the checkpoint, with ``torch_dtype``
@@ -243,23 +207,16 @@ def _register_model() -> None:
 def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
-    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes,
-    all needed for this checkpoint:
+    This is the plugin's ``create_offline_vllm_generate_fn`` with three changes:
 
-    * The model scores 32,064 ids, but the tokenizer reports a base
-      ``vocab_size`` of 32,000 (and 32,002 entries with ``<image>`` and
-      ``<pad>``). The plugin helper requests ``tokenizer.vocab_size`` logprobs
-      and sizes each row from the largest id it gets back, so the rows would
-      get different lengths. This function requests all ``vocab_size`` ids of
-      the model config and builds each row with that width, the width of the
-      HF reference.
-    * ``detokenize=False``: vLLM would otherwise decode every one of the
-      32,064 logprob ids to a string at each step, including the 62 ids that
-      have no token in the tokenizer. The comparison reads only the logits.
+    * It requests all 32,064 ids of the model config and builds every row with
+      that width, the width of the HF reference. The plugin helper requests the
+      tokenizer's base ``vocab_size`` of 32,000 and sizes each row from the
+      largest id it gets back.
+    * ``detokenize=False``: 62 of the ids have no token in the tokenizer, and
+      the comparison reads only the logits.
     * ``ignore_eos=True``: the HF reference decodes exactly ``output_length``
-      tokens, so the vLLM run must not stop early on an end-of-sequence token.
-
-    ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
+      tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -348,20 +305,18 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     checkpoint = resolve_checkpoint()
 
     # Compute (or load from cache) the HuggingFace reference logits for
-    # PROMPTS. The reference is the transformers built-in
-    # LlavaForConditionalGeneration, run on the text prompts. The checkpoint
+    # PROMPTS with transformers' LlavaForConditionalGeneration. The checkpoint
     # stores FP16 weights and the engine serves BF16, so the same-dtype
-    # reference must be BF16. The tokenizer adds the BOS token <s>, as a
+    # reference is BF16. The tokenizer adds the BOS token <s>, as a
     # /v1/completions request does.
     model_config = AutoConfig.from_pretrained(checkpoint)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` keys the cache on the
-    # pinned revision. ``compute_fn`` runs the default reference in a forked
-    # child, and it is not part of the cache key.
+    # ``model_id`` and ``golden_variant`` (the pinned revision) build the cache
+    # key; the reference loads from ``model_checkpoint``. ``compute_fn`` is not
+    # part of the key.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -383,12 +338,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
     #     and deterministic, so a rerun compares the same token sequence.
     #
-    # max_num_batched_tokens equals the model length, so a whole prompt
-    # prefills in one step and segmented prefill stays off (the factory
-    # rejects anything else). The two bucket lists pin compilation to the one
-    # shape this case uses. logical_nc_config sets the LNC degree of the engine
-    # and its workers. encoder_neuron_config builds the vision encoder, as the
-    # README serve command does.
+    # max_num_batched_tokens equals the model length, so a prompt prefills in
+    # one step (the factory rejects anything else). The two bucket lists pin
+    # compilation to the one shape this case uses. encoder_neuron_config builds
+    # the vision encoder, as the README serve command does.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
