@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``gritlm_neuron`` package and registers
+# the GritLM architecture with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/gritlm
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-gritlm"
+version = "0.1.0"
+description = "GritLM-7B (GritLM, text generation) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+gritlm_neuron = "gritlm_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"gritlm_neuron" = "src"}
+packages = ["gritlm_neuron"]
