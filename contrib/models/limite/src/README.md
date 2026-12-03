@@ -68,22 +68,17 @@ generation, with no vision or audio encoder.
 - The loader folds `qkv_scale` into the fused QKV weight and `o_scale` into
   the output projection weight. The small parameters (XSA, gates, residual
   scales, MUDD) stay in float32.
-- The factory accepts only the BF16 checkpoint layout. It rejects a
-  `quantization_config`, a `neuron_config` quantization other than `bf16`, a
-  different soft cap, a different LM head precision mode, a MUDD tap list
-  that is not valid, a KV cache dtype other than BF16, and a
-  `max_num_batched_tokens` below `max_model_len` without segmented prefill
-  (`kv_segment_size_buckets`), because a later prefill step would then not
-  read the earlier ones.
+- The factory accepts only the BF16 checkpoint layout and a BF16 KV cache.
+  The model README (Example Checkpoints) lists the settings it refuses.
 
 ## Feature status
 
 | Feature | Status | Notes |
 |---|---|---|
-| TP (head sharding) | Supported | The legal TP degrees are 1 and 2, because `num_key_value_heads` is 2. TP 2 at LNC 1 passes the integration test on Neuron (vLLM Neuron 0.32.0.1.3.0); TP 1 runs only in the CPU unit tests, which build the full-size model at TP 1 and TP 2 |
+| TP (head sharding) | Supported | The legal TP degrees are 1 and 2, because `num_key_value_heads` is 2. TP 2 at LNC 1 passes the integration test on Neuron; TP 1 runs only in the CPU unit tests |
 | SP (sequence parallel) | Supported | Prefill only, at every TP above 1, so every prefill of the integration test (TP 2) runs it. The prefill bucket must divide by the TP degree |
-| Context length | 2048-token model length, in the integration test | Two short prompts (6 and 11 tokens) and one prompt of 1408 to 1472 tokens (1442 in the tested run), each with 16 validated decode tokens, at a 2048-token model length. The checkpoint allows 131072 positions; prompts above 1472 tokens and every context above 2048 are untested. The CPU RoPE test checks the tables to position 131071 |
-| Sliding window (1024) | In the integration test | The long prompt (1442 tokens in the tested run) crosses the 1025-key window in prefill and in each of its 16 decode steps. The CPU unit tests cross the 64-token window of the tiny checkpoint |
+| Context length | 2048-token model length, in the integration test | Two short prompts (6 and 11 tokens) and one prompt of 1408 to 1472 tokens (1442 in the tested run), each with 16 validated decode tokens. Prompts above 1472 tokens and every context above 2048 are untested; the checkpoint allows 131072 positions, and the CPU RoPE test checks the tables to position 131071 |
+| Sliding window (1024) | In the integration test | The long prompt crosses the 1025-key window in prefill and in each of its 16 decode steps. The CPU unit tests cross the 64-token window of the tiny checkpoint |
 | Single-step prefill | In the integration test | `max_num_batched_tokens` equal to `max_model_len` (2048), one 2048-token prefill bucket |
 | Segmented (chunked) prefill | CPU unit tests only | `test_tiny_e2e.py` runs a 700-token prompt in two 512-token chunks. Untested on Neuron |
 | Prefix caching | Not tested | |

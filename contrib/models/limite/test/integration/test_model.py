@@ -3,58 +3,41 @@
 """Integration test for the Limite contrib model, served through vLLM on Neuron.
 
 The test serves ``paradigma-inc/limite-1b-violetto`` with the implementation in
-``contrib/models/limite/src/`` at TP 2 and LNC 1 on one trn2.48xlarge,
-decodes 16 greedy tokens for each of 3 prompts, and compares the raw
-per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/limite/src/`` at TP 2 and LNC 1, decodes 16 greedy tokens for
+each of 3 prompts, and compares the raw per-token logits with a HuggingFace
+golden reference, as the template in
 ``contrib/models/template/test/integration/test_model.py`` does.
 
-Prompts and the sliding window
-------------------------------
-Two short prompts of one sentence each, and one long prompt of 1,408 to 1,472
-tokens. The long prompt is built in this file from fixed text and cut with
-the checkpoint's tokenizer (see ``_long_prompt``), so it is the same in every
-run. The local layers see 1,025 keys (``k >= q - 1024``), so the long prompt
-crosses the window: from position 1,025 on, the window removes keys of every
-local layer, in prefill and in each decode step. The global (NoPE) layers
-see the whole prompt. The short prompts do not reach the window.
-
-Each case configures a 2,048-token model length. ``max_num_batched_tokens``
-equals the model length, so each prompt prefills in one step
-(``NF.flash_attention`` with the window on local layers), and segmented
-prefill stays off. Longer prompts and longer contexts are not validated by
-this test.
+Prompts
+-------
+Two one-sentence prompts and one long prompt of 1,408 to 1,472 tokens, built
+from fixed text and cut with the checkpoint's tokenizer (``_long_prompt``).
+The local layers see 1,025 keys (``k >= q - 1024``), so the long prompt
+crosses the sliding window in prefill and in every decode step; the global
+(NoPE) layers see the whole prompt. ``max_num_batched_tokens`` equals the
+2,048-token model length, so each prompt prefills in one step.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``.
-
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
-to another method. If this folder is also installed
-(``pip install -e contrib/models/limite``), its plugin entry point registers the
-same implementation in every process.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. The offline
+``LLM(...)`` path forks the engine core and the workers, so they inherit the
+populated ``ModelRegistry``; the test stops early when
+``VLLM_WORKER_MULTIPROC_METHOD`` names another start method.
 
 Checkpoint and reference
 ------------------------
-``LIMITE_CHECKPOINT_PATH`` points at a local copy of the checkpoint at the
-pinned revision. Without it, the test downloads the pinned revision
-(``HF_REVISION``) from the HuggingFace hub, about 2.1 GB. transformers has no
-Limite model, so the checkpoint ships its own modeling code, and vLLM loads
-its config with ``trust_remote_code=True``. The HF reference is that modeling
-code, loaded by ``limite_test_utils.load_hf_reference`` (the ``model_loader``
-of the golden helper) with a strict load of the checkpoint weights.
+``LIMITE_CHECKPOINT_PATH`` points at a local copy of the pinned revision.
+Without it, the test downloads ``HF_REVISION`` from the HuggingFace hub, about
+2.1 GB. transformers has no Limite model, so vLLM loads the config with
+``trust_remote_code=True``, and the HF reference is the checkpoint's own
+modeling code, loaded by ``limite_test_utils.load_hf_reference``.
 
 Running
 -------
-The engine runs at TP 2 and LNC 1 (``logical_nc_config`` 1), so it uses 2
-logical NeuronCores, which are 2 physical NeuronCores, of one trn2.48xlarge:
+TP 2 at LNC 1 uses 2 NeuronCores of one trn2.48xlarge:
 
     pytest contrib/models/limite/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
@@ -64,13 +47,12 @@ Logit validation
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits over all
-151680 model ids (the tokenizer has 151667), and
-``multi_prompt_logit_validation`` compares the three. The test asserts
-``result.passed``, which is true when every prompt passes the two-way check
-against the BF16 reference (no argmax divergence and every top-K error within
-``TOL_MAP``), OR the aggregate sigma-ratio is at most 1.0, OR the aggregate
-Bhattacharyya check passes. So ``TOL_MAP`` alone does not gate the test.
+returns dense per-token logits over all 151680 model ids, and
+``multi_prompt_logit_validation`` compares the three. ``result.passed`` is
+true when every prompt passes the two-way check against the BF16 reference
+(no argmax divergence and every top-K error within ``TOL_MAP``), or when the
+aggregate sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya
+check passes.
 """
 
 import os
@@ -132,8 +114,7 @@ TENSOR_PARALLEL_SIZE = DEVICE_TP
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron
 # 0.32.0.1.3.0; it is set here so that an inherited NEURON_LOGICAL_NC_CONFIG
-# does not change it. At LNC 1 a rank has 12 GiB of HBM, and TP 2 puts about
-# 1.0 GB of BF16 weights on each rank.
+# does not change it.
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -363,9 +344,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     # max_num_batched_tokens equals the model length, so a whole prompt is
     # prefilled in one step (src/factory.py refuses a split prefill without
     # segmented prefill). The bucket lists pin compilation to the one prefill
-    # shape and the one decode batch of this case. logical_nc_config sets the
-    # LNC degree of the engine and its workers. trust_remote_code loads the
-    # config class of the checkpoint.
+    # shape and the one decode batch of this case.
     llm = LLM(
         model=checkpoint,
         trust_remote_code=True,
