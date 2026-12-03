@@ -8,58 +8,51 @@ HuggingFace golden reference, in the shape of the contrib template.
 
 Scope
 -----
-* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores, 128 physical
-  cores), with expert parallelism and ``ep_degree`` 16. The checkpoint has 64
-  Q heads in the full-attention layers, 96 Q heads in the sliding-window
-  layers and 8 KV heads. TP 64 with ``ep_degree`` 16 gives 16 EP rows of
-  ``tp_sub`` 4 ranks: each row holds a copy of the attention, sharded to 16 or
-  24 Q heads and 2 KV heads per rank, and 18 of the 288 routed experts, with
-  the expert intermediate size split 4 ways (320 per rank). The BF16 weights
-  (the multi-token prediction layers are not loaded) are about 8.2 GiB per
-  rank, and LNC 2 gives each rank 24 GiB of HBM. The test sets
-  ``logical_nc_config`` to 2.
+* One trn2.48xlarge, TP 64 at LNC 2 (all 64 logical NeuronCores), with expert
+  parallelism and ``ep_degree`` 16: 16 EP rows of ``tp_sub`` 4 ranks. Each
+  row holds a copy of the attention (16 or 24 Q heads and 2 KV heads per
+  rank) and 18 of the 288 routed experts, with the expert intermediate size
+  split 4 ways (320 per rank). LNC 2 gives each rank 24 GiB of HBM; the
+  workers log 8.36 GiB of model weights per rank (the multi-token prediction
+  layers are not loaded).
 * A 2,048-token model length at batch 1 and batch 4. ``max_num_batched_tokens``
   equals the model length, so each prompt prefills in one step.
-* Three prompts: the two short template prompts, and one prompt of 650 to 800
-  tokens. 33 of the 45 layers attend over a 512-token sliding window, which
-  the short prompts (7 and 12 tokens, plus 16 decoded tokens) do not reach.
-  The long prompt crosses the window in the prefill and in every decode step.
-  Logit accuracy at longer prompts is untested.
+* Three prompts: two short prompts (7 and 12 tokens) and one prompt of 650
+  to 800 tokens. Only the long prompt crosses the 512-token sliding window of
+  33 of the 45 layers, in the prefill and in every decode step. Logit
+  accuracy at longer prompts is untested.
 * 16 decoded tokens for each prompt and the template tolerance map.
 
-The test asserts ``result.passed``. ``result.passed`` is true when every
-prompt passes its two-way check against ``TOL_MAP``, or when the aggregate
-sigma ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+The test asserts ``result.passed``, which is true when every prompt passes its
+two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
+(``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
+check (``agg_bc``) passes.
 
 HF reference
 ------------
-transformers has the text model of this checkpoint (``Step3p7TextModel``,
-whose config class reads the published ``config.json``) but no causal LM
-class for it, and the remote code of the checkpoint is not used.
+transformers has the text model of this checkpoint (``Step3p7TextModel``) but
+no causal LM class for it, and the remote code of the checkpoint is not used.
 ``Step3p5Reference`` (``test/helpers/reference.py``) builds the text model with
-eager attention on CPU, loads the checkpoint into it, and puts the untied
-``lm_head`` on top. The router weight and bias stay in FP32 in the BF16 pass
-too, because the checkpoint sets ``need_fp32_gate`` and its own modeling code
-computes the router in FP32. The FP32 pass needs about 790 GB of host memory,
-and the BF16 pass runs after it frees that memory.
+eager attention on CPU, loads the checkpoint into it, and adds the untied
+``lm_head``. The router weight and bias stay in FP32 in the BF16 pass too, as
+the checkpoint's ``need_fp32_gate`` specifies. The FP32 pass needs about
+790 GB of host memory, and the BF16 pass runs after it frees that memory.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py`` and
-registers the class with vLLM's ``ModelRegistry`` before it builds the engine
-(Option 1 of ``contrib/README.md``, "How do I register a custom model with
-vLLM?"). The engine core and the workers inherit the registration because
-they are forked from this process. vLLM ships its own ``Step3p5ForCausalLM``,
-so a spawned child would build vLLM's class instead. The test therefore fails
-early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
+The test loads the factory from this folder's ``src/`` through
+``test/_local_src.py`` and registers it with vLLM's ``ModelRegistry`` before it
+builds the engine (Option 1 of ``contrib/README.md``, "How do I register a
+custom model with vLLM?"). The engine core and the workers inherit the
+registration because they are forked from this process; vLLM ships its own
+``Step3p5ForCausalLM``, so a spawned child would build vLLM's class instead.
+The test therefore fails early unless ``VLLM_WORKER_MULTIPROC_METHOD`` is
+unset or ``fork``.
 
 Running
 -------
-Serving the model needs one trn2.48xlarge. The first run computes the HF
-reference on CPU and compiles the Neuron graphs, so raise the engine-start,
-compile and first-step time limits::
+The first run computes the HF reference on CPU and compiles the Neuron graphs,
+so raise the engine-start, compile and first-step time limits::
 
     NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=14400 \\
     NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \\
@@ -67,9 +60,8 @@ compile and first-step time limits::
         pytest contrib/models/step_3_5_flash/test/integration/test_model.py \\
         -v -s --timeout=28800
 
-Set ``STEP3P5_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
-Without it, the test downloads the pinned revision from the Hugging Face Hub
-(about 400 GB of BF16 weights).
+Set ``STEP3P5_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;
+without it, the test downloads that revision (about 400 GB) from the Hub.
 """
 
 import importlib.util
