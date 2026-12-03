@@ -31,7 +31,9 @@ Scope
 The test asserts ``result.passed``. ``result.passed`` is true when every prompt
 passes its two-way check against ``TOL_MAP``, or when the aggregate sigma
 ratio (``agg_sigma_ratio``) is at most 1.0, or when the aggregate
-Bhattacharyya check (``agg_bc``) passes.
+Bhattacharyya check (``agg_bc``) passes. A case can pass on an aggregate
+score while a prompt fails its two-way check, so the test also asserts the
+per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt.
 
 HF reference
 ------------
@@ -184,6 +186,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The golden cache key of this reference (transformers class, chunk-aware FP8
 # dequantization, one FP32 load). It keeps these goldens apart from the
@@ -420,6 +427,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

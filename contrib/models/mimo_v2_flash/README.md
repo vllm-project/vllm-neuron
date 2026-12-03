@@ -238,8 +238,11 @@ not reach; the long prompt crosses it in the prefill and in every decode step.
 The test uses the template tolerance map (K5 0.03, K50 0.05, K1000 0.08,
 All 0.09, atol 1e-5) and asserts `result.passed`: every prompt passes its
 two-way check against the tolerance map, or the aggregate sigma ratio is at
-most 1.0, or the aggregate Bhattacharyya check passes. Logit accuracy at
-prompts above 400 tokens is untested.
+most 1.0, or the aggregate Bhattacharyya check passes. It also asserts the
+per-prompt checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for all three
+prompts: for each prompt, the largest L-inf and L2 error of the Neuron logits
+against FP32 is at most 1.5x the largest error of the CPU BF16 reference for
+the same prompt. Logit accuracy at prompts above 400 tokens is untested.
 
 ### Unit tests (CPU mode)
 
