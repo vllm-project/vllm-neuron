@@ -1,10 +1,9 @@
 # GLM-OCR text decoder on vLLM Neuron
 
-This directory holds the native-route (`neuron_native`) implementation of the
-text decoder of GLM-OCR and its LM head. It is registered for the
-architecture `GlmOcrForConditionalGeneration`. The target checkpoint is
-`zai-org/GLM-OCR` at revision `2e85a62840ccac27daa451df36c736c4636b8628`,
-which the tests pin.
+The native-route (`neuron_native`) implementation of the GLM-OCR text decoder
+and its LM head, registered for the architecture
+`GlmOcrForConditionalGeneration`. The target checkpoint is `zai-org/GLM-OCR`
+at revision `2e85a62840ccac27daa451df36c736c4636b8628`, which the tests pin.
 
 | File | Contents |
 |---|---|
@@ -25,7 +24,7 @@ which the tests pin.
 | Norms | RMSNorm, eps 1e-5; four per layer: `input_layernorm`, `post_self_attn_layernorm`, `post_attention_layernorm`, `post_mlp_layernorm` |
 | RoPE | M-RoPE with sections [16, 24, 24], theta 10000, full rotation, interleaved pairs. For text input it equals 1-D RoPE |
 | Vocabulary | 59392, separate `lm_head.weight` (not tied) |
-| Context | `max_position_embeddings` 131072 (lengths above the tested ones are untested, see Feature status) |
+| Context | `max_position_embeddings` 131072 (tested up to a 2048-token model length) |
 | Dtype | BF16 |
 
 Each layer computes `h = x + post_self_attn_ln(attn(input_ln(x)))`, then
@@ -103,19 +102,18 @@ decoding metadata, prompt embeddings and LoRA adapter ids.
 
 ## Feature status
 
-The rows below say which test covers each path. Every row that names the
-integration test or the serve smoke ran and passed on vLLM Neuron
-0.32.0.1.3.0, on one trn2.48xlarge at TP 8 and LNC 1; the validation report in
-the folder's `README.md` has the numbers.
+Each row names the test that covers the path. The integration test and the
+serve smoke ran on vLLM Neuron 0.32.0.1.3.0 on one trn2.48xlarge at TP 8 and
+LNC 1; the validation report in the folder's `README.md` has the numbers.
 
 | Feature | Status |
 |---|---|
 | BF16 text generation | Supported; integration test (TP 8, LNC 1): passed |
-| One-step prefill (segmented prefill off) | Supported; integration test (the two short prompts): passed. The long-prompt serve smoke prefilled a 1,456-token prompt in one step and generated 512 tokens, with no logit check. CPU: `test/unit/test_tiny_model_cpu.py` |
+| One-step prefill (segmented prefill off) | Supported; integration test: passed. Long-prompt serve smoke (1,456-token prompt, 512 generated tokens, no logit check): passed. CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
 | Batch decode | Supported; integration test `[4-2048]` (batch 4): passed. CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Integration test: passed |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 131072) | Logits untested beyond the two short prompts; no device run goes past 1,968 positions (the long-prompt serve smoke). Model lengths above 2048 are untested |
+| Contexts beyond the two short test prompts | Logits untested; no device run goes past 1,968 positions (the long-prompt serve smoke) |
+| Model length beyond 2048 tokens (up to 131072) | Untested |
 | On-device greedy sampling | Integration test: passed |
 | Non-greedy on-device sampling | Untested |
 | Image and video input (the vision encoder) | Not implemented |

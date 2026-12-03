@@ -9,24 +9,21 @@ with a HuggingFace golden reference, as ``contrib/models/template`` does.
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``GlmOcrForConditionalGeneration``; the registration
-replaces it. The registration reaches the engine core and the workers because
-they are forked from this process and inherit its registry. A spawned process
-would resolve vLLM's own class, so the test requires the ``fork`` start
-method.
+factory from this folder's ``src/`` through ``test/_local_src.py`` and
+registers it with vLLM's ``ModelRegistry`` before it builds the engine (option
+1 of ``contrib/README.md``), replacing vLLM's own
+``GlmOcrForConditionalGeneration``. The registration reaches the engine core
+and the workers because they are forked from this process and inherit its
+registry. A spawned process would resolve vLLM's own class, so the test
+requires the ``fork`` start method.
 
 Prompts
 -------
-The two short text prompts of the merged contrib tests, defined in this file.
-Each case prefills every prompt in one step (``max_num_batched_tokens`` equals
-the model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test. The test sends no image.
+Two short text prompts, defined in this file. Each case prefills every prompt
+in one step (``max_num_batched_tokens`` equals the model length) and decodes
+``OUTPUT_LENGTH`` tokens. The decoder has full attention on every layer (no
+sliding window), so the test has no long-prompt case and does not validate
+longer contexts. The test sends no image.
 
 Golden reference
 ----------------
@@ -86,18 +83,13 @@ _reference = _local_src.helper("glm_ocr_reference")
 ARCHITECTURE = "GlmOcrForConditionalGeneration"
 
 MODEL_ID = "zai-org/GLM-OCR"
-# The HF revision that the tests and the README pin. Without
-# GLM_OCR_CHECKPOINT_DIR, the test downloads this revision and serves the
-# local snapshot.
+# The HF revision that the tests and the README pin.
 REVISION = "2e85a62840ccac27daa451df36c736c4636b8628"
 
 # 16 Q heads and 8 KV heads. TP 8 gives each rank 2 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 8
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
 # plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and LM head weights (about 1.35 GB) take about 0.17 GB per
-# rank at TP 8.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
