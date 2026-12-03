@@ -10,7 +10,7 @@ the load must skip.
 Each rank builds the model through the factory on the meta device, runs the
 production ``load_weights`` and moves to the CPU, as the model runner does.
 
-1. ``test_weight_shards_reconstruct_checkpoint``: the shards of the 4 ranks
+1. ``test_weight_shards_reconstruct_checkpoint``: the shards of the 8 ranks
    put back together give the checkpoint tensors exactly.
 2. ``test_logits_match_hf``: the model runs the CPU fallback paths of the
    kernels, and its logits match the HF ``Qwen3ForCausalLM`` reference (FP32

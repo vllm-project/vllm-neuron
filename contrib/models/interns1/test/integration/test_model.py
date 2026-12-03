@@ -2,48 +2,33 @@
 # Created by Neuron Agentic Development (NAD)
 """Integration test for the Intern-S1 text decoder contrib model on Neuron.
 
-The test serves ``internlm/Intern-S1-mini`` (the text decoder) through vLLM
-with the ``vllm-neuron`` plugin and compares the raw per-token logits with a
-HuggingFace golden reference, as ``contrib/models/template`` does.
+The test serves ``internlm/Intern-S1-mini`` (the text decoder) with the
+implementation in ``contrib/models/interns1/src/`` and compares the raw
+per-token logits with a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``InternS1ForConditionalGeneration``; the
-registration replaces it.
-The registration reaches the engine core and the workers because they are
-forked from this process and inherit its registry. A spawned process would
-resolve vLLM's own class, so the test requires the ``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the factory with vLLM's ``ModelRegistry`` before it builds the engine
+(option 1 in ``contrib/README.md``). It loads the factory from this folder's
+``src/`` through ``test/_local_src.py``. The registration replaces vLLM's own
+``InternS1ForConditionalGeneration`` class, and it reaches the engine core and
+the workers because they are forked from this process, so the test requires
+the ``fork`` start method.
 
-Prompts
--------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test.
-
-Golden reference
+Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
 on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the HF ``Qwen3ForCausalLM`` built from the checkpoint's ``text_config``, with
-the ``model.language_model.*`` tensors and the separate ``lm_head``
-(``test/interns1_reference.py``). The installed transformers has no
+BF16 pass teacher-forced along the FP32 greedy sequence. The reference is the
+HF ``Qwen3ForCausalLM`` built from the checkpoint's ``text_config``, with the
+``model.language_model.*`` tensors and the separate ``lm_head``
+(``test/interns1_reference.py``): the installed transformers has no
 ``interns1`` model type, and for text input the Intern-S1 forward is the
-forward of this decoder and head. ``golden_variant`` keeps its cache key apart
-from a reference of the full model.
-
-The checkpoint's config and tokenizer are remote code, so the test passes
-``trust_remote_code=True`` to transformers and to vLLM.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+forward of this decoder and head. Each case prefills every prompt in one step
+and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full attention on every
+layer, so the test has no long-prompt case.
 
 Running
 -------
@@ -54,9 +39,7 @@ The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge:
 
 Set ``INTERNS1_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
 Without it, vLLM and the reference download the checkpoint (about 17 GB) from
-the HuggingFace Hub. A first run computes the HF references on the host CPU and
-compiles the graphs. The test raises the vLLM and compiler default timeouts
-for that (``_COMPILE_TIMEOUTS``) unless they are set.
+the HuggingFace Hub.
 """
 
 import importlib.util
@@ -102,10 +85,8 @@ _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 
 # 32 Q heads and 8 KV heads. TP 8 gives each rank 4 Q heads and 1 KV head.
 TENSOR_PARALLEL_SIZE = 8
-# The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
-# plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and lm_head weights take about 2.1 GB per rank at TP 8.
+# vLLM Neuron 0.32 defaults to LNC 1, but a Kubernetes device plugin can set
+# NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -118,10 +99,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -129,9 +110,9 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 36-layer graphs and computes the HF references.
-# These values raise vLLM's defaults (600 s for the engine start, 600 s for the
-# compile of one graph, 300 s for one model execution) as a margin for that.
+# The first start compiles the graphs and computes the HF references. These
+# values raise the defaults (600 s for the engine start and for one graph
+# compile, 300 s for one model execution) unless they are set.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -150,10 +131,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
 
-    The in-process registration reaches the engine core and the workers only
-    because they are forks of this process. A spawned child does not inherit
-    it and resolves vLLM's own ``InternS1ForConditionalGeneration`` class,
-    which has no ``from_configs``.
+    A spawned child resolves vLLM's own ``InternS1ForConditionalGeneration``
+    class, which has no ``from_configs``.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -169,10 +148,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The Intern-S1 tokenizer has 152,971 tokens, and the model
-    scores 153,216 ids, so each step would return a different subset and rows
-    of different lengths. This function requests all ``vocab_size`` ids
-    and builds each row with that length, the width of the HF reference.
+    gets back. The tokenizer has 152,971 tokens and the model scores 153,216
+    ids, so its rows would differ in length. This function requests all
+    ``vocab_size`` ids and builds each row with that length, the width of the
+    HF reference.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -214,7 +193,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 (through ``replicate_to_batch_size``) at a 2048-token
-# model length. Each pair compiles its own graphs, so the list stays short.
+# model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -267,7 +246,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
-    # even when MODEL_PATH points at a local snapshot.
+    # even when MODEL_PATH points at a local snapshot. ``golden_variant`` keeps
+    # the key apart from a reference of the full model.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=_reference.resolve_checkpoint_dir(),
