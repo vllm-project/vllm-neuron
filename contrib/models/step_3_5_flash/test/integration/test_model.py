@@ -26,7 +26,10 @@ Scope
 The test asserts ``result.passed``, which is true when every prompt passes its
 two-way check against ``TOL_MAP``, or when the aggregate sigma ratio
 (``agg_sigma_ratio``) is at most 1.0, or when the aggregate Bhattacharyya
-check (``agg_bc``) passes.
+check (``agg_bc``) passes. The cases pass on the aggregate sigma ratio, so
+the test also asserts the per-prompt checks ``pp_max_linf_1.5x`` and
+``pp_max_l2_1.5x`` for every prompt: the largest Neuron error of each prompt
+against FP32 is at most 1.5x that of the CPU BF16 reference.
 
 HF reference
 ------------
@@ -183,6 +186,11 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The golden cache key of this reference (transformers text model with eager
 # attention, FP32 router). It keeps these goldens apart from the default loader.
@@ -417,6 +425,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

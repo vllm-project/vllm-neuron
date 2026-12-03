@@ -215,7 +215,10 @@ prompt crosses, in the prefill and in every decode step. The test uses the
 template tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5)
 and asserts `result.passed`: every prompt passes its two-way check against
 the tolerance map, or the aggregate sigma ratio is at most 1.0, or the
-aggregate Bhattacharyya check passes.
+aggregate Bhattacharyya check passes. The cases pass on the aggregate sigma
+ratio, so the test also asserts `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for
+every prompt: the largest Neuron error of each prompt against FP32 is at most
+1.5x that of the CPU BF16 reference.
 
 ### Unit tests (CPU mode)
 
@@ -330,8 +333,9 @@ prints batch row 0):
 
 Both cases pass `result.passed` on the aggregate σ-ratio, 0.8733
 (`[1-2048]`) and 0.8953 (`[4-2048]`), ≤ 1.0: prompt 3 fails its two-way check
-against `TOL_MAP`, and `agg_bc` fails. The test asserts only `result.passed`.
-Every prompt is within 1.5x of the CPU BF16 error against FP32 in both cases
+against `TOL_MAP`, and `agg_bc` fails. The test also asserts
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt; the device run of
+the test with these assertions is pending. Every prompt is within 1.5x of the CPU BF16 error against FP32 in both cases
 (`pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3), and for prompt 3 the largest
 Neuron error is below that of the CPU BF16 reference (0.72x L-inf, 0.70x L2).
 Other informational checks, both cases: `pp_max_linf_2.0x` and
