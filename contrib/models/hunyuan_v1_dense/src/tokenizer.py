@@ -6,8 +6,7 @@ Hunyuan-7B-Instruct starts a sequence with ``<|startoftext|>``, the BOS token
 of its tokenizer: the chat template opens every user turn with it. The
 checkpoint's ``tokenizer.json`` never adds that token, so a plain-text prompt
 (``/v1/completions``, or ``LLM.generate`` on a string) reaches the model
-without it. On such a prompt the checkpoint tends to repeat one token or a
-short string; this is a property of the checkpoint, not of the Neuron code.
+without it.
 
 This mode loads the same tokenizer with ``add_bos_token=True``, so every prompt
 that vLLM tokenizes with special tokens starts with ``<|startoftext|>``. Chat
