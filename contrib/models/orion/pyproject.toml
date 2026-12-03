@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``orion_neuron`` package and registers
+# OrionForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/orion
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-orion"
+version = "0.1.0"
+description = "Orion (OrionForCausalLM, Orion-14B-Base) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+orion_neuron = "orion_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"orion_neuron" = "src"}
+packages = ["orion_neuron"]
