@@ -25,30 +25,24 @@ The install makes `src/` importable as the `mellum_neuron` package and adds a
 find the architecture with no other setup.
 
 vLLM maps `MellumForCausalLM` to its Transformers backend
-(`TransformersMoEForCausalLM`). The install replaces that entry of vLLM's
-model registry with the Neuron class in this folder. The Neuron class differs
-from vLLM's class in these ways:
+(`TransformersMoEForCausalLM`); the install replaces that registry entry with
+the Neuron class in this folder. Unlike vLLM's class, the Neuron class:
 
-- It runs BF16 checkpoints only, with the `default` and `yarn` RoPE types
-  only.
-- It supports tensor parallelism with expert parallelism over the same ranks:
-  no pipeline parallelism, no expert parallelism across data-parallel
-  replicas, and no LoRA.
-- It rejects tied embeddings, `attention_bias`, a `hidden_act` other than
-  `silu`, `norm_topk_prob=False`, `use_sliding_window=False`, layer types
-  other than `sliding_attention` and `full_attention`, dense MLP layers, and
-  quantized checkpoints (see Example Checkpoints).
-- With segmented prefill off, it needs `--max-num-batched-tokens` of at least
-  `--max-model-len`, so that each prompt prefills in one step.
+- runs BF16 checkpoints with the `default` and `yarn` RoPE types only (see
+  Example Checkpoints for the configurations it rejects);
+- supports tensor parallelism with expert parallelism over the same ranks,
+  with no pipeline parallelism, no expert parallelism across data-parallel
+  replicas and no LoRA;
+- needs `--max-num-batched-tokens` of at least `--max-model-len` while
+  segmented prefill is off, so that each prompt prefills in one step.
 
 ### Serve with the OpenAI-compatible server
 
 These are the flags of the tested setup. `--host 127.0.0.1` keeps the server
-local to the host. It listens on port 8000, the default. The first start
-compiles the Neuron graphs of 28 MoE layers, which can take longer than the
-vLLM defaults of 600 s for the engine start and 300 s for one model
-execution, so the tested setup raises the time limits. It also sets the LNC
-degree in the environment, with the same value as `logical_nc_config`:
+local to the host; it listens on port 8000. The first start compiles the
+graphs of the 28 MoE layers, which can take longer than vLLM's default limits
+(600 s for the engine start, 300 s for one model execution), so the commands
+raise them. `NEURON_LOGICAL_NC_CONFIG` matches `logical_nc_config`:
 
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2
@@ -86,29 +80,21 @@ Model-specific serving arguments:
 
 - `--tensor-parallel-size 16` at LNC 2 uses 16 of the 64 logical NeuronCores
   of a `trn2.48xlarge` (32 physical NeuronCores, 24 GiB of HBM per rank).
-  Mellum has 32 Q heads and 4 KV heads, so each rank has 2 Q heads and 1 KV
-  head, and each KV head is replicated on 4 ranks. The BF16 weights take
-  about 1.6 GB per rank.
-- `--enable-expert-parallel` splits the 64 experts over the 16 ranks, 4
-  complete experts per rank. Without it, the code splits the expert
-  intermediate size over the ranks instead; that layout is untested.
-- `"logical_nc_config": 2` runs the server at LNC 2. The blockwise MoE
-  prefill kernel (`moe_cte` shard_on_block) needs 2 physical NeuronCores. At
-  the 0.32.0.1.3.0 default, LNC 1, it takes its PyTorch fallback and the log
-  shows `[lnc1-fallback]` warnings. LNC 1 is untested.
+  Each rank holds 2 of the 32 Q heads, 1 of the 4 KV heads (each KV head is
+  replicated on 4 ranks) and about 1.6 GB of BF16 weights.
+- `--enable-expert-parallel` places 4 complete experts of the 64 on each
+  rank. Without it, the code splits the expert intermediate size over the
+  ranks instead.
+- `"logical_nc_config": 2`: the blockwise MoE prefill kernel (`moe_cte`
+  shard_on_block) needs 2 physical NeuronCores. At LNC 1, the 0.32.0.1.3.0
+  default, it takes its PyTorch fallback and the log shows `[lnc1-fallback]`
+  warnings.
 - `--max-num-batched-tokens 2048` equals `--max-model-len`, so each prompt
-  prefills in one step. The logits are validated for two short prompts and
-  one prompt of 1,408 to 1,472 tokens (see Testing). Accuracy at longer
-  prompts, up to the 2,048-token model length, is untested. The checkpoint's
-  `max_position_embeddings` is 131,072; model lengths above 2,048 are
-  untested.
+  prefills in one step.
 - `num_batched_tokens_buckets` `[2048]` and `num_seqs_buckets` `[1, 4]` limit
-  the compile to one prefill graph and two decode graphs. A shorter prompt
+  the compile to one prefill graph and two decode graphs; a shorter prompt
   pads to the 2,048-token prefill graph.
-- `--no-async-scheduling` and `on_device_sampling_config` with `all_greedy`
-  are the tested settings. `all_greedy` makes every request greedy, whatever
-  its `temperature`. Sampled decoding (without `all_greedy`) is untested.
-- `--no-enable-prefix-caching`: prefix caching is untested.
+- `all_greedy` makes every request greedy, whatever its `temperature`.
 
 ### Offline inference with the Python API
 
@@ -154,8 +140,7 @@ To iterate without Neuron hardware, run in CPU mode by setting
 | Trn2 | Working (TP 16 with EP 16, LNC 2) | Not tested |
 
 The Trn2 cell is the configuration of the integration test; its device
-results are pending (see the validation report). Everything outside the
-tested cell is untested, not known-broken.
+results are pending (see the validation report).
 
 ## Example Checkpoints
 
@@ -175,15 +160,11 @@ and an expert-parallel degree that does not divide the 64 experts.
 
 ## Testing
 
-Collect one contrib model for each pytest run: every contrib folder has a
-`test/integration/test_model.py`, so a run over several folders needs
-`--import-mode=importlib`.
-
 The integration test serves the model through vLLM on Neuron and validates
-its logits against a HuggingFace reference. It needs one `trn2.48xlarge`
-(TP 16 with EP 16 at LNC 2). The HuggingFace reference (the transformers
-`MellumForCausalLM`) runs on the host CPU in FP32 and in BF16. Set
-`VLLM_NEURON_GOLDEN_CACHE_DIR` to keep the reference logits between runs, and
+its logits against a HuggingFace reference, the transformers
+`MellumForCausalLM` run on the host CPU in FP32 and in BF16. It needs one
+`trn2.48xlarge` (TP 16 with EP 16 at LNC 2). Set
+`VLLM_NEURON_GOLDEN_CACHE_DIR` to keep the reference logits between runs and
 `MELLUM_CHECKPOINT_PATH` to a local snapshot of the pinned revision. The test
 sets `logical_nc_config` to 2 itself; set `NEURON_LOGICAL_NC_CONFIG=2` and the
 time limits of the serve command as well:
@@ -198,20 +179,22 @@ NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 The integration test does not need the `pip install`: it registers the factory
 itself, from the test process, before it builds the engine. vLLM's engine-core
 and worker processes inherit that registration through the default `fork`
-start method, so the test fails early with an explanation when
-`VLLM_WORKER_MULTIPROC_METHOD` is set to another method.
+start method, so the test fails early when `VLLM_WORKER_MULTIPROC_METHOD` is
+set to another method.
 
-The test has two cases, `test_model_accuracy[1-2048]` and
-`test_model_accuracy[4-2048]` (batch 1 and batch 4, 2,048-token model
-length). Each case validates 16 decoded tokens for three prompts with the
-template tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5):
-two short prompts of one sentence each, and one prompt of 1,408 to 1,472
-tokens. 21 of the 28 layers attend to a 1,024-token sliding window, so the
-long prompt crosses the window in prefill and in every decode step; the
-short prompts do not reach it. The test asserts `result.passed`: every prompt
-passes its two-way check against the tolerance map, or the aggregate sigma
-ratio is at most 1.0, or the aggregate Bhattacharyya check passes. Logit
-accuracy at prompts longer than 1,472 tokens is untested.
+The two cases, `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]`
+(batch 1 and batch 4, 2,048-token model length), each validate 16 decoded
+tokens for three prompts with the template tolerance map (K5 0.03, K50 0.05,
+K1000 0.08, All 0.09, atol 1e-5): two one-sentence prompts and one prompt of
+1,408 to 1,472 tokens. 21 of the 28 layers attend to a 1,024-token sliding
+window, so the long prompt crosses the window in prefill and in every decode
+step. The test asserts `result.passed`: every prompt passes its two-way check
+against the tolerance map, or the aggregate sigma ratio is at most 1.0, or
+the aggregate Bhattacharyya check passes.
+
+One pytest run can collect only one contrib model's
+`test/integration/test_model.py` unless you pass `--import-mode=importlib`,
+because every contrib model has a file with that name.
 
 ### Optional: unit tests
 
@@ -222,17 +205,15 @@ accuracy at prompts longer than 1,472 tokens is untested.
   the meta device (shapes, KV spec, and weight mappings against the 5,631
   tensors of the published checkpoint), and the QKV, output projection and
   expert weight loaders.
-- `test_components.py`: RoPE (YaRN and default) against the transformers
-  rotary embedding, the exact FP32 decode router, the MoE block in prefill
-  and decode, and the sliding-window prefill attention against the
-  transformers modules, the prefill KV write with padding slots (-1), and
-  the helpers of the decode path.
+- `test_components.py`: RoPE (YaRN and default), the exact FP32 decode
+  router, the MoE block in prefill and decode, and the sliding-window prefill
+  attention against the transformers modules; the prefill KV write with
+  padding slots (-1); and the helpers of the decode path.
 - `test_tiny_e2e.py`: a random-weight tiny Mellum checkpoint (a 32-token
   window) served through vLLM in CPU mode at TP 2 with EP 2 and LNC 2, with
-  prompts of 100 and 70 tokens at batch 1 and batch 2 (model build,
-  `load_weights`, prefill and decode past the window, sampling), with the
-  logits checked against transformers in FP32 and BF16; and the factory
-  stopping an engine that would split a prompt without segmented prefill.
+  prompts of 100 and 70 tokens at batch 1 and batch 2, its logits checked
+  against transformers in FP32 and BF16; and the factory stopping an engine
+  that would split a prompt without segmented prefill.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -244,8 +225,7 @@ model code and the weight layout, not the NKI kernels.
 
 ### Optional: module tests
 
-This folder has no module tests. The unit tests check the components on CPU,
-and the integration test checks the assembled model on device.
+This folder has no module tests.
 
 ## Validation report
 
@@ -255,23 +235,8 @@ CPU unit tests: 48 passed, 0 failed, in CPU mode in the
 `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`
 image.
 
-Device results pending.
-
-#### Environment
-
-Device results pending.
-
-#### Results
-
-Device results pending.
-
-#### Logit validation
-
-Device results pending.
-
-#### Serve smoke
-
-Device results pending.
+Device results (environment, integration cases, logit tables and serve smoke)
+are pending.
 
 ### Model configuration
 
@@ -293,15 +258,13 @@ then rounded one time to BF16.
   vLLM Neuron 0.32.0.1.3.0.
 - **Quantization and the FP8 KV cache:** weight quantization is not supported.
   The FP8 KV cache path is in the code and is untested.
-- **Prefix caching, chunked and segmented prefill:** untested. Every run sets
-  `--max-num-batched-tokens` equal to `--max-model-len`, so each prompt
-  prefills in one step. The factory rejects a smaller token budget when
-  segmented prefill is off.
-- **Context:** the runs use a 2,048-token model length. The logits are
-  validated for two short prompts and one prompt of 1,408 to 1,472 tokens.
-  Logit accuracy at longer prompts, up to 2,048 tokens, is untested, and so
-  are model lengths above 2,048, up to the 131,072-token
-  `max_position_embeddings` of the checkpoint.
-- **LoRA, speculative decoding, sampled (non-greedy) on-device sampling:**
-  untested.
+- **Prefix caching, chunked and segmented prefill:** untested. The factory
+  rejects `--max-num-batched-tokens` below `--max-model-len` while segmented
+  prefill is off.
+- **Context:** every run uses a 2,048-token model length, and the logits are
+  validated for prompts of up to 1,472 tokens. Longer prompts, up to 2,048
+  tokens, and model lengths above 2,048, up to the 131,072-token
+  `max_position_embeddings` of the checkpoint, are untested.
+- **LoRA, speculative decoding, sampled (non-greedy) on-device sampling,
+  async scheduling:** untested.
 - **No dataset evaluation and no performance figures.**

@@ -4,61 +4,46 @@
 
 The test serves ``JetBrains/Mellum2.1-12B-A2.5B-Thinking`` with the
 implementation in ``contrib/models/mellum/src/`` at TP 16 with expert
-parallelism and LNC 2 on one trn2.48xlarge, decodes 16 greedy tokens for each
-of 3 prompts, and compares the raw per-token logits with a HuggingFace golden
-reference, as the template in
+parallelism and LNC 2 on one trn2.48xlarge, and compares the raw per-token
+logits with a HuggingFace golden reference, as the template in
 ``contrib/models/template/test/integration/test_model.py`` does.
 
-Prompts and the sliding window
-------------------------------
-Two short prompts of one sentence each, and one long prompt of 1,408 to 1,472
-tokens. The long prompt is built in this file from fixed text and cut with
-the checkpoint's tokenizer (see ``_long_prompt``), so it is the same in every
-run. 21 of the 28 layers attend to a window of 1,024 tokens (a query at
-position ``p`` sees the keys ``p - 1023`` to ``p``), so the long prompt
-crosses the window: from position 1,024 on, the window removes keys of every
-sliding layer, in prefill and in each decode step. The other 7 layers attend
-to the whole prompt. The short prompts do not reach the window.
-
-Each case configures a 2,048-token model length. ``max_num_batched_tokens``
-equals the model length, so each prompt prefills in one step
-(``NF.flash_attention`` with the window on the sliding layers), and segmented
-prefill stays off. Longer prompts and longer contexts are not validated by
-this test.
+Prompts
+-------
+Two one-sentence prompts and one prompt of 1,408 to 1,472 tokens, built in
+this file from fixed text (``_long_prompt``). 21 of the 28 layers attend to a
+1,024-token sliding window, so the long prompt crosses the window in prefill
+and in every decode step; the short prompts do not reach it.
+``max_num_batched_tokens`` equals the 2,048-token model length, so each prompt
+prefills in one step and segmented prefill stays off.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM maps ``MellumForCausalLM`` to its
-Transformers backend; the registration replaces that entry.
+it builds the engine (option 1 in ``contrib/README.md``). The registration
+replaces vLLM's Transformers-backend entry for ``MellumForCausalLM``. It loads
+the factory straight out of this folder, through ``test/_local_src.py``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to another method. If this folder is also installed
-(``pip install -e contrib/models/mellum``), its plugin entry point registers
-the same implementation in every process.
+The registration reaches vLLM's engine-core and worker processes by
+inheritance: the offline ``LLM(...)`` path starts them with the ``fork`` start
+method, the default for a Python script. The test stops early when
+``VLLM_WORKER_MULTIPROC_METHOD`` is set to another method.
 
 Checkpoint and reference
 ------------------------
-``MELLUM_CHECKPOINT_PATH`` points at a local copy of the checkpoint at the
-pinned revision. Without it, the test downloads the pinned revision
-(``HF_REVISION``, about 24 GB) from the HuggingFace hub. transformers ships
-the Mellum model, so the reference is the transformers
-``MellumForCausalLM``, with no remote code. It runs on the host CPU, once in
-FP32 (about 49 GB of host memory) and once in BF16.
+``MELLUM_CHECKPOINT_PATH`` points at a local copy of the pinned revision;
+without it the test downloads ``HF_REVISION`` (about 24 GB). The reference is
+the transformers ``MellumForCausalLM``, run on the host CPU in FP32 (about
+49 GB of host memory) and in BF16.
 
 Running
 -------
-The engine runs at TP 16 and LNC 2 (``logical_nc_config`` 2), so it uses 16
-logical NeuronCores, which are 32 physical NeuronCores, of one trn2.48xlarge:
+The engine uses 16 logical NeuronCores (32 physical) of one trn2.48xlarge:
 
-    pytest contrib/models/mellum/test/integration/test_model.py \\
+    NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \\
+    NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 \\
+        pytest contrib/models/mellum/test/integration/test_model.py \\
         -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
 Logit validation
@@ -66,13 +51,11 @@ Logit validation
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits over all
-98,304 model ids, and ``multi_prompt_logit_validation`` compares the three.
-The test asserts ``result.passed``, which is true when every prompt passes the
-two-way check against the BF16 reference (no argmax divergence and every
-top-K error within ``TOL_MAP``), OR the aggregate sigma-ratio is at most 1.0,
-OR the aggregate Bhattacharyya check passes. So ``TOL_MAP`` alone does not
-gate the test.
+returns dense per-token logits over all 98,304 model ids, and
+``multi_prompt_logit_validation`` compares the three. ``result.passed`` is true
+when every prompt passes the two-way check against ``TOL_MAP``, or the
+aggregate sigma-ratio is at most 1.0, or the aggregate Bhattacharyya check
+passes.
 """
 
 import importlib.util
@@ -105,15 +88,13 @@ _local_src = _load_local_src()
 utils = _local_src.helper("mellum_test_utils")
 
 ARCHITECTURE = utils.ARCHITECTURE
-# JetBrains/Mellum2.1-12B-A2.5B-Thinking at the pinned revision.
-# MELLUM_CHECKPOINT_PATH overrides the download with a local copy of the same
-# revision.
+# The checkpoint at its pinned revision; MELLUM_CHECKPOINT_PATH overrides the
+# download with a local copy.
 MODEL_ID = utils.MODEL_ID
 HF_REVISION = utils.HF_REVISION
 
-# The prompts to validate. The HF reference logits are computed from these
-# same prompts, so no expected text or logits are hard-coded here. The long
-# prompt is built by _long_prompt below.
+# Prompts to validate; _long_prompt adds the long one. The HF reference logits
+# come from these same prompts, so no expected text or logits are hard-coded.
 PROMPTS = [
     "The color of the sky is",
     "A short summary of the history of the printing press:",
@@ -128,9 +109,8 @@ MAX_MODEL_LEN = 2048
 # Sliding window of the sliding_attention layers (config.json).
 SLIDING_WINDOW = 1024
 
-# Token count of the long prompt, as the golden reference tokenizes it.
-# ``_long_prompt`` aims at LONG_PROMPT_TARGET_TOKENS and the test checks the
-# range. Every count in the range is past the 1,024-token window.
+# Token count of the long prompt, as the golden reference tokenizes it. Every
+# count in the range is past the 1,024-token window.
 LONG_PROMPT_MIN_TOKENS = 1408
 LONG_PROMPT_MAX_TOKENS = 1472
 LONG_PROMPT_TARGET_TOKENS = 1456
@@ -138,10 +118,8 @@ LONG_PROMPT_TARGET_TOKENS = 1456
 # The model scores 98,304 ids (config.vocab_size).
 MODEL_VOCAB_SIZE = utils.PINNED_CONFIG["vocab_size"]
 
-# The bf16 dense-golden tolerance map of the template. The argmax (divergence)
-# lower bound stays strict at 1e-5 - a nonzero divergence is a real
-# correctness bug and must not be widened to hide it. The per-K upper bounds
-# bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5; the per-K upper bounds bound the top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -149,29 +127,21 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Single-node TP 16. 32 Q heads and 4 KV heads: TP 16 gives 2 Q heads and 1 KV
-# head on each rank (each KV head is replicated on 4 ranks). Expert
-# parallelism over the same 16 ranks gives each rank 4 complete experts of
-# the 64.
+# Single-node TP 16 with expert parallelism over the same ranks: each rank has
+# 2 of the 32 Q heads, 1 of the 4 KV heads and 4 of the 64 experts.
 TENSOR_PARALLEL_SIZE = utils.DEVICE_TP
 
-# The Logical NeuronCore degree. LNC 2: each rank is one logical NeuronCore of
-# 2 physical NeuronCores with 24 GiB of HBM, so TP 16 uses 16 of the 64
-# logical NeuronCores. The blockwise MoE prefill kernel (moe_cte
-# shard_on_block) needs 2 physical NeuronCores; at LNC 1, the 0.32.0.1.3.0
-# default, it runs its PyTorch fallback. The value is set here so that an
-# inherited NEURON_LOGICAL_NC_CONFIG does not change it.
+# LNC 2: the blockwise MoE prefill kernel (moe_cte shard_on_block) needs 2
+# physical NeuronCores. Set here so that an inherited NEURON_LOGICAL_NC_CONFIG
+# does not change it.
 LOGICAL_NC_CONFIG = 2
 
 # Deterministic results across runs.
 torch.manual_seed(42)
 
-# -----------------------------------------------------------------------------
-# Fixed text of the long prompt
-# -----------------------------------------------------------------------------
-
-# A build log, then a question about its first lines. The answer is more than
-# 1,300 tokens before the question, outside the window of the sliding layers.
+# The long prompt: a build log, then a question about its first lines. The
+# answer is more than 1,300 tokens before the question, outside the window of
+# the sliding layers.
 _LOG_HEADER = (
     "The log below has one line for each job of a release build. Each line "
     "gives the job number, the target, the result and the duration.\n\n"
@@ -243,9 +213,9 @@ def _require_fork_start_method() -> None:
 def _register_model() -> None:
     """Load the factory from ``src/`` and register it with vLLM.
 
-    Pass the class object, not vLLM's ``"module:Class"`` string form: vLLM
-    inspects a string registration by importing it in a fresh interpreter,
-    which cannot import a package that ``_local_src`` loaded by file location.
+    The class object is passed rather than the ``"module:Class"`` string: vLLM
+    imports a string registration in a fresh interpreter, which cannot find a
+    package that ``_local_src`` loaded by file location.
     """
     from vllm import ModelRegistry
 
@@ -256,14 +226,9 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logprobs of every model id.
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
-    That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from that count and the largest id it gets back, so a row is narrower
-    than the HF reference when the tokenizer has fewer base ids than
-    ``config.vocab_size``. This function requests all ``vocab_size`` ids and
-    builds each row with that length. It also sets ``ignore_eos``: the HF
-    reference always decodes ``output_length`` tokens, so vLLM must not stop
-    at an end token. ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not
-    change.
+    It requests all ``config.vocab_size`` ids, not ``tokenizer.vocab_size``,
+    so each row is as wide as the HF reference. It sets ``ignore_eos``,
+    because the HF reference always decodes ``output_length`` tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -317,9 +282,8 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 at a 2,048-token model
-# length. Batch 4 runs each of the 3 prompts as four identical sequences. Each
-# pair compiles its own graphs.
+# Batch 1 and batch 4 at a 2,048-token model length; batch 4 runs each prompt
+# as four identical sequences. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -362,9 +326,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     prompts = PROMPTS + [_long_prompt(tokenizer)]
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` keys the cache on the
-    # pinned revision.
+    # ``model_id`` and ``golden_variant`` (the pinned revision) key the golden
+    # cache; ``model_checkpoint`` is what the reference model loads from.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -395,14 +358,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #   * async_scheduling=False keeps logprobs available. The async path returns
     #     before it computes logprobs, so generate_fn gets no logits.
     #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
-    #     and deterministic, so a rerun compares the same token sequence.
+    #     and deterministic, so every run compares the same token sequence.
     #
-    # enable_expert_parallel=True places 4 complete experts on each of the 16
-    # ranks. max_num_batched_tokens equals the model length, so a whole prompt
-    # is prefilled in one step (src/factory.py refuses a split prefill without
-    # segmented prefill). The bucket lists pin compilation to the one prefill
-    # shape and the one decode batch of this case. logical_nc_config sets the
-    # LNC degree of the engine and its workers.
+    # max_num_batched_tokens equals the model length, so each prompt prefills
+    # in one step (src/factory.py refuses a split prefill without segmented
+    # prefill). The bucket lists pin compilation to the one prefill shape and
+    # the one decode batch of this case.
     llm = LLM(
         model=checkpoint,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
