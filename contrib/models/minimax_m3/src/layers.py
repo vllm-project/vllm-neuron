@@ -31,6 +31,11 @@ The checkpoint has a sparse attention indexer. The indexer keeps the top 16
 blocks of 128 tokens for each query. For a context of 2048 tokens or less, the
 indexer keeps all blocks, and dense causal attention gives the same result.
 The attention refuses a larger context.
+
+>>> PARALLELISM: The TP collectives that add the partial outputs of the ranks
+(the attention output projection here, the MLP and expert down projections in
+moe.py) add them in FP32 and round the sum one time to BF16 (see
+``tp_sum_fp32``). <<<
 """
 
 import torch
@@ -48,6 +53,39 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import MiniMaxM3Config
+
+
+def tp_sum_fp32(
+    tp_group, partial: torch.Tensor, scatter: bool, dtype: torch.dtype
+) -> torch.Tensor:
+    """Add the TP partial outputs of the ranks in FP32, then round one time.
+
+    >>> PARALLELISM: TP 64 splits each output projection into 64 partial
+    sums. HF rounds the full projection output one time. A BF16 collective
+    rounds after each partial sum: for the projection shapes of MiniMax-M3 at
+    TP 64 (128, 48 and 192 input channels per rank, 6,144 outputs), a CPU
+    emulation gives 5.9 times the L2 error of one BF16 matmul. The FP32 sum
+    gives 1.0 times for FP32 partials and 1.4 times for BF16 partials. <<<
+
+    Args:
+        tp_group: The TP group.
+        partial: [T, H] partial output of this rank, BF16 or FP32.
+        scatter: Reduce-scatter along dim 0 (the SP layout of a prefill)
+            instead of an all-reduce.
+        dtype: The dtype of the result.
+
+    Returns:
+        The sum over the ranks (all tokens, or the SP chunk of this rank) in
+        ``dtype``.
+    """
+    summed = partial.to(torch.float32)
+    if scatter:
+        summed = tp_group.reduce_scatter(summed, dim=0)
+    else:
+        # Use the return value. The collective does not always write the sum
+        # in place.
+        summed = tp_group.all_reduce(summed)
+    return summed.to(dtype)
 
 
 class MiniMaxM3RMSNorm(nn.Module):
@@ -261,8 +299,8 @@ class MiniMaxM3Attention(nn.Module):
     >>> PARALLELISM: TP <<<
     - Q heads shard across TP. KV heads replicate when TP > num KV heads.
     - A rank with an odd Q head count adds 1 zero Q head (TP 64).
-    - Prefill: all-gather the SP input, then reduce-scatter the output.
-    - Decode: all-reduce the output.
+    - Prefill: all-gather the SP input, then reduce-scatter the output in FP32.
+    - Decode: all-reduce the output in FP32.
     """
 
     def __init__(self, config: MiniMaxM3Config, layer_idx: int):
@@ -449,9 +487,9 @@ class MiniMaxM3Attention(nn.Module):
         attn_output = attn_output.unsqueeze(0)
         out = NF.o_proj(attn_output, self.o_proj_weight, None).squeeze(0)
 
-        # >>> PARALLELISM: Reduce-scatter to SP layout <<<
+        # >>> PARALLELISM: FP32 reduce-scatter to the SP layout <<<
         if self.world_size > 1:
-            out = self.tp_group.reduce_scatter(out, dim=0)
+            out = tp_sum_fp32(self.tp_group, out, True, self.dtype)
         return out.contiguous()
 
     def _write_cache(self, k, v, slot_mapping, block_size) -> None:
@@ -592,7 +630,7 @@ class MiniMaxM3Attention(nn.Module):
             v_flat = v_new.transpose(0, 1).reshape(nkh, -1, self.head_dim)
             self._write_cache(k_flat, v_flat, slot_mapping, block_size)
 
-        # >>> PARALLELISM: TP all-reduce <<<
+        # >>> PARALLELISM: FP32 TP all-reduce <<<
         if self.world_size > 1:
-            output = self.tp_group.all_reduce(output)
+            output = tp_sum_fp32(self.tp_group, output, False, self.dtype)
         return output.reshape(tokens, hidden)

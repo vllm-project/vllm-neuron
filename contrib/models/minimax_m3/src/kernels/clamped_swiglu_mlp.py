@@ -10,8 +10,9 @@ The kernel computes this MLP for one tensor-parallel rank:
 
 The clamps and the activation run in fp32 on the PSUM values of the gate and
 up projections. The down projection accumulates in fp32 PSUM, and the kernel
-writes that fp32 value to HBM. The caller casts it to the activation dtype
-before the TP collective (see ``clamped_swiglu_mlp.py`` in the folder above).
+writes that fp32 value to HBM. The caller adds the fp32 values of the ranks
+in the TP collective and rounds the sum to the activation dtype (see
+``clamped_swiglu_mlp.py`` in the folder above).
 """
 
 import nki

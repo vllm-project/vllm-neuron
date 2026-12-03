@@ -19,8 +19,10 @@ PARALLELISM SHARDING:
   NF.moe_tkg kernel. Both kernels apply the clamped SwiGLU of the model.
   The router is replicated. Its fp32 checkpoint weight is held as three exact
   bf16 parts, and the logits and the bias are fp32 (see MiniMaxM3Router).
-  Each rank adds its routed and shared expert outputs in bf16, and the TP
-  collective runs in bf16.
+  The MLP kernel gives an fp32 partial. Each rank adds its routed expert
+  output to the shared expert partial in fp32, and the TP collective adds the
+  partials of the ranks in fp32 and rounds the sum one time to bf16 (see
+  ``layers.tp_sum_fp32``).
 """
 
 import nki.language as nl
@@ -42,6 +44,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from .clamped_swiglu_mlp import clamped_swiglu_mlp
 from .config import MiniMaxM3Config
+from .layers import tp_sum_fp32
 
 # The largest decode token count that the bf16 moe_tkg kernel supports.
 _MOE_TKG_MAX_TOKENS = 128
@@ -115,12 +118,12 @@ class MiniMaxM3MLP(nn.Module):
         set_weight_loader(self.down_proj_weight, row)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run the clamped SwiGLU MLP. Return the bf16 partial output of this rank.
+        """Run the clamped SwiGLU MLP. Return the fp32 partial output of this rank.
 
         The kernel computes the clamps and the activation in fp32 and gives
-        the fp32 PSUM value of the down projection. The partial is cast to
-        the activation dtype here, and the caller adds the partials of the
-        ranks in the TP collective.
+        the fp32 PSUM value of the down projection. The caller adds the
+        partials of the ranks in fp32 in the TP collective and rounds the sum
+        to the activation dtype.
 
         Args:
             x: [T, H] in bf16.
@@ -135,7 +138,7 @@ class MiniMaxM3MLP(nn.Module):
             self.limit,
             self.limit,
         )
-        return out.to(x.dtype)
+        return out.float()
 
 
 def split_fp32(w: torch.Tensor) -> torch.Tensor:
@@ -457,8 +460,8 @@ class MiniMaxM3SparseMoeBlock(nn.Module):
     """<-- MODEL-SPECIFIC: routed experts * scale + shared expert.
 
     The routed scale is folded into the expert affinities. The block returns
-    the bf16 partial of this rank: its routed experts plus its shard of the
-    shared expert. The caller adds the partials of the ranks.
+    the fp32 partial of this rank: its routed experts plus its shard of the
+    shared expert. The caller adds the partials of the ranks in fp32.
     """
 
     def __init__(self, config: MiniMaxM3Config):
@@ -484,14 +487,15 @@ class MiniMaxM3SparseMoeBlock(nn.Module):
             routed = self.experts.forward_prefill(x, affinities, positions, rank)
         else:
             routed = self.experts.forward_decode(x, affinities, indices, rank)
-        return routed.to(x.dtype) + self.shared_experts(x)
+        return routed.float() + self.shared_experts(x)
 
 
 class MiniMaxM3FeedForward(nn.Module):
     """Dense MLP or MoE block, with the SP and TP collectives.
 
     >>> PARALLELISM: Prefill all-gathers the SP input and reduce-scatters the
-    output. Decode all-reduces the output. <<<
+    output. Decode all-reduces the output. Both collectives add the fp32
+    partials and round the sum one time to bf16. <<<
     """
 
     def __init__(self, config: MiniMaxM3Config, layer_idx: int):
@@ -527,8 +531,5 @@ class MiniMaxM3FeedForward(nn.Module):
         else:
             out = self.mlp(x)
         if self.world_size > 1:
-            if is_prefill:
-                out = self.tp_group.reduce_scatter(out, dim=0)
-            else:
-                out = self.tp_group.all_reduce(out)
+            return tp_sum_fp32(self.tp_group, out, is_prefill, x.dtype)
         return out.to(x.dtype)

@@ -81,8 +81,8 @@ def clamped_swiglu_mlp(
 ) -> torch.Tensor:
     """Compute the clamped SwiGLU MLP of one rank. Return an fp32 partial.
 
-    The caller casts the result to the activation dtype and does the TP
-    collective.
+    The caller adds the fp32 partials of the ranks in the TP collective and
+    rounds the sum to the activation dtype.
 
     Args:
         hidden: [T, H] bf16 activation.

@@ -16,7 +16,8 @@ model: 1 Q head per rank padded with 1 zero head, 1 KV head per rank (each on
 per rank and 8 local experts.
 
 The modules run in fp32 here, so the comparison checks the math and the
-layouts and not the BF16 rounding. CPU mode runs the torch fallbacks of the
+layouts and not the BF16 rounding. The TP sum tests at the end run in BF16
+and check that the TP collectives add FP32 partials. CPU mode runs the torch fallbacks of the
 NKI kernels, so these tests check the model code and the checkpoint layout,
 not the kernels.
 
@@ -25,9 +26,12 @@ Run with:
         contrib/models/minimax_m3/test/unit/test_components.py -v
 """
 
+import threading
+
 import pytest
 import torch
 from minimax_m3_test_utils import (
+    FakeTPGroup,
     TinyDims,
     current_tp_group,
     load_hf_reference,
@@ -396,3 +400,105 @@ def test_moe_prefill_ignores_padding_tokens(checkpoint, hf_text, fake_tp):
     torch.testing.assert_close(actual[:real], expected, atol=1e-4, rtol=1e-3)
     # A pad row keeps only the shared expert output.
     torch.testing.assert_close(actual[real:], shared, atol=1e-4, rtol=1e-3)
+
+
+# -- TP sums in FP32 -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("scatter", [False, True], ids=["all_reduce", "scatter"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_tp_sum_fp32_rounds_once(fake_tp, scatter, dtype):
+    """The TP sum adds the partials of the ranks in FP32 and rounds one time.
+
+    The result equals the FP32 sum of the partials rounded to BF16, for BF16
+    and FP32 partials, in the all-reduce and the reduce-scatter layout.
+    """
+    tp, tokens = 8, 16
+    torch.manual_seed(9)
+    partials = [torch.randn(tokens, DIMS.hidden_size).to(dtype) for _ in range(tp)]
+
+    def run(rank):
+        return layers.tp_sum_fp32(
+            current_tp_group(), partials[rank], scatter, torch.bfloat16
+        )
+
+    outputs = run_ranks(run, tp)
+    total = partials[0].float()
+    for p in partials[1:]:
+        total = total + p.float()
+    expected = total.to(torch.bfloat16)
+    for rank, out in enumerate(outputs):
+        assert out.dtype == torch.bfloat16
+        ref = torch.chunk(expected, tp, dim=0)[rank] if scatter else expected
+        assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+def test_bf16_blocks_sum_fp32_partials(checkpoint, fake_tp, monkeypatch, prefill):
+    """In BF16, every TP sum of the attention and the feed-forward blocks is FP32.
+
+    The attention of a MoE layer, the dense MLP and the MoE block run in BF16
+    at TP 8. Each tensor that reaches the TP all-reduce or reduce-scatter is
+    FP32, and each block returns BF16. The dense MLP output at TP 8 equals
+    its TP 1 output up to the order of the FP32 sum: at most 1 BF16 ulp, on
+    fewer than 1% of the elements.
+    """
+    sums = []
+    lock = threading.Lock()
+    all_reduce = FakeTPGroup.all_reduce
+
+    def recording_all_reduce(self, x):
+        with lock:
+            sums.append(x.dtype)
+        return all_reduce(self, x)
+
+    monkeypatch.setattr(FakeTPGroup, "all_reduce", recording_all_reduce)
+    cfg = _cfg(torch.bfloat16)
+    tokens, blocks = 64, 4
+    torch.manual_seed(10)
+    hidden = torch.randn(tokens, cfg.hidden_size).bfloat16()
+    positions = torch.arange(tokens)
+    cos, sin = layers.MiniMaxM3RotaryEmbedding(cfg)(positions, torch.bfloat16)
+
+    def run(rank, tp, with_attention=True):
+        rank_tensor = torch.tensor([rank], dtype=torch.int32)
+        chunk = tokens // tp
+        x = hidden[rank * chunk : (rank + 1) * chunk] if prefill else hidden
+        outs = {}
+        for name, layer in (("dense", DENSE_LAYER), ("moe", MOE_LAYER)):
+            ffn = moe_mod.MiniMaxM3FeedForward(cfg, layer)
+            _load(ffn, checkpoint, f"model.layers.{layer}.ffn", tp, rank)
+            with torch.no_grad():
+                outs[name] = ffn(x, prefill, rank_tensor, positions)
+        if not with_attention:
+            return outs
+        attn = layers.MiniMaxM3Attention(cfg, MOE_LAYER)
+        _load(attn, checkpoint, f"model.layers.{MOE_LAYER}.self_attn", tp, rank)
+        shape = (blocks, attn.num_kv_heads_per_rank, BLOCK_SIZE, cfg.head_dim)
+        attn.k_cache = torch.zeros(shape, dtype=torch.bfloat16)
+        attn.v_cache = torch.zeros(shape, dtype=torch.bfloat16)
+        if prefill:
+            md = _attn_metadata(MOE_LAYER, positions, tokens, blocks)
+            args = (x, positions, (cos, sin), md, True)
+        else:
+            # One decode token at position 0.
+            md = _attn_metadata(MOE_LAYER, positions[:1], 1, blocks)
+            args = (hidden[:1], positions[:1], (cos[:1], sin[:1]), md, False)
+        with torch.no_grad():
+            outs["attention"] = attn(*args)
+        return outs
+
+    outputs = run_ranks(lambda rank: run(rank, 8), 8)
+    assert sums and all(d == torch.float32 for d in sums), sums
+    for outs in outputs:
+        assert all(o.dtype == torch.bfloat16 for o in outs.values())
+
+    single = run_ranks(lambda rank: run(rank, 1, False), 1)[0]["dense"]
+    dense = (
+        torch.cat([o["dense"] for o in outputs], dim=0)
+        if prefill
+        else outputs[0]["dense"]
+    )
+    differ = dense != single
+    assert differ.float().mean() < 0.01, differ.float().mean()
+    torch.testing.assert_close(dense.float(), single.float(), atol=1e-6, rtol=2**-7)

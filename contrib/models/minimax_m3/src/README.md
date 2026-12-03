@@ -28,8 +28,8 @@ prompts only.
 |---|---|
 | Embedding | Vocabulary-sharded, 3,126 ids per rank |
 | Attention | 1 real Q head per rank plus 1 zero head (zero Q columns and zero o_proj rows), so every attention op sees 2 Q heads. 1 KV head per rank; each KV head is on 16 ranks |
-| Prefill | Sequence parallel: the token dimension is split over the ranks between the layers; each layer all-gathers its input and reduce-scatters its output |
-| Decode | All ranks hold all tokens; each layer all-reduces its output |
+| Prefill | Sequence parallel: the token dimension is split over the ranks between the layers; each layer all-gathers its input and reduce-scatters its output in FP32 |
+| Decode | All ranks hold all tokens; each layer all-reduces its output in FP32 |
 | Dense MLP and shared expert | Intermediate dimension split over the ranks (192 and 48 channels per rank) |
 | Routed experts | Expert parallel inside the TP group: rank r holds experts 2r and 2r + 1 of each MoE layer and computes them for all tokens. The router is replicated |
 | LM head | Column-parallel over the vocabulary |
@@ -66,9 +66,15 @@ only TP 64 at LNC 2 is part of the device test.
   (`kernels/clamped_swiglu_mlp.py`) and its dispatch with a torch fallback of
   the same math (`clamped_swiglu_mlp.py`). The kernel computes the clamps and
   the activation in FP32 on the PSUM values and gives the FP32 PSUM value of
-  the down projection, which the model casts to BF16.
-- Each rank adds its routed and shared expert outputs in BF16. The TP
-  collectives run in BF16.
+  the down projection, which the model keeps in FP32 until the TP sum.
+- The TP collectives that add the partial outputs of the ranks (the
+  attention output projection, the dense MLP, the shared expert and the
+  routed experts) add them in FP32 and round the sum one time to BF16
+  (`tp_sum_fp32` in `layers.py`). Each rank adds its BF16 routed expert
+  output to its FP32 shared expert partial in FP32. A BF16 collective rounds
+  after each of the 64 partial sums: for these projection shapes at TP 64, a
+  CPU emulation gives 5.9 times the L2 error of one BF16 matmul, against
+  1.0 times (FP32 partials) and 1.4 times (BF16 partials) for the FP32 sum.
 - The partial RoPE runs in a permuted channel layout: the loader permutes the
   Q and K channels of each head (and the QK norm gammas) so that the
   rotate-half RoPE of the attention ops over all 128 channels rotates the

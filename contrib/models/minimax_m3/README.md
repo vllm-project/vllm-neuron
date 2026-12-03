@@ -98,7 +98,9 @@ Model-specific serving arguments:
   rank, which does not fit the 12 GiB of a rank at LNC 1, the default of
   vLLM Neuron 0.32.0.1.3.0.
 - `--dtype bfloat16`: the model computes in BF16. The router weights and the
-  score correction biases stay in FP32, as the checkpoint stores them.
+  score correction biases stay in FP32, as the checkpoint stores them. The TP
+  collectives add the partial outputs of the ranks in FP32 and round the sum
+  one time to BF16.
 - `--max-model-len 2048` is the largest model length that the model accepts.
   `--max-num-batched-tokens 2048` equals it, so each prompt prefills in one
   step. The logits are validated for two short prompts only (see Testing).
@@ -228,7 +230,10 @@ Each case validates 16 decoded tokens for the two short prompts
 tolerance map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5). The test
 asserts `result.passed`: every prompt passes its two-way check against the
 tolerance map, or the aggregate sigma ratio is at most 1.0, or the aggregate
-Bhattacharyya check passes. The sparse attention of MiniMax-M3 equals dense
+Bhattacharyya check passes. It then asserts `PER_PROMPT_CHECKS`
+(`pp_max_linf_1.5x` and `pp_max_l2_1.5x`) for every prompt: the largest L∞
+and L2 error of the Neuron logits against FP32 is at most 1.5 times that of
+the CPU BF16 reference. The sparse attention of MiniMax-M3 equals dense
 attention up to 2,048 tokens, and the model refuses a longer context, so no
 prompt can cross a position-dependent boundary and the test has no
 long-prompt case. Logit accuracy at longer prompts, up to 2,048 tokens, is
@@ -240,7 +245,7 @@ untested.
 read the `config.json`, the weight index and the tokenizer of the pinned
 revision (from `MINIMAX_M3_CHECKPOINT_DIR`, or from the Hugging Face Hub),
 and write a seeded tiny checkpoint in the key layout of the published one.
-There are 56 tests; on vLLM Neuron 0.32.0.1.3.0 the run gives 56 passed,
+There are 62 tests; on vLLM Neuron 0.32.0.1.3.0 the run gives 62 passed,
 0 failed, 0 skipped:
 
 ```bash
@@ -265,13 +270,17 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   rank), and the TP 8 weight shards of the tiny checkpoint against its
   tensors (the permuted QKV with the zero head, the padded o_proj, the QK norm
   gammas, the expert layout, the exact FP32 router split).
-- `test_components.py` (18 tests): the RMSNorm, the permuted partial RoPE, the
+- `test_components.py` (24 tests): the RMSNorm, the permuted partial RoPE, the
   router and the clamped SwiGLU MLP against the transformers modules; the
   attention (SP prefill, then a decode step from the paged cache) at TP 2 and
   TP 8; the dense MLP and the MoE block in prefill and decode at TP 2 and
   TP 8; the padding tokens of a prefill; the KV write of a padding slot (-1);
-  and the refusal of a context past the sparse window. The ranks run on
-  threads, in FP32.
+  the refusal of a context past the sparse window; and the FP32 TP sums: the
+  sum of BF16 or FP32 partials rounds one time to BF16, every TP sum of the
+  attention, the dense MLP and the MoE block in BF16 at TP 8 gets FP32
+  partials, and the BF16 dense MLP output at TP 8 matches TP 1 to within
+  1 BF16 ulp. The ranks run on threads, in FP32 (in BF16 for the TP sum
+  tests).
 - `test_tiny_e2e.py` (1 test): the tiny checkpoint, with the full
   200,064-id vocabulary and the tokenizer of the pinned revision, through
   vLLM's `LLM(...)` at TP 8 and batch 2 (model build, `load_weights`, prefill,
@@ -308,7 +317,7 @@ on one `trn2.48xlarge` at LNC 2 and TP 64.
 
 | Test | Configuration | Result |
 |---|---|---|
-| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 56 passed, 0 failed, 0 skipped |
+| `test/unit/` | Host CPU, `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 62 passed, 0 failed, 0 skipped |
 | `test_model_accuracy[1-2048]` | TP 64, LNC 2, batch 1, model length 2,048 | Device results pending |
 | `test_model_accuracy[4-2048]` | TP 64, LNC 2, batch 4, model length 2,048 | Device results pending |
 
