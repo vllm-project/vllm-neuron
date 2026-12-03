@@ -4,72 +4,52 @@
 
 The test serves ``LiquidAI/LFM2-1.2B`` with the implementation in
 ``contrib/models/lfm2/src/`` and compares the raw per-token logits with a
-HuggingFace golden reference, in the shape of
-``contrib/models/template/test/integration/test_model.py``.
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``. vLLM 0.32 ships its own ``Lfm2ForCausalLM``,
-so the registration replaces the built-in entry.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``. vLLM ships its own
+``Lfm2ForCausalLM``, and the registration replaces it.
 
-The registration reaches vLLM's engine-core and worker processes by
-inheritance: the offline ``LLM(...)`` path starts them with the ``fork`` start
-method, so they inherit this process's ``sys.modules`` and the populated
-``ModelRegistry``. ``_require_fork_start_method`` stops the test if
-``VLLM_WORKER_MULTIPROC_METHOD`` selects another method. If this folder is also
-installed (``pip install -e contrib/models/lfm2``), its plugin entry point
-registers the same implementation in every process.
+The offline ``LLM(...)`` path starts the engine-core and worker processes with
+the ``fork`` start method, so they inherit the populated ``ModelRegistry``.
+``_require_fork_start_method`` fails the test if
+``VLLM_WORKER_MULTIPROC_METHOD`` selects another method.
 
 Checkpoint
 ----------
 ``LFM2_1_2B_CHECKPOINT`` points at a local copy of the pinned revision.
-Without it, the test downloads the JSON and safetensors files of the pinned
-revision (``HF_REVISION`` in ``test/lfm2_test_utils.py``) from the HuggingFace
-Hub, about 2.3 GB.
+Without it, the test downloads that revision (``HF_REVISION`` in
+``test/lfm2_test_utils.py``) from the HuggingFace Hub, about 2.3 GB.
 
 Running
 -------
-The configuration runs TP 2 on one trn2.48xlarge node at LNC 1, which uses 2
-of its 128 logical NeuronCores:
+TP 2 at LNC 1 on one trn2.48xlarge node (2 of its 128 logical NeuronCores):
 
     pytest contrib/models/lfm2/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
-
-Scope
------
-The two prompts are single sentences, so the logits are checked at the first
-few dozen positions only. The cases configure a 2048-token model length, but
-positions past the prompt and its 16 decoded tokens are not checked by this
-test. LFM2 has full causal attention with RoPE in its attention layers (no
-sliding window, no ALiBi, no chunked or local attention), and the 3-tap short
-convolution of its conv layers is crossed by any prompt of more than 2 tokens,
-so no position boundary needs a long prompt.
 
 Logit validation
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
-teacher-forced along the FP32 greedy sequence. ``create_offline_vllm_generate_fn``
-wraps the vLLM ``LLM`` so that it returns dense per-token logits, and
-``multi_prompt_logit_validation`` compares the three. ``result.passed`` is true
-when every prompt passes the two-way check (no argmax divergence beyond 1 BF16
-ULP and every top-K error within ``TOL_MAP``), or when an aggregate three-way
-check passes (``agg_sigma_ratio`` at most 1.0, or ``agg_bc``). The test asserts
-``result.passed``.
+teacher-forced along the FP32 greedy sequence.
+``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that it returns
+dense per-token logits, and ``multi_prompt_logit_validation`` compares the
+three. ``result.passed`` is true when every prompt passes the two-way check
+(no argmax divergence beyond 1 BF16 ULP and every top-K error within
+``TOL_MAP``), or when an aggregate three-way check passes. Only the positions
+of the two short prompts and their 16 decoded tokens are checked.
 
-Vocabulary width
-----------------
-``create_offline_vllm_generate_fn`` requests ``get_tokenizer().vocab_size``
-logprobs per step and sizes each row from that value. ``_ModelVocabLLM``
-reports the model's ``vocab_size`` (65,536) instead, so ``generate_fn``
-requests the logit of every id the model scores and every row has the width of
-the HF reference, whatever base vocabulary size the tokenizer reports. The
-engine starts with ``skip_tokenizer_init=True``: the prompts reach it as token
-ids and the comparison reads only the logits.
+``create_offline_vllm_generate_fn`` sizes each logit row from
+``get_tokenizer().vocab_size``. ``_ModelVocabLLM`` reports the model's
+``vocab_size`` (65,536) instead, so every row has the width of the HF
+reference. The engine starts with ``skip_tokenizer_init=True``: the prompts
+reach it as token ids.
 """
 
 import os
@@ -98,10 +78,10 @@ PROMPTS = [
     "A short summary of the history of the printing press:",
 ]
 
-# The BF16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a real
-# correctness bug and must not be widened to hide it. The per-K upper bounds
-# bound the allowed top-K logit drift.
+# The BF16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and must
+# not be widened to hide it. The per-K upper bounds bound the allowed top-K
+# logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -109,17 +89,13 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# One trn2.48xlarge node at TP 2 (``DEVICE_TP`` in test/lfm2_test_utils.py).
-# LFM2-1.2B has 32 Q heads and 8 KV heads of size 64: TP 2 gives 16 Q heads
-# and 4 KV heads per rank, 1,024 conv channels, 4,096 MLP columns and 32,768
-# LM head rows.
+# TP 2 on one trn2.48xlarge node: 16 Q heads, 4 KV heads and 1,024 conv
+# channels per rank.
 TENSOR_PARALLEL_SIZE = DEVICE_TP
 
 # The Logical NeuronCore degree. LNC 1 is the default of vLLM Neuron 0.32; the
 # test sets it explicitly, because some environments (for example the
-# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2. At LNC 1 a
-# rank has 12 GiB of HBM, and the BF16 weights of one TP 2 rank take about
-# 1.3 GB.
+# Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
 
 # Deterministic results across runs.
@@ -170,9 +146,8 @@ class _ModelVocabLLM:
         return SimpleNamespace(vocab_size=self._vocab_size)
 
 
-# The (batch_size, seq_len) pairs: batch 1 and batch 4 (four copies of each
-# prompt, through replicate_to_batch_size) with a 2,048-token model length.
-# Each pair compiles its own graphs, so the list stays short.
+# Batch 1 and batch 4 (four copies of each prompt) at a 2,048-token model
+# length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -206,8 +181,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the HuggingFace reference logits for
     # PROMPTS. The checkpoint stores BF16 weights and the engine serves BF16,
-    # so the same-dtype reference is BF16. transformers loads the checkpoint
-    # with its own Lfm2ForCausalLM.
+    # so the same-dtype reference is BF16.
     model_config = AutoConfig.from_pretrained(model_path)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(model_path)
@@ -243,10 +217,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     # max_num_batched_tokens equals seq_len, so each prompt prefills in one
     # step and segmented prefill stays off. The two bucket lists pin
     # compilation to the one prefill shape and the one decode batch this case
-    # uses. block_size 32 gives 64 blocks for a 2,048-token sequence, in the
-    # attention KV cache and in the conv state cache. logical_nc_config sets
-    # the LNC degree of the run, whatever NEURON_LOGICAL_NC_CONFIG the
-    # environment holds.
+    # uses. logical_nc_config overrides NEURON_LOGICAL_NC_CONFIG.
     llm = LLM(
         model=model_path,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,

@@ -1,9 +1,7 @@
 # LFM2: architecture and feature status
 
-This card describes the implementation in this folder. Everything in it was
-read out of `config.py`, `factory.py`, `model.py`, `short_conv.py` and
-`kernels/`, or out of the tests under `../test/`. Nothing here is a plan or an
-expectation.
+This card describes the implementation in this folder and the tests under
+`../test/` that cover it.
 
 ## Architecture
 
@@ -85,8 +83,8 @@ and on-device sampling uses `vllm_neuron.nn.sampler.Sampler`.
 
 `short_conv` runs the NKI kernel when `can_run_kernel` allows it, the dtype is
 BF16, FP16 or FP32, and the channels of one program (`2048 / TP / LNC`) are a
-multiple of 128 or fewer than 128. Otherwise it runs the torch reference. At
-TP 2 and LNC 1 a program has 1,024 channels.
+multiple of 128 or fewer than 128 (1,024 at TP 2 and LNC 1). Otherwise it runs
+the torch reference.
 
 ### Cache writes
 
@@ -99,10 +97,8 @@ more than one, as at TP 2.
 
 ## Feature status
 
-"Covered by" names a test in `../test/` that runs the feature. The CPU unit
-tests and the integration test ran on vLLM Neuron 0.32.0.1.3.0, the
-integration test on one `trn2.48xlarge` at TP 2 and LNC 1 (see the README's
-validation report).
+"Covered by" names a test in `../test/` that runs the feature. The README's
+validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
@@ -112,18 +108,18 @@ validation report).
 | KV cache declaration (K/V caches and conv state caches) | Covered by `test/unit/test_loading.py` (`test_kv_spec`) at TP 2. |
 | Checkpoint mappings and the `in_proj` and conv loaders | Covered by `test/unit/test_loading.py`: every parameter has a mapping, every HF tensor is read, and the loaders rebuild the shard of each rank at TP 1, 2 and 4. |
 | `load_weights` | Covered by `test/unit/test_loading.py` (`test_full_model_load`, TP 2 on CPU, every shard against the safetensors file), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (the vLLM offline pipeline at TP 2 with 2 KV heads per rank, through the NKI kernels in the simulator and through the torch fallbacks). On device by `test/integration/test_model.py` (TP 2 and LNC 1, two single-sentence prompts of 7 and 12 tokens and 16 decoded tokens each at `max_model_len` 2,048, batch 1 and batch 4): both cases passed. |
-| Short-convolution NKI kernel | Covered on CPU in the NKI simulator by `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs the conv layers at TP 2 and LNC 1, where the selection rule of `short_conv` picks the kernel (1,024 channels per program, NKI kernels not disabled), and both cases passed; the log does not name the path that ran. |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 with 2 KV heads per rank, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 2 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
+| Short-convolution NKI kernel | Covered on CPU in the NKI simulator by `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs the conv layers at TP 2 and LNC 1, where the selection rule of `short_conv` picks the kernel. |
 | Segmented prefill and the conv state hand-off between prefill steps | Covered on CPU by `test/unit/test_tiny_e2e.py` (a 514-token prompt in two prefill steps with `kv_segment_size_buckets` [512]). Untested on device. |
-| Prompts longer than the two single-sentence prompts | Untested for accuracy on device, up to the 2,048-token model length. LFM2 has no sliding window, no ALiBi and no chunked attention, and the 3-tap convolution is crossed by any prompt of more than 2 tokens, so the integration test has no long-prompt case. The long-prompt serve smoke (one 1,471-token prompt, 512 generated tokens, at TP 2 and LNC 1) checks only that the server returns every token. |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (one 1,471-token prompt, 512 generated tokens) checks only the token counts. |
 | Rejection of multi-step prefill and prefix caching without segmented prefill | Covered by `test/unit/test_loading.py`. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`. Used on device by `test/integration/test_model.py`, which passed. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Prefix caching | Untested. The factory refuses it without segmented prefill. |
 | Speculative decoding | Implemented, untested. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`. |
 | Prompt embeddings | Implemented (`NF.merge_prompt_embeds`), untested. |
 | Non-greedy on-device sampling | Untested. |
 | Model lengths above 2,048 | Untested. The config allows 128,000 positions. |
-| Quantization, FP8 KV cache | Not implemented. The factory refuses a `quantization_config`, a `neuron_config` quantization other than `bf16`, a dtype other than bfloat16 and a KV cache dtype other than BF16. |
+| Quantization, FP8 KV cache | Not implemented. The factory refuses them (see below). |
 | `conv_bias=True`, RoPE scaling types | Not implemented. The factory refuses them. |
 | LoRA, data parallelism | Not implemented. |
 | Trn3 | Not tested. |
