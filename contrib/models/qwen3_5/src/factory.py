@@ -23,7 +23,8 @@ def _text_config(vllm_config):
     from .config import Qwen3_5TextConfig
 
     hf_config = vllm_config.model_config.hf_config
-    return Qwen3_5TextConfig.from_hf(getattr(hf_config, "text_config", None) or hf_config)
+    text = Qwen3_5TextConfig.from_hf(getattr(hf_config, "text_config", None) or hf_config)
+    return text.with_cache_dtype(getattr(vllm_config, "cache_config", None))
 
 
 class Qwen3_5ForConditionalGeneration(nn.Module):

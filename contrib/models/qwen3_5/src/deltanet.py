@@ -140,14 +140,16 @@ def _stacked_shard_loader(
 def _finite_as_bf16(state: torch.Tensor) -> torch.Tensor:
     """Clear bit 7 of each float32 state word, so its pages read back finite as bf16.
 
-    Pages are recycled between KV-cache groups: a page attention gets can still
-    hold a DeltaNet state, and its tail past the sequence's last token is read
-    (and masked) by the decode attention. Read as bf16, the low half of a float32
-    word is NaN or infinite when its bits 14..7 are all set, and ``0 * NaN`` in
-    ``attn @ v`` NaNs the row. With bit 7 clear (a change of at most 2**-16 of
-    the value) both halves of every finite word are finite bf16. Zeroing the
-    pages instead, when attention first writes them, cost 10 ms per decode step
-    at batch 1 (two NKI row-kernel calls per attention layer).
+    Only needed when attention reads its K/V from the pool pages it shares with
+    the DeltaNet states (``Qwen3_5ForCausalLM.bind_kv_cache`` decides): a page
+    attention gets can still hold a DeltaNet state, and its tail past the
+    sequence's last token is read (and masked) by the decode attention. Read as
+    bf16, the low half of a float32 word is NaN or infinite when its bits 14..7
+    are all set, and ``0 * NaN`` in ``attn @ v`` NaNs the row. With bit 7 clear
+    (a change of at most 2**-16 of the value) both halves of every finite word
+    are finite bf16. Zeroing the pages instead, when attention first writes
+    them, cost 10 ms per decode step at batch 1 (two NKI row-kernel calls per
+    attention layer).
     """
     if state.dtype != torch.float32:
         return state
@@ -247,6 +249,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # Bound by ``bind_state`` (Model Runner V2 recurrent state cache).
         self.state_cache_bases: tuple[torch.Tensor, ...] = ()
         self.state_cache_layout = None
+        # Whether attention may read these pages as K/V (see ``_finite_as_bf16``);
+        # set by ``Qwen3_5ForCausalLM.bind_kv_cache``.
+        self.state_pages_read_as_kv = True
         # Constant mask of the NKI prefill kernel, set by the model at weight load.
         self.gdn_mask_pack: torch.Tensor | None = None
 
@@ -318,7 +323,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         rec, conv = read_mamba_state_pages(
             self.state_cache_bases, self.state_cache_layout, page_ids, cold=cold
         )
-        return conv[:, : self.conv_kernel_size - 1], rec
+        # The recurrence runs in float32 whatever the state dtype of the cache.
+        return conv[:, : self.conv_kernel_size - 1], rec.float()
 
     def _write_states(self, meta: dict, conv: torch.Tensor, rec: torch.Tensor) -> None:
         """Write the final state of each row. Invalid rows point to the null page."""
@@ -334,11 +340,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         conv = conv.to(self.state_dtype)
         if pad:
             conv = torch.cat([conv, conv.new_zeros(conv.shape[0], pad, conv.shape[2])], dim=1)
+        rec = rec.to(self.state_dtype)
+        if self.state_pages_read_as_kv:
+            rec, conv = _finite_as_bf16(rec), _finite_as_bf16(conv)
         write_mamba_state_pages(
-            self.state_cache_bases,
-            self.state_cache_layout,
-            page_ids,
-            (_finite_as_bf16(rec.to(self.state_dtype)), _finite_as_bf16(conv)),
+            self.state_cache_bases, self.state_cache_layout, page_ids, (rec, conv)
         )
 
     # ── Shared pieces ────────────────────────────────────────────────────

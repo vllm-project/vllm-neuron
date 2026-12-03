@@ -158,8 +158,24 @@ vllm serve <dir>/Qwen3.5-397B-A17B-neuron-fp8 \
 Greedy outputs match the BF16 checkpoint's text on the factual prompts and the
 6993-token needle. Prefill dequantizes the experts to BF16 in the graph.
 
-`vllm bench serve`, 1024 input / 256 output tokens: TPOT 16.5 ms at
-concurrency 1, ITL 38.9 ms (TPOT 52.6 ms, 235.6 output tok/s) at concurrency 16.
+**FP8 KV cache** (`--kv-cache-dtype fp8`, add `"fp8_packed_kv": true` to
+`neuron_config`): K and V are stored in Trn2 FP8 with one calibrated scale per
+attention layer. The scales are read from `<checkpoint>/kv_scales.safetensors`,
+`QWEN3_5_KV_SCALES`, or the bundled profile in `src/kv_profiles/` that matches
+the checkpoint; `python -m qwen3_5.kv_scales calibrate <checkpoint> <samples.json>
+<out.safetensors>` builds a new one from prompt token ids (about 1 h on 397B). FP8 KV
+holds 3.5x the tokens (787,322 vs 221,920 at
+`VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.55`) for about 1.5 ms more per decode
+step, so use it for long contexts. The DeltaNet states stay FP32: a BF16 state
+(`--mamba-ssm-cache-dtype bfloat16`) does not compile on SDK 2.34
+(`NCC_IMCE902`).
+
+`vllm bench serve`, 1024 input / 256 output tokens:
+
+| KV cache | concurrency 1 TPOT | concurrency 16 ITL / TPOT | output tok/s at 16 |
+|---|---|---|---|
+| BF16 | 12.9 ms | 24.7 / 38.4 ms | 298 |
+| FP8 | 14.5 ms | 26.0 / 38.5 ms | 304 |
 
 ## Testing
 

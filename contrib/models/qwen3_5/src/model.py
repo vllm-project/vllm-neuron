@@ -42,6 +42,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.logger import init_logger
 
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.model.interfaces import SupportsMRoPE
@@ -62,12 +63,26 @@ from .moe import Qwen3_5SparseMoeBlock
 
 HF_TEXT_PREFIX = "model.language_model"
 
+logger = init_logger(__name__)
+
 LINEAR_ATTENTION = "linear_attention"
 
 # Query rows per block of the full-attention prefill (Qwen3_5Attention.forward_prefill).
 PREFILL_ATTN_BLOCK = 2048
 # Tokens per gathered KV sub-block in decode (Qwen3_5Attention.forward_decode).
 _DECODE_SUB_BLOCK = 32
+
+_FP8_KV = torch.float8_e4m3fn
+
+
+def _cache_dtype() -> str:
+    """vLLM's ``--kv-cache-dtype`` (``auto`` outside an engine)."""
+    try:
+        from vllm.config import get_current_vllm_config
+
+        return str(get_current_vllm_config().cache_config.cache_dtype)
+    except (AssertionError, AttributeError, RuntimeError):
+        return "auto"
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -282,6 +297,13 @@ class Qwen3_5Attention(nn.Module):
         # Bound by ``bind_kv_cache``: [blocks, kv_heads, block_size, head_dim].
         self.k_cache: torch.Tensor | None = None
         self.v_cache: torch.Tensor | None = None
+        # FP8 KV cache (``--kv-cache-dtype fp8``): ``[q_k, q_v, d_k, d_v]``, the
+        # quantizing (``1 / d``) and dequantizing (``d``) scales of K and V from
+        # the profile of ``kv_scales.py``, set at weight load. A tensor rather
+        # than Python floats, so every layer traces the same graph.
+        self.kv_fp8 = _cache_dtype().startswith("fp8")
+        if self.kv_fp8:
+            self.kv_scale = nn.Parameter(torch.ones(4, dtype=torch.float32), requires_grad=False)
 
         # Each head contributes a contiguous 2 * head_dim block to q_proj, so
         # sharding its output dim by whole heads keeps query and gate together.
@@ -380,6 +402,26 @@ class Qwen3_5Attention(nn.Module):
             gate,
         )
 
+    def _cache_rows(self, x: torch.Tensor, which: int, keep: torch.Tensor) -> torch.Tensor:
+        """``[N, head_dim]`` rows of K (``which`` 0) or V (1) in the cache dtype, zero where not ``keep``.
+
+        An FP8 cache stores ``fp8(clamp(x * q, +-240))``; rows the decode kernel
+        returns are FP8 already (it quantizes with the same scale).
+        """
+        cache = self.k_cache if which == 0 else self.v_cache
+        if cache.dtype != _FP8_KV:
+            return x.to(cache.dtype) * keep.to(cache.dtype)
+        if x.dtype == _FP8_KV:  # exact through bf16
+            return (x.to(self.dtype) * keep.to(self.dtype)).to(_FP8_KV)
+        from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+        q = self.kv_scale[which] * keep.float()
+        return (x.float() * q).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(_FP8_KV)
+
+    def _from_cache(self, x: torch.Tensor, which: int) -> torch.Tensor:
+        """Gathered FP8 cache values (K ``which`` 0, V 1), dequantized to float32."""
+        return x.float() * self.kv_scale[2 + which]
+
     def _write_kv(self, k: torch.Tensor, v: torch.Tensor, metadata: dict) -> None:
         """Scatter ``[heads, tokens, head_dim]`` K/V into the paged cache.
 
@@ -400,9 +442,9 @@ class Qwen3_5Attention(nn.Module):
         )
         blocks, offsets = blocks.repeat(nkh), offsets.repeat(nkh)
         # A float multiply rather than ``torch.where`` (see DeltaNet._write_states).
-        keep = live.repeat(nkh).view(-1, 1).to(self.k_cache.dtype)
-        k_rows = k.reshape(-1, self.head_dim).to(self.k_cache.dtype) * keep
-        v_rows = v.reshape(-1, self.head_dim).to(self.v_cache.dtype) * keep
+        keep = live.repeat(nkh).view(-1, 1)
+        k_rows = self._cache_rows(k.reshape(-1, self.head_dim), 0, keep)
+        v_rows = self._cache_rows(v.reshape(-1, self.head_dim), 1, keep)
         self.k_cache.index_put_((blocks, heads, offsets), k_rows)
         self.v_cache.index_put_((blocks, heads, offsets), v_rows)
 
@@ -545,6 +587,9 @@ class Qwen3_5Attention(nn.Module):
         v_flat = self.v_cache.reshape(num_blocks * nkh, block_size, self.head_dim)
         k_ctx = k_flat[rows].reshape(nkh, ctx_len, self.head_dim)
         v_ctx = v_flat[rows].reshape(nkh, ctx_len, self.head_dim)
+        if self.k_cache.dtype == _FP8_KV:
+            k_ctx = self._from_cache(k_ctx, 0)
+            v_ctx = self._from_cache(v_ctx, 1).to(self.dtype)
         prior = metadata["cached_seq_len"].reshape(1, 1).to(torch.long)
         in_prefix = torch.arange(ctx_len, device=q.device).view(1, ctx_len) < prior
         # A select, not a multiply: the unwritten tail of a page can hold
@@ -634,6 +679,21 @@ class Qwen3_5Attention(nn.Module):
         cos, sin = position_embeddings  # [reqs, rotary_dim / 2]
         cos = cos.to(self.dtype).transpose(0, 1).reshape(-1, num_reqs, 1)
         sin = sin.to(self.dtype).transpose(0, 1).reshape(-1, num_reqs, 1)
+        fp8 = {}
+        if self.k_cache.dtype == _FP8_KV:
+            # The kernel quantizes this token's K/V with the q scales, reads the
+            # cache as stored, and folds 1 / q_k into the default softmax scale
+            # (1/sqrt(head_dim), which is ``self.scaling``). The output comes back
+            # scaled by q_v; ``* d_v`` below undoes it. The mask stays in the
+            # kernel (``pos_ids``): the wrapper's default for FP8, an external
+            # mask, measured slower (397B shapes, 15 layers: bs1 ctx 1536 2.29 vs
+            # 2.21 ms) and makes the kernel overwrite the window's last slot
+            # instead of appending this token.
+            fp8 = dict(
+                k_scale=self.kv_scale[0:1].view(1, 1),
+                v_scale=self.kv_scale[1:2].view(1, 1),
+                fp8_fused_mask_allowed=True,
+            )
         out, k_new, v_new = NF.attention_decode(
             X=hidden_states.view(num_reqs, 1, self.hidden_size),
             W_qkv=self.qkv_proj_weight,
@@ -649,17 +709,21 @@ class Qwen3_5Attention(nn.Module):
             K_cache=self.k_cache.squeeze(1),
             V_cache=self.v_cache.squeeze(1),
             attention_mask=None,
-            softmax_scale=self.scaling,
+            softmax_scale=None if fp8 else self.scaling,
             pos_ids=positions.view(num_reqs, 1).to(torch.float32),
             update_cache=False,
+            **fp8,
         )
+        out = out.reshape(num_reqs, self.q_size)
+        if fp8:
+            out = (out.float() * self.kv_scale[3]).to(self.dtype)
         # k_new [head_dim, reqs, 1], v_new [reqs, 1, 1, head_dim] -> [1, reqs, head_dim].
         k = k_new.reshape(self.head_dim, num_reqs).transpose(0, 1).unsqueeze(0)
         v = v_new.reshape(1, num_reqs, self.head_dim)
         self._write_kv(k, v, metadata)
 
         gate = hidden_states @ self.gate_proj_weight
-        output = self._finish(out.reshape(num_reqs, self.q_size), gate)
+        output = self._finish(out, gate)
         if self.world_size > 1:
             self.tp_group.all_reduce(output)
         return output
@@ -749,6 +813,9 @@ class Qwen3_5Attention(nn.Module):
         v_flat = self.v_cache.reshape(num_blocks * nkh * per_block, sub, self.head_dim)
         k_ctx = k_flat[base.reshape(-1)].reshape(rows, ctx_len, self.head_dim)
         v_ctx = v_flat[base.reshape(-1)].reshape(rows, ctx_len, self.head_dim)
+        if self.k_cache.dtype == _FP8_KV:
+            k_ctx = self._from_cache(k_ctx, 0)
+            v_ctx = self._from_cache(v_ctx, 1).to(self.dtype)
         # [heads, reqs, dim] -> [reqs * kv_heads, groups, dim]: query head j uses
         # KV head j // groups, so a KV head's query heads are contiguous.
         q = q.transpose(0, 1).reshape(rows, groups, self.head_dim)
@@ -1095,6 +1162,21 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         return layers
 
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
+        """Bind the K/V caches and the DeltaNet state views.
+
+        An FP8 cache allocated with ``neuron_config.fp8_packed_kv`` (which is
+        what lets the runner chunk prefills over an FP8 cache) comes with a
+        swizzled 5-D K view; this model reads and writes K itself, so it takes
+        the same bytes as the plain ``[blocks, kv_heads, block, head_dim]``
+        layout.
+
+        Then whether the DeltaNet writes have to keep their pages finite as
+        BF16 (``deltanet._finite_as_bf16``): only when attention reads K/V from
+        pool pages that also hold DeltaNet states. Model Runner V2 gives each
+        attention layer that shares a recurrent buffer its own dense, zeroed
+        K/V buffer, so with it no page tail attention reads ever held a state.
+        """
+        attention, deltanet = [], []
         for layer in self.language_model.layers:
             mixer = layer.linear_attn if layer.is_linear_attention else layer.self_attn
             if mixer.layer_name not in kv_caches:
@@ -1102,8 +1184,41 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
             views = kv_caches[mixer.layer_name]
             if layer.is_linear_attention:
                 mixer.bind_state(views)
-            else:
-                mixer.k_cache, mixer.v_cache = views[:2]
+                deltanet.append(mixer)
+                continue
+            k_cache, v_cache = views[:2]
+            if k_cache.dim() == v_cache.dim() + 1:  # packed FP8 K
+                k_cache = k_cache.view(v_cache.shape)
+            if (k_cache.dtype == _FP8_KV) != (v_cache.dtype == _FP8_KV):
+                raise ValueError(f"{mixer.layer_name}: K {k_cache.dtype} and V {v_cache.dtype} caches differ")
+            if k_cache.dtype == _FP8_KV and not mixer.kv_fp8:
+                raise ValueError(f"{mixer.layer_name}: FP8 cache bound without FP8 KV scales")
+            mixer.k_cache, mixer.v_cache = k_cache, v_cache
+            attention.append(mixer)
+
+        state_storage = {
+            base.untyped_storage().data_ptr() for d in deltanet for base in d.state_cache_bases
+        }
+        shared = [
+            a.layer_name
+            for a in attention
+            if {a.k_cache.untyped_storage().data_ptr(), a.v_cache.untyped_storage().data_ptr()}
+            & state_storage
+        ]
+        if shared and any(a.k_cache.dtype == _FP8_KV for a in attention):
+            raise NotImplementedError(
+                f"{shared[0]} reads its FP8 K/V from pages shared with DeltaNet states; their "
+                "leftover bytes can decode as FP8 NaN (the BF16 bit-7 clear does not cover FP8)."
+            )
+        for d in deltanet:
+            d.state_pages_read_as_kv = bool(shared)
+        logger.info(
+            "Qwen3.5 caches: %d attention layers (%s KV), %s; DeltaNet states %s",
+            len(attention),
+            attention[0].k_cache.dtype if attention else None,
+            f"{len(shared)} on DeltaNet pages" if shared else "all on their own buffers",
+            self.text_config.ssm_dtype,
+        )
 
     # ── Forward ──────────────────────────────────────────────────────────
 
@@ -1334,6 +1449,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         # explicitly instead.
         # Only the text parameters: a VL model's ``visual.*`` weights are loaded
         # afterwards by the tower's own loader, on the vision TP group.
+        rank_sharded.update(self._kv_scale_tensors(checkpoint_path, device))
         expected = {
             name
             for name, _ in self.named_parameters()
@@ -1353,7 +1469,7 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
         keep_fp32 = {"dt_bias", "A_log"}
         for name, tensor in rank_sharded.items():
             # FP8 expert weights and their FP32 row scales keep their dtypes.
-            if tensor.dtype == torch.float8_e4m3fn or name.endswith("_scale"):
+            if tensor.dtype == torch.float8_e4m3fn or name.endswith(("_scale", "kv_scale")):
                 continue
             if name.rsplit(".", 1)[-1] in keep_fp32:
                 rank_sharded[name] = tensor.to(torch.float32)
@@ -1366,6 +1482,35 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
     def load_weights_lite(self, checkpoint_path, device, cache_dir) -> None:
         """CPU compile (meta weights): give the prefill kernel its constant mask."""
         self._bind_gdn_mask_pack(device)
+
+    def _kv_scale_tensors(self, checkpoint_path: str, device) -> dict[str, torch.Tensor]:
+        """``{name: [q_k, q_v, d_k, d_v]}`` of each attention layer with an FP8 KV cache."""
+        attention = [
+            layer.self_attn
+            for layer in self.language_model.layers
+            if not layer.is_linear_attention and layer.self_attn.kv_fp8
+        ]
+        if not attention:
+            return {}
+        from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+        from .kv_scales import load_kv_scales
+
+        scales, source = load_kv_scales(
+            checkpoint_path,
+            [a.layer_idx for a in attention],
+            self.text_config.num_hidden_layers,
+            FP8_CLAMP_MAX,
+        )
+        if self.rank == 0:
+            logger.info("FP8 KV cache: K/V scales of %d layers from %s", len(scales), source)
+        out = {}
+        for a in attention:
+            d_k, d_v = scales[a.layer_idx]
+            out[f"language_model.layers.{a.layer_idx}.self_attn.kv_scale"] = torch.tensor(
+                [1.0 / d_k, 1.0 / d_v, d_k, d_v], dtype=torch.float32, device=device
+            )
+        return out
 
     def _bind_gdn_mask_pack(self, device) -> None:
         from vllm_neuron.functional.gated_delta_net import build_gdn_mask_pack

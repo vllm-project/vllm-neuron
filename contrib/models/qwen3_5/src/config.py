@@ -229,13 +229,35 @@ class Qwen3_5TextConfig:
         return rec, (rows, conv_dim)
 
     def state_dtypes(self) -> tuple[torch.dtype, torch.dtype]:
-        """``(recurrent_dtype, conv_dtype)``, both ``mamba_ssm_dtype`` (FP32).
+        """``(recurrent_dtype, conv_dtype)``, both ``ssm_dtype``.
 
-        One dtype for the whole page: a BF16 conv window next to the FP32
-        recurrent state is read as a bitcast view of the FP32 page, which the
-        compiler copies with one small DMA per element row at batch > 1.
+        ``ssm_dtype`` is the checkpoint's ``mamba_ssm_dtype`` (FP32) unless
+        vLLM's ``--mamba-ssm-cache-dtype`` (or ``--mamba-cache-dtype``) asks for
+        another (``with_cache_dtype``). One dtype for the whole page: a BF16 conv
+        window next to the FP32 recurrent state is read as a bitcast view of the
+        FP32 page, which the compiler copies with one small DMA per element row
+        at batch > 1.
         """
         return (self.ssm_dtype, self.ssm_dtype)
+
+    def with_cache_dtype(self, cache_config) -> Qwen3_5TextConfig:
+        """Apply vLLM's state cache dtype: ``mamba_ssm_cache_dtype``, else
+        ``mamba_cache_dtype``, to both states (``"auto"`` keeps the checkpoint's).
+
+        The factory (page geometry) and the model (``from_configs``) both call
+        this, so the two agree on the page layout.
+        """
+        for name in ("mamba_ssm_cache_dtype", "mamba_cache_dtype"):
+            value = getattr(cache_config, name, "auto") if cache_config is not None else "auto"
+            if value and value != "auto":
+                if value not in ("float32", "bfloat16"):
+                    raise NotImplementedError(
+                        f"--{name.replace('_', '-')} {value}: the DeltaNet states support "
+                        "float32 and bfloat16"
+                    )
+                self.ssm_dtype = getattr(torch, value)
+                break
+        return self
 
     @classmethod
     def from_hf(cls, text_cfg: PretrainedConfig) -> Qwen3_5TextConfig:
@@ -366,6 +388,13 @@ class Qwen3_5Config:
     ) -> Qwen3_5Config:
         """Entry point used by the factory: HF config plus the runner's NeuronConfig."""
         config = cls.from_hf(hf_config)
+        try:
+            from vllm.config import get_current_vllm_config
+
+            cache_config = get_current_vllm_config().cache_config
+        except (AssertionError, AttributeError, RuntimeError):
+            cache_config = None
+        config.text_config.with_cache_dtype(cache_config)
         config.text_config.neuron_config = text_neuron_config
         config.neuron_config = text_neuron_config
         return config
