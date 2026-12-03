@@ -263,7 +263,8 @@ read the weights from the default branch, which was at that revision).
 Against the CPU BF16 reference (token is the generated token, from 0; row is
 the batch row), both cases pass on the per-prompt two-way check (2/2 prompts).
 The aggregate σ-ratio is 0.9547 (`[1-2048]`) and 0.9212 (`[4-2048]`) against
-1.0, and `agg_bc` is PASS in both.
+1.0, `agg_bc` is PASS in both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
+are 2/2 in both.
 
 #### Serve smoke
 
