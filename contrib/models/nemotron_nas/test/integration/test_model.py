@@ -4,72 +4,36 @@ r"""Integration test for the Nemotron-NAS contrib model, served through vLLM on 
 
 The test serves ``nvidia/Llama-3_3-Nemotron-Super-49B-v1`` with the
 implementation in ``contrib/models/nemotron_nas/src/`` and compares the raw
-per-token logits with a golden reference on the host CPU, in the shape of the
-template test in ``contrib/models/template/test/integration/test_model.py``.
+per-token logits with a golden reference on the host CPU, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
 
 Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
-straight out of this folder, through ``test/_local_src.py``. vLLM registers
-``DeciLMForCausalLM`` itself (``vllm/model_executor/models/nemotron_nas.py``);
-the registration replaces that entry.
+it builds the engine (option 1 in ``contrib/README.md``). The registration
+replaces vLLM's own ``DeciLMForCausalLM`` entry. It reaches the engine-core and
+worker processes because the offline ``LLM(...)`` path forks them from this
+process, so the test fails early when ``VLLM_WORKER_MULTIPROC_METHOD`` is set
+to anything other than ``fork``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. The test stops early when ``VLLM_WORKER_MULTIPROC_METHOD`` is
-set to anything other than ``fork``: a spawned child re-imports from scratch
-and resolves vLLM's own ``DeciLMForCausalLM`` entry instead of this folder's.
-
-Checkpoint
-----------
-``NEMOTRON_NAS_CHECKPOINT_DIR`` points at a local copy of the pinned revision
-(``HF_REVISION`` in ``test/nemotron_nas_test_utils.py``). Without it, the test
-downloads the pinned revision (about 100 GB) from the HuggingFace hub. The
-checkpoint config is HuggingFace remote code (``configuration_decilm.py``), so
-the test passes ``trust_remote_code=True`` to transformers and to vLLM.
-
-Golden reference
-----------------
-transformers has no built-in class for ``model_type`` ``nemotron-nas``, and the
-checkpoint's ``modeling_decilm.py`` is written for transformers 4.x. The
-reference model is ``test/decilm_reference.py``, an independent torch
-transcription of that file (full GQA attention, no-op attention, a dense SiLU
-MLP, Llama-3 scaled RoPE). ``get_cached_reference_goldens`` runs it through
-``model_loader``, and ``golden_variant`` keeps its cache key apart from a
-transformers-model golden.
-
-Prompts and lengths
--------------------
-Both cases run the two short prompts of ``PROMPTS`` at a 2048-token model
-length. Every attention layer of the checkpoint is full causal attention, with
-no sliding window, chunked or local attention and no ALiBi. The Llama-3 RoPE
-scaling changes the rotary frequencies for every position, so short prompts
-use the scaled frequencies too. The test therefore has no long-prompt case.
-``max_num_batched_tokens`` equals the model length, so every prompt prefills
-in one step. Logit accuracy at longer prompts is untested.
+Reference and checkpoint
+------------------------
+transformers has no built-in class for ``model_type`` ``nemotron-nas``, so the
+reference model is ``test/decilm_reference.py``, a torch transcription of the
+checkpoint's ``modeling_decilm.py``. ``NEMOTRON_NAS_CHECKPOINT_DIR`` points at
+a local copy of the pinned revision; without it, the test downloads that
+revision (about 100 GB). The checkpoint config is remote code, so the test
+passes ``trust_remote_code=True`` to transformers and to vLLM.
 
 Running
 -------
-The test runs at TP 8 and LNC 2 (``logical_nc_config`` 2). That is 8 logical
-NeuronCores, which are 16 physical NeuronCores of one trn2.48xlarge node. At
-TP 8 the BF16 weights take about 12.5 GB (11.6 GiB) per rank. At the
-0.32.0.1.3.0 default of LNC 1 a rank has 12 GiB of HBM, which leaves almost
-nothing for the KV cache and the compiled graphs; LNC 2 gives each rank
-24 GiB:
+The test runs at TP 8 and LNC 2, which is 8 logical NeuronCores of one
+trn2.48xlarge node:
 
     NEURON_LOGICAL_NC_CONFIG=2 \
         pytest contrib/models/nemotron_nas/test/integration/test_model.py \
         -v -s --timeout=21600 > /tmp/test_output.txt 2>&1
-
-A first run computes the references on the host CPU (the FP32 reference holds
-about 200 GB of weights in host memory) and compiles the 80-layer graphs,
-which can take longer than the vLLM and compiler default timeouts. The test
-raises those timeouts (see ``_COMPILE_TIMEOUTS``) unless they are already set
-in the environment.
 
 Logit validation
 ----------------
@@ -77,10 +41,7 @@ Logit validation
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_full_vocab_generate_fn``
 wraps the vLLM ``LLM`` so that it returns dense per-token logits over the whole
-model vocabulary, and ``multi_prompt_logit_validation`` compares them three
-ways. The test asserts ``result.passed``. It is true when every prompt passes
-the two-way check against ``TOL_MAP``, or when the aggregate σ-ratio is at
-most 1.0, or when the aggregate Bhattacharyya check passes.
+model vocabulary, and ``multi_prompt_logit_validation`` compares them.
 """
 
 import os
@@ -120,22 +81,18 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# Each of the 49 attention layers has 64 query heads and 8 KV heads: TP 8 gives
-# each rank 8 query heads and one KV head. The README uses the same TP 8.
+# TP 8 gives each rank 8 query heads and one KV head of each attention layer.
 TENSOR_PARALLEL_SIZE = DEVICE_TP
 
-# LNC 2: one logical NeuronCore is two physical NeuronCores, with 24 GiB of HBM
-# per rank on trn2. At TP 8 the BF16 weights take about 12.5 GB (11.6 GiB) per
-# rank, which would leave almost nothing of the 12 GiB of a rank at LNC 1 for
-# the KV cache and the compiled graphs. The value is set explicitly.
+# LNC 2 gives each rank 24 GiB of HBM. At TP 8 the BF16 weights take about
+# 11.6 GiB per rank, which would leave almost nothing of the 12 GiB at LNC 1.
 LOGICAL_NC_CONFIG = DEVICE_LNC
 
 # The golden cache key of the torch reference at the pinned revision.
 GOLDEN_VARIANT = f"decilm-reference-rev-{HF_REVISION[:12]}"
 
-# The first start compiles the 80-layer graphs, and the defaults (600 s for the
-# vLLM engine start, 600 s for the compile of one graph, 300 s for one model
-# execution) can be too short for that.
+# The first start compiles the 80-layer graphs, and the defaults of these
+# variables (600 s, 600 s and 300 s) can be too short for that.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "10800",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "3600",
@@ -147,13 +104,7 @@ torch.manual_seed(42)
 
 
 def _require_fork_start_method() -> None:
-    """Fail unless the engine's child processes will inherit this registry.
-
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see "Registering the model" in
-    the module docstring). Under ``spawn`` those processes resolve vLLM's own
-    ``DeciLMForCausalLM`` entry.
-    """
+    """Fail unless the engine's child processes will inherit this registry."""
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
         pytest.fail(
@@ -175,15 +126,10 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     """Return a ``generate_fn`` that packs the logits of every vocabulary id.
 
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
-    That helper requests ``tokenizer.vocab_size`` logprobs and sizes each row
-    from the largest id it gets back. The Llama-3 tokenizer of the checkpoint
-    reports 128,000 base tokens, and the model scores 128,256 ids (the base
-    tokens and 256 special tokens), so each step would return a top-k subset
-    and rows of different lengths. This function requests all ``vocab_size``
-    ids and builds each row with that length, the width of the reference. It
-    also sets ``ignore_eos``: the reference always decodes ``output_length``
-    tokens, so vLLM must not stop early at an end-of-sequence id.
-    ``multi_prompt_logit_validation`` and ``TOL_MAP`` do not change.
+    The tokenizer reports 128,000 base tokens and the model scores 128,256 ids,
+    so this function requests all ``vocab_size`` logprobs and builds each row
+    with that length, the width of the reference. It also sets ``ignore_eos``,
+    because the reference always decodes ``output_length`` tokens.
 
     Args:
         llm: The running vLLM ``LLM``.
@@ -232,8 +178,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 at a 2048-token model length. Batch 4 runs four copies of
-# each prompt and checks the batched decode graph. Each pair compiles its own
-# graphs.
+# each prompt. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -269,17 +214,14 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     # Compute (or load from cache) the reference logits for PROMPTS. The
     # checkpoint stores BF16 weights, so the same-dtype reference is BF16.
-    # AutoTokenizer reads the checkpoint config too, and that config is remote
-    # code, so the tokenizer also needs trust_remote_code=True. Without it,
-    # transformers falls back to a generic config that fails to parse the
-    # Llama-3 RoPE scaling.
+    # AutoTokenizer reads the remote-code checkpoint config too, so it also
+    # needs trust_remote_code=True.
     model_config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is what
-    # the reference model loads from. ``golden_variant`` ties the cached goldens
-    # to the torch reference and the pinned checkpoint revision.
+    # ``golden_variant`` ties the cached goldens to the torch reference and the
+    # pinned checkpoint revision.
     cached_goldens = get_cached_reference_goldens(
         model_id=MODEL_ID,
         model_checkpoint=checkpoint,
@@ -302,9 +244,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     and deterministic, so a rerun compares the same token sequence.
     #
     # max_num_batched_tokens=seq_len prefills each prompt in one step. The two
-    # bucket lists pin compilation to the one prefill shape and the one decode
-    # batch this case uses. logical_nc_config sets the LNC degree of the engine
-    # and its workers.
+    # bucket lists pin compilation to the one shape this case uses.
     llm = LLM(
         model=checkpoint,
         trust_remote_code=True,
