@@ -11,59 +11,42 @@ Registering the model
 ---------------------
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
 registers the architecture itself with ``ModelRegistry.register_model`` before
-it builds the engine (option 1 in ``contrib/README.md``, "How do I register a
-custom model with vLLM?"). It loads the factory straight out of this folder,
-through ``test/_local_src.py``, and registers the class object.
+it builds the engine (option 1 in ``contrib/README.md``). It loads the factory
+straight out of this folder, through ``test/_local_src.py``.
 
-The registration has to reach vLLM's engine-core and worker processes, and it
-reaches them by inheritance: the offline ``LLM(...)`` path starts those
-processes with the ``fork`` start method, so they inherit this process's
-``sys.modules`` and the populated ``ModelRegistry``. That is the default for a
-Python script. ``_require_fork_start_method`` fails the test early under
+The engine-core and worker processes inherit that registration because the
+offline ``LLM(...)`` path forks them, the default for a Python script.
+``_require_fork_start_method`` fails the test early under
 ``VLLM_WORKER_MULTIPROC_METHOD=spawn``, where a child would not find the
 architecture. If this folder is also installed
 (``pip install -e contrib/models/solar_open``), its plugin entry point
 registers the same implementation in every process.
 
-Checkpoint
-----------
-``SOLAR_OPEN_CHECKPOINT_DIR`` points at a local copy of the pinned revision.
-Without it, the test downloads the pinned revision (about 205 GB) from the
-HuggingFace hub.
-
-Prompts and model length
-------------------------
-The two prompts are the short one-sentence prompts of the merged contrib
-tests, defined below. Both cases run at a 2048-token model length with
-``max_num_batched_tokens`` equal to it, so each prompt prefills in one step
-(``NF.flash_attention``) and segmented prefill is off. The test validates the
-logits of the first 16 generated tokens of each prompt, so it covers only
-these short contexts: longer prompts are untested.
-
 Running
 -------
-The configuration below needs 32 logical NeuronCores at LNC 2 (64 physical
-NeuronCores, half of a trn2.48xlarge):
+The configuration below needs 32 logical NeuronCores at LNC 2 (half of a
+trn2.48xlarge). ``SOLAR_OPEN_CHECKPOINT_DIR`` points at a local copy of the
+pinned revision; without it, the test downloads that revision (about 205 GB):
 
     pytest contrib/models/solar_open/test/integration/test_model.py \\
         -v -s --timeout=21600 > /tmp/test_output.txt 2>&1
 
 A first run computes the HuggingFace references on the host CPU (the FP32
-model needs about 410 GB of host memory, then the BF16 model about 205 GB, one
-at a time) and compiles the 48-layer graphs, which can take longer than the
-vLLM and compiler default timeouts. The test raises those timeouts (see
-``_COMPILE_TIMEOUTS``) unless they are already set in the environment.
+model needs about 410 GB of host memory) and compiles the 48-layer graphs. The
+test raises the vLLM and compiler timeouts for that (``_COMPILE_TIMEOUTS``)
+unless they are already set.
 
 Logit validation
 ----------------
+Both cases run at a 2048-token model length with ``max_num_batched_tokens``
+equal to it, so each prompt prefills in one step.
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits:
 ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a BF16 pass
 teacher-forced along the FP32 greedy sequence. ``_greedy_generate_fn`` wraps
 the vLLM ``LLM`` so that it returns dense per-token logits, and
 ``multi_prompt_logit_validation`` compares the three. ``result.passed`` is true
-when every prompt passes its two-way check against ``TOL_MAP``, or when the
-aggregate sigma-ratio is at most 1.0, or when the aggregate Bhattacharyya check
-passes. The test asserts ``result.passed``.
+when every prompt passes its two-way check against ``TOL_MAP``, or when an
+aggregate check (sigma-ratio at most 1.0, or Bhattacharyya) passes.
 """
 
 import importlib.util
@@ -114,7 +97,7 @@ MAX_MODEL_LEN = 2048
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
+# The bf16 dense-golden tolerance map of the template. The argmax
 # (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
 # real correctness bug and must not be widened to hide it. The per-K upper
 # bounds bound the allowed top-K logit drift.
@@ -125,16 +108,13 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# One trn2.48xlarge node, single-node TP 32. 64 query heads and 8 KV heads:
-# TP 32 gives each rank 2 query heads and one KV head (each KV head
-# replicated on 4 ranks). Expert parallelism over the same 32 ranks gives
-# each rank 4 complete experts of the 128.
+# TP 32 on one node: 2 query heads and 1 KV head per rank (each KV head on 4
+# ranks). Expert parallelism over the same ranks gives 4 of the 128 experts.
 TENSOR_PARALLEL_SIZE = 32
 
-# LNC 2: each rank is one logical NeuronCore of 2 physical NeuronCores with
-# 24 GiB of HBM, so TP 32 uses 32 of the 64 logical NeuronCores (64 of the
-# 128 physical NeuronCores). The blockwise MoE prefill kernel needs 2
-# physical NeuronCores; at LNC 1 it runs its PyTorch fallback.
+# LNC 2: each rank is a logical NeuronCore of 2 physical cores (24 GiB of
+# HBM). The blockwise MoE prefill kernel needs 2 physical cores; at LNC 1 it
+# runs its PyTorch fallback.
 LOGICAL_NC_CONFIG = 2
 
 # The first start compiles the 48-layer graphs, and vLLM's defaults (600 s for
@@ -153,10 +133,8 @@ torch.manual_seed(42)
 def _require_fork_start_method() -> None:
     """Fail unless the engine's child processes will inherit this registry.
 
-    The registration of this test reaches the engine core and the workers only
-    because they are forked from this process (see the module docstring).
-    Under ``spawn`` the architecture is absent in those processes and the run
-    fails inside a worker.
+    Under ``spawn`` the architecture is absent in the engine core and the
+    workers, and the run would fail inside a worker.
     """
     method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
     if method != "fork":
@@ -189,11 +167,8 @@ def _greedy_generate_fn(llm, output_length: int, vocab_size: int):
     This is the plugin's ``create_offline_vllm_generate_fn`` with two changes.
     It sets ``ignore_eos``: the HF reference always decodes ``output_length``
     tokens, and the checkpoint's generation config stops at three end ids (2,
-    24 and 25), so vLLM must not stop early. It also gives every logits row
-    the width ``vocab_size`` (``config.vocab_size``, 196608, the width of the
-    HF reference). The tokenizer of this checkpoint has the same 196608 ids,
-    so the request asks for all of them. ``multi_prompt_logit_validation`` and
-    ``TOL_MAP`` do not change.
+    24 and 25). It also gives every logits row the width ``vocab_size``
+    (196608, the width of the HF reference and of the tokenizer).
 
     Args:
         llm: The running vLLM ``LLM``.

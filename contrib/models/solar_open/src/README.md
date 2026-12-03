@@ -1,13 +1,10 @@
 # Solar-Open: architecture and feature status
 
 This directory holds the native (`neuron_native`) implementation of
-`SolarOpenForCausalLM`. The reference checkpoint is
-`upstage/Solar-Open-100B` (revision
-`1f591439b14055004d1a5d1a975608953a022fea`). The implementation covers the
-BF16 checkpoint. Every row below was read out of the code in this directory or
-out of the tests in `../test/`. "Untested on device" means that the code path
-exists and the device run of this folder (vLLM Neuron 0.32.0.1.3.0, see the
-validation report in `../README.md`) does not cover it.
+`SolarOpenForCausalLM` for the BF16 checkpoint `upstage/Solar-Open-100B`
+(revision `1f591439b14055004d1a5d1a975608953a022fea`). "Untested on device"
+means that the code path exists and the device run in the validation report of
+`../README.md` (vLLM Neuron 0.32.0.1.3.0) does not cover it.
 
 ## Architecture
 
@@ -104,15 +101,15 @@ setup runs at LNC 2.
 
 | Feature | Status |
 |---|---|
-| BF16 weights, BF16 KV cache | Covered by the CPU unit tests (tiny checkpoint, full `load_weights` and forward against transformers). On device (vLLM Neuron 0.32.0.1.3.0, TP 32 / EP 32, LNC 2), the integration test and the serve smokes load the BF16 checkpoint and run the BF16 KV cache: 7.50 GiB of weights per rank. |
-| Tensor parallelism with expert parallelism | TP 32 / EP 32 at LNC 2 is covered on device by the integration test (both cases passed) and the serve smokes. The CPU unit tests run TP 2 / EP 2 on a tiny checkpoint with the per-rank head and expert counts of TP 32. Other degrees, and LNC 1, are untested on device. |
-| Sequence-parallel prefill | Covered by the CPU tiny-model test, and on device by the integration test (the 2048-token prefill graph at TP 32). |
-| Prefill in one step (`NF.flash_attention`) | Covered on CPU by the tiny-model test, and on device by the integration test, with two short prompts (6 and 11 tokens) at model length 2048. The long-prompt serve smoke also prefills a 1,460-token prompt in one step, with no logit check. |
-| Segmented (chunked) prefill (`NF.segmented_attention`) | Covered on CPU by the tiny-model test (two 128-token chunks). Untested on device. |
-| Decode (`NF.attention_decode`, the PyTorch routed experts) | Covered on CPU by the tiny-model test (3 decode steps), and on device by the integration test (16 generated tokens per prompt, the first from the prefill, in the 1-sequence and the 4-sequence decode graph) and the serve smokes (up to 512 generated tokens). |
-| Context length | The integration test runs a 2048-token model length and validates the logits of the first 16 generated tokens of two short prompts (6 and 11 tokens). The long-prompt serve smoke sends one 1,460-token prompt and generates 512 tokens (1,972 positions), with no logit check. Longer prompts and every model length above 2048, including positions past `original_max_position_embeddings` (65536) of the YaRN scaling, are untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
-| On-device sampling | Greedy on-device sampling (`all_greedy`) is covered on device by the integration test. The serve smokes use `temperature` 0. Other sampling settings are untested. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test on device: all 196608 logits of every generated token. |
+| BF16 weights, BF16 KV cache | CPU unit tests (tiny checkpoint, full `load_weights` and forward against transformers). On device at TP 32 / EP 32, LNC 2: the integration test and the serve smokes. |
+| Tensor parallelism with expert parallelism | TP 32 / EP 32 at LNC 2 on device (integration test and serve smokes). TP 2 / EP 2 in the CPU unit tests, with the per-rank head and expert counts of TP 32. Other degrees, and LNC 1, are untested on device. |
+| Sequence-parallel prefill | CPU tiny-model test; on device, the 2048-token prefill graph at TP 32. |
+| Prefill in one step (`NF.flash_attention`) | CPU tiny-model test; on device, the integration test (two short prompts at model length 2048) and the long-prompt serve smoke (1,460 tokens, no logit check). |
+| Segmented (chunked) prefill (`NF.segmented_attention`) | CPU tiny-model test (two 128-token chunks). Untested on device. |
+| Decode (`NF.attention_decode`, the PyTorch routed experts) | CPU tiny-model test (3 decode steps); on device, the integration test in the 1-sequence and the 4-sequence decode graph and the serve smokes (up to 512 generated tokens). |
+| Context length | Model length 2048 on device; no run goes past 1,972 positions. Every model length above 2048, including the YaRN range past `original_max_position_embeddings` (65536), is untested on device. The CPU unit tests compare the YaRN tables with transformers up to 131072 positions. |
+| On-device sampling | Greedy (`all_greedy`) on device in the integration test; the serve smokes use `temperature` 0. Other sampling settings are untested. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) | Used by the integration test on device (all 196608 logits of every generated token). |
 | Prefix caching | Untested. It needs segmented prefill. |
 | Quantization, FP8 KV cache | Not supported. The factory rejects them. |
 | Speculative decoding | Not supported. `forward` rejects speculative decode metadata. |
@@ -134,12 +131,11 @@ setup runs at LNC 2.
 - a RoPE type other than `default` or `yarn`;
 - an FP8 KV cache dtype;
 - `max_num_batched_tokens` smaller than `max_model_len` while segmented
-  prefill is off. Without segmented prefill, a second prefill step of a prompt
-  would not attend to the earlier tokens. The decision comes from
-  `vllm_neuron.utils.bucket_utils.segmented_prefill_enabled`, the function that
-  the plugin uses for the same choice. Segmented prefill is on when
-  `max_num_batched_tokens` is 512, 1024, 2048, 4096 or 8192 and smaller than
-  `max_model_len`, or when `kv_segment_size_buckets` is set.
+  prefill is off, because a second prefill step of a prompt would not attend
+  to the earlier tokens. The check uses the plugin's own
+  `vllm_neuron.utils.bucket_utils.segmented_prefill_enabled`: segmented
+  prefill is on when `max_num_batched_tokens` is 512, 1024, 2048, 4096 or 8192
+  and smaller than `max_model_len`, or when `kv_segment_size_buckets` is set.
 
 `model.py` and `moe.py` raise `ValueError` for a query head count that does
 not divide by the TP size, an EP degree other than the TP size, an expert

@@ -9,8 +9,9 @@ own ``forward`` the way the vLLM Neuron runner calls it: a prefill, then 3
 decode steps of one token each. It compares the logits of every prompt token
 (the prefill samples all real positions) and of each decode step with the
 transformers ``SolarOpenForCausalLM`` in FP32 and BF16
-(``assert_close_three_way``), teacher-forced on the same tokens. The tiny model has 2 query heads and 1 KV head per rank and 4 complete
-experts per rank, as the real model has 2, 1 and 4 at TP 32 / EP 32.
+(``assert_close_three_way``), teacher-forced on the same tokens. The tiny
+model has 2 query heads, 1 KV head and 4 complete experts per rank, as the
+real model has at TP 32 / EP 32.
 
 Two prefill paths are covered, both on a 160-token prompt:
 
