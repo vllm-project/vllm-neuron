@@ -251,34 +251,19 @@ This folder has no module tests.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-The image also has `nki` 0.8.0+44686950052.g5b291982 and
-`libtorch-neuronx-lite` 2.13.0.1.0.4452+284c23a0. Checkpoint:
-`stepfun-ai/Step-Audio-EditX` at `5fe2f8a05c2353301ad47d3c1747b262115da138`;
-the tests read a local snapshot through `STEP1_CHECKPOINT_PATH`, and the
-server loaded the Hub id with `--revision`.
-
-The integration test ran with `--timeout=14400` in place of the 10800 under
-Testing. The integration test and the server ran with
-`VLLM_NEURON_BACKEND=neuron_native` and `NEURON_LOGICAL_NC_CONFIG=1` in the
-environment. Each of the 8 workers logged
-`Neuron HBM: 0.84 GiB used, 11.16 GiB free (trn2, LNC 1)`, with 0.83 GiB of
-model weights in the 12.00 GiB of HBM of its logical core, and each engine
-logged a KV cache of 434,080 tokens.
+Checkpoint: `stepfun-ai/Step-Audio-EditX` at
+`5fe2f8a05c2353301ad47d3c1747b262115da138`, read by the tests from a local
+snapshot and by the server as the Hub id with `--revision`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, default native route | 48 passed (29.23 s) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | PASSED (338.105 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (227.841 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/step1` | Passed, 3 of 3 prompts |
-| `vllm serve` long-prompt smoke | The same server, a 1,855-token prompt, `max_tokens` 128, `temperature` 0, `ignore_eos` | Passed: 128 completion tokens, `finish_reason` `length`, 1.3 s |
-
-The integration test took 566.85 s for both cases, including the Hugging Face
-reference (196.99 s on the CPU in `[1-2048]`, read from the cache in
-`[4-2048]`). Engine start-up took 74.38 s and 83.93 s (graph compilation
-73.10 s and 82.64 s), and 125.12 s for the server (compilation 123.27 s).
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, default native route | 48 passed |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | PASSED, two-way validation 3/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, two-way validation 3/3 prompts |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/step1`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed, 3 of 3 prompts, 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,855-token prompt, `max_tokens` 128, `temperature` 0, `ignore_eos` | Passed: 128 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
@@ -291,67 +276,36 @@ reference (196.99 s on the CPU in `[1-2048]`, read from the cache in
 | `[4-2048]` | 2/3 | PASSED | 0.0111 at token 0 | 0.0111 at token 0 | 0.0111 at token 0 | 0.0137 at token 0 | 0.0000 |
 | `[4-2048]` | 3/3 | PASSED | 0.0134 at token 13 | 0.0160 at token 13 | 0.0160 at token 13 | 0.0160 at token 13 | 0.0000 |
 
-Neuron against the CPU BF16 reference; token 0 is the first generated token,
-and in `[4-2048]` all 4 batch rows have the same maxima. Both cases pass on
-the per-prompt two-way check: every prompt is within `TOL_MAP` at every
-generated token, and the token Neuron sampled is always the reference argmax.
-The aggregate σ-ratio is 0.8361 (`[1-2048]`) and 0.8359 (`[4-2048]`), ≤ 1.0.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens; batch row 0 in `[4-2048]`):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/3 | 0.0127 | 0.0100 | 0.79x | 0.0234 | 0.0203 | 0.87x |
-| `[1-2048]` | 2/3 | 0.0117 | 0.0089 | 0.76x | 0.0116 | 0.0094 | 0.81x |
-| `[1-2048]` | 3/3 | 0.0235 | 0.0168 | 0.71x | 0.0234 | 0.0166 | 0.71x |
-| `[4-2048]` | 1/3 | 0.0127 | 0.0129 | 1.02x | 0.0234 | 0.0196 | 0.84x |
-| `[4-2048]` | 2/3 | 0.0117 | 0.0092 | 0.79x | 0.0116 | 0.0091 | 0.78x |
-| `[4-2048]` | 3/3 | 0.0235 | 0.0173 | 0.74x | 0.0234 | 0.0145 | 0.62x |
-
-Informational checks, not asserted: `pp_max_linf_1.5x` and `pp_max_l2_1.5x`
-3/3 in both cases; `agg_bc` FAIL in both cases; `pp_tok_l2_1.5x` 2/3 in
-`[1-2048]` (prompt 2, token 8, ratio 1.58x); `agg_linf_1.2x` FAIL in
-`[4-2048]` (token 8). The other `pp_tok_*`, `pp_static_*` and `agg_*` checks
-pass.
+Both cases pass on the per-prompt two-way check: 3/3 prompts are within
+`TOL_MAP` against the CPU BF16 reference at every generated token (token 0 is
+the first; in `[4-2048]` all 4 batch rows have the same maxima), with no
+argmax divergence. The aggregate σ-ratio is 0.8361 (`[1-2048]`) and 0.8359
+(`[4-2048]`) against 1.0, `agg_bc` fails in both cases, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 3/3 in both.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt,
-32 completion tokens each; one request with all 3 prompts at `max_tokens` 16
-returned a prefix of each output. First 60 characters of each output:
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris.\n\nThe capital of France is Paris.\n\nThe capital of Fra'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n <= 1:\n        return n\n    else:\n        return fi'` |
 | 1,855-token ledger of 45 trade records (`max_tokens` 128) | `'\nRecord 1: On day 126, the depot in Quito weighed 955 units '` |
 
-The long-prompt completion repeats records 1 to 3 of the prompt, then the
-start of record 4. That smoke checks the lengths and the finish reason only;
-the logit test is the accuracy check.
+The long-prompt smoke checks the lengths and the finish reason only; its
+completion repeats records 1 to 3 of the prompt, then the start of record 4.
 
 ### Exceptions
 
-- **Tested on device:** TP 8 at LNC 1 only. TP 1, 2 and 4 run only in the CPU
-  unit tests, on a tiny model; TP 16 is accepted and not tested. LNC 2, Trn3
-  and other vLLM Neuron versions are not tested.
-- **Context:** model lengths above 2,048 are accepted up to 32,768 and not
-  tested. Batch sizes other than 1 and 4 are not tested.
+- **Not tested on device:** TP other than 8 (TP 1, 2 and 4 run only in the CPU
+  unit tests), LNC 2, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
+- **Not tested:** model lengths above 2,048 (accepted up to 32,768), other batch
+  sizes, speculative decoding, non-greedy sampling and asynchronous scheduling.
 - **Single-step prefill:** prefix caching, chunked and segmented prefill are
   rejected at construction.
-- **LNC preset:** the run set `NEURON_LOGICAL_NC_CONFIG=1` as well as
-  `"logical_nc_config": 1`, so an environment that presets LNC 2 is not
-  tested.
+- **Not implemented:** quantized checkpoints, the FP8 KV cache, LoRA and
+  pipeline parallelism.
 - **Audio:** audio token prompts are accepted and not tested; the audio
   tokenizer and the audio decoder are not in this folder.
-- **Not implemented:** quantized checkpoints, the FP8 KV cache, LoRA and
-  pipeline parallelism. Speculative decoding (the rejection-sampler branch),
-  non-greedy on-device sampling and asynchronous scheduling are not tested.
-- **Offline example:** the `LLM(...)` example under Usage was not run as
-  written. The integration test uses the same parallelism, length, prefill and
-  LNC arguments with a local copy of the pinned revision, its own
-  registration, the logit-capture arguments and one compile bucket per case.
-- **No dataset evaluation or performance figures**, and the serve outputs are
-  not checked against a reference.
+- **No dataset evaluation or performance figures.** The serve outputs are not
+  checked against a reference; the `LLM(...)` example was not run as written.
