@@ -100,12 +100,12 @@ it: the model builds no vision tower.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device results pending (TP 8, LNC 1) |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test, device results pending; CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_engine_cpu.py` |
+| BF16 text generation | Supported; logit validation on Trn2 at TP 8, LNC 1 (`test_model_accuracy[1-2048]` and `[4-2048]`, vLLM Neuron 0.32.0.1.3.0); `vllm serve` with three short prompts and one 1,447-token prompt |
+| One-step prefill (segmented prefill off) | Supported; covered by the integration test on Trn2 (prompts of 6 and 11 tokens); the serve smoke prefills prompts of up to 1,447 tokens in one step; CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_engine_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case, device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | Covered by the integration test, device results pending |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 40960) | Untested |
+| Batch decode | Supported; covered by `test_model_accuracy[4-2048]` on Trn2 (batch 4); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts, model length 2048 | Covered by the integration test on Trn2 (TP 8, LNC 1) |
+| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 40960) | Untested by the logit test; the serve long-prompt smoke runs one 1,447-token prompt and checks only the token counts |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |
 | Image input | Not implemented |

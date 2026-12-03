@@ -22,12 +22,12 @@ method.
 
 Prompts
 -------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test.
+Two short prompts, defined in this file. Each case prefills every prompt in
+one step (``max_num_batched_tokens`` equals the model length) and decodes
+``OUTPUT_LENGTH`` tokens. The decoder has full attention with no sliding
+window or other position-dependent attention feature, so the test has no
+long-prompt case. Contexts longer than these prompts are not validated by
+this test.
 
 Golden reference
 ----------------
