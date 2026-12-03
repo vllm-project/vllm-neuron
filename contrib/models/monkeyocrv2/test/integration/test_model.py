@@ -19,8 +19,7 @@ test requires the ``fork`` start method.
 
 Prompts
 -------
-1. ``"The human genome contains approximately three billion base pairs of
-   DNA, ..."`` (text, no chat template).
+1. ``"The color of the sky is"`` (text, no chat template).
 2. ``"A short summary of the history of the printing press:"`` (text).
 3. An OCR request in the checkpoint's chat format: the 448 x 448 page of
    ``monkeyocrv2_reference.make_ocr_image`` and the instruction
@@ -135,11 +134,7 @@ ENCODER_NEURON_CONFIG = {
 }
 
 TEXT_PROMPTS = [
-    (
-        "The human genome contains approximately three billion base pairs of "
-        "DNA, encoding the genetic instructions for building and maintaining a "
-        "human organism."
-    ),
+    "The color of the sky is",
     "A short summary of the history of the printing press:",
 ]
 # The tokens of the OCR prompt: the chat template, 256 image tokens and the

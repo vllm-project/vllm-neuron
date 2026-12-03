@@ -237,9 +237,7 @@ checkpoint does not store).
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 8
 and LNC 1 and validates its logits against the HF reference, with three
 prompts at a 2048-token model length, batch 1 and batch 4: the text prompts
-`"The human genome contains approximately three billion base pairs of DNA,
-encoding the genetic instructions for building and maintaining a human
-organism."` (24 tokens) and
+`"The color of the sky is"` (6 tokens) and
 `"A short summary of the history of the printing press:"` (11 tokens), and an
 OCR request with a 448 x 448 page drawn in the test (four lines of text, 1024
 patches, 256 image tokens, 275 prompt tokens). Each prompt generates 16 greedy tokens. The test
@@ -320,7 +318,7 @@ Device results pending.
 | Architecture class | `MonkeyOCRv2ForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | Vision encoder, merger and Qwen3 text decoder with 1D RoPE, BF16 |
 | Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder DP 8 |
-| Context length | `--max-model-len 2048`; the integration test prompts have 24, 11 and 275 (OCR) tokens, plus 16 generated tokens; contexts above 291 tokens are untested |
+| Context length | `--max-model-len 2048`; the integration test prompts have 6, 11 and 275 (OCR) tokens, plus 16 generated tokens; contexts above 291 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One 1024-row attention block per image; images up to 448 x 448 pixels (`max_pixels` 200704) |
 | Registration | `pip install -e contrib/models/monkeyocrv2` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
