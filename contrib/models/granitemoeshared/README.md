@@ -266,8 +266,8 @@ The checkpoint is revision `6194d7218c3e792b939b535f5640f9c32be9b442`.
 Neuron against the CPU BF16 reference; token 0 is the first generated token,
 and the 4 rows of `[4-2048]` have the same maxima. Both cases pass on the
 per-prompt two-way check (2/2 prompts); the aggregate σ-ratio, 0.9618
-(`[1-2048]`) and 0.9622 (`[4-2048]`), is also ≤ 1.0, and `agg_bc` is FAIL in
-both.
+(`[1-2048]`) and 0.9622 (`[4-2048]`), is also ≤ 1.0, `agg_bc` is FAIL in
+both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in each case.
 
 #### Serve smoke
 
