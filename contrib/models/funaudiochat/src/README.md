@@ -16,16 +16,14 @@ The target checkpoint is `FunAudioLLM/Fun-Audio-Chat-8B` at revision
 
 The decoder classes in `model.py` and the config dataclass in `config.py` are
 adapted from the Qwen3-ASR text decoder of vLLM Neuron 0.32.0.1.3.0
-(`vllm_neuron/model/qwen3_asr/model_bf16.py` and `config.py`), which is the
-same dense Qwen3 stack. A contrib folder does not import another model's
-package, so the folder has its own copy without the audio embedding merge.
-`prefill_attention.py` is adapted from `flash_attention` in
-`vllm_neuron/functional/attention/attention_cte.py` of the same release, and
-covers only the call that this model makes (see Numerics). The folder
-otherwise uses the shared building blocks of the plugin
-(`vllm_neuron.functional`, `vllm_neuron.nn`, `vllm_neuron.model.kv_cache`,
-`vllm_neuron.model.config_utils`, `vllm_neuron.model.neuron_config` and the
-weight-loading helpers).
+(`vllm_neuron/model/qwen3_asr/model_bf16.py` and `config.py`), the same dense
+Qwen3 stack, without the audio embedding merge. `prefill_attention.py` is
+adapted from `flash_attention` in
+`vllm_neuron/functional/attention/attention_cte.py` and covers only the call
+that this model makes (see Numerics). Everything else comes from the shared
+building blocks of the plugin (`vllm_neuron.functional`, `vllm_neuron.nn`,
+`vllm_neuron.model.kv_cache`, `vllm_neuron.model.config_utils`,
+`vllm_neuron.model.neuron_config` and the weight-loading helpers).
 
 ## Architecture
 
@@ -88,13 +86,12 @@ Both keep the BF16 weights, activations and KV cache.
 - The softmax scale in the prefill attention kernel
   (`prefill_attention.py`). `NF.flash_attention` multiplies Q by the scale
   (`head_dim ** -0.5`, not a power of two) in BF16 and calls the
-  `attention_cte` kernel with scale 1.0, because the kernel needs scale 1.0
-  for a sliding window, prefix caching or context parallelism. This model's
-  prefill uses none of them, so `causal_flash_attention` gives the scale to
-  the kernel, which applies it to the FP32 scores. A copy is needed because
-  `NF.flash_attention` has no argument for it; the copy has only the kernel
-  call that this model makes, and calls `NF.flash_attention` for the torch
-  fallback.
+  `attention_cte` kernel with scale 1.0, which the kernel needs for a sliding
+  window, prefix caching or context parallelism. This model's prefill uses
+  none of them, so `causal_flash_attention` gives the scale to the kernel,
+  which applies it to the FP32 scores. `NF.flash_attention` has no argument
+  for this, hence the local copy; its torch fallback still calls
+  `NF.flash_attention`.
 
 ## Parallelism
 
@@ -130,14 +127,13 @@ list (`vllm_neuron.model.registry.get_models()`, through
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; covered by the integration test on vLLM Neuron 0.32.0.1.3.0 (TP 8, LNC 1, `trn2.48xlarge`), both cases PASSED, and by the `vllm serve` smoke |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test and the `vllm serve` smokes on the device, up to the 1,447-token long-prompt smoke (token counts only); CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
-| Prefill attention with the scale in the kernel | Supported; used by the integration test on the device; CPU: `test/unit/test_prefill_attention.py` and `test/unit/test_tiny_e2e.py` in the NKI simulator |
+| BF16 text generation | Supported; integration test (TP 8, LNC 1, `trn2.48xlarge`) and `vllm serve` smoke |
+| One-step prefill (segmented prefill off) | Supported; integration test and `vllm serve` smokes, up to the 1,447-token long-prompt smoke (token counts only); CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
+| Prefill attention with the scale in the kernel | Supported; integration test; CPU: `test/unit/test_prefill_attention.py` and `test/unit/test_tiny_e2e.py` in the NKI simulator |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; covered by the batch-4 integration case on the device (`test_model_accuracy[4-2048]`); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts (6 and 11 tokens), model length 2048 | Covered by the integration test on the device |
-| Contexts longer than the test prompts; model length beyond 2048 tokens (up to 262144) | Logits untested. The long-prompt serve smoke (1,447 prompt tokens and 512 completion tokens, 1,959 of the 2,048 positions) checks the token counts only. Model lengths beyond 2048 tokens are untested |
-| On-device greedy sampling | Used by the integration test and the `vllm serve` smokes (`temperature` 0) |
+| Batch decode | Supported; batch-4 integration case (`test_model_accuracy[4-2048]`); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Contexts beyond the two short test prompts; model length beyond 2048 tokens (up to 262144) | Logits untested; the long-prompt serve smoke (1,959 of the 2,048 positions) checks token counts only |
+| On-device greedy sampling | Integration test and `vllm serve` smokes (`temperature` 0) |
 | Non-greedy on-device sampling | Untested |
 | Audio input, speech output | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |

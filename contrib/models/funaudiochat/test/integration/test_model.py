@@ -3,46 +3,38 @@
 """Integration test for the Fun-Audio-Chat text decoder contrib model on Neuron.
 
 The test serves ``FunAudioLLM/Fun-Audio-Chat-8B`` (the text decoder and its
-``lm_head``) through vLLM with the ``vllm-neuron`` plugin and compares the raw
-per-token logits with a HuggingFace golden reference, as
-``contrib/models/template`` does. The inputs are text prompts: the audio
-towers are not implemented in this folder.
+``lm_head``) through vLLM on Neuron and compares the raw per-token logits with
+a HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does. The inputs
+are text prompts: the audio towers are not implemented in this folder.
 
 Registering the model
 ---------------------
-Contrib models are not in ``vllm_neuron/model/registry.py``. The test loads the
-factory from this folder's ``src/`` through ``test/_local_src.py``, which loads
-that folder by file location, and registers the class with vLLM's
-``ModelRegistry`` before it builds the engine (option 1 of
-``contrib/README.md``, "How do I register a custom model with vLLM?"). vLLM
-ships its own class for ``FunAudioChatForConditionalGeneration``; the
-registration replaces it. The registration reaches the engine core and the
-workers because they are forked from this process and inherit its registry.
-A spawned process would resolve vLLM's own class, so the test requires the
-``fork`` start method.
+Contrib models are not in ``vllm_neuron/model/registry.py``, so the test
+registers the factory from ``src/`` (loaded by file location through
+``test/_local_src.py``) with ``ModelRegistry`` before it builds the engine
+(option 1 in ``contrib/README.md``). This replaces vLLM's own class for
+``FunAudioChatForConditionalGeneration``. The engine core and the workers are
+forked from this process and inherit the registry; a spawned process would
+resolve vLLM's own class, so the test requires the ``fork`` start method.
 
 Prompts
 -------
-The two short prompts of the merged contrib tests, defined in this file. Each
-case prefills every prompt in one step (``max_num_batched_tokens`` equals the
-model length) and decodes ``OUTPUT_LENGTH`` tokens. The decoder has full
-attention with no sliding window or other position-dependent attention
-feature, so the test has no long-prompt case. Contexts longer than these
-prompts are not validated by this test.
+Two short prompts. Each case prefills every prompt in one step
+(``max_num_batched_tokens`` equals the model length) and decodes
+``OUTPUT_LENGTH`` tokens. Longer contexts are not validated by this test.
 
 Golden reference
 ----------------
 ``get_cached_reference_goldens`` computes (and caches) the HF reference logits
 on the host CPU: ``fp32_logits`` is the FP32 baseline, and ``dtype_logits`` is a
-BF16 pass teacher-forced along the FP32 greedy sequence. The reference model is
-the HF ``Qwen3ForCausalLM`` built from the ``text_config`` of the checkpoint,
-with the ``language_model.model.*`` tensors and the separate
-``language_model.lm_head.weight`` (``test/funaudiochat_reference.py``), because
-transformers has no class for ``FunAudioChatForConditionalGeneration``.
-``golden_variant`` keeps its cache key apart from a reference of the full
-model.
-
-The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+BF16 pass teacher-forced along the FP32 greedy sequence. transformers has no
+class for ``FunAudioChatForConditionalGeneration``, so the reference is the HF
+``Qwen3ForCausalLM`` built from the checkpoint's ``text_config``, with the
+``language_model.model.*`` tensors and ``language_model.lm_head.weight``
+(``test/funaudiochat_reference.py``). ``golden_variant`` keeps its cache key
+apart from a reference of the full model. The test asserts ``result.passed``
+of ``multi_prompt_logit_validation``.
 
 Running
 -------
@@ -52,11 +44,10 @@ The test needs 8 NeuronCores at LNC 1 on one trn2.48xlarge:
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
 Set ``FUNAUDIOCHAT_CHECKPOINT_PATH`` to a local snapshot of the pinned
-revision. Without it, vLLM and the reference download the checkpoint (about
-19 GB) from the HuggingFace Hub. A first run computes the HF references on the
-host CPU and compiles the graphs, which takes longer than the vLLM and compiler
-default timeouts, so the test raises them (``_COMPILE_TIMEOUTS``) unless they
-are set.
+revision; without it, the checkpoint (about 19 GB) is downloaded from the
+HuggingFace Hub. The first run compiles the graphs, which takes longer than
+the vLLM and compiler default timeouts, so the test raises them
+(``_COMPILE_TIMEOUTS``) unless they are set.
 """
 
 import importlib.util
@@ -104,9 +95,6 @@ _REVISION = REVISION if MODEL_PATH == MODEL_ID else None
 TENSOR_PARALLEL_SIZE = 8
 # The LNC degree. vLLM Neuron 0.32 defaults to 1, but a Kubernetes device
 # plugin can set NEURON_LOGICAL_NC_CONFIG=2, so the test sets it explicitly.
-# At LNC 1 each rank has one physical NeuronCore and 12 GiB of HBM; the BF16
-# text decoder and lm_head weights (about 16.4 GB) take about 2.1 GB per rank
-# at TP 8.
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
@@ -119,10 +107,10 @@ PROMPTS = [
 # Number of tokens to decode and validate per prompt.
 OUTPUT_LENGTH = 16
 
-# The bf16 dense-golden tolerance map of the contrib template. The argmax
-# (divergence) lower bound stays strict at 1e-5: a nonzero divergence is a
-# real correctness bug and must not be widened to hide it. The per-K upper
-# bounds bound the allowed top-K logit drift.
+# The bf16 dense-golden tolerance map. The argmax (divergence) lower bound
+# stays strict at 1e-5: a nonzero divergence is a real correctness bug and
+# must not be widened to hide it. The per-K upper bounds bound the allowed
+# top-K logit drift.
 TOL_MAP = {
     "5": (1e-5, 0.03),
     "50": (1e-5, 0.05),
@@ -130,9 +118,8 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
-# The first start compiles the 36-layer graphs and computes the HF references,
-# and vLLM's defaults (600 s for the engine start, 600 s for the compile of one
-# graph, 300 s for one model execution) are too short for that.
+# vLLM's defaults (600 s for the engine start, 600 s for the compile of one
+# graph, 300 s for one model execution) are too short for the first compile.
 _COMPILE_TIMEOUTS = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "5400",
     "NEURON_LIBTORCH_COMPILATION_TIMEOUT": "2400",
@@ -170,15 +157,11 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
     The plugin's ``create_offline_vllm_generate_fn`` requests
     ``tokenizer.vocab_size`` logprobs and sizes each row from the largest id it
-    gets back. The Fun-Audio-Chat tokenizer has 151,643 base tokens, and the
-    model scores 151,936 ids, so each step would return a different subset and
-    rows of different lengths. This function requests all ``vocab_size`` ids
-    and builds each row with that length, the width of the HF reference.
-
-    ``ignore_eos`` keeps the engine generating ``output_length`` tokens after
-    an end-of-sequence token, as the HF reference does: it decodes
-    ``output_length`` greedy steps and does not stop at an end-of-sequence
-    token.
+    gets back. The tokenizer has 151,643 base tokens and the model scores
+    151,936 ids, so its rows would differ in length. This function requests all
+    ``vocab_size`` ids and builds each row with that length, the width of the
+    HF reference. ``ignore_eos`` keeps the engine generating ``output_length``
+    tokens past an end-of-sequence token, as the HF reference does.
 
     Returns:
         ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
@@ -223,7 +206,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 
 
 # Batch 1 and batch 4 (through ``replicate_to_batch_size``) at a 2048-token
-# model length. Each pair compiles its own graphs, so the list stays short.
+# model length. Each pair compiles its own graphs.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -262,9 +245,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
 
     checkpoint_dir = _reference.resolve_checkpoint_dir()
     # transformers has no config class for model_type "funaudiochat", so the
-    # goldens read the Qwen3Config of the text decoder. Its dtype is the
-    # bfloat16 of the checkpoint's text_config, the dtype that the engine
-    # serves, and the goldens take their target dtype from it.
+    # goldens read the Qwen3Config of the text decoder. Its BF16 dtype, the
+    # dtype that the engine serves, sets the target dtype of the goldens.
     model_config = _reference.hf_text_config(checkpoint_dir)
     assert model_config.torch_dtype == torch.bfloat16
     vocab_size = model_config.vocab_size
