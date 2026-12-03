@@ -1,14 +1,11 @@
 # DeepSeek-V4: architecture and feature status
 
 This directory holds the native (`neuron_native`) implementation of
-`DeepseekV4ForCausalLM`. The reference checkpoint is
-`deepseek-ai/DeepSeek-V4-Flash-0731` (revision
-`7872f01b1d1fe23eabc4c98b48bffcef5a386062`). The checkpoint stores FP8 and
-FP4 weights; the model dequantizes them once at load time and serves BF16.
-Every row below was read out of the code in this directory or out of the
-tests in `../test/`. "Untested on device" means that the code path exists and
-the device run of this folder does not cover it. The device results are in
-the vLLM Neuron 0.32.0.1.3.0 validation report in `../README.md`.
+`DeepseekV4ForCausalLM` for `deepseek-ai/DeepSeek-V4-Flash-0731` (revision
+`7872f01b1d1fe23eabc4c98b48bffcef5a386062`). The model dequantizes the FP8
+and FP4 checkpoint weights once at load time and serves BF16. "Untested on
+device" means that the code path exists and the vLLM Neuron 0.32.0.1.3.0
+validation run in `../README.md` does not cover it.
 
 ## Architecture
 
@@ -104,8 +101,8 @@ the outputs with the routing weights of the local experts.
 
 | Feature | Status |
 |---|---|
-| FP8 / FP4 checkpoint, BF16 weights and KV cache | The dequantization is covered by the CPU unit tests (against an independent decode of the bits). The CPU tiny-model test loads a tiny random checkpoint in the same format through `LLM()` and compares the logits with transformers. On Neuron, the integration test and the serve smoke load the pinned FP8 / FP4 checkpoint at TP 64 / EP 64. |
-| Tensor parallelism with expert parallelism | TP 64 / EP 64 at LNC 2 passed the integration test and the serve smoke on Neuron. The CPU unit tests build all 64 ranks of that layout on the meta device and check the weight mapping against the pinned checkpoint index, and run TP 4 / EP 4 on a tiny checkpoint with the per-rank head and expert counts of TP 64 / EP 64. Other degrees are untested on device. |
+| FP8 / FP4 checkpoint, BF16 weights and KV cache | On Neuron, the integration test and the serve smoke load the pinned checkpoint. The CPU unit tests check the dequantization against an independent decode of the bits, and the CPU tiny-model test serves a tiny checkpoint in the same format through `LLM()`. |
+| Tensor parallelism with expert parallelism | TP 64 / EP 64 at LNC 2 on Neuron (integration test and serve smoke). The CPU unit tests check the weight mapping of all 64 ranks against the pinned checkpoint index and run TP 4 / EP 4, the per-rank layout of TP 64 / EP 64, on a tiny checkpoint. Other degrees are untested on device. |
 | Tensor parallelism without expert parallelism | Covered by the CPU tiny-model test at TP 2. Untested on device. |
 | Prefill in one step | The integration test prefills each prompt in one 2048-token step on Neuron; covered by the CPU tiny-model test. |
 | Chunked prefill | The attention attends to the whole cached context of each request, so a prompt can prefill over several steps. Covered by the CPU tiny-model test (64-token steps). Untested on device. |
@@ -123,17 +120,11 @@ the outputs with the routing weights of the local experts.
 
 ## Configurations the factory rejects
 
-`factory.py` raises `ValueError` for:
-
-- a dtype other than bfloat16;
-- a compress ratio other than 0, 4 or 128;
-- data parallelism, pipeline parallelism or decode context parallelism;
-- a TP size that does not divide the 64 attention heads (this includes TP
-  128: vLLM 0.32.0 also refuses a TP size that does not divide the head
-  count);
-- a speculative decoding config;
-- prefix caching;
-- a `max_model_len` above `4 * index_topk` (2048).
+`factory.py` raises `ValueError` for a dtype other than bfloat16, a compress
+ratio other than 0, 4 or 128, data, pipeline or decode context parallelism, a
+TP size that does not divide the 64 attention heads (this includes TP 128,
+which vLLM 0.32.0 also refuses), a speculative decoding config, prefix
+caching, and a `max_model_len` above `4 * index_topk` (2048).
 
 `model.py` raises `ValueError` for an EP degree that does not divide the 256
 experts, an intermediate size that does not split evenly over the ranks of an
