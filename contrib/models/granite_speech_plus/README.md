@@ -219,41 +219,19 @@ invocation, or pass `--import-mode=importlib`.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 16 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint revision `1454e6e1e33845ca9280ff65f52cf1141ba6e6e2`. The
-integration test read a local snapshot of it through
-`GRANITE_SPEECH_PLUS_CHECKPOINT_PATH`; the server got the Hub id with
-`--revision`, and its workers fetched the 9 safetensors and JSON files of that
-revision before they loaded the weights. `neuron-ls` reports a logical
-NeuronCore config of 2 for the instance; the test and the server ran with
-`NEURON_LOGICAL_NC_CONFIG=1` and `"logical_nc_config": 1`, and every worker
-logs `trn2, LNC 1`, 12.00 GiB of HBM per logical NeuronCore and 0.24 GiB of
-model weights per rank. vLLM logs a KV cache of 173,632 tokens in both test
-cases and in the server. Both ran on the plugin's native route with the three
-compile timeouts under Usage; pytest ran the integration test with
-`--timeout=14400`.
+Checkpoint revision `1454e6e1e33845ca9280ff65f52cf1141ba6e6e2`: the
+integration test read a local snapshot of it, and the server got the Hub id
+with `--revision`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU of the instance, `--timeout=1800` | 24 passed, 0 failed, 0 skipped (15.56 s): 5 in `test_config.py`, 7 in `test_fp32_projections.py`, 6 in `test_loading.py`, 2 in `test_registration.py`, 4 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 16, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket and one decode bucket of 1; prompts of 6 and 11 tokens, 16 greedy tokens each, on-device greedy sampling | PASSED (220.838 s) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (358.452 s) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/granite_speech_plus` | Passed, 3 of 3 prompts (3, 32 and 19 completion tokens) |
-| `vllm serve` long-prompt smoke | The same server, one 1,452-token prompt (a synthetic ledger of 52 trade records and a request for a report on it), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,452 prompt tokens, 512 completion tokens, `finish_reason` `length`, 8.5 s |
-
-Both cases pass on the per-prompt two-way check: 2/2 prompts within every
-`TOL_MAP` bound. Their aggregate σ-ratios (1.0511 and 1.0372) are above 1.0,
-and `agg_bc` is FAIL in both: the cross-prompt Bhattacharyya coefficient is
-below 0.99 at tokens 1, 4 and 8 in `[1-2048]` (0.9800, 0.9638, 0.9595) and at
-tokens 6 and 8 in `[4-2048]` (0.9896, 0.9636).
-
-The long-prompt smoke checks the lengths and the finish reason only. The
-completion starts with
-`' Record 1: On day 126, the depot in Quito weighed 955 units '`, restating
-the first record of the ledger; after it come the `<|fim_prefix|>`,
-`<|fim_suffix|>` and `<|fim_middle|>` tokens and one repeated sentence that is
-not in the prompt.
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | 24 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 16, LNC 1, BF16, batch 1, model length 2,048; prompts of 6 and 11 tokens, 16 greedy tokens each | PASSED, 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts |
+| `vllm serve` smoke | The serve command under Usage (installed with `pip install --no-deps -e`), `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed, 3 of 3 prompts (3, 32 and 19 completion tokens). One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, one 1,452-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,452 prompt tokens, 512 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
@@ -264,75 +242,48 @@ not in the prompt.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0179 at row 2, token 7 (`'<\|fim_middle\|>'`) | 0.0179 at row 2, token 7 | 0.0179 at row 2, token 7 | 0.0179 at row 2, token 7 | none |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0121 at row 1, token 9 (`'th'`) | 0.0170 at row 1, token 13 (`' Gutenberg'`) | 0.0170 at row 1, token 13 | 0.0186 at row 1, token 13 | none |
 
-Neuron against the CPU BF16 reference; token is the generated token (0 is the
-first), and the quoted text is the FP32 greedy token at that step. Every
-generated token of every prompt is within every bound. The one argmax
-divergence is the last validated token of prompt 2 in `[1-2048]`, where the
-Neuron logits of the two tokens differ by 0.0000, within 1 BF16 ULP. The FP32
-reference continues the prompts with
-`' blue.<|end_of_text|><|fim_prefix|><|fim_suffix|>e.<|fim_middle|>The color of the sky is blue.'`
-and
-`' The printing press was invented in the 15th century by Johannes Gutenberg.<|end_of_text|>'`,
-so 13 of the 16 validated tokens of prompt 1 (tokens 3 to 15) follow its
-`<|end_of_text|>`.
-
-Error against the FP32 reference, per prompt (maximum over the 16 generated
-tokens, batch row 0):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0128 | 0.0140 | 1.09x | 0.0228 | 0.0225 | 0.99x |
-| `[1-2048]` | 2/2 | 0.0135 | 0.0150 | 1.11x | 0.0158 | 0.0198 | 1.25x |
-| `[4-2048]` | 1/2 | 0.0128 | 0.0156 | 1.22x | 0.0228 | 0.0286 | 1.25x |
-| `[4-2048]` | 2/2 | 0.0135 | 0.0138 | 1.02x | 0.0158 | 0.0157 | 0.99x |
-
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` (the Neuron maximum below 1.5 × the
-CPU BF16 maximum, over every batch row and generated token) are 2/2 in both
-cases. The test does not assert them.
+Neuron against the CPU BF16 reference (token N is the N-th generated token, 0
+the first; the quoted text is the FP32 greedy token at that step). Both cases
+pass on the per-prompt two-way check (2/2 prompts within every `TOL_MAP`
+bound), while the aggregate σ-ratios are 1.0511 and 1.0372 (> 1.0) and
+`agg_bc` is FAIL in both; `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in
+both cases.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
-one request with all 3 prompts at `max_tokens` 16 returned a prefix of each
-output. First 60 characters of each output, as a Python string literal:
-
-| Prompt | Output |
+| Prompt | Output (first 60 characters) |
 |---|---|
-| `The capital of France is` | `' Paris.'` (the whole output, 3 completion tokens) |
+| `The capital of France is` | `' Paris.'` (the whole output) |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
-| `def fibonacci(n):` | `' #function to find fibonacci series\ndef fibonacci_series(n):'` (19 completion tokens) |
+| `def fibonacci(n):` | `' #function to find fibonacci series\ndef fibonacci_series(n):'` |
+
+The long-prompt smoke (a synthetic ledger of 52 trade records) checks the
+lengths and the finish reason only; its completion starts
+`' Record 1: On day 126, the depot in Quito weighed 955 units '` and later
+emits the `<|fim_prefix|>`, `<|fim_suffix|>` and `<|fim_middle|>` tokens.
 
 ### Model configuration
 
-| Item | Value |
-|---|---|
-| Architecture class | `GraniteSpeechPlusForConditionalGeneration` (the `architectures` field of the checkpoint) |
-| Implementation | Text decoder and tied `lm_head`, BF16 |
-| Parallelism | TP 16 at LNC 1 on one `trn2.48xlarge` (1 Q head and 1 KV head per rank) |
-| Lengths and buckets | `--max-model-len 2048`, `--max-num-batched-tokens 2048` (one prefill step per prompt), prefill bucket `[2048]`, decode batch bucket `[1]` or `[4]` in the test and `[4]` in the server |
-| Cases | batch 1 and batch 4; prompts of 6 and 11 tokens with 16 generated tokens |
-| Context | Logit accuracy is tested only up to 27 tokens. The long-prompt serve smoke ran a 1,452-token prompt without a reference comparison; contexts above 2,048 tokens are untested (the checkpoint's `max_position_embeddings` is 4096) |
-| Registration | `vllm.general_plugins` entry point (`pip install -e`); not in `vllm_neuron/model/registry.py` |
+The architecture class is `GraniteSpeechPlusForConditionalGeneration` (the
+`architectures` field of the checkpoint), registered by the
+`vllm.general_plugins` entry point, not in `vllm_neuron/model/registry.py`. It
+runs the text decoder and the tied `lm_head` in BF16 at TP 16 and LNC 1 (1 Q
+head and 1 KV head per rank), with `--max-model-len 2048` and
+`--max-num-batched-tokens 2048` (one prefill step per prompt), prefill bucket
+`[2048]`, and decode batch bucket `[1]` or `[4]` in the test and `[4]` in the
+server.
 
 ### Exceptions
 
-- **Audio input is not implemented.** The model serves text only.
-- **Both logit cases pass on the per-prompt two-way check only**; their
-  aggregate σ-ratios are above 1.0.
-- **Short-context accuracy only.** The logit test validates sequences of at
-  most 27 tokens; the long-prompt serve smoke checks the lengths, not the
-  logits or the text.
-- **BF16 only.** Quantization and an FP8 KV cache are rejected.
-- **Only `/v1/completions` is exercised.** The chat template of the checkpoint
-  and `/v1/chat/completions` are untested.
-- **Not run as written:** the offline `LLM(...)` example. The integration test
-  builds `LLM(...)` with the same TP, LNC, model length and prefill bucket,
-  from a local snapshot of the pinned revision, with one decode bucket per
-  case and the logit-capture arguments.
-- **Untested configurations.** TP 1, 2, 4 and 8 (the model accepts them) and
-  LNC 2; model lengths other than 2,048 and batch sizes other than 1 and 4;
-  prefix caching, segmented (chunked) prefill, prompt embeddings, decode
-  context-length buckets, LoRA, speculative decoding and non-greedy on-device
-  sampling; a dataset accuracy evaluation, latency and throughput; the default
-  branch of the checkpoint repository and other Granite Speech checkpoints;
-  Trn3 and any vLLM Neuron version other than 0.32.0.1.3.0.
+- **Audio input is not implemented.** Text only; the chat template and
+  `/v1/chat/completions` are untested.
+- **Context.** Logits are validated up to 27 tokens (13 of the 16 of prompt 1
+  follow the FP32 `<|end_of_text|>`); the 1,452-token smoke checks lengths only.
+- **Shapes and versions:** TP 1, 2, 4 and 8, LNC 2, model lengths other than
+  2,048, batch sizes other than 1 and 4, Trn3, other vLLM Neuron versions.
+- **Features:** quantization and the FP8 KV cache (rejected), prefix caching,
+  segmented (chunked) prefill, prompt embeddings, decode context-length buckets.
+- **Not run:** LoRA, speculative decoding, non-greedy sampling, a dataset
+  accuracy evaluation, latency and throughput, the offline `LLM(...)` example.
+- **Checkpoints:** the default branch of the repository and other Granite
+  Speech checkpoints are untested.
