@@ -315,18 +315,19 @@ CPU host (CPU mode, `neuron_native` route): 37 passed, 0 failed, 0 skipped.
   decoder layer of a tiny config (a 384-token prefill with a 256-token
   window) against `Exaone4DecoderLayer` (three-way: HF FP32, HF BF16 and this
   model); and the prefill KV write of padding slots (-1) to the null block.
-- `test_tiny_e2e.py` (4 tests): the full vLLM offline pipeline at TP 2 on a
-  tiny random-weight `Exaone4_5_ForConditionalGeneration` checkpoint (4
-  layers in the `LLLG` pattern with a 256-token window, 5 Q heads and 1 KV
-  head per rank, and a one-block vision tower that the load skips): a
-  600-token prompt prefilled in one step, a 900-token prompt in two 512-token
-  segmented prefill steps, and a batch of a 300-token and a 600-token
-  prompt, each followed by 4 decode steps on the trimmed sliding-layer block
-  tables. The raw logits are checked against the HF model (the error against
-  HF FP32 at most 5x that of HF BF16, with a floor of 1% of the largest FP32
-  logit). One more test checks the HF reference path of the integration test
-  on the tiny checkpoint: `init_hf_model` loads the EXAONE 4.5 class, and its
-  incremental decode gives the logits of a full forward pass.
+- `test_tiny_e2e.py` (4 tests): the full vLLM offline pipeline at TP 2 and
+  LNC 1 on a tiny random-weight `Exaone4_5_ForConditionalGeneration`
+  checkpoint (4 layers in the `LLLG` pattern with a 256-token window, 5 Q
+  heads and 1 KV head per rank, and a one-block vision tower that the load
+  skips): a 600-token prompt prefilled in one step, a 900-token prompt in
+  two 512-token segmented prefill steps, and a batch of a 300-token and a
+  600-token prompt, each followed by 4 decode steps on the trimmed
+  sliding-layer block tables. The raw logits are checked against the HF
+  model (the error against HF FP32 at most 5x that of HF BF16, with a floor
+  of 1% of the largest FP32 logit). One more test checks the HF reference
+  path of the integration test on the tiny checkpoint: `init_hf_model` loads
+  the EXAONE 4.5 class, and its incremental decode gives the logits of a
+  full forward pass.
 
 All test directories reach the implementation through `test/_local_src.py`,
 which loads `src/` by file location under the module name

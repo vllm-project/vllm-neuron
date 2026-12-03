@@ -22,6 +22,15 @@ reference. The cases:
   has padding slots.
 - ``batch2``: a 300-token and a 600-token prompt in one batch of two.
 
+The engine runs at LNC 1, the tested setup of this folder, through the
+top-level ``logical_nc_config`` key of ``additional_config``, as in the
+integration test and the serve command of the README. A trn2 host exports its
+own ``NEURON_LOGICAL_NC_CONFIG`` (2 on a trn2.48xlarge), and without the key
+the engine takes that degree. LNC 2 is untested: there, the runner trims the
+sliding-layer block table of a batch of two to 12 blocks (384 tokens), which
+is not a multiple of the 2 x 128-token tile of the decode mask at LNC 2, and
+the CPU-mode decode mask indexes past the table.
+
 Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in BF16
 (teacher forcing). The error of vLLM against FP32 must be at most 5x the BF16
 reference error, the default ``max_linf_ratio`` of ``assert_close_three_way``.
@@ -80,6 +89,12 @@ _ENV_OVERRIDES = {
     "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
 }
 
+# The LNC degree of the engine: LNC 1, the tested setup (see the module
+# docstring). The platform writes it into NEURON_LOGICAL_NC_CONFIG of this
+# process, so the env fixture restores that variable at teardown.
+LOGICAL_NC_CONFIG = 1
+_LNC_ENV = "NEURON_LOGICAL_NC_CONFIG"
+
 TP_SIZE = 2
 BLOCK_SIZE = 32
 MAX_MODEL_LEN = 1024
@@ -106,7 +121,7 @@ CASES = {
 @pytest.fixture(autouse=True, scope="module")
 def _tiny_e2e_env():
     """Set the env vars for the tiny E2E test. Restore them at teardown."""
-    old = {k: os.environ.get(k) for k in _ENV_OVERRIDES}
+    old = {k: os.environ.get(k) for k in (*_ENV_OVERRIDES, _LNC_ENV)}
     os.environ.update(_ENV_OVERRIDES)
     yield
     for k, v in old.items():
@@ -149,11 +164,12 @@ def _llm(model_dir: str, batch_size: int, max_num_batched_tokens: int, buckets):
         # The async sampler output has no logprobs. Use sync scheduling.
         async_scheduling=False,
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": buckets,
                 "num_seqs_buckets": [batch_size],
                 "on_device_sampling_config": {"all_greedy": True},
-            }
+            },
         },
     )
     try:
