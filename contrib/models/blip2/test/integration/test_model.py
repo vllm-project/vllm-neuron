@@ -53,6 +53,18 @@ image prompt. ``fp32_logits`` is the FP32 greedy baseline, and
 The cache key holds the SHA-256 of the picture pixels, and ``golden_variant``
 keeps the key apart from goldens of other reference code.
 
+CPU threads
+-----------
+vLLM forks the engine core from the test process. Torch runs its CPU threads
+on GNU OpenMP, which does not survive a fork: after the parent has run a torch
+op on more than one thread, a forked child that runs one waits forever for
+threads that the fork did not copy. When the engine core builds its scheduler,
+it processes a dummy image of the largest size to size its encoder budget, on
+``OMP_NUM_THREADS`` threads. So the test process runs torch on one thread and
+sets ``OMP_NUM_THREADS=1`` for vLLM's own threads (``_single_cpu_thread``),
+also for the pixels of the test picture, and the reference runs in a forked
+child with the default thread count (``_run_in_forked_child``).
+
 The test asserts ``result.passed`` of ``multi_prompt_logit_validation``. It is
 true when every prompt passes the two-way check against ``TOL_MAP`` (no argmax
 divergence and every top-K error within its bound), or when the aggregate
@@ -64,7 +76,9 @@ Running
 -------
 The test runs at TP 16 and LNC 1 (``logical_nc_config`` 1) on one
 trn2.48xlarge: 16 of the 128 logical NeuronCores, with 12 GiB of HBM per rank
-(the BF16 weights are about 7.5 GB, under 1 GB per rank):
+(the BF16 weights are about 7.5 GB, under 1 GB per rank). Run the test in its
+own pytest process, so that no earlier test has run torch on several threads
+in the process that vLLM forks:
 
     pytest contrib/models/blip2/test/integration/test_model.py \\
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
@@ -190,6 +204,78 @@ _COMPILE_TIMEOUTS = {
 # Deterministic results across runs.
 torch.manual_seed(42)
 
+# The torch thread count of this process before ``_single_cpu_thread`` sets it
+# to 1. The reference runs on this many threads in a forked child.
+_REFERENCE_THREADS = torch.get_num_threads()
+
+
+@pytest.fixture
+def _single_cpu_thread(monkeypatch):
+    """Run torch on one thread in this process, and vLLM's threads too.
+
+    vLLM forks the engine core from this process. A forked child hangs in its
+    first multi-threaded torch op once the parent has run one (GNU OpenMP does
+    not survive a fork), and the engine core runs such an op when it builds
+    its scheduler: it processes a dummy image of the largest size to size its
+    encoder budget, on ``OMP_NUM_THREADS`` threads. This process makes the
+    pixels of the test picture before the engine starts, and vLLM's front end
+    processes each request image here on ``OMP_NUM_THREADS`` threads too. The
+    Neuron platform sets the variable (to at most 8) when it is unset, so the
+    batch-4 engine would hang after the batch-1 requests unless the variable
+    is 1. Both settings are restored after the test.
+    """
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(_REFERENCE_THREADS)
+
+
+def _run_in_forked_child(fn):
+    """Return ``fn()``, computed in a forked child on ``_REFERENCE_THREADS``.
+
+    The child starts its own OpenMP threads, and this process starts none, so
+    the engine core that vLLM forks later does not hang (``_single_cpu_thread``).
+    The child saves the result with ``torch.save`` to a temporary file, and
+    this process loads it.
+
+    Raises:
+        RuntimeError: If the child exits with an error. The child prints the
+            traceback.
+    """
+    import multiprocessing
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "result.pt")
+
+        def child():
+            torch.set_num_threads(_REFERENCE_THREADS)
+            torch.save(fn(), path)
+
+        process = multiprocessing.get_context("fork").Process(target=child)
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            raise RuntimeError(
+                "The reference failed in its child process (exit code "
+                f"{process.exitcode}). The traceback is above."
+            )
+        return torch.load(path)
+
+
+def _forked_compute_fn(compute_fn):
+    """Return ``compute_fn`` of ``get_cached_reference_goldens``, run in a
+    forked child (``_run_in_forked_child``)."""
+
+    def forked(model_checkpoint, dtype, output_length, prompts, tokenizer):
+        return _run_in_forked_child(
+            lambda: compute_fn(
+                model_checkpoint, dtype, output_length, prompts, tokenizer
+            )
+        )
+
+    return forked
+
 
 def _require_fork_start_method() -> None:
     """Fail early unless vLLM's child processes inherit this process's registry.
@@ -296,6 +382,7 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
 # as four identical sequences. Each pair compiles its own graphs, so the list
 # stays short.
 @pytest.mark.integration
+@pytest.mark.usefixtures("_single_cpu_thread")
 @pytest.mark.parametrize(
     "batch_size, seq_len",
     [
@@ -365,7 +452,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         tokenizer=tokenizer,
         prompts=prompt_keys,
         output_length=OUTPUT_LENGTH,
-        compute_fn=_reference.make_compute_fn(items),
+        compute_fn=_forked_compute_fn(_reference.make_compute_fn(items)),
         golden_variant=f"blip2_hf_text_and_image_rev-{REVISION}",
     )
     prompts_input_ids = [
