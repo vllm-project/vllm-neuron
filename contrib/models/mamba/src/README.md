@@ -101,7 +101,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
-| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`). |
+| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`), and used on device by the `vllm serve` smoke after `pip install -e`. |
 | Config parsing and the factory checks | Covered by `test/unit/test_loading.py` (the pinned `config.json` and the refused settings). |
 | TP sharding of every layer | Covered by `test/unit/test_loading.py` on the meta device at TP 1, 2, 4 and 8, and refused at TP 5 and 16. |
 | State cache declaration and binding | Covered by `test/unit/test_loading.py` (`test_kv_spec` at TP 1, 2, 4 and 8, `test_bind_kv_cache_checks_the_block_shape`). |
@@ -109,10 +109,10 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Checkpoint mappings and the `in_proj` loader | Covered by `test/unit/test_loading.py`: every parameter has a checkpoint tensor, every HF tensor is read, and the loader rebuilds the shard of each rank at TP 1, 2 and 4. |
 | `load_weights` | Covered by `test/unit/test_loading.py` (`test_full_model_load`, TP 2 on CPU, every shard against the safetensors file), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
 | Mixer prefill and decode with padding tokens and padding rows | Covered on CPU by `test/unit/test_components.py` (TP 2, against the HF mixer in FP32 and BF16). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V1 eager and Model Runner V2 compiled, through the NKI kernel in the simulator and through the torch loop), and on device by `test/integration/test_model.py` (TP 2 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
-| Selective scan NKI kernel | Covered on CPU in the NKI simulator by `test/unit/test_components.py` and `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs it at TP 2 and LNC 1. |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V1 eager and Model Runner V2 compiled, through the NKI kernel in the simulator and through the torch loop), and on device on vLLM Neuron 0.32.0.1.3.0 by `test/integration/test_model.py` (Model Runner V2, TP 2 and LNC 1, two short prompts of 6 and 11 tokens with 16 decoded tokens each, batch 1 and batch 4). |
+| Selective scan NKI kernel | Covered on CPU in the NKI simulator by `test/unit/test_components.py` and `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` and the `vllm serve` smoke run it at TP 2 and LNC 1 (grid 1). |
 | Chunked prefill (the state hand-off between prefill steps) | Covered on CPU by `test/unit/test_components.py` and `test/unit/test_tiny_e2e.py` (a 150-token prompt in three 64-token steps). Untested on device. |
-| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (1,465 prompt tokens and 512 generated, 1,977 positions) checks only the token counts. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Model lengths other than 2,048 | Untested. The config sets no maximum length. |
 | Prefix caching, speculative decoding | Not supported. The factory refuses them. |
