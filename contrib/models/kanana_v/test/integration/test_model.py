@@ -29,7 +29,14 @@ FP32 greedy sequence. The reference model is ``transformers``'
 decoder and the untied ``lm_head``, ``kanana_v_reference.load_hf_text_model``),
 which is what the checkpoint's own model runs on a text-only prompt.
 ``golden_variant`` keeps the cache key apart from goldens of other reference
-loaders. The test asserts ``result.passed`` of ``multi_prompt_logit_validation``.
+loaders.
+
+The test asserts ``result.passed`` of ``multi_prompt_logit_validation``: every
+prompt passes the two-way check against ``TOL_MAP``, or the aggregate sigma
+ratio is at most 1.0, or the aggregate Bhattacharyya check passes. It also
+asserts the per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt: the
+largest L-inf and L2 errors of the Neuron logits against FP32 are below 1.5x
+those of the CPU BF16 reference.
 
 Running
 -------
@@ -108,6 +115,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of ``multi_prompt_logit_validation``. Each compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # The cache key of the goldens of this reference loader.
 GOLDEN_VARIANT = "kanana_v_text_llama_reference"
@@ -321,6 +334,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

@@ -169,8 +169,12 @@ and validates its logits against a HuggingFace reference: `transformers`'
 decoder and the untied `lm_head`), which is what the checkpoint's own model
 runs on a text-only prompt. It runs two short prompts with 16 generated
 tokens each at a 2048-token model length, batch 1 and batch 4, and asserts
-`result.passed` of `multi_prompt_logit_validation`. It needs 4 NeuronCores of
-one `trn2.48xlarge`:
+`result.passed` of `multi_prompt_logit_validation` (every prompt within the
+tolerance map, or the aggregate σ-ratio at most 1.0, or the aggregate
+Bhattacharyya check) and, for every prompt, the per-prompt checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x`: the largest L-inf and L2 errors of the
+Neuron logits against FP32 are below 1.5x those of the CPU BF16 reference. It
+needs 4 NeuronCores of one `trn2.48xlarge`:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \
