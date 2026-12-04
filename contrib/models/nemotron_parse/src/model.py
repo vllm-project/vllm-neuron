@@ -840,7 +840,9 @@ class NemotronParseForConditionalGeneration(nn.Module):
         """Give shape-only inputs for the encoder forward.
 
         The encoder takes one image of the fixed processor size, so each bucket
-        gives the same shape.
+        gives the same shape. The runner adds ``encoder_cache_buffer``. The
+        inputs match the ``embed_multimodal`` call, so the traced graph has the
+        cache write.
         """
         ec = self.config.encoder_config
         return {
@@ -852,6 +854,7 @@ class NemotronParseForConditionalGeneration(nn.Module):
                 dtype=ec.torch_dtype,
                 device=device,
             ),
+            "write_block_ids": torch.zeros(1, dtype=torch.int64, device=device),
         }
 
     # ------------------------------------------------------------------

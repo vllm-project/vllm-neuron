@@ -7,6 +7,11 @@ each engine gets a new process and a new distributed environment. The script
 registers the factory in its own process. The TP workers are forks of it, so
 they inherit the registration.
 
+Before the requests, each worker runs its encoder warmup. The warmup calls the
+encoder with ``build_encoder_synthetic_inputs`` and the encoder cache, the same
+inputs the device graph trace uses. CPU eager mode skips the warmup at engine
+start, so the script calls it.
+
 Usage:
     python3 -P tiny_engine_run.py CHECKPOINT TP BATCH NUM_REQUESTS OUT.pt
 """
@@ -31,6 +36,11 @@ def _load_local_src():
         sys.modules[name] = module
         spec.loader.exec_module(module)
     return sys.modules[name]
+
+
+def _warm_up_encoder(worker) -> None:
+    """Run the encoder warmup of one worker, in the worker process."""
+    worker._warmup_encoder()
 
 
 def main(checkpoint: str, tp_size: int, batch_size: int, num_requests: int, out: str):
@@ -73,6 +83,7 @@ def main(checkpoint: str, tp_size: int, batch_size: int, num_requests: int, out:
         },
     )
     try:
+        llm.collective_rpc(_warm_up_encoder)
         outputs = llm.generate(
             [
                 {

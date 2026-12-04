@@ -117,7 +117,8 @@ Device results are pending.
   config mapping and the rejected configs, the image preprocessing, the weight
   loaders and the weight mappings.
 - `test/unit/test_tiny_e2e.py`: a tiny random checkpoint served by `LLM(...)` in
-  CPU mode at TP 1 and TP 2, against the PyTorch reference.
+  CPU mode at TP 1 and TP 2, against the PyTorch reference, after the encoder
+  warmup of each worker.
 - `test/integration/test_model.py`: the real checkpoint on Neuron at TP 8,
   batch 1 and batch 4, logits against the PyTorch reference.
 - `test/nemotron_parse_reference.py`: the reference (plain torch RADIO and

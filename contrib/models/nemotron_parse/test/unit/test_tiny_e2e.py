@@ -9,6 +9,8 @@ runs the whole serving path: the config classes and the processor of this
 folder, the RADIO encoder into the on-device encoder cache, the prefill merge
 of the encoder rows, and the decode self-attention and cross-attention on the
 shared KV cache. The NKI simulator runs the kernels of the device path.
+Before the requests, each worker runs its encoder warmup on the synthetic
+encoder inputs of the model.
 
 Each case runs the engine in its own process (``test/tiny_engine_run.py``), so
 that each engine gets a new distributed environment. The cases cover TP 1 and

@@ -237,8 +237,9 @@ or pass `--import-mode=importlib`.
 - `test_tiny_e2e.py`: a tiny random checkpoint with the real tensor names (a
   192 x 176 image, 25 encoder rows) served by `LLM(...)` in CPU mode with the
   logit-test arguments and the NKI simulator, at TP 1 and TP 2, with a decode
-  batch of 2 and 3 requests. The greedy tokens and the raw logits match the
-  FP32 reference.
+  batch of 2 and 3 requests. Each worker first runs its encoder warmup on the
+  model's synthetic encoder inputs. The greedy tokens and the raw logits match
+  the FP32 reference.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
