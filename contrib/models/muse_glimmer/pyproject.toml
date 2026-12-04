@@ -16,4 +16,8 @@ muse_glimmer = "muse_glimmer_neuron:register"
 
 [tool.setuptools]
 package-dir = {"muse_glimmer_neuron" = "src"}
-packages = ["muse_glimmer_neuron"]
+packages = [
+    "muse_glimmer_neuron",
+    "muse_glimmer_neuron.optimized",
+    "muse_glimmer_neuron.optimized.utils",
+]
