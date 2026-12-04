@@ -228,6 +228,9 @@ template's BF16 tolerance map: top-K bounds 0.03 (K=5), 0.05 (K=50), 0.08
 (K=1000) and 0.09 (all), each with an atol of 1e-5. It asserts
 `result.passed`: every prompt within the two-way and argmax bounds, or the
 aggregate σ-ratio at most 1.0, or the aggregate Bhattacharyya check passes.
+It also asserts `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt: the
+largest L-inf and L2 errors of the Neuron logits against FP32 are below 1.5
+times those of the CPU BF16 reference for the same prompt.
 
 The reference is built by `load_hf_reference` in `test/mimo_v2_test_utils.py`
 and does not use `src/`. It runs the remote-code `MiMoV2DecoderLayer`,

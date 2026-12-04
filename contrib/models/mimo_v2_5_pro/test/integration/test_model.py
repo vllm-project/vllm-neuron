@@ -30,7 +30,10 @@ model length and validate the first 16 generated tokens of each prompt.
 
 ``result.passed`` is true when every prompt passes its two-way check against
 ``TOL_MAP``, or when the aggregate sigma-ratio is at most 1.0, or when the
-aggregate Bhattacharyya check passes.
+aggregate Bhattacharyya check passes. The test also asserts the per-prompt
+checks ``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and L2 errors
+of the Neuron logits against FP32 are below 1.5x those of the CPU BF16
+reference.
 
 The first run computes the references on the host CPU and compiles the
 48-layer graphs; ``_COMPILE_TIMEOUTS`` raises the vLLM and compiler timeouts
@@ -100,6 +103,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of ``multi_prompt_logit_validation``. Each compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Single-node TP 64. Every layer has 64 query heads; the full-attention layers
 # have 4 KV heads and the sliding-window layers 8. TP 64 gives each rank 1
@@ -311,6 +320,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
