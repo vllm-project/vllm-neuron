@@ -114,13 +114,14 @@ that case.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Implemented; device results pending (TP 4, LNC 1, vLLM Neuron 0.32.0.1.3.0); CPU: `test/unit/test_tiny_model_cpu.py` |
-| One-step prefill (segmented prefill off) | Implemented; device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Device: `test/integration/test_model.py` (TP 4, LNC 1, vLLM Neuron 0.32.0.1.3.0) and the serve smoke; CPU: `test/unit/test_tiny_model_cpu.py` |
+| One-step prefill (segmented prefill off) | Device: the integration test (prompts of 25 and 12 tokens) and the long-prompt serve smoke (1,453 tokens in one step, no logit check); CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Implemented; CPU only (`test/unit/test_tiny_model_cpu.py`) |
-| Batch decode | Implemented; device results pending (batch-4 integration case); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Batch decode | Device: the batch-4 integration case (the same prompt in every row) and the batch-4 server; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
 | LongRoPE tables | CPU: `test/unit/test_config.py` against the transformers Llama rotary embedding, positions 0 to 4,095 and 32,640 to 32,767 |
-| Contexts longer than the two test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
-| The vLLM `LLM(...)` engine path | CPU only at TP 1 with a `LlamaConfig` (`test/unit/test_vllm_engine_cpu.py`); device results pending with the checkpoint's `MiniCPMVConfig` |
+| Contexts longer than the two test prompts | Logits untested; the long-prompt serve smoke reaches 1,965 of the 2,048 positions without a logit check |
+| Model length beyond 2048 tokens (up to 32768) | Untested |
+| The vLLM `LLM(...)` engine path | Device: the integration test at TP 4 with the checkpoint's `MiniCPMVConfig`; CPU: TP 1 with a `LlamaConfig` (`test/unit/test_vllm_engine_cpu.py`) |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |
 | Image or video input | Not implemented |
