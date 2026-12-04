@@ -27,6 +27,13 @@ takes one cache block.
   prefills in two chunks and the second chunk continues from the state that
   the first chunk wrote.
 
+Every setup runs at LNC 1 (``"logical_nc_config": 1``), the degree of the
+integration test and the README serve command. The configured degree overrides
+a ``NEURON_LOGICAL_NC_CONFIG=2`` in the environment (a Kubernetes Neuron device
+plugin can set it), and the NKI projection kernels take their launch grid from
+it. At LNC 2 the QKV projection kernel needs a hidden size that is a multiple
+of 256, and the tiny model has 128.
+
 ``batch1`` and ``batch2`` run without ``enforce_eager``, so the engine uses
 Neuron Model Runner V2 and compiles the model graphs, as the integration test
 does on device. ``batch2-nki`` and ``chunked`` run with ``enforce_eager=True``
@@ -86,6 +93,11 @@ _ENV_OVERRIDES = {
     "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
 }
 
+# The engine writes this variable from additional_config["logical_nc_config"].
+# _env restores it after each setup.
+_LNC_ENV = "NEURON_LOGICAL_NC_CONFIG"
+LOGICAL_NC_CONFIG = 1
+
 VOCAB_SIZE = TINY_OVERRIDES["vocab_size"]
 MAX_TOKENS = 4
 MAX_MODEL_LEN = 256
@@ -109,7 +121,7 @@ def _prompt(num_tokens: int) -> list[int]:
 
 @contextlib.contextmanager
 def _env(overrides: dict[str, str]):
-    old = {k: os.environ.get(k) for k in overrides}
+    old = {k: os.environ.get(k) for k in (*overrides, _LNC_ENV)}
     os.environ.update(overrides)
     try:
         yield
@@ -156,11 +168,12 @@ def _llm(
         # The async sampler output has no logprobs. Use sync scheduling.
         async_scheduling=False,
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": [prefill_step],
                 "num_seqs_buckets": [batch],
                 "on_device_sampling_config": {"all_greedy": True},
-            }
+            },
         },
     )
     try:
