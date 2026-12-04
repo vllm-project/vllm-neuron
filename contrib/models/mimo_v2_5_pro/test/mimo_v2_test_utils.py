@@ -622,7 +622,9 @@ TINY_RAW_CONFIG = {
     "eos_token_id": 1,
     "head_dim": 192,
     "hidden_act": "silu",
-    "hidden_size": 256,
+    # A multiple of 512: at LNC 2 the moe_cte kernel reads the hidden dim of
+    # each token block in 512-column tiles.
+    "hidden_size": 512,
     "hybrid_layer_pattern": [0, 1, 1, 0],
     "initializer_range": 0.02,
     "intermediate_size": 512,

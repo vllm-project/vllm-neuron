@@ -83,4 +83,4 @@ Each path falls back to torch when its gate refuses the shape, and in CPU mode.
 | Prefix caching, chunked or segmented prefill | Not supported (rejected) |
 | FP8 KV cache, quantized serving, LoRA | Not implemented (the KV cache spec is BF16) |
 | `inputs_embeds` | Not supported (rejected) |
-| Other `MiMoV2ForCausalLM` checkpoints | Untested |
+| Other `MiMoV2ForCausalLM` checkpoints (MiMo-V2.5-Pro, MiMo-V2.6-Flash-RL, MiMo-V2.6-Pro-RL, ...) | Untested. The MiMo-V2.6 checkpoints store MXFP4 routed experts, which the loaders do not read |

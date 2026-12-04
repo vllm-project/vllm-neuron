@@ -172,13 +172,20 @@ outside the tested cell is untested, not known-broken.
   reads only the text tensors; the vision tower, the audio encoder and the
   multi-token-prediction layers of the checkpoint stay unread.
 
-Other `MiMoV2ForCausalLM` checkpoints are untested.
-[XiaomiMiMo/MiMo-V2.5-Pro](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-Pro)
-has the same architecture with 70 layers, hidden size 6144, 128 query heads
-and 384 experts: 1.02T parameters, about 2.0 TB in BF16, more than the
-1.5 TiB of HBM of one trn2.48xlarge. The MiMo-V2.6 checkpoints of this
-architecture store their routed experts in a 4-bit format that
-`src/weights.py` does not implement.
+Untested checkpoints of the same architecture (`MiMoV2ForCausalLM`):
+
+- [XiaomiMiMo/MiMo-V2.5-Pro](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-Pro):
+  70 layers, hidden size 6144, 128 query heads and 384 experts: 1.02T
+  parameters, about 2.0 TB in BF16, more than the 1.5 TiB of HBM of one
+  trn2.48xlarge.
+- [XiaomiMiMo/MiMo-V2.6-Flash-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL):
+  the 48-layer geometry of MiMo-V2.5, with the routed experts stored as
+  MXFP4 (`store_dtype` `mxfp4` in its `quantization_config`), a format that
+  `src/weights.py` does not implement.
+- [XiaomiMiMo/MiMo-V2.6-Pro-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL):
+  the 70-layer, 384-expert geometry of MiMo-V2.5-Pro (too large for one
+  trn2.48xlarge in BF16), with MXFP4 routed experts.
+- The other `MiMoV2ForCausalLM` checkpoints.
 
 The config (`src/config.py`) and the factory (`src/factory.py`) refuse a dtype
 other than bfloat16; a router other than `sigmoid` with `noaux_tc`, one group
@@ -269,7 +276,10 @@ the attention (a full-attention and a sliding-window layer, prefill and
 decode), the dense MLP, the MoE block and the router against the remote-code
 modules. `test_tiny_model.py` (2 tests) serves that checkpoint through
 `LLM()` at TP 4 and validates 8 greedy tokens of two prompts three ways, with
-on-device and with host sampling. The tests load `src/` through
+on-device and with host sampling. Its fixture sets
+`NEURON_LOGICAL_NC_CONFIG=2`, so the prefill MoE runs the NKI `moe_cte`
+kernel in the simulator on every host; the tiny hidden size (512) is a
+multiple of the 512-column tile of that kernel. The tests load `src/` through
 `test/_local_src.py` (module name `contrib_mimo_v2_5_pro_src`), so the folder
 works when copied into an application.
 
@@ -328,6 +338,7 @@ Device results pending. The smoke sends `The capital of France is`,
   scheduling and the chat endpoint.
 - **No dataset evaluation and no performance figures.** The serve outputs are
   not compared with a reference.
-- **Not run:** `XiaomiMiMo/MiMo-V2.5-Pro` and the other `MiMoV2ForCausalLM`
+- **Not run:** `XiaomiMiMo/MiMo-V2.5-Pro`, `XiaomiMiMo/MiMo-V2.6-Flash-RL`,
+  `XiaomiMiMo/MiMo-V2.6-Pro-RL` and the other `MiMoV2ForCausalLM`
   checkpoints, and the `LLM(...)` example as written (the integration test
   uses the same parallelism, length and LNC).

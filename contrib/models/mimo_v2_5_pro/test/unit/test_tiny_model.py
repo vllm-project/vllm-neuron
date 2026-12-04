@@ -5,7 +5,9 @@
 The test writes a tiny random checkpoint in the format of the real one (FP8
 weights with their block scales, the fused qkv weights in row chunks) and
 serves it through the offline ``LLM()`` with the implementation in ``src/``
-at TP 4. It checks the logits three ways against the reference of the tests
+at TP 4 and LNC 2 (set by the ``tiny_e2e_env`` fixture), so the prefill MoE
+runs the NKI ``moe_cte`` kernel in the simulator, as on device. It checks
+the logits three ways against the reference of the tests
 (the remote-code decoder layers of the checkpoint, an FP32 and a BF16 pass),
 as the integration test does on device. At TP 4 each rank owns one query
 head, one KV head and 2 of the 8 experts, the per-rank layout of the real

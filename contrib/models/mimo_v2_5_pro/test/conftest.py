@@ -11,6 +11,9 @@ checkpoint, and restores it after the test:
   budget that the CPU worker reports is almost zero.
 - ``NKI_SIMULATOR=1`` and ``NEURON_PLATFORM_TARGET_OVERRIDE=trn2`` give the
   CPU worker a platform target.
+- ``NEURON_LOGICAL_NC_CONFIG=2`` runs the tiny model at the LNC of the serve
+  command on every host. At LNC 2 the prefill MoE runs the NKI ``moe_cte``
+  kernel in the simulator; at LNC 1 it takes the torch path.
 """
 
 import os
@@ -22,6 +25,7 @@ _TINY_E2E_ENV = {
     "VLLM_NEURON_MIN_KV_BUDGET_GIB": "0",
     "NKI_SIMULATOR": "1",
     "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
+    "NEURON_LOGICAL_NC_CONFIG": "2",
 }
 
 
