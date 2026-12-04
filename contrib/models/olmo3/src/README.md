@@ -115,5 +115,6 @@ position `i` when `j <= i` and `j > i - 4096`, the HF semantics.
 | Chunked prefill with segmented prefill | Untested. The code path exists (`NF.segmented_attention`) |
 | Chunked prefill without segmented prefill | Rejected by the factory: the prefill attention sees only the tokens of its step |
 | Padding slots (`slot_mapping` -1) | Redirected to the null block by `paged_slot_indices`; covered by `test/unit/test_olmo3_attention_cpu.py` |
+| Chat template | `../chat_template.jinja`, passed to `vllm serve` with `--chat-template`: the checkpoint's template with an undefined `tools` treated like `None`, so that the server's startup render succeeds. Same text as the checkpoint's template, and accepted by the startup render, in `test/unit/test_olmo3_chat_template.py`. Chat requests are untested on device |
 | Prefix caching, speculative decoding, LoRA, non-greedy on-device sampling | Untested |
 | Other TP degrees, LNC 2, Trn3 | Untested on device. TP 2 runs in the CPU tests |

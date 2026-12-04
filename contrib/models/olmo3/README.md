@@ -43,13 +43,33 @@ commands set it with the top-level `"logical_nc_config": 1` key of
 `--additional-config` so that an inherited `NEURON_LOGICAL_NC_CONFIG` does not
 change it.
 
-Two settings are specific to this model:
+Three settings are specific to this model:
 
 - **Compile at `-O3`.** Pass `--optimization-level 3` (`optimization_level=3`
   offline). vLLM Neuron maps the vLLM level 1:1 onto the neuronx-cc level, and
   `-O3` is the level the implementation is tested at.
 - **Block size 32.** Pass `--block-size 32`, the KV cache block size of the
   tests.
+- **Chat template.** Pass `--chat-template contrib/models/olmo3/chat_template.jinja`
+  to `vllm serve` (the path is relative to the repository root). At startup
+  vLLM 0.32.0 renders the chat template once for its `/v1/messages` endpoint,
+  with a system message and no `tools` variable, and catches only
+  `jinja2.TemplateError`. The checkpoint's template then calls `tools | tojson`
+  on the undefined value, and `vllm serve` exits after the engine is up:
+
+  ```text
+  File ".../vllm/entrypoints/anthropic/serving.py", line 288, in _detect_merge_inline_system
+    env.from_string(chat_template).render(
+  ...
+  TypeError: Object of type Undefined is not JSON serializable
+  ```
+
+  `chat_template.jinja` is the checkpoint's template with its two `tools`
+  checks extended to an undefined `tools`. vLLM passes `tools` (a list or
+  `None`) to every chat render, so chat prompts are the same as with the
+  checkpoint's template; `test/unit/test_olmo3_chat_template.py` checks both.
+  The offline `LLM(...)` API does not run that startup render and needs no
+  flag.
 
 ### Serve with the OpenAI-compatible server
 
@@ -73,6 +93,7 @@ vllm serve allenai/Olmo-3-7B-Instruct \
     --max-num-batched-tokens 8192 \
     --max-num-seqs 4 \
     --block-size 32 \
+    --chat-template contrib/models/olmo3/chat_template.jinja \
     --no-enable-prefix-caching \
     --no-async-scheduling \
     --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [8192], "num_seqs_buckets": [4]}}'
@@ -250,6 +271,12 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   tiny checkpoint: load, prefill, 8 decode steps past the 16-token window,
   on-device greedy sampling, and the raw logits of the full vocabulary against
   HF teacher forcing.
+- `test_olmo3_chat_template.py` (7 tests): `chat_template.jinja` against the
+  checkpoint's template: the SHA-256 of the pinned template after the two
+  edits are undone, the same text for 5 conversations (a tool call and a tool
+  result among them) with and without tools and the generation prompt, and
+  vLLM's startup render, which raises a `TypeError` on the checkpoint's
+  template and accepts this one.
 
 `test/_local_src.py` loads `src/` by file location (module name
 `contrib_olmo3_src`), so the tests need neither the repository root on
@@ -273,7 +300,7 @@ against HF are in `test/unit/`.
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | Device results pending (CPU container without `OLMO3_CHECKPOINT_PATH`: 20 passed, 0 failed, 2 skipped) |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | Device results pending (CPU container without `OLMO3_CHECKPOINT_PATH`: 27 passed, 0 failed, 2 skipped) |
 | `test_model_accuracy[1-8192]` | TP 8, LNC 1, `-O3`, batch 1, model length 8,192, 3 prompts × 16 greedy tokens | Device results pending |
 | `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | Device results pending |
 | `vllm serve` smoke | The serve command under Usage | Device results pending |
@@ -304,5 +331,6 @@ one request per raw prompt (`The capital of France is`, `1, 2, 3, 4, 5,` and
 - **Features.** BF16 weights and KV cache only (no quantization, no FP8 KV cache); no LoRA.
   Speculative decoding, non-greedy sampling and async scheduling are untested.
 - **Compiler level.** Only `-O3` is tested.
-- **No dataset evaluation and no performance figures.** Batch sizes other than 1 and 4, the
-  chat template and the offline `LLM(...)` example as written are untested.
+- **No dataset evaluation and no performance figures.** Batch sizes other than 1 and 4, chat
+  requests (the serve smoke sends raw prompts to `/v1/completions`) and the offline `LLM(...)`
+  example as written are untested.
