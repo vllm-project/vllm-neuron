@@ -43,7 +43,8 @@ of `XiaomiMiMo/MiMo-V2.5` at revision `e810e497e21470fcaa726f403ecbf2c369cddb13`
   expert outputs.
 - Embedding and LM head: sharded over the vocabulary (2,384 rows per rank).
 - No sequence, data or pipeline parallelism.
-- About 10 GB of BF16 weights per rank (9.5 GB of experts).
+- About 10 GB of BF16 weights per rank (9.5 GB of experts); the validation
+  run had 9.39 GiB of HBM in use per rank after the weight load.
 
 ## Numerics
 
@@ -72,11 +73,11 @@ Each path falls back to torch when its gate refuses the shape, and in CPU mode.
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16 | Covered by `test_model_accuracy[1-2048]` and `[4-2048]` (device results pending) |
-| Context | Prompts up to 1,991 tokens with 16 generated tokens at a 2,048-token model length. Longer contexts are untested |
+| Text generation, BF16 | Covered by `test_model_accuracy[1-2048]` and `[4-2048]` and the `vllm serve` smoke on vLLM Neuron 0.32.0.1.3.0 |
+| Context | Logits validated for prompts up to 1,991 tokens with 16 generated tokens at a 2,048-token model length; the long-prompt serve smoke reaches 1,979 positions with no reference comparison. Longer contexts are untested |
 | Sliding window (128) and sink logits | Crossed by the 1,991-token prompt of the integration test; CPU unit tests against the remote code |
 | Batch | 1 and 4 |
-| TP | 64 at LNC 2 (device, pending); TP 4 on CPU only |
+| TP | 64 at LNC 2 on device; TP 4 on CPU only |
 | On-device greedy sampling | Covered by the integration test; host sampling on CPU only |
 | Vision tower, audio encoder | Not implemented (not loaded) |
 | Multi-token prediction, speculative decoding | Not supported (MTP layers not loaded; speculative decoding rejected) |

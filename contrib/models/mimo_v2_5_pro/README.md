@@ -74,8 +74,9 @@ vllm serve XiaomiMiMo/MiMo-V2.5 \
 Model-specific arguments:
 
 - `"logical_nc_config": 2` sets LNC 2 (the 0.32.0.1.3.0 default is LNC 1). A
-  rank holds about 10 GB of BF16 weights, which leaves room for the KV cache
-  and the graphs in 24 GiB at LNC 2 but not in 12 GiB at LNC 1.
+  rank holds about 10 GB of BF16 weights: in the validation run each rank had
+  9.39 GiB of its 24 GiB of HBM in use after the weight load. LNC 1 gives a
+  rank 12 GiB and is untested.
 - `--tensor-parallel-size 64` gives each rank one of the 64 query heads, a
   replica of one KV head, and 4 complete experts of the 256 in each MoE layer.
 - `--trust-remote-code` loads the `MiMoV2Config` class of the checkpoint;
@@ -158,7 +159,7 @@ for the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3                   | Not tested | Not tested |
-| Trn2                   | Device results pending (TP 64, LNC 2) | Not tested |
+| Trn2                   | Working (TP 64, LNC 2) | Not tested |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -293,52 +294,105 @@ the remote code run in CPU mode in `test/unit/`.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
-
-Device results pending.
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-04)
 
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 64 | 0.32.0 | 0.32.0.1.3.0 | pending | 5.17.0 | pending |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 64 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `XiaomiMiMo/MiMo-V2.5` at the pinned revision
-`e810e497e21470fcaa726f403ecbf2c369cddb13`.
+`e810e497e21470fcaa726f403ecbf2c369cddb13`. TP 64 at LNC 2 uses all 64
+logical NeuronCores of the instance; each rank had 9.39 GiB of its 24 GiB of
+HBM in use after the weight load.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | pending |
-| `test_model_accuracy[1-2048]` | TP 64, LNC 2, BF16, batch 1, model length 2,048, prompts of 6, 11 and 1,991 tokens × 16 greedy tokens, each prompt prefilled in one step | Device results pending |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | Device results pending |
-| `vllm serve` smoke | The serve command under Usage | Device results pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, no Neuron device | 34 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 64, LNC 2, BF16, batch 1, model length 2,048, prompts of 6, 11 and 1,991 tokens × 16 greedy tokens, each prompt prefilled in one step | PASSED (1,094.5 s) on the aggregate σ-ratio 0.7629 ≤ 1.0, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3; two-way validation 0/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (1,089.2 s) on the aggregate σ-ratio 0.8190 ≤ 1.0, with `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3; two-way validation 0/3 prompts |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/mimo_v2_5_pro`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, a 1,851-token prompt (a synthetic ledger of 59 trade records and a request for a report), `max_tokens` 128, `temperature` 0, `ignore_eos` | passed: 1,851 prompt tokens, 128 completion tokens (1,979 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The color of the sky is` | FAILED | 0.0413 (> 0.03) at token 13 | 0.0486 at token 1 | 0.0607 at token 1 | 0.0916 (> 0.09) at token 1 | 0.0000 |
+| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` | FAILED | 0.0598 (> 0.03) at token 9 | 0.1401 (> 0.05) at token 0 | 0.1401 (> 0.08) at token 0 | 0.1322 (> 0.09) at token 0 | 0.0000 |
+| `[1-2048]` | 3/3, 1,991-token tide-gauge log | FAILED | 0.0755 (> 0.03) at token 13 | 0.1175 (> 0.05) at token 5 | 0.1311 (> 0.08) at token 11 | 0.1603 (> 0.09) at token 5 | 1.0680 (> 1 ULP) at token 0 |
+| `[4-2048]` | 1/3 | FAILED | 0.0462 (> 0.03) at token 13 (row 3) | 0.0514 (> 0.05) at token 13 (row 3) | 0.0612 at token 1 (row 3) | 0.1000 (> 0.09) at token 1 (row 2) | 0.0000 |
+| `[4-2048]` | 2/3 | FAILED | 0.0619 (> 0.03) at token 9 (row 0) | 0.1401 (> 0.05) at token 0 (all rows) | 0.1401 (> 0.08) at token 0 (all rows) | 0.1322 (> 0.09) at token 0 (all rows) | 0.0000 |
+| `[4-2048]` | 3/3 | FAILED | 0.0741 (> 0.03) at token 11 (row 3) | 0.1346 (> 0.05) at token 5 (row 1) | 0.1361 (> 0.08) at token 11 (row 3) | 0.1715 (> 0.09) at token 7 (row 0) | 1.0680 (> 1 ULP) at token 0 (all rows) |
+
+Neuron against the CPU BF16 reference; token is the generated token (0 is the
+first), and the `[4-2048]` maxima are taken over the 4 rows. Both cases passed
+on the aggregate σ-ratio of `multi_prompt_logit_validation` (0.7629 and
+0.8190, against 1.0), and both meet the asserted per-prompt checks
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` (3/3). Neither passed on the
+per-prompt two-way check (0/3 prompts within the bounds) or on `agg_bc` (FAIL
+in both).
+
+In both cases the 16 tokens that Neuron generated for each prompt and row are
+the greedy tokens of the FP32 reference (`multi_prompt_logit_validation` ran
+one generation per prompt; it generates again from the first token that
+differs from FP32). The argmax divergence at generated token 0 of prompt 3 is
+therefore against the CPU BF16 reference, whose argmax there is another
+token; the Neuron logits of the two tokens are 1.0680 apart. At that token the
+Neuron error against FP32 is 0.0931 (L-inf) and 0.0765 (L2), against 0.0856
+and 0.0803 for CPU BF16 (`[1-2048]`).
+
+Error against the FP32 reference, max over the 16 generated tokens (the
+`[4-2048]` rows are batch row 0; the asserted checks take the max over all 4
+rows):
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3 | 0.0990 | 0.0452 | 0.46x | 0.0864 | 0.0493 | 0.57x |
+| `[1-2048]` | 2/3 | 0.0774 | 0.1156 | 1.49x | 0.0719 | 0.0713 | 0.99x |
+| `[1-2048]` | 3/3 | 0.1551 | 0.1304 | 0.84x | 0.1413 | 0.1214 | 0.86x |
+| `[4-2048]` | 1/3 | 0.0990 | 0.0584 | 0.59x | 0.0864 | 0.0647 | 0.75x |
+| `[4-2048]` | 2/3 | 0.0774 | 0.1156 | 1.49x | 0.0719 | 0.0712 | 0.99x |
+| `[4-2048]` | 3/3 | 0.1551 | 0.1926 | 1.24x | 0.1413 | 0.1860 | 1.32x |
+
+Prompt 2 has the smallest margin: its Neuron L-inf maximum (0.1156, at
+generated token 0) is 1.49 times the CPU BF16 maximum (0.0774), against the
+1.5 of `pp_max_linf_1.5x`.
 
 #### Serve smoke
 
-Device results pending. The smoke sends `The capital of France is`,
-`1, 2, 3, 4, 5,` and `def fibonacci(n):` to `/v1/completions` with
-`temperature` 0 and `max_tokens` 32.
+`/v1/completions`, `temperature` 0, `max_tokens` 32; the first 60 characters
+of each output as a Python string literal.
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris. It is located in the north-central part of the count'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `' \n    if n <= 0: \n        return 0 \n    elif n == 1: \n      '` |
+
+The long-prompt smoke checks the prompt length, the completion length and the
+finish reason only; its completion starts with
+`' Here is a detailed report summarizing the ledger, depot by '`.
 
 ### Exceptions
 
 - **Not tested on device:** other TP sizes (TP 4 runs on CPU only), LNC 1,
   more than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
 - **Context and batch:** logits are validated up to a 1,991-token prompt at
-  batch 1 and 4 and a 2,048-token model length; longer contexts are untested
-  (the config allows 1,048,576).
+  batch 1 and 4 and a 2,048-token model length; the long-prompt serve smoke
+  reaches 1,979 positions with no reference comparison. Longer contexts are
+  untested (the config allows 1,048,576).
 - **Not implemented:** image, video and audio input (the vision tower and the
-  audio encoder are not loaded), and the multi-token-prediction layers.
+  audio encoder are not loaded), the multi-token-prediction layers, and the
+  FP8 KV cache (the KV cache is BF16).
 - **Not supported:** prefix caching, chunked and segmented prefill,
   speculative decoding and `inputs_embeds` (all rejected), quantized serving,
   and LoRA.
-- **Not tested:** the FP8 KV cache, non-greedy sampling, asynchronous
-  scheduling and the chat endpoint.
+- **Not tested:** non-greedy sampling, asynchronous scheduling and the chat
+  endpoint.
 - **No dataset evaluation and no performance figures.** The serve outputs are
   not compared with a reference.
 - **Not run:** `XiaomiMiMo/MiMo-V2.5-Pro`, `XiaomiMiMo/MiMo-V2.6-Flash-RL`,
