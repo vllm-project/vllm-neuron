@@ -95,10 +95,11 @@ with segmented prefill off, a `max_num_batched_tokens` below
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 8 at LNC 1 | Covered by `test/integration/test_model.py` (device results pending) |
-| Prompt lengths of 7 and 12 tokens, 16 generated tokens, model length 2048 | Covered by the integration test (device results pending); longer prompts and model lengths other than 2048 are untested |
-| Batch 1 and batch 4 | Covered by the integration test (device results pending) |
+| Text generation, BF16, TP 8 at LNC 1 | Covered by `test/integration/test_model.py` and the `vllm serve` smoke on vLLM Neuron 0.32.0.1.3.0 (`trn2.48xlarge`) |
+| Prompt lengths of 7 and 12 tokens, 16 generated tokens, model length 2048 | Logits covered by the integration test; a 1,454-token prompt with 512 generated tokens ran through `vllm serve` with no reference check; logit accuracy at longer contexts and model lengths other than 2048 are untested |
+| Batch 1 and batch 4 | Covered by the integration test |
 | Padded prefill, segmented prefill, batch-2 decode, padding slots | CPU unit test `test_tiny_model_cpu.py` only |
 | Text weights from `text_model_id`, tied embeddings | CPU unit test `test_tiny_model_cpu.py` only |
 | Audio input | Not implemented |
-| Quantization, FP8 KV cache, LoRA, speculative decoding, prefix caching | Not implemented or untested |
+| Quantization other than BF16, FP8 KV cache, text LoRA, speculative decoding | Not implemented; rejected (see Limits) |
+| Prefix caching (needs segmented prefill), vLLM LoRA adapters | Untested |
