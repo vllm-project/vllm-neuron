@@ -19,8 +19,11 @@ test requires the ``fork`` start method.
 
 Prompts
 -------
-1. ``"The color of the sky is"`` (text, no chat template).
-2. ``"A short summary of the history of the printing press:"`` (text).
+1. ``"The color of the sky is"`` as a text-only request in the checkpoint's
+   chat format, as ``/v1/chat/completions`` sends it. The model gives the text
+   of the message back.
+2. ``"A short summary of the history of the printing press:"`` as a raw
+   completion prompt (no chat template), as ``/v1/completions`` sends it.
 3. An OCR request in the checkpoint's chat format: the 448 x 448 page of
    ``monkeyocrv2_reference.make_ocr_image`` and the instruction
    ``monkeyocrv2_reference.OCR_INSTRUCTION``. The vision encoder runs
@@ -133,9 +136,14 @@ ENCODER_NEURON_CONFIG = {
     "encoder_attention_block_size": VISION_BLOCK,
 }
 
+# The text prompts and their format: "chat" applies the checkpoint's chat
+# template with no image, "raw" tokenizes the text alone. The checkpoint is
+# trained on chat-format requests: as a raw prompt, the sky sentence gets FP32
+# logits whose top two are 0.36 apart at the first generated token, and the
+# CPU BF16 reference picks the other one.
 TEXT_PROMPTS = [
-    "The color of the sky is",
-    "A short summary of the history of the printing press:",
+    ("The color of the sky is", "chat"),
+    ("A short summary of the history of the printing press:", "raw"),
 ]
 # The tokens of the OCR prompt: the chat template, 256 image tokens and the
 # instruction.
@@ -415,13 +423,23 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     ocr_ids = ocr_inputs["input_ids"][0].tolist()
     assert ocr_ids.count(_reference.IMAGE_TOKEN_ID) == _reference.IMAGE_TOKENS
     assert len(ocr_ids) == OCR_PROMPT_TOKENS
-    inputs = [_reference.text_inputs(tokenizer, p) for p in TEXT_PROMPTS]
-    inputs.append(ocr_inputs)
-    # The cache key: a text prompt is keyed by its text, the OCR prompt by its
-    # instruction and the SHA-256 of the page pixels.
-    prompt_keys = TEXT_PROMPTS + [
-        f"{_reference.OCR_INSTRUCTION} [page sha256 {_reference.image_digest(page)}]"
+    inputs = [
+        _reference.chat_inputs(processor, text)
+        if fmt == "chat"
+        else _reference.text_inputs(tokenizer, text)
+        for text, fmt in TEXT_PROMPTS
     ]
+    inputs.append(ocr_inputs)
+    # The cache key: a raw text prompt is keyed by its text, a chat text prompt
+    # by its text and the format, and the OCR prompt by its instruction and the
+    # SHA-256 of the page pixels.
+    prompt_keys = [
+        f"{text} [chat template]" if fmt == "chat" else text
+        for text, fmt in TEXT_PROMPTS
+    ]
+    prompt_keys.append(
+        f"{_reference.OCR_INSTRUCTION} [page sha256 {_reference.image_digest(page)}]"
+    )
 
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
     # even when the checkpoint is a local snapshot.

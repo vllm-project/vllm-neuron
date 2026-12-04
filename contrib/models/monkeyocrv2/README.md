@@ -118,6 +118,11 @@ curl http://127.0.0.1:8000/v1/completions \
     }'
 ```
 
+The checkpoint is trained on chat-format requests that parse document images.
+A raw completion prompt gets no meaningful continuation: greedy decoding
+continues `The capital of France is` with `y전전정정정...`, in the HF model as
+in this folder. A text-only chat request gets the text of the message back.
+
 An OCR request sends the image through `/v1/chat/completions`, here as a
 base64 data URL of a local file. The chat template of the checkpoint puts the
 image placeholder in the prompt:
@@ -236,11 +241,13 @@ checkpoint does not store).
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 8
 and LNC 1 and validates its logits against the HF reference, with three
-prompts at a 2048-token model length, batch 1 and batch 4: the text prompts
-`"The color of the sky is"` (6 tokens) and
-`"A short summary of the history of the printing press:"` (11 tokens), and an
-OCR request with a 448 x 448 page drawn in the test (four lines of text, 1024
-patches, 256 image tokens, 275 prompt tokens). Each prompt generates 16 greedy tokens. The test
+prompts at a 2048-token model length, batch 1 and batch 4:
+`"The color of the sky is"` as a text-only chat request (the checkpoint's
+chat template, 14 tokens),
+`"A short summary of the history of the printing press:"` as a raw
+completion prompt (11 tokens), and an OCR chat request with a 448 x 448
+page drawn in the test (four lines of text, 1024 patches, 256 image tokens,
+275 prompt tokens). Each prompt generates 16 greedy tokens. The test
 asserts `result.passed` of `multi_prompt_logit_validation`, and it checks that
 vLLM expands the image placeholder to the HF processor's token ids. The test
 needs 8 NeuronCores of one `trn2.48xlarge`. It registers the architecture in
@@ -318,7 +325,7 @@ Device results pending.
 | Architecture class | `MonkeyOCRv2ForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | Vision encoder, merger and Qwen3 text decoder with 1D RoPE, BF16 |
 | Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder DP 8 |
-| Context length | `--max-model-len 2048`; the integration test prompts have 6, 11 and 275 (OCR) tokens, plus 16 generated tokens; contexts above 291 tokens are untested |
+| Context length | `--max-model-len 2048`; the integration test prompts have 14 (chat), 11 and 275 (OCR) tokens, plus 16 generated tokens; contexts above 291 tokens are untested |
 | Prefill | One step per prompt (segmented prefill off) |
 | Vision encoder | One 1024-row attention block per image; images up to 448 x 448 pixels (`max_pixels` 200704) |
 | Registration | `pip install -e contrib/models/monkeyocrv2` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
