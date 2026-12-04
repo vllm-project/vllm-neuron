@@ -133,7 +133,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Mamba-2 operations | Covered by `test/unit/test_components.py` against a step-by-step recurrence and `F.conv1d`. |
 | Mamba mixer on state pages, pad tokens and pad rows | Covered by `test/unit/test_components.py` (`test_mamba_mixer_state_pages`, TP 1 on CPU). |
 | Attention prefill with pad slots | Covered by `test/unit/test_components.py` (`test_attention_prefill_pad_slots`). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 with the KV head replicated, batch 1 and batch 2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 1 with the KV head replicated, batch 1 and batch 2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
 | Prompts longer than the two short prompts | Untested for accuracy, up to the 2,048-token model length. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Multi-step (chunked) prefill, segmented prefill, prefix caching | Not supported. The factory refuses them. |

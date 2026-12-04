@@ -2,11 +2,12 @@
 # Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test for PLaMo-2 in CPU mode.
 
-The test runs the full vLLM pipeline on CPU at TP 2 with a random-weight tiny
-checkpoint: registration, the hybrid cache layout of Model Runner V2 (a K/V
-cache for each attention layer and a recurrent state page for each Mamba
-layer, with the attention block sized to hold one state page), weight
-loading, prefill, decode, on-device greedy sampling and the raw-logit return.
+The test runs the full vLLM pipeline on CPU at TP 2 and LNC 1 with a
+random-weight tiny checkpoint: registration, the hybrid cache layout of Model
+Runner V2 (a K/V cache for each attention layer and a recurrent state page for
+each Mamba layer, with the attention block sized to hold one state page),
+weight loading, prefill, decode, on-device greedy sampling and the raw-logit
+return.
 ``test/plamo2_reference.py`` gives the independent reference.
 
 The tiny checkpoint keeps the PLaMo-2 paths (see
@@ -80,6 +81,7 @@ _ENV_OVERRIDES = {
 VOCAB_SIZE = TINY_CONFIG["vocab_size"]
 MAX_TOKENS = 4
 MAX_MODEL_LEN = 256
+LOGICAL_NC_CONFIG = 1
 LINF_RATIO = 5.0
 BASE_FLOOR_FRACTION = 0.01
 
@@ -135,12 +137,16 @@ def _llm(model_dir: str, batch_size: int):
         logprobs_mode="raw_logits",
         # The async sampler output has no logprobs. Use sync scheduling.
         async_scheduling=False,
+        # LNC 1, the degree the model is served at. logical_nc_config
+        # overrides NEURON_LOGICAL_NC_CONFIG, which a Neuron host can set to 2.
+        # The NKI simulator launches each kernel on that many cores.
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": [MAX_MODEL_LEN],
                 "num_seqs_buckets": [batch_size],
                 "on_device_sampling_config": {"all_greedy": True},
-            }
+            },
         },
     )
     try:

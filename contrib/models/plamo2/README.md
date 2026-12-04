@@ -226,9 +226,9 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   11-token prefill padded to 16 tokens and 3 decode steps, with a pad row)
   against the reference; and the attention prefill with pad slots (-1).
 - `test_tiny_e2e.py`: a tiny random-weight PLaMo-2 checkpoint through
-  `LLM(...)` at TP 2 on Model Runner V2: one 37-token prompt, and a 37-token
-  and a 20-token prompt at once, each through the NKI kernels in the simulator
-  and through the torch fallbacks. The raw logits of every vocabulary id are
+  `LLM(...)` at TP 2 and LNC 1 on Model Runner V2: one 37-token prompt, and a
+  37-token and a 20-token prompt at once, each through the NKI kernels in the
+  simulator and through the torch fallbacks. The raw logits of every vocabulary id are
   checked against the FP32 and BF16 reference.
 
 This folder has no module tests.
