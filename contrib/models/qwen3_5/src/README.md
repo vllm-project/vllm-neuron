@@ -32,8 +32,11 @@ and the platform serves the model on Model Runner V2.
   window `[rows, conv_dim]` (`kernel - 1` rows, padded to a whole 8 KB state
   row) second. The layer reads and writes both in one call each with
   `vllm_neuron.functional.recurrent_state` from the recurrent metadata of each
-  step. Pages move between the KV-cache groups, so the state words are written
-  with bit 7 clear: a recycled page read back as BF16 K/V is always finite.
+  step. With prefix caching (vLLM's align mode) a prefill also saves the state
+  after a 128-token-aligned offset in a second write column (the prompt's last
+  block boundary), and a prefix hit resumes from the saved state.
+  Pages move between the KV-cache groups, so the state words are written with
+  bit 7 clear: a recycled page read back as BF16 K/V is always finite.
 
 ## Kernels
 
@@ -80,7 +83,7 @@ falls back to the torch router and `kernels/moe_tkg_hits*.py`). On
 | Text generation, greedy and sampled | Supported |
 | Chunked prefill (segmented, `kv_segment_size_buckets`) | Supported |
 | Batched decode | Supported |
-| Prefix caching | Not supported (vLLM disables it for this model) |
+| Prefix caching (`--enable-prefix-caching`, align mode) | Supported |
 | Speculative decoding (MTP) | Not supported; `mtp.*` weights are not loaded |
 | Vision input | Not supported |
 | MoE checkpoints (`qwen3_5_moe`), TP and EP | Supported |

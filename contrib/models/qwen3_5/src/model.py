@@ -74,6 +74,10 @@ _DECODE_SUB_BLOCK = 32
 _PREFILL_KV_SEGMENT = 2048
 # nkilib attention_tkg's flash-attention tile (``_FA_TILE_SIZE``), used past one tile.
 _DECODE_FA_TILE = 8192
+# Token grid of the DeltaNet prefill checkpoints (prefix caching): the GDN
+# prefill kernel's chunk (128; the torch reference's 64 divides it). A state
+# saved at a multiple of it is the state a cold prefill holds there.
+GDN_CHECKPOINT_ALIGNMENT = 128
 
 _FP8_KV = torch.float8_e4m3fn
 
@@ -1300,6 +1304,10 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                         state_dtypes=dtypes,
                         state_names=("recurrent", "conv"),
                         state_backend_type=MambaAttentionBackendEnum.GDN_ATTN,
+                        # Prefix caching (align mode): one prefill checkpoint,
+                        # on the chunk grid of the GDN prefill kernel.
+                        state_num_prefill_checkpoint_blocks=1,
+                        state_prefill_checkpoint_alignment=GDN_CHECKPOINT_ALIGNMENT,
                     )
                 )
             else:

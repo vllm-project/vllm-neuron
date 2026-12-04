@@ -326,26 +326,46 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # The recurrence runs in float32 whatever the state dtype of the cache.
         return conv[:, : self.conv_kernel_size - 1], rec.float()
 
-    def _write_states(self, meta: dict, conv: torch.Tensor, rec: torch.Tensor) -> None:
-        """Write the final state of each row. Invalid rows point to the null page."""
-        if meta.get(RECURRENT_STATE_CHECKPOINT_EACH_TOKEN, False) or (
-            meta.get("recurrent_state_prefill_checkpoint_offsets") is not None
-        ):
-            raise NotImplementedError(
-                f"{self.layer_name}: recurrent state checkpoints (speculative "
-                "decoding, prefix caching) are not supported."
-            )
+    def _write_state_columns(
+        self, meta: dict, conv: torch.Tensor, rec: torch.Tensor
+    ) -> None:
+        """Write the state checkpoints of each row in one call.
+
+        ``conv`` is ``[B, C, K-1, conv_dim]`` and ``rec`` ``[B, C, H, Dk, Dv]``
+        (or ``[B, K-1, conv_dim]`` / ``[B, H, Dk, Dv]`` for one column); column
+        ``c`` goes to ``recurrent_state_write_page_ids[:, c]``. The columns are
+        what the recurrent metadata asks for (``vllm_neuron.model.kv_cache``):
+        the final state alone (C=1), a prefix-caching prefill checkpoint and the
+        final state (C=2), or the state after each token of a speculative verify
+        row (C=1+K). A column the step does not keep points to the null page,
+        which the write skips.
+        """
         page_ids = meta["recurrent_state_write_page_ids"].to(torch.int32)
-        pad = self.state_cache_layout[1][2][1] - conv.shape[1]  # conv rows past the window
+        columns = rec.shape[1] if rec.dim() == 5 else 1
+        if page_ids.shape[1] != columns:
+            raise ValueError(
+                f"{self.layer_name}: {page_ids.shape[1]} state write columns for "
+                f"{columns} checkpoints"
+            )
+        pad = self.state_cache_layout[1][2][1] - conv.shape[-2]  # conv rows past the window
         conv = conv.to(self.state_dtype)
         if pad:
-            conv = torch.cat([conv, conv.new_zeros(conv.shape[0], pad, conv.shape[2])], dim=1)
+            conv = torch.cat([conv, conv.new_zeros(*conv.shape[:-2], pad, conv.shape[-1])], dim=-2)
         rec = rec.to(self.state_dtype)
         if self.state_pages_read_as_kv:
             rec, conv = _finite_as_bf16(rec), _finite_as_bf16(conv)
         write_mamba_state_pages(
             self.state_cache_bases, self.state_cache_layout, page_ids, (rec, conv)
         )
+
+    def _write_states(self, meta: dict, conv: torch.Tensor, rec: torch.Tensor) -> None:
+        """Write the final state of each row (``conv [B, K-1, C]``, ``rec [B, H, Dk, Dv]``)."""
+        if meta.get(RECURRENT_STATE_CHECKPOINT_EACH_TOKEN, False):
+            raise NotImplementedError(
+                f"{self.layer_name}: per-token recurrent state checkpoints "
+                "(speculative decoding) are not supported yet."
+            )
+        self._write_state_columns(meta, conv, rec)
 
     # ── Shared pieces ────────────────────────────────────────────────────
 
@@ -454,8 +474,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         no-op gates, so the final state is the state after the last real token.
         """
         num_tokens = hidden_states.shape[0]
-        offsets = torch.arange(num_tokens, device=positions.device, dtype=positions.dtype)
-        is_real = (positions - positions[0]) == offsets
+        token_idx = torch.arange(num_tokens, device=positions.device, dtype=positions.dtype)
+        is_real = (positions - positions[0]) == token_idx
         real = is_real.to(torch.float32).unsqueeze(-1)
 
         qkv, z, b, a = self._project(hidden_states)
@@ -468,22 +488,41 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         beta, g = self._gates(b, a)
         beta, g = (beta * real).unsqueeze(0), (g * real).unsqueeze(0)  # [1, T, Hv]
 
+        # Prefix caching (vLLM's align mode): the state after the first
+        # ``offset`` tokens of the chunk is kept too, in write column 0 (the
+        # final state goes to column 1). The offset is a multiple of
+        # ``state_prefill_checkpoint_alignment`` (the kernel's chunk), so the
+        # saved state is the one a cold prefill holds there. Offset 0 = none,
+        # and column 0 is then the null page.
+        offsets = meta.get("recurrent_state_prefill_checkpoint_offsets")
+        if offsets is not None:
+            offsets = offsets.reshape(-1)[:1]  # one sequence per prefill
         if self.gdn_mask_pack is not None and gdn_prefill_reject_reason(q, v) is None:
-            core, new_state = gdn_prefill(q, k, v, g, beta, state, self.gdn_mask_pack)
+            core, new_state = gdn_prefill(
+                q, k, v, g, beta, state, self.gdn_mask_pack, checkpoint_offsets=offsets
+            )
         else:
             q, k = repeat_gdn_key_heads(q, k, self.num_v_heads)
             core, new_state = chunked_gated_delta_rule(
-                q, k, v, g, beta, initial_state=state, chunk_size=_TORCH_CHUNK
+                q, k, v, g, beta, initial_state=state, chunk_size=_TORCH_CHUNK,
+                checkpoint_offsets=offsets,
             )
 
         # The new conv window: the pre-conv rows of the last K-1 real tokens,
-        # continuing the cached window.
+        # continuing the cached window. At a checkpoint, the last K-1 of the
+        # tokens before the offset (same arithmetic selection, no dynamic index).
         window = self.conv_kernel_size - 1
         ones = torch.ones(window, dtype=is_real.dtype, device=is_real.device)
-        new_conv = self._tail_rows(
-            torch.cat([conv_prev[0], qkv], dim=0), torch.cat([ones, is_real]), window
-        )
-        self._write_states(meta, new_conv.unsqueeze(0), new_state)
+        rows_in = torch.cat([conv_prev[0], qkv], dim=0)
+        new_conv = self._tail_rows(rows_in, torch.cat([ones, is_real]), window)
+        if offsets is None:
+            self._write_states(meta, new_conv.unsqueeze(0), new_state)
+        else:
+            before = is_real & (token_idx < offsets.to(token_idx.dtype))
+            ckpt_conv = self._tail_rows(rows_in, torch.cat([ones, before]), window)
+            self._write_state_columns(
+                meta, torch.stack([ckpt_conv, new_conv]).unsqueeze(0), new_state
+            )
 
         core = self._gated_norm(core.reshape(num_tokens, self.num_v_heads, self.head_v_dim), z)
         return core @ self.out_proj_weight

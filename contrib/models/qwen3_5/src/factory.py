@@ -42,10 +42,14 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
 
     is_hybrid: ClassVar[Literal[True]] = True
     has_inner_state: ClassVar[Literal[True]] = True
+    # Prefix caching runs in vLLM's align mode: DeltaNet states are saved at
+    # block ends and at one prefill checkpoint (``deltanet.forward_prefill``).
+    supports_mamba_prefix_caching: ClassVar[Literal[True]] = True
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config) -> list:
-        """Per-rank state geometry of each DeltaNet layer, for the Neuron platform."""
+        """Per-rank state geometry and checkpoint grid of each DeltaNet layer, for
+        the Neuron platform (it must match the model's ``RecurrentLayerSpec``)."""
         from vllm.v1.kv_cache_interface import MambaSpec
 
         from vllm_neuron.model.kv_cache import RecurrentLayerSpec
@@ -59,6 +63,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
                 shapes=layer.state_shapes,
                 dtypes=layer.state_dtypes,
                 mamba_type=layer.state_backend_type,
+                num_prefill_checkpoint_blocks=layer.state_num_prefill_checkpoint_blocks,
+                prefill_checkpoint_alignment=layer.state_prefill_checkpoint_alignment,
             )
             for layer in Qwen3_5ForCausalLM.cache_layer_specs(
                 _text_config(vllm_config), tp_size

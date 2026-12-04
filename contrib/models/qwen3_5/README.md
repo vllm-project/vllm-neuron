@@ -224,6 +224,31 @@ requests as fit at `max_model_len` each, here 3; more need a shorter
 above about 0.62 leaves too little HBM for the runtime (0.69, 1.06M tokens,
 failed allocations once 16 requests ran).
 
+**Prefix caching** (`--enable-prefix-caching` in place of
+`--no-enable-prefix-caching`; vLLM runs hybrid models in its "align" mode). The
+DeltaNet state is saved at block ends and at the prompt's last block boundary
+(a second state write in the prefill's last chunk; the model declares a
+128-token checkpoint grid, the GDN prefill kernel's chunk), and a hit resumes
+both the attention prefix and the DeltaNet state from there. Use a
+`--block-size` that is a multiple of 128 (256 above). On 397B-A17B-FP8 with the
+long-context command above, greedy outputs after a hit equal a cold prefill
+(prompts of 1K to 100K tokens, 32 tokens each; the only splits seen were bf16
+ties), and the time to first token falls to the uncached part:
+
+| prompt | cached tokens | TTFT cold | TTFT hit |
+|---|---|---|---|
+| 4,097 | 4,096 | 1.07 s | 0.40 s |
+| 20,000 | 19,968 | 3.17 s | 0.43 s |
+| 100,000 | 99,840 | 13.6 s | 0.57 s |
+| 128K passkey (chat), new question | 127,744 | 18.1 s | 0.73 s |
+
+Decode speed does not change (1024 / 256: 14.5 ms at concurrency 1, 28.4 ms ITL
+at 16); a prefill step computes the DeltaNet checkpoint with a second GDN kernel
+pass. Two behaviours of vLLM to plan for: by default
+(`--prefix-cache-retention-interval 0`) a later turn hits at the earlier turn's
+prompt boundary, not at the blocks its decode filled; and requests that share a
+prefix but are admitted together all miss (the lookup is at admission).
+
 ## Testing
 
 ```bash
@@ -238,6 +263,6 @@ the HBM share (27B at TP 4 needs 0.65).
 ## Limits
 
 - Text only. The vision tower of the checkpoint is not loaded.
-- No prefix caching and no speculative decoding (MTP).
+- No speculative decoding (MTP).
 - At `max_model_len` 262144 the scheduler runs at most 3 requests at once (see
   the long-context section).
