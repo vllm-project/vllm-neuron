@@ -470,7 +470,7 @@ def test_checkpoint_mapping_matches_hf_save(monkeypatch, tmp_path, tied: bool):
 
 @pytest.fixture
 def single_process_group(tmp_path):
-    """A one-rank gloo process group with a file store (no network port).
+    """A one-rank gloo process group with a file store instead of a TCP store.
 
     The pipelined checkpoint load of the plugin reads the rank from the
     default process group.

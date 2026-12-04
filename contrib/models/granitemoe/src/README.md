@@ -147,28 +147,28 @@ without segmented prefill.
 
 "Device test" means that the device integration test
 (`test/integration/test_model.py`) and the `vllm serve` smokes run the path;
-the validation report in the model folder's `README.md` records their results
-(device results pending). "CPU-tested" means that a CPU-mode test in
-`test/unit/` covers it. "Implemented, not covered" means that no test covers
-the code path. "Not supported" means that the factory or the code refuses it.
+the validation report in the model folder's `README.md` records their results.
+"CPU-tested" means that a CPU-mode test in `test/unit/` covers it.
+"Implemented, not covered" means that no test covers the code path. "Not
+supported" means that the factory or the code refuses it.
 
 | Feature | Status |
 |---|---|
-| BF16 served dtype (FP32 checkpoint) | Device test (pending); the CPU tests serve a BF16 tiny checkpoint in BF16 |
-| TP 4, single node, LNC 2 | Device test at batch 1 and 4 (pending); CPU-tested with a tiny model |
+| BF16 served dtype (FP32 checkpoint) | Device test; the CPU tests serve a BF16 tiny checkpoint in BF16 |
+| TP 4, single node, LNC 2 | Device test at batch 1 and 4; CPU-tested with a tiny model |
 | TP 1 and TP 2 | CPU-tested with a tiny model (the tiny end-to-end test); not run on device |
 | TP 8 | CPU-tested for the shard shapes only; not run on device |
-| Two KV heads per rank (the TP 4 decode) | Device test (pending); CPU-tested |
+| Two KV heads per rank (the TP 4 decode) | Device test; CPU-tested |
 | One KV head per rank (TP 8) | CPU-tested (attention component test); not run on device |
-| Context length | Device test at a 2048-token model length (pending): logits for two one-sentence prompts (6 and 11 tokens), and a serve smoke of about 1,470 tokens that checks only the lengths and the finish reason. Logit accuracy at longer prompts, and model lengths above 2048 (up to the checkpoint's 4096 positions), are untested |
-| Full prefill (`NF.flash_attention`), one step per prompt | Device test (pending); CPU-tested |
+| Context length | Device test at a 2048-token model length: logits for two one-sentence prompts (6 and 11 tokens), and a serve smoke with a 1,448-token prompt and 512 generated tokens (1,960 positions) that checks only the lengths and the finish reason. Logit accuracy at longer prompts, and model lengths above 2048 (up to the checkpoint's 4096 positions), are untested |
+| Full prefill (`NF.flash_attention`), one step per prompt | Device test; CPU-tested |
 | Padding slots (`-1`) in the prefill KV write | CPU-tested (the attention component test) |
 | Segmented prefill (a token budget below the model length) | Implemented, not covered |
 | Chunked prefill without segmented prefill | Not supported (the factory rejects it) |
-| Router kernel (`router_topk`) | Device test (pending; at TP 4 the 2048-token prefill bucket gives 512-token shards, and decode has 1 or 4 tokens, which the gate admits); the gate is CPU-tested, and CPU mode runs the PyTorch path |
-| Experts | Device test (pending; `moe_cte` with `shard_on_block` in prefill, `moe_tkg` in decode); CPU-tested three-way against HF (prefill and decode, with the PyTorch decode experts) |
+| Router kernel (`router_topk`) | Device test (at TP 4 the 2048-token prefill bucket gives 512-token shards, and decode has 1 or 4 tokens, which the gate admits); the gate is CPU-tested, and CPU mode runs the PyTorch path |
+| Experts | Device test (`moe_cte` with `shard_on_block` in prefill, `moe_tkg` in decode); CPU-tested three-way against HF (prefill and decode, with the PyTorch decode experts) |
 | Prefix caching | Not covered: every test disables prefix caching |
-| On-device greedy sampling | Device test (pending); CPU-tested |
+| On-device greedy sampling | Device test; CPU-tested |
 | Structured outputs (logit mask), speculative decoding | Implemented, not covered |
 | Prompt embeddings | Not supported |
 | FP8 KV cache, quantized weights | Not supported (the factory rejects them) |
