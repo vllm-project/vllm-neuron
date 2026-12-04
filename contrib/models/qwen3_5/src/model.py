@@ -22,11 +22,9 @@ is a silent-wrong-output hazard rather than a crash:
   ``THWTHW...`` rather than laid out in chunks.
 
 ``head_dim`` is 256, above the flash-attention kernel's ``MAX_HEAD_DIM`` of 128,
-so the 6 attention layers prefill in torch rather than on the kernel (decode
-uses ``attention_block_tkg``, which takes ``head_dim`` 256). That was
-*expected* to be the performance ceiling; measured, it is not — torch attention is
-6-8% of prefill, because at TP=4 there are only 2 query heads per rank so the
-``[2, seq, seq]`` score matrix is cheap.
+so a single-shot prefill attends in torch. Chunked prefill (``kv_segment_size_buckets``,
+needed for long contexts) runs nkilib's ``attention_segmented_cte``, and decode
+``attention_block_tkg``; both take ``head_dim`` 256.
 
 Model Runner V2 serves the model as a hybrid: attention layers get paged
 ``(k_cache, v_cache)`` ``[blocks, kv_heads, block_size, head_dim]``, and each
@@ -36,6 +34,7 @@ cache (``RecurrentLayerSpec``). Padded rows read and write vLLM's null block 0.
 
 from __future__ import annotations
 
+import functools
 import os
 
 import torch
@@ -71,8 +70,23 @@ LINEAR_ATTENTION = "linear_attention"
 PREFILL_ATTN_BLOCK = 2048
 # Tokens per gathered KV sub-block in decode (Qwen3_5Attention.forward_decode).
 _DECODE_SUB_BLOCK = 32
+# Largest prefix segment of the chunked-prefill kernel (``_prefill_segment``).
+_PREFILL_KV_SEGMENT = 2048
+# nkilib attention_tkg's flash-attention tile (``_FA_TILE_SIZE``), used past one tile.
+_DECODE_FA_TILE = 8192
 
 _FP8_KV = torch.float8_e4m3fn
+
+
+@functools.cache
+def _segmented_cte():
+    """nkilib's ``attention_segmented_cte`` as a traceable op (vllm_neuron's
+    ``segmented_attention`` wrapper caps ``head_dim`` at 128; the kernel takes 512)."""
+    import nki
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from nkilib.core.attention.attention_segmented_cte import attention_segmented_cte
+
+    return wrap_nki(nki.jit()(attention_segmented_cte))
 
 
 def _cache_dtype() -> str:
@@ -202,8 +216,9 @@ class Qwen3_5Attention(nn.Module):
     replicated: ranks 0-1 both hold KV head 0 (matching their Q heads 0-3) and
     ranks 2-3 hold KV head 1.
 
-    Prefill computes attention in torch: ``head_dim`` 256 rules out
-    ``NF.flash_attention``. Decode runs nkilib's ``attention_block_tkg``
+    A single-shot prefill computes attention in torch: ``head_dim`` 256 rules
+    out ``NF.flash_attention``. A chunked prefill runs ``attention_segmented_cte``
+    (``_prefill_chunk_kernel``). Decode runs nkilib's ``attention_block_tkg``
     (``_forward_decode_kernel``) where it applies: it fuses the QKV projection,
     q/k norm, the partial RoPE and paged attention, and handles ``head_dim`` 256;
     the gate and ``o_proj`` stay in torch.
@@ -559,21 +574,159 @@ class Qwen3_5Attention(nn.Module):
         """Chunked prefill: one chunk of one sequence.
 
         ``cached_seq_len`` tokens of the sequence were prefilled by earlier
-        steps. Their keys and values are read from the paged cache, the same
-        flattened ``[blocks * kv_heads, block_size, dim]`` gather as
-        ``forward_decode``, and the chunk's own come from this step's
-        projections: keys are ``[prefix | chunk]``, the prefix visible below
-        ``cached_seq_len`` and the chunk causally. The chunk's K/V are written
-        before the gather: the write only touches positions at or past
-        ``cached_seq_len``, which the gather masks, and gathering the cache as
-        it was before the write made the compiler copy the whole cache (8 ms
-        and 6.6 GB of reads per 128-token chunk on 397B-A17B).
+        steps; the chunk attends to them and causally to itself. The chunk's
+        K/V are written first. On device the attention is nkilib's
+        ``attention_segmented_cte`` (``_prefill_chunk_kernel``), whose loop
+        over the prefix segments stops at ``cached_seq_len``, so a chunk costs
+        what its prefix holds rather than what the block table could hold
+        (``max_model_len`` on prefill).
         """
         cos, sin = position_embeddings
         tokens = hidden_states.shape[0]
         q, k, v, gate = self._qkv(hidden_states, cos, sin)
         self._write_kv(k, v, metadata)
+        if self._use_prefill_kernel(q, metadata):
+            attn_output = self._prefill_chunk_kernel(q, k, v, metadata)
+        else:
+            attn_output = self._prefill_chunk_torch(q, k, v, metadata)
+        attn_output = attn_output.transpose(0, 1).reshape(tokens, self.q_size)
 
+        output = self._finish(attn_output, gate)
+        if self.world_size > 1:
+            output = self.tp_group.reduce_scatter(output, dim=0)
+        return output.contiguous()
+
+    def _prefill_block(self, metadata: dict) -> int:
+        """Token block of the kernel's view of the prefix: divides the cache
+        block (so a prefix-cache hit, which is block-aligned, starts on one) and
+        fits the kernel's 128-partition V tile (a 256-token block fails its
+        trace: "dma_copy dst partition dimension 256 exceeds maximum 128")."""
+        import math
+
+        return math.gcd(metadata["block_size"], 128)
+
+    def _prefill_segment(self, metadata: dict) -> int:
+        """Prefix tokens per iteration of the kernel's segment loop, at most
+        ``_PREFILL_KV_SEGMENT``: at ``head_dim`` 256 an 8192 segment gives wrong
+        attention once there is a prefix (397B shapes: relative error ~1.0 at
+        prefixes 98304 and 253952; 2048 gives 0.0045 at every size)."""
+        return min(int(metadata.get("kv_segment_size") or 0), _PREFILL_KV_SEGMENT)
+
+    def _use_prefill_kernel(self, q: torch.Tensor, metadata: dict) -> bool:
+        """Whether the chunk runs on ``attention_segmented_cte``.
+
+        The kernel takes ``head_dim`` up to 512 in 128 multiples, a chunk that
+        is a multiple of 128 and of its block, and a segment size that its block
+        divides. ``QWEN3_5_PREFILL_ATTN_KERNEL=0`` keeps the torch path.
+        """
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        if os.environ.get("QWEN3_5_PREFILL_ATTN_KERNEL", "1") == "0" or not can_run_kernel(q):
+            return False
+        tokens, vb = q.shape[1], self._prefill_block(metadata)
+        segment = self._prefill_segment(metadata)
+        return (
+            self.head_dim <= 512
+            and self.head_dim % 128 == 0
+            and tokens % 128 == 0
+            and tokens % vb == 0
+            and segment > 0
+            and segment % vb == 0
+        )
+
+    def _prefill_chunk_kernel(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata: dict
+    ) -> torch.Tensor:
+        """``[heads, T, head_dim]`` attention of the chunk on ``attention_segmented_cte``.
+
+        The kernel reads K/V through a block table, from a BF16 cache with
+        blocks of at most 128 tokens that tile its 512-token K tile, so it is
+        handed a contiguous BF16 copy
+        of this sequence's prefix: the table's pages gathered in order (FP8
+        values cast without their scale, which is exact), plus the chunk's own
+        K/V at ``cached_seq_len``, in blocks of ``_prefill_block`` tokens behind
+        an identity table. Each KV head is one "sequence" of the kernel, with its
+        query heads. The gather is as wide as the table; the attention loop is
+        not. With an FP8 cache, q carries the K dequant scale and the output
+        the V one.
+        """
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        tokens, d = q.shape[1], self.head_dim
+        nkh, block_size = self.num_kv_heads_per_rank, self.k_cache.shape[2]
+        num_blocks = self.k_cache.shape[0]
+        fp8 = self.k_cache.dtype == _FP8_KV
+        vb = self._prefill_block(metadata)
+
+        bt = metadata["block_table_tensor"][:1].to(torch.long)
+        blocks = torch.where((bt > 0) & (bt < num_blocks), bt, torch.zeros_like(bt))
+        # Null blocks past the table: the chunk is written at cached_seq_len,
+        # and cached_seq_len + T can pass the table's span by up to T.
+        tail = torch.zeros(1, -(-tokens // block_size), dtype=blocks.dtype, device=blocks.device)
+        blocks = torch.cat([blocks, tail], dim=1)
+        ctx_len = blocks.shape[1] * block_size
+        kv_heads = torch.arange(nkh, device=blocks.device)
+        rows = (blocks.unsqueeze(1) * nkh + kv_heads.view(1, nkh, 1)).reshape(-1)
+        k_flat = self.k_cache.reshape(num_blocks * nkh, block_size, d)
+        v_flat = self.v_cache.reshape(num_blocks * nkh, block_size, d)
+        k_ctx = k_flat[rows].reshape(nkh, ctx_len, d).to(self.dtype)
+        v_ctx = v_flat[rows].reshape(nkh, ctx_len, d).to(self.dtype)
+
+        if fp8:
+            k_new = (k.float() * self.kv_scale[0]).to(self.dtype)
+            v_new = (v.float() * self.kv_scale[1]).to(self.dtype)
+        else:
+            k_new, v_new = k.to(self.dtype), v.to(self.dtype)
+        prior = metadata["cached_seq_len"].reshape(1, 1).to(torch.int32)
+        pos = prior.reshape(1).to(torch.long) + torch.arange(tokens, device=q.device)
+        heads = kv_heads.repeat_interleave(tokens)
+        k_ctx = k_ctx.index_put((heads, pos.repeat(nkh)), k_new.reshape(-1, d))
+        v_ctx = v_ctx.index_put((heads, pos.repeat(nkh)), v_new.reshape(-1, d))
+
+        per_head = ctx_len // vb
+        k_ctx = k_ctx.reshape(nkh * per_head, 1, vb, d)
+        v_ctx = v_ctx.reshape(nkh * per_head, 1, vb, d)
+        table = torch.arange(nkh * per_head, dtype=torch.int32, device=q.device).view(nkh, per_head)
+
+        if fp8:
+            q_in, scale = (q.float() * (self.kv_scale[2] * self.scaling)).to(self.dtype), 1.0
+        else:
+            q_in, scale = q.to(self.dtype), self.scaling
+        out = _segmented_cte()[get_logical_nc_config()](
+            q=q_in,
+            k_cache=k_ctx,
+            v_cache=v_ctx,
+            block_tables=table,
+            prior_tokens=prior,
+            block_size=vb,
+            prior_seg_size=self._prefill_segment(metadata),
+            scale=scale,
+            tp_q=True,
+            tp_out=False,
+            num_q_heads=self.num_kv_groups,
+        )
+        if fp8:
+            out = (out.float() * self.kv_scale[3]).to(self.dtype)
+        return out
+
+    def _prefill_chunk_torch(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata: dict
+    ) -> torch.Tensor:
+        """``[heads, T, head_dim]`` attention of the chunk in torch.
+
+        The prefix keys and values are read from the paged cache, the same
+        flattened ``[blocks * kv_heads, block_size, dim]`` gather as
+        ``forward_decode``, and the chunk's own come from this step's
+        projections: keys are ``[prefix | chunk]``, the prefix visible below
+        ``cached_seq_len`` and the chunk causally. The gather is the whole
+        table and the scores ``[T, table + T]``, so this path is for short
+        tables (CPU, or a kernel-incompatible geometry). The write came before
+        the gather: it only touches positions at or past ``cached_seq_len``,
+        which the gather masks, and gathering the cache as it was before the
+        write made the compiler copy the whole cache (8 ms and 6.6 GB of reads
+        per 128-token chunk on 397B-A17B).
+        """
+        tokens = q.shape[1]
         block_table = metadata["block_table_tensor"][:1].to(torch.long)
         num_blocks, nkh, block_size = self.k_cache.shape[0], self.k_cache.shape[1], self.k_cache.shape[2]
         # -1 (unused tail of the table) and out-of-range ids read the null block.
@@ -608,13 +761,7 @@ class Qwen3_5Attention(nn.Module):
         visible = visible.repeat(groups, 1).unsqueeze(0)
         scores = scores.masked_fill(~visible, float("-inf"))
         attn = torch.softmax(scores, dim=-1).to(values.dtype)
-        attn_output = (attn @ values).reshape(self.num_heads_per_rank, tokens, self.head_dim)
-        attn_output = attn_output.transpose(0, 1).reshape(tokens, self.q_size)
-
-        output = self._finish(attn_output, gate)
-        if self.world_size > 1:
-            output = self.tp_group.reduce_scatter(output, dim=0)
-        return output.contiguous()
+        return (attn @ values).reshape(self.num_heads_per_rank, tokens, self.head_dim)
 
     def _use_decode_kernel(self, hidden_states, block_table, block_size: int) -> bool:
         """Whether decode attention runs on nkilib's ``attention_block_tkg``.
@@ -638,6 +785,11 @@ class Qwen3_5Attention(nn.Module):
             return False
         s_prior = block_table.shape[1] * block_size
         if 2 * self.rotary_half > min(self.head_dim, 128) or s_prior % 512:
+            return False
+        # Past 8K the kernel walks the context in 8K flash-attention tiles, and a
+        # tile must hold whole pages: a 192-token page (397B-A17B, FP8 KV) fails
+        # its trace there. --block-size 256 keeps long contexts on the kernel.
+        if s_prior > _DECODE_FA_TILE and _DECODE_FA_TILE % block_size:
             return False
         # The kernel splits a page into sub-blocks; above 8 tokens they must be
         # a multiple of 8 (2B's 288-token pages split to 18 at a 4608 context).

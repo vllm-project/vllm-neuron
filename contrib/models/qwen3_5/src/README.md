@@ -40,11 +40,18 @@ and the platform serves the model on Model Runner V2.
 `deltanet.py` uses the GDN kernels of `vllm_neuron.functional.gated_delta_net`:
 `gdn_conv1d` (conv + SiLU), `gdn_prefill` (chunked delta rule) and
 `gdn_decode` (one step, fused gated norm). The torch references in the same
-module run when a kernel rejects the shape (for example on CPU). The 6
-attention layers prefill in torch, because head_dim 256 is above the
-flash-attention kernel limit. Decode runs nkilib's `attention_block_tkg`
+module run when a kernel rejects the shape (for example on CPU). A single-shot
+prefill attends in torch, because head_dim 256 is above the flash-attention
+kernel limit. A chunked prefill (`kv_segment_size_buckets`) runs nkilib's
+`attention_segmented_cte` directly (the plugin's wrapper caps head_dim at 128):
+the sequence's pages are gathered into a contiguous BF16 copy behind an identity
+block table (blocks of gcd(block, 128) tokens; FP8 values cast unscaled, the
+scales go on q and the output), and the kernel's loop over 2048-token prefix
+segments stops at the cached length, so a chunk costs what its prefix holds
+(`QWEN3_5_PREFILL_ATTN_KERNEL=0` keeps torch). Decode runs nkilib's `attention_block_tkg`
 (`NF.attention_decode`: QKV, q/k norm, partial RoPE, paged attention) where it
-applies (one KV head per rank, 512-aligned context; `QWEN3_5_DECODE_ATTN_KERNEL=0`
+applies (one KV head per rank, 512-aligned context, and past 8K a page that
+divides its 8192-token flash-attention tile; `QWEN3_5_DECODE_ATTN_KERNEL=0`
 keeps torch); the output gate and `o_proj` stay in torch.
 
 `moe.py` runs the routed experts on the plugin's MoE functions:
