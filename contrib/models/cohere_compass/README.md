@@ -199,10 +199,12 @@ The test has two cases, `test_model_accuracy[1-8192]` and
 `test_model_accuracy[4-8192]`: batch 1 and batch 4 (each prompt in all 4
 rows) at an 8192-token model length, with three prompts: `"The color of the
 sky is"`, `"A short summary of the history of the printing press:"`, and a
-long prompt of 4,480 to 4,736 tokens built in the test file (a weather station
-log with a question about its first readings). The long prompt crosses the
-4,096-token window of the sliding layers in prefill and in every decode step,
-and its answer is reachable only through the full-attention layers.
+long prompt built in the test file (a weather station log with a question
+about its first readings; 4,602 tokens with the pinned tokenizer, and the test
+checks that it has 4,480 to 4,736). The long prompt crosses the 4,096-token
+window of the sliding layers in prefill and in every decode step: from its
+last positions, only the 7 full-attention layers attend to the first lines of
+the log.
 
 The test decodes 16 greedy tokens per prompt and compares the raw logits over
 the 262,144 model ids with FP32 and BF16 passes of the transformers
@@ -266,17 +268,94 @@ are in `test/unit/test_components.py`.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-04)
 
-Device results pending (environment, results, logit validation, serve smoke).
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `CohereLabs/North-Micro-Vision-Instruct` at the pinned revision
+`fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40`. TP 8 at LNC 1 uses 8 of the 128
+logical NeuronCores; each rank holds 0.58 GiB of weights of its 12 GiB of
+HBM.
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU | 38 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-8192]` | TP 8, LNC 1, BF16, batch 1, model length 8,192; prompts of 6, 11 and 4,602 tokens, 16 greedy tokens each, each prompt prefilled in one step | PASSED (237.0 s), two-way validation 3/3 prompts |
+| `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (504.4 s), two-way validation 3/3 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 7,082-token prompt, `max_tokens` 1024, `temperature` 0, `ignore_eos` | passed: 1,024 completion tokens (8,106 of the 8,192 positions) in 17.1 s, `finish_reason` `length` |
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-8192]` | 1/3, `The color of the sky is` | PASSED | 0.0156 at token 9 | 0.0156 at token 9 | 0.0156 at token 9 | 0.0157 at token 10 | none |
+| `[1-8192]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0108 at token 4 | 0.0190 at token 1 | 0.0275 at token 1 | 0.0285 at token 1 | 0.0625 (one divergence, at token 1) |
+| `[1-8192]` | 3/3, the 4,602-token weather station log | PASSED | 0.0082 at token 5 | 0.0107 at token 8 | 0.0332 at token 5 | 0.0332 at token 5 | 0.0000 (two divergences, at tokens 5 and 9) |
+| `[4-8192]` | 1/3, `The color of the sky is` | PASSED | 0.0156 at token 9 (every row) | 0.0156 at token 9 (every row) | 0.0156 at token 9 (every row) | 0.0157 at token 10 (every row) | none |
+| `[4-8192]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0109 at token 4 (every row) | 0.0187 at token 1 (every row) | 0.0273 at token 1 (every row) | 0.0296 at token 1 (every row) | 0.0625 (one divergence in each row, at token 1) |
+| `[4-8192]` | 3/3, the 4,602-token weather station log | PASSED | 0.0080 at token 5 (every row) | 0.0080 at token 5 (every row) | 0.0333 at token 5 (every row) | 0.0333 at token 5 (every row) | none |
+
+Both cases passed on the per-prompt two-way check against the CPU BF16
+reference: 3/3 prompts within `TOL_MAP` and the 1 ULP divergence bound (token
+0 is the first generated token). The divergence value is the gap between
+Neuron's logits for its own token and for the reference token; after a
+divergence the validation continues along the reference tokens. The aggregate
+σ-ratio, 0.9838 (`[1-8192]`) and 0.9821 (`[4-8192]`), is also at most 1.0;
+`agg_bc` is FAIL in both cases. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are
+2/3 in both cases; the test does not assert them. The prompt outside them is
+the long prompt, at generated token 5: there Neuron's error against FP32 is
+2.35x that of the CPU BF16 reference in L∞, and 2.37x (`[1-8192]`) or 2.40x
+(`[4-8192]`) in L2. The CPU BF16 error at that token is also the largest of
+the prompt. On the other 15 tokens of the long prompt the ratio is at most
+1.46x.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens of batch row 0):
+
+| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-8192]` | 1/3 | 0.0229 | 0.0147 | 0.64x | 0.0245 | 0.0157 | 0.64x |
+| `[1-8192]` | 2/3 | 0.0270 | 0.0337 | 1.25x | 0.0302 | 0.0317 | 1.05x |
+| `[1-8192]` | 3/3 | 0.0218 | 0.0512 | 2.35x | 0.0172 | 0.0407 | 2.37x |
+| `[4-8192]` | 1/3 | 0.0229 | 0.0147 | 0.64x | 0.0245 | 0.0157 | 0.64x |
+| `[4-8192]` | 2/3 | 0.0270 | 0.0336 | 1.24x | 0.0302 | 0.0319 | 1.06x |
+| `[4-8192]` | 3/3 | 0.0218 | 0.0513 | 2.35x | 0.0172 | 0.0412 | 2.40x |
+
+#### Serve smoke
+
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
+prompt; the first 60 characters of each output:
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' located in the capital of France,er France is located in th'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
+| `def fibonacci(n):` | `' return n\n\nergebnis = 0\nergebnis = 0\n = 0\n = 0\n = 0\n = 0\nwhi'` |
+
+The long-prompt completion starts
+`' On day 273, the depot in Lima returned 1, the depot in Trom'`.
+
+The requests send the raw prompt without the chat template, and the
+tokenizer adds no `<BOS_TOKEN>` (`add_bos_token` is false in
+`tokenizer_config.json`). The FP32 HF reference of the integration test
+continues its prompts in the same way, for example
+`' blue.er, the sky is blue.er, the sky is blue.'` for `The color of the sky
+is`.
 
 ### Model configuration
 
 | Item | Value |
 |---|---|
 | Implementation | Text decoder and tied LM head of `CohereCompassForConditionalGeneration`, BF16 |
-| Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 8192`; two short prompts and one prompt of 4,480 to 4,736 tokens, plus 16 generated tokens each |
+| Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (8 of the 128 logical NeuronCores; 2 Q heads and 1 KV head per rank) |
+| Context length | `--max-model-len 8192`; in the integration test, prompts of 6, 11 and 4,602 tokens, plus 16 generated tokens each |
 | Prefill | One step per prompt (segmented prefill off) |
 | Sampling | Greedy on-device sampling (`all_greedy`) |
 | Registration | `pip install -e contrib/models/cohere_compass` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -288,9 +367,11 @@ Device results pending (environment, results, logit validation, serve smoke).
 - **Parallelism and hardware.** Only TP 8 at LNC 1 on Trn2 runs on device.
   Other TP sizes (TP 2 only in the CPU tests), LNC 2, more than one node, Trn3
   and other vLLM Neuron versions are untested.
-- **Context length.** Logits are validated up to 4,752 positions at an
-  8,192-token `max_model_len`; longer contexts and other model lengths (the
-  config allows 500,000) are untested.
+- **Context length.** Logits are validated up to 4,618 positions (the
+  4,602-token prompt and 16 generated tokens) at an 8,192-token
+  `max_model_len`. The long-prompt smoke reaches 8,106 positions but checks
+  only the token counts. Longer contexts and other model lengths (the config
+  allows 500,000) are untested.
 - **Prefill and caching.** The device test prefills each prompt in one step;
   chunked and segmented prefill run only in the CPU tests. Prefix caching is
   untested.

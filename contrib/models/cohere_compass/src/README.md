@@ -85,16 +85,15 @@ although the config declares M-RoPE.
 ## Feature Status
 
 Device coverage comes from the vLLM Neuron 0.32.0.1.3.0 run in the validation
-report of `../README.md` (TP 8 and LNC 1 on one `trn2.48xlarge`); the device
-results are pending.
+report of `../README.md` (TP 8 and LNC 1 on one `trn2.48xlarge`).
 
 | Feature | Status |
 |---|---|
-| Text generation | Supported. The integration test validates the logits at TP 8 and LNC 1. |
+| Text generation | Supported. The integration test validates the logits at TP 8 and LNC 1 (3/3 prompts in each case), and the `vllm serve` smoke runs the README command. |
 | Image and video input | Not supported. The vision tower is not implemented, and the factory does not declare vLLM's multimodal interface, so vLLM serves the checkpoint as a text model. |
 | Tensor parallelism | The code supports TP sizes that divide the 16 Q heads, are a divisor or a multiple of the 8 KV heads, and divide the 6144 MLP columns and the 262144-entry vocabulary (TP 1, 2, 4, 8 and 16). The integration test runs TP 8. TP 2 runs in the CPU unit tests with a tiny model; TP 8 is only built there (on the meta device). |
-| Sliding-window attention | The integration test runs a prompt of 4,480 to 4,736 tokens across the 4096-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4. The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
-| Context length | The integration test validates the logits up to 4,752 positions at an 8192-token model length. Longer contexts and other model lengths are untested. |
+| Sliding-window attention | The integration test runs a 4,602-token prompt across the 4096-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4. The `vllm serve` long-prompt smoke runs a 7,082-token prompt and 1,024 decode steps, and checks only the token counts. The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
+| Context length | The integration test validates the logits up to 4,618 positions at an 8192-token model length. The `vllm serve` long-prompt smoke reaches 8,106 positions and checks only the token counts. Longer contexts and other model lengths are untested. |
 | Single-step prefill (segmented prefill off) | The integration test and the serve command use it: each prompt prefills in one step, padded to the 8192-token prefill bucket. |
 | Chunked prefill with segmented prefill | Runs in the CPU unit tests only (a 900-token prompt in two 512-token steps at TP 2), not on Neuron. |
 | Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row. The CPU unit tests also run a batch of two different prompts. Other batch sizes are untested. |
