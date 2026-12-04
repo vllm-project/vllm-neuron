@@ -86,18 +86,18 @@ key.
 "CPU unit tests" are the tests in `test/unit/`, which run in CPU mode
 (`VLLM_NEURON_CPU_MODE=1`); `test_tiny_engine.py` runs the NKI kernels in the
 NKI simulator. "Device" is the integration test and the serve smoke on one
-`trn2.48xlarge` at TP 16 and LNC 1 (see the validation report in
-[../README.md](../README.md)); device results are pending.
+`trn2.48xlarge` at TP 16 and LNC 1 on vLLM Neuron 0.32.0.1.3.0 (see the
+validation report in [../README.md](../README.md)).
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16 compute, BF16 checkpoint | Implemented | Device integration test and serve smoke (pending); CPU unit tests (`test_tiny_engine.py`) |
+| BF16 compute, BF16 checkpoint | Implemented | Device integration test and serve smoke; CPU unit tests (`test_tiny_engine.py`) |
 | Fused QKV loader (`query` + `key_value`) | Implemented | CPU unit tests (`test_layers.py`, `test_tiny_engine.py`) |
-| TP 16 (3 Q heads and 3 KV heads per rank) | Implemented | Device integration test and serve smoke at LNC 1 (pending); CPU unit tests (QKV loader only) |
+| TP 16 (3 Q heads and 3 KV heads per rank) | Implemented | Device integration test and serve smoke at LNC 1; CPU unit tests (QKV loader only) |
 | TP 2 (2 KV heads per rank, per-head block table) | Implemented | CPU unit tests only (`test_tiny_engine.py`) |
 | TP 1, 4, 8 | Implemented where the factory accepts them | Not tested |
-| Short prompts (6 and 11 tokens) with 16 generated tokens, model length 2,048 | Implemented | Device integration test, batch 1 and batch 4 (pending) |
-| One prompt of about 1,700 tokens with 256 generated tokens | Implemented | Device long-prompt serve smoke, no logit validation (pending) |
+| Short prompts (6 and 11 tokens) with 16 generated tokens, model length 2,048 | Implemented | Device integration test, batch 1 and batch 4 |
+| One prompt of 1,711 tokens with 256 generated tokens (1,967 of 2,048 positions) | Implemented | Device long-prompt serve smoke, no logit validation |
 | Context above 2,048 tokens | Accepted up to 8,192 (`training_seqlen`) | Not tested |
 | NTK-scaled RoPE (context above 8,192) | Rejected at construction | CPU unit tests (`test_config.py`) |
 | Pad slots (-1) in prefill and decode | Implemented | CPU unit tests (`test_layers.py`) |
