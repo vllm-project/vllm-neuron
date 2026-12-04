@@ -52,6 +52,7 @@ vllm serve ibm-granite/granite-4.0-tiny-preview \
     --max-model-len 2048 \
     --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
+    --block-size 1024 \
     --no-enable-prefix-caching \
     --no-async-scheduling \
     --additional-config '{"logical_nc_config": 2, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
@@ -68,9 +69,13 @@ vllm serve ibm-granite/granite-4.0-tiny-preview \
 - `"logical_nc_config": 2` sets LNC 2. The BF16 MoE kernels (`moe_block_tkg`
   in decode, `moe_cte` in prefill) run on two physical cores; at LNC 1 the
   plugin runs their fallback paths. vLLM Neuron 0.32 defaults to LNC 1.
-- No `--block-size`: Model Runner V2 sizes the attention block so that one
-  attention page holds one Mamba state page, 800 tokens at TP 2. A requested
-  block size is replaced, with a warning.
+- `--block-size 1024` is required. Model Runner V2 makes the attention block
+  the smallest multiple of the requested block whose page holds one Mamba
+  state page (789 tokens at TP 2), so 1024 gives a 1,024-token block. The
+  decode attention kernel needs a decode context (block-table width times
+  block size) that is a multiple of 256 tokens at LNC 2. The default request
+  gives an 800-token block and, at a 2,048-token model length, a 2,400-token
+  context, which the model refuses when it compiles the decode graph.
 - `--no-enable-prefix-caching` is required: the factory refuses prefix
   caching.
 - `--max-num-batched-tokens` equals the model length, so every prompt is
@@ -111,6 +116,7 @@ llm = LLM(
     max_model_len=2048,
     max_num_batched_tokens=2048,
     max_num_seqs=4,
+    block_size=1024,
     enable_prefix_caching=False,
     async_scheduling=False,
     additional_config={
@@ -167,6 +173,9 @@ model without MoE layers, a `quantization_config` and a `neuron_config`
 quantization other than `bf16`. It also refuses a serving dtype other than
 BF16, a KV cache dtype other than BF16, prefix caching, speculative decoding,
 segmented prefill and a `--max-num-batched-tokens` below `--max-model-len`.
+When it compiles the decode graph, the model refuses a decode context that is
+not a multiple of 128 tokens per logical core (see `--block-size` under
+Usage).
 The model refuses a TP degree that does not divide its head, expert and
 vocabulary sizes or that leaves one KV head on a rank: of TP 1, 2, 4 and 8,
 only TP 1 and TP 2 build the pinned checkpoint.
@@ -223,11 +232,12 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   simulator against the torch paths, the Mamba-2 mixer against the
   transformers mixer over a padded prefill and three decode steps through
   recurrent state pages, the MoE block with the shared MLP against the
-  transformers modules in prefill and in decode, and the attention K/V write
-  with pad slots.
+  transformers modules in prefill and in decode, the attention K/V write
+  with pad slots, and the decode context check.
 - `test_tiny_e2e.py`: a tiny random-weight checkpoint through `LLM(...)` at
-  TP 2 on Model Runner V2: one prompt, and two prompts in one decode batch,
-  through the NKI kernels in the simulator and through the torch fallbacks.
+  TP 2 and LNC 2 on Model Runner V2, with a requested 128-token block: one
+  prompt, and two prompts in one decode batch, through the NKI kernels in the
+  simulator and through the torch fallbacks.
   The raw logits of every vocabulary id are checked against FP32 and BF16
   transformers references.
 

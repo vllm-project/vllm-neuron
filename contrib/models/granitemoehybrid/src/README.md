@@ -64,8 +64,12 @@ TP 2. The conv inputs are BF16 values, so their FP32 storage is exact.
   invalid page read zeros. A pad row writes the null page, and that write is
   dropped.
 - `get_mamba_specs_from_config` of the factory declares the same state page.
-  The platform sizes the attention block from it, so that one attention page
-  holds one state page: 800 tokens at TP 2.
+  The platform sizes the attention block from it: the smallest multiple of
+  the requested `--block-size` whose page holds one state page (789 tokens at
+  TP 2). The decode attention kernel reads the decode context in 128-token
+  tiles on each logical core, so the model refuses a context that is not a
+  multiple of 128 × LNC tokens. The tests and the serve command request
+  1,024-token blocks; the default request gives 800-token blocks.
 - A prefill step has one request. Its pad tokens (position 0, after the last
   real token) get `dt = 0`, so they leave the SSM state unchanged, and the new
   conv state is the last 3 inputs up to the last real token.
@@ -135,7 +139,8 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Mamba-2 mixer prefill and decode through state pages | Covered on CPU by `test/unit/test_components.py` (TP 1, against the transformers mixer in FP32 and BF16, with a cold read, a pad row and a page that is not written). |
 | MoE block and shared MLP | Covered on CPU by `test/unit/test_components.py` (prefill and decode, against the transformers modules). |
 | Attention K/V write with pad slots | Covered on CPU by `test/unit/test_components.py`. |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 2 and LNC 2, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
+| Decode context check (a multiple of 128 tokens per logical core) | Covered on CPU by `test/unit/test_components.py` (`test_decode_context_check`). |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 2, Model Runner V2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 2 and LNC 2, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
 | Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
 | Model lengths other than 2,048 | Untested. The checkpoint config allows 131,072 positions. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |

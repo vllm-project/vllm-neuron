@@ -73,6 +73,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -99,6 +100,10 @@ _ALL_EXPERT_THRESHOLD = 1.0
 
 # Block size of the blockwise MoE prefill kernel.
 _MOE_BLOCK_SIZE = 256
+
+# The NKI decode attention reads the decode context in tiles of this many
+# tokens on each logical core.
+_DECODE_CONTEXT_TILE = 128
 
 
 def _is_decode(attn_metadata: dict, layer_name: str) -> bool:
@@ -148,6 +153,41 @@ def check_tp_size(config: GraniteMoeHybridConfig, world_size: int) -> None:
             f"TP {world_size} gives {kv_heads // world_size} KV head on each rank. "
             "GraniteMoeHybrid on Neuron needs at least 2 KV heads on each rank. "
             f"Use a TP size of {kv_heads // 2} or less."
+        )
+
+
+def check_decode_context(s_prior: int, block_size: int, lnc: int | None = None) -> None:
+    """Refuse a decode context that the NKI decode attention cannot tile.
+
+    The decode context is the block-table width times the block size. The
+    decode kernel splits it over the logical cores in 128-token tiles, so it
+    must be a multiple of ``128 * LNC``. Model Runner V2 makes the attention
+    block a multiple of the requested ``--block-size`` that holds one Mamba
+    state page. With the default block, the pinned checkpoint gets an
+    800-token block, so a 2,048-token model length gives a 2,400-token
+    context. A requested block that is a multiple of ``128 * LNC`` always
+    gives a valid context.
+
+    Args:
+        s_prior: The decode context in tokens.
+        block_size: The attention block size in tokens.
+        lnc: The logical NeuronCore degree. None reads the process degree.
+
+    Raises:
+        ValueError: The context is not a multiple of ``128 * LNC``.
+
+    Example:
+        >>> check_decode_context(2048, 1024, lnc=2)
+    """
+    if lnc is None:
+        lnc = get_logical_nc_config()
+    multiple = _DECODE_CONTEXT_TILE * lnc
+    if s_prior % multiple:
+        raise ValueError(
+            f"The decode context is {s_prior} tokens ({s_prior // block_size} "
+            f"blocks of {block_size} tokens). The NKI decode attention at LNC "
+            f"{lnc} needs a multiple of {multiple} tokens. Set --block-size to "
+            f"a multiple of {multiple}, for example 1024."
         )
 
 
@@ -382,14 +422,19 @@ class GraniteMoeHybridAttention(nn.Module):
             half_d, B, S_decode, dtype=self.dtype, device=hidden_states.device
         )
 
+        s_prior = max_blocks_per_seq * block_size
+        check_decode_context(s_prior, block_size)
+        # The kernel folds the KV heads into the batch. kv_heads gives the mask
+        # the same folded geometry, so both use the same block length.
         attention_mask = NF.gen_attention_decode_mask(
             pos_ids=positions.view(1, B * S_decode).to(torch.float32),
             bs=B,
             q_head=self.num_attention_heads_per_rank,
             s_active=S_decode,
-            s_prior=max_blocks_per_seq * block_size,
+            s_prior=s_prior,
             start_pos=None,
             block_len=block_size,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
         active_blocks_table = build_per_head_block_table(block_table, nkh).to(
             torch.int32

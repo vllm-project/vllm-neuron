@@ -17,6 +17,8 @@
    the transformers MoE block and shared MLP, in prefill and in decode.
 6. ``test_attention_prefill_pad_slots``: a prefill K/V write with pad slots
    (-1) writes the real slots and leaves the last cache block unchanged.
+7. ``test_decode_context_check``: the decode context check accepts a context
+   that is a multiple of 128 tokens per logical core and refuses the others.
 
 The transformers modules are the reference in FP32 and in BF16. The error of
 the implementation against FP32 must be at most 5x the BF16 reference error,
@@ -398,3 +400,29 @@ def test_attention_prefill_pad_slots(monkeypatch):
         torch.testing.assert_close(attn.k_cache[1, :, i], k[i])
     assert (attn.k_cache[-1] == 7.0).all() and (attn.v_cache[-1] == 7.0).all()
     assert (attn.k_cache[2:3] == 0).all()
+
+
+# =============================================================================
+# 7. Decode context check
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "s_prior, block_size, lnc, ok",
+    [
+        (2048, 1024, 2, True),
+        (2400, 800, 2, False),
+        (2688, 896, 2, False),
+        (2688, 896, 1, True),
+        (256, 64, 2, True),
+    ],
+    ids=["1024x2-lnc2", "800x3-lnc2", "896x3-lnc2", "896x3-lnc1", "64x4-lnc2"],
+)
+def test_decode_context_check(s_prior: int, block_size: int, lnc: int, ok: bool):
+    """The decode context must be a multiple of 128 tokens per logical core."""
+    check = src_module("model").check_decode_context
+    if ok:
+        check(s_prior, block_size, lnc=lnc)
+    else:
+        with pytest.raises(ValueError, match="Set --block-size to a multiple of"):
+            check(s_prior, block_size, lnc=lnc)

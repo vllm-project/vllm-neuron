@@ -2,12 +2,18 @@
 # Created by Neuron Agentic Development (NAD)
 """Tiny end-to-end test for GraniteMoeHybrid in CPU mode.
 
-The test runs the full vLLM pipeline on CPU at TP 2 with a random-weight tiny
-checkpoint: registration, the hybrid cache layout of Model Runner V2 (a K/V
-cache for each attention layer and a recurrent state page for each Mamba
-layer, with the attention block sized to hold one state page), weight
-loading, prefill, decode, on-device greedy sampling and the raw-logit return.
-The transformers ``GraniteMoeHybridForCausalLM`` is the reference.
+The test runs the full vLLM pipeline on CPU at TP 2 and LNC 2 with a
+random-weight tiny checkpoint: registration, the hybrid cache layout of Model
+Runner V2 (a K/V cache for each attention layer and a recurrent state page for
+each Mamba layer, with the attention block sized to hold one state page),
+weight loading, prefill, decode, on-device greedy sampling and the raw-logit
+return. The transformers ``GraniteMoeHybridForCausalLM`` is the reference.
+
+The engine requests a 128-token KV block, as the serve command requests its
+block. The tiny state page needs a 64-token block, so the requested block is
+kept, and each request reads a 2-block (256-token) decode context. LNC 2 is
+the degree of the device test; at LNC 2 the decode MoE runs the
+``moe_block_tkg`` kernel in the simulator lane.
 
 The tiny checkpoint keeps the GraniteMoeHybrid paths (see
 ``granitemoehybrid_test_utils.TINY_CONFIG``): Mamba layers 0, 2 and 3 and
@@ -80,6 +86,8 @@ _ENV_OVERRIDES = {
 VOCAB_SIZE = TINY_CONFIG["vocab_size"]
 MAX_TOKENS = 4
 MAX_MODEL_LEN = 256
+BLOCK_SIZE = 128
+LOGICAL_NC_CONFIG = 2
 LINF_RATIO = 5.0
 BASE_FLOOR_FRACTION = 0.01
 
@@ -128,17 +136,19 @@ def _llm(model_dir: str, batch_size: int):
         tensor_parallel_size=TINY_TP,
         enable_prefix_caching=False,
         skip_tokenizer_init=True,
+        block_size=BLOCK_SIZE,
         num_gpu_blocks_override=16,
         max_logprobs=-1,
         logprobs_mode="raw_logits",
         # The async sampler output has no logprobs. Use sync scheduling.
         async_scheduling=False,
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": [MAX_MODEL_LEN],
                 "num_seqs_buckets": [batch_size],
                 "on_device_sampling_config": {"all_greedy": True},
-            }
+            },
         },
     )
     try:

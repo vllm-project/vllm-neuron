@@ -100,6 +100,14 @@ TENSOR_PARALLEL_SIZE = DEVICE_TP
 # LNC 1.
 LOGICAL_NC_CONFIG = 2
 
+# The requested KV block size. Model Runner V2 makes the attention block the
+# smallest multiple of the requested block whose page holds one Mamba state
+# page (789 tokens at TP 2), so 1024 gives a 1,024-token block and a
+# 2,048-token decode context. The decode attention kernel needs a context that
+# is a multiple of 256 tokens at LNC 2; the default 32-token request gives an
+# 800-token block and a 2,400-token context.
+BLOCK_SIZE = 1024
+
 # Deterministic results across runs.
 torch.manual_seed(42)
 
@@ -216,10 +224,10 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #     and deterministic, so a rerun compares the same token sequence.
     #
     # max_num_batched_tokens equals seq_len, so each prompt prefills in one
-    # step. Model Runner V2 sizes the attention block so that one attention
-    # page holds one Mamba state page. The two bucket lists pin compilation to
-    # the one prefill shape and the one decode batch this case uses.
-    # logical_nc_config overrides NEURON_LOGICAL_NC_CONFIG.
+    # step. block_size is the requested KV block (see BLOCK_SIZE). The two
+    # bucket lists pin compilation to the one prefill shape and the one decode
+    # batch this case uses. logical_nc_config overrides
+    # NEURON_LOGICAL_NC_CONFIG.
     llm = LLM(
         model=model_path,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
@@ -227,6 +235,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         max_model_len=seq_len,
         max_num_batched_tokens=seq_len,
         max_num_seqs=batch_size,
+        block_size=BLOCK_SIZE,
         max_logprobs=-1,
         logprobs_mode="raw_logits",
         enable_prefix_caching=False,
