@@ -97,13 +97,13 @@ match the config and tokenizer that vLLM read.
 
 "Device test" means that the integration test of this folder (TP 16 at LNC 1
 on one `trn2.48xlarge`, vLLM Neuron 0.32.0.1.3.0) or its `vllm serve` smoke
-runs the path; the device results are pending (see the Validation report in
-the model folder's `README.md`).
+ran the path in the run that the Validation report in the model folder's
+`README.md` describes.
 
 | Feature | Status |
 | --- | --- |
-| Text generation with the query LoRA, YaRN RoPE and the group-limited router | Device test, and CPU tests (`test_tiny_model.py`; `test_tiny_e2e.py` with default RoPE) |
-| Segmented prefill | Device test and CPU tests. In the integration test every prompt fits in one 1,024-token step; a multi-step prefill runs on device only in the long-prompt serve smoke, which checks lengths only |
+| Text generation with the query LoRA, YaRN RoPE and the group-limited router | Device test (logits of prompts of 24 and 11 tokens at batch 1 and 4, and the serve smoke), and CPU tests (`test_tiny_model.py`; `test_tiny_e2e.py` with default RoPE) |
+| Segmented prefill | Device test and CPU tests. In the integration test every prompt fits in one 1,024-token step; a multi-step prefill runs on device only in the long-prompt serve smoke (a 1,451-token prompt in two steps), which checks lengths only |
 | Full prefill (segmented prefill off) | CPU only (`test_tiny_model.py`) |
 | Direct `q_proj` (`q_lora_rank` null) with default RoPE | CPU only (`test_tiny_model.py`, `test_loading.py`) |
 | Router (expert groups, top-k) and MoE block with EP | Checked on CPU against the HF modules at TP 4 (`test_components.py`) |
@@ -111,7 +111,7 @@ the model folder's `README.md`).
 | Checkpoint mappings and `load_weights` | Checked on CPU (`test_loading.py`: the mappings at TP 16 on the meta device, every shard of tiny checkpoints at TP 4) |
 | Greedy on-device sampling, full-vocabulary raw logits | Device test and CPU tests |
 | Model lengths above 2,048, positions past `original_max_position_embeddings` (4,096) | Untested |
-| Prefix caching, non-greedy on-device sampling | Untested |
+| Prefix caching, non-greedy on-device sampling, asynchronous scheduling, batch sizes other than 1 and 4 | Untested |
 | Multi-token prediction layers, speculative decoding | Not implemented; `forward` rejects `spec_decode_metadata` |
 | Quantized checkpoints (for example FP8 block-quantized weights), FP8 KV cache | Not supported (the factory rejects them) |
 | LoRA, data parallelism | Not implemented |
