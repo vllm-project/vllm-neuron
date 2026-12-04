@@ -189,6 +189,50 @@ def _vis_win_chunks(rows: int) -> int:
     return max_window_chunks(rows, WIN_CHUNK)
 
 
+# The decode kernels shard a sliding-window table's prior tokens across the LNC=2
+# programs; each shard must be a multiple of 128 tokens, so the whole table must be a
+# multiple of 256 tokens. vllm-neuron's runner pads the trimmed table only to 128 tokens
+# (window 2048 + one block at block size 32 gives 68 blocks = 2176 tokens), which the
+# kernels reject (NCC_INKI016). The model pads it here with the DMA-skip sentinel (-1):
+# the padded columns sit after the real blocks, past every position of the trimmed
+# frame, so the causal mask hides them and no KV is read for them.
+# MUSE_GLIMMER_SWA_TABLE_TOKENS raises the pad target (for example 4096, which lets
+# the decode kernel move larger KV DMA chunks); it must stay <= max_model_len.
+SWA_TABLE_TOKENS_ENV = "MUSE_GLIMMER_SWA_TABLE_TOKENS"
+_PAD_BLOCK = -1
+
+
+def _swa_table_tokens() -> int:
+    v = int(os.environ.get(SWA_TABLE_TOKENS_ENV, "256"))
+    if v % 256:
+        raise ValueError(f"{SWA_TABLE_TOKENS_ENV}={v} must be a multiple of 256")
+    return v
+
+
+_SWA_TABLE_TOKENS = _swa_table_tokens()
+
+
+def _pad_swa_decode_table(
+    table: torch.Tensor, block_size: int, cache: dict
+) -> torch.Tensor:
+    """Pad a trimmed sliding-window block table to a multiple of the table alignment
+    (and at least _SWA_TABLE_TOKENS tokens). Cached per step in ``cache``."""
+    key = ("_mg_swa_tbl", id(table))
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    n = table.shape[-1]
+    per = max(1, 256 // block_size)
+    want = max(-(-n // per) * per, _SWA_TABLE_TOKENS // block_size)
+    out = (
+        table
+        if want == n
+        else torch.nn.functional.pad(table, (0, want - n), value=_PAD_BLOCK)
+    )
+    cache[key] = out
+    return out
+
+
 def _swa_ring_on() -> bool:
     # The SWA ring is a runner/scheduler feature that a released vllm-neuron may
     # not have yet; without it the model uses the trimmed SWA frame.
@@ -1003,6 +1047,8 @@ class MuseGlimmerAttention(nn.Module):
         slot_mapping = meta["slot_mapping"]
         block_size = meta["block_size"]
         block_table = meta["block_table_tensor"]
+        if self.sliding_window is not None:
+            block_table = _pad_swa_decode_table(block_table, block_size, attn_metadata)
 
         B = block_table.shape[0]
         tokens, hidden = hidden_states.shape
