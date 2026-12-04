@@ -95,8 +95,8 @@ optimization level, the model asks for `-O3` on the decode graph
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 8 at LNC 1 on Trn2 | `test/integration/test_model.py` (batch 1 and 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each); device results pending |
-| Contexts above the 27 tokens of the logit test | Untested for accuracy. Model lengths above 2048 tokens are untested |
+| Text generation, BF16, TP 8 at LNC 1 on Trn2 | Passed on vLLM Neuron 0.32.0.1.3.0: `test/integration/test_model.py` (batch 1 and 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each), and the `vllm serve` runs of the model README's validation report |
+| Contexts above the 27 tokens of the logit test | Untested for accuracy. The `vllm serve` long-prompt run (a 1,452-token prompt and 512 generated tokens, 1,964 positions) checks only the token counts. Model lengths above 2048 tokens are untested |
 | Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
 | FP32-output projections | Covered by `test/unit/test_fp32_projections.py` (torch paths, and kernel paths in the NKI simulator) |
 | Weight mappings and TP 8 shards | Covered by `test/unit/test_loading.py` |
