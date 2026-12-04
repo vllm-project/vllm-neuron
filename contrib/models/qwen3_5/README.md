@@ -177,6 +177,53 @@ step, so use it for long contexts. The DeltaNet states stay FP32: a BF16 state
 | BF16 | 12.9 ms | 24.7 / 38.4 ms | 298 |
 | FP8 | 14.5 ms | 26.0 / 38.5 ms | 304 |
 
+**Long context** (`max_model_len` 262144, the checkpoint's native
+`max_position_embeddings`; rope theta 1e7, no scaling). Use the FP8 KV cache,
+256-token blocks (`--block-size 256`: past 8K the decode kernel walks the
+context in 8192-token tiles that must hold whole pages, and the default
+192-token page does not divide them), decode context buckets (`max_model_len`
+itself is the last one), and 8192-token prefill chunks with a 2048 bucket for
+short prompts:
+
+```bash
+VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.55 \
+vllm serve <dir>/Qwen3.5-397B-A17B-neuron-fp8 \
+    --tensor-parallel-size 64 --enable-expert-parallel \
+    --max-model-len 262144 --max-num-seqs 16 --max-num-batched-tokens 8192 \
+    --kv-cache-dtype fp8 --block-size 256 \
+    --no-enable-prefix-caching --limit-mm-per-prompt '{"image": 0, "video": 0}' \
+    --additional-config '{"logical_nc_config": 2, "neuron_config": {"ep_degree": 8,
+        "num_seqs_buckets": [1, 4, 16], "fp8_packed_kv": true,
+        "decode_context_length_buckets": [8192, 32768, 98304],
+        "kv_segment_size_buckets": [2048], "num_batched_tokens_buckets": [2048, 8192]}}'
+```
+
+Each prefill chunk attends to its prefix with nkilib's `attention_segmented_cte`,
+whose segment loop stops at the cached length, so a chunk costs what its prefix
+holds. A passkey hidden at 10%, 50% or 90% of a 32K, 64K, 128K or 250K-token
+chat prompt is answered 12/12. `vllm bench serve` (random prompts; the
+concurrency-16 row was measured with the plugin scheduler's admission limit
+raised to 16 by a local change, see below):
+
+| input / output | concurrency | TTFT | TPOT | ITL |
+|---|---|---|---|---|
+| 1024 / 256 | 1 | 0.40 s | 14.5 ms | 14.5 ms |
+| 1024 / 256 | 16 | 3.3 s | 39.5 ms | 28.4 ms |
+| 32768 / 128 | 1 | 4.3 s | 17.1 ms | 17.4 ms |
+| 32768 / 128 | 4 | 10.4 s | 76.2 ms | 27.9 ms |
+| 131072 / 128 | 1 | 18.0 s | 22.1 ms | 23.0 ms |
+| 250000 (passkey) / 8 | 1 | 36.8 s | | |
+
+TPOT at concurrency 4 and above includes the decode steps the scheduler holds
+back while another request prefills. The first start compiles two prefill and
+12 decode graphs (about 50 minutes).
+
+The KV cache holds 846,416 tokens. The plugin's scheduler admits only as many
+requests as fit at `max_model_len` each, here 3; more need a shorter
+`max_model_len` or a larger cache. `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`
+above about 0.62 leaves too little HBM for the runtime (0.69, 1.06M tokens,
+failed allocations once 16 requests ran).
+
 ## Testing
 
 ```bash
@@ -192,3 +239,5 @@ the HBM share (27B at TP 4 needs 0.65).
 
 - Text only. The vision tower of the checkpoint is not loaded.
 - No prefix caching and no speculative decoding (MTP).
+- At `max_model_len` 262144 the scheduler runs at most 3 requests at once (see
+  the long-context section).
