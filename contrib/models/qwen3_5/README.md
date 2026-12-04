@@ -271,6 +271,14 @@ the HBM share (27B at TP 4 needs 0.65).
 - No speculative decoding (MTP).
 - At `max_model_len` 262144 the plugin's scheduler runs at most 3 requests at
   once (see the long-context section).
+- Qwen3.5-397B-A17B-FP8 (TP 64): decode steps of 8 or 16 requests give tokens
+  that differ from the same requests decoded one at a time, beyond bf16 ties
+  (9 of 16 prompts split within 5 tokens at confident positions); 4 requests
+  match. It does not depend on the KV dtype, the decode attention (kernel or
+  torch), the MoE path (fused, hits or torch) or the GDN decode (kernel or
+  torch), and 2B (TP 4) and 35B-A3B (TP 16) are not affected. Until it is
+  fixed, serve 397B-A17B with `--max-num-seqs 4` and `num_seqs_buckets`
+  `[1, 4]` where outputs matter; the concurrency-16 rows above measure speed.
 - Model Runner V2 keeps a dense K/V buffer for each attention layer next to
   the shared KV pool of this hybrid model, so an attention token costs twice
   its K/V bytes.
