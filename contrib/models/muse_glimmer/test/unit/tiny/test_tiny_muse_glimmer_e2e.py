@@ -120,11 +120,13 @@ def test_greedy_matches_hf(
     """
     monkeypatch.setenv("MUSE_GLIMMER_IMPL", impl)
     if impl == "optimized":
-        # The optimized path calls NKI kernels. Under the NKI CPU simulator, the
-        # qkv_proj kernel's pre-RoPE QK RMSNorm without RoPE (the NoPE global
-        # layers) does not normalize Q/K to unit RMS, so the tokens drift. The
-        # torch fallbacks of the same calls are checked here; the kernels
-        # themselves are checked on Trainium.
+        # The optimized path calls NKI kernels. Under the NKI CPU simulator
+        # (nki 0.7 / 0.8), the qkv_proj kernel's pre-RoPE QK RMSNorm without RoPE
+        # (the NoPE global layers) returns Q/K with RMS ~1.14 instead of 1.0,
+        # so the tokens drift. On trn2 the same kernel call normalizes correctly
+        # (RMS 1.000, max diff to torch 0.016 in bf16), so this is a simulator
+        # difference. Check the torch fallbacks here; the kernels are checked
+        # on Trainium.
         monkeypatch.setenv("NKI_SIMULATOR", "0")
     import muse_glimmer_neuron
 
