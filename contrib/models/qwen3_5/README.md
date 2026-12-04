@@ -219,8 +219,13 @@ back while another request prefills. The first start compiles two prefill and
 12 decode graphs (about 50 minutes).
 
 The KV cache holds 846,416 tokens. The plugin's scheduler admits only as many
-requests as fit at `max_model_len` each, here 3; more need a shorter
-`max_model_len` or a larger cache. `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`
+requests as fit at `max_model_len` each, here 3, so concurrency above 3 needs a
+shorter `max_model_len` or a scheduler that admits by the blocks requests
+actually hold. With the admission limit raised to 16 (a local scheduler change,
+proposed to vLLM Neuron separately), the server runs 16 requests of 1K or 32K
+tokens (ITL 28.4 / 58.3 ms) and, with prefix caching, 32 requests of 62K tokens
+at concurrency 16, more than the cache holds: once it is full the scheduler keeps
+the rest waiting for blocks, and all requests complete. `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`
 above about 0.62 leaves too little HBM for the runtime (0.69, 1.06M tokens,
 failed allocations once 16 requests ran).
 
@@ -264,5 +269,8 @@ the HBM share (27B at TP 4 needs 0.65).
 
 - Text only. The vision tower of the checkpoint is not loaded.
 - No speculative decoding (MTP).
-- At `max_model_len` 262144 the scheduler runs at most 3 requests at once (see
-  the long-context section).
+- At `max_model_len` 262144 the plugin's scheduler runs at most 3 requests at
+  once (see the long-context section).
+- Model Runner V2 keeps a dense K/V buffer for each attention layer next to
+  the shared KV pool of this hybrid model, so an attention token costs twice
+  its K/V bytes.
