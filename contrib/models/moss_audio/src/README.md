@@ -111,12 +111,13 @@ a multimodal model from its own model list
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Implemented; integration test at TP 8, LNC 1, `trn2.48xlarge` (device results pending) |
-| One-step prefill (segmented prefill off) | Implemented; integration test (device results pending); CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
+| BF16 text generation | Implemented; `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]` passed at TP 8, LNC 1 on a `trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0 |
+| One-step prefill (segmented prefill off) | Implemented; integration test (prompts of 6 and 11 tokens) and the long-prompt serve smoke (1,447 tokens, no reference check); CPU: `test/unit/test_tiny_model_cpu.py`, `test/unit/test_tiny_e2e.py` |
 | Segmented prefill | Implemented; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Implemented; batch-4 integration case `test_model_accuracy[4-2048]` (device results pending); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Contexts beyond the two short test prompts; model length beyond 2048 tokens (up to 40960) | Untested |
-| On-device greedy sampling | Integration test (device results pending) |
+| Batch decode | Implemented; batch-4 integration case `test_model_accuracy[4-2048]` passed; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Contexts beyond the two short test prompts (27 positions) | Logit accuracy untested; the long-prompt serve smoke reaches 1,959 of the 2,048 positions with no reference check |
+| Model length beyond 2048 tokens (up to 40960) | Untested |
+| On-device greedy sampling | Integration test (`all_greedy`), both cases passed |
 | Non-greedy on-device sampling | Untested |
 | Audio input | Not implemented |
 | Quantization, FP8 KV cache | Not implemented |
