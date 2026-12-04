@@ -181,6 +181,19 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
         return out
 
 
+def _hf_mm_data(mm_items: MultiModalDataItems):
+    """Processor data and passthrough data of the items (vLLM 0.29 ``_get_hf_mm_data``,
+    which vLLM 0.32 removed)."""
+    processor_data: dict[str, object] = {}
+    passthrough_data: dict[str, object] = {}
+    for items in mm_items.values():
+        if not items:
+            continue
+        processor_data.update(items.get_processor_data())
+        passthrough_data.update(items.get_passthrough_data())
+    return processor_data, passthrough_data
+
+
 class MuseGlimmerMultiModalProcessor(
     BaseMultiModalProcessor[MuseGlimmerProcessingInfo]
 ):
@@ -189,16 +202,18 @@ class MuseGlimmerMultiModalProcessor(
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
+        # vLLM 0.32 names the second argument ``hf_kwargs`` (0.29: hf_processor_mm_kwargs).
+        hf_processor_mm_kwargs = hf_kwargs
         valid = mm_items.select(
             {k for k, c in mm_items.get_all_counts().items() if c > 0}
         )
-        mm_data, passthrough = self._get_hf_mm_data(valid)
+        mm_data, passthrough = _hf_mm_data(valid)
         mm_data = dict(mm_data)
         videos = mm_data.pop("videos", None) or []
         if not videos:
-            return super()._apply_hf_processor_main(mm_items, hf_processor_mm_kwargs)
+            return super()._apply_hf_processor_main(mm_items, hf_kwargs)
 
         ctx = self.info.ctx
         hf_proc = self.info.get_hf_processor(**hf_processor_mm_kwargs)

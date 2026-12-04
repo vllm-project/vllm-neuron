@@ -212,25 +212,16 @@ def _swa_table_tokens() -> int:
 _SWA_TABLE_TOKENS = _swa_table_tokens()
 
 
-def _pad_swa_decode_table(
-    table: torch.Tensor, block_size: int, cache: dict
-) -> torch.Tensor:
-    """Pad a trimmed sliding-window block table to a multiple of the table alignment
-    (and at least _SWA_TABLE_TOKENS tokens). Cached per step in ``cache``."""
-    key = ("_mg_swa_tbl", id(table))
-    hit = cache.get(key)
-    if hit is not None:
-        return hit
+def _pad_swa_decode_table(table: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Pad a trimmed sliding-window block table to a multiple of 256 tokens (and at
+    least _SWA_TABLE_TOKENS). Shapes only: no Python state keyed on the tensor, so
+    Dynamo does not guard on the table object."""
     n = table.shape[-1]
     per = max(1, 256 // block_size)
     want = max(-(-n // per) * per, _SWA_TABLE_TOKENS // block_size)
-    out = (
-        table
-        if want == n
-        else torch.nn.functional.pad(table, (0, want - n), value=_PAD_BLOCK)
-    )
-    cache[key] = out
-    return out
+    if want == n:
+        return table
+    return torch.nn.functional.pad(table, (0, want - n), value=_PAD_BLOCK)
 
 
 def _swa_ring_on() -> bool:
@@ -1048,7 +1039,7 @@ class MuseGlimmerAttention(nn.Module):
         block_size = meta["block_size"]
         block_table = meta["block_table_tensor"]
         if self.sliding_window is not None:
-            block_table = _pad_swa_decode_table(block_table, block_size, attn_metadata)
+            block_table = _pad_swa_decode_table(block_table, block_size)
 
         B = block_table.shape[0]
         tokens, hidden = hidden_states.shape
@@ -2359,6 +2350,10 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
                     nb * _cache_blocks_per_graph_block(bs, mu, cb), dtype=torch.int64
                 )
             }
+        # One encoder-cache block id per graph block. vllm-neuron 0.32 no longer adds it
+        # to the warmup inputs, so the model returns it here, in the same order as
+        # embed_multimodal passes it (after encoder_cache_buffer, which the runner adds).
+        wb = {"write_block_ids": z(nb, dtype=torch.int64)}
         return (
             {
                 "pixel_values": z(nb, bs, vc.patch_dim, dtype=self.visual.dtype),
@@ -2379,6 +2374,7 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
             }
             | win
             | cw
+            | wb
         )  # same kwarg order as embed_multimodal (PackedVisionInputs field order)
 
     # ── construction ────────────────────────────────────────────────────

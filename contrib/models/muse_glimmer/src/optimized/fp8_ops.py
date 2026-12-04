@@ -38,16 +38,20 @@ _FP8_E4M3FN_MAX = 448.0
 _PSUM_BANKS = 8
 _I_TILE = 512
 
-_wrapped_mlp = None
+# Wrapped once at import, not lazily: torch.compile guards on module globals, so a
+# global that changes after the first trace forces a recompile of every graph.
+from libtorch_neuronx_lite.nki.nki_hop import wrap_nki  # noqa: E402
+
+from vllm_neuron.functional.rmsnorm_quant import (  # noqa: E402
+    _torch_compatible_rmsnorm_quant_kernel,
+)
+
+_WRAPPED_MLP = wrap_nki(_nkilib_mlp)
+_WRAPPED_RMSNORM_QUANT = wrap_nki(_torch_compatible_rmsnorm_quant_kernel)
 
 
 def _mlp_kernel():
-    global _wrapped_mlp
-    if _wrapped_mlp is None:
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-        _wrapped_mlp = wrap_nki(_nkilib_mlp)
-    return _wrapped_mlp
+    return _WRAPPED_MLP
 
 
 def _api_has(fn, name: str) -> bool:
@@ -92,13 +96,7 @@ def row_quant(x: torch.Tensor) -> torch.Tensor:
         )
     if not can_run_kernel(x):
         return _torch_row_quant(x)
-    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-    from vllm_neuron.functional.rmsnorm_quant import (
-        _torch_compatible_rmsnorm_quant_kernel,
-    )
-
-    out = wrap_nki(_torch_compatible_rmsnorm_quant_kernel)[get_logical_nc_config()](
+    out = _WRAPPED_RMSNORM_QUANT[get_logical_nc_config()](
         hidden=x.unsqueeze(0),
         ln_w=ones,
         input_dequant_scale=None,
