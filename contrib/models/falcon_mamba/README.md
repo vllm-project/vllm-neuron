@@ -151,7 +151,7 @@ To iterate without Neuron hardware, set `VLLM_NEURON_CPU_MODE=1` (see
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 | Not tested | Not tested |
-| Trn2 | Device results pending (TP 8, LNC 1) | Not tested |
+| Trn2 | Working (TP 8, LNC 1) | Not tested |
 
 The code in this folder has run on 0.32.0.1.3.0 only, in the Neuron Deep
 Learning Container named under Usage: vLLM 0.32.0, transformers 5.17.0, torch
@@ -252,44 +252,87 @@ those files the same module name.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
-
-Device results pending.
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-04)
 
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | pending | pending | pending |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: [tiiuae/falcon-mamba-7b](https://huggingface.co/tiiuae/falcon-mamba-7b)
+at revision `080ad94b3619e2c2d0afa59bafdc6113465b7006`, a local snapshot
+through `FALCON_MAMBA_7B_CHECKPOINT` for the integration test and the Hub id
+with `--revision` for the server. Every engine ran on the V2 Neuron model
+runner.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | Pending |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 short prompts × 16 greedy tokens | Pending |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | Pending |
-| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Pending |
-| `vllm serve` long-prompt smoke | The same server, one prompt of about 1,470 tokens, `max_tokens` 512, `temperature` 0, `ignore_eos` | Pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, no checkpoint | 56 passed, 0 failed, 0 skipped (36 `test_loading.py`, 9 `test_state_cache.py`, 6 `test_components.py`, 5 `test_tiny_e2e.py`) |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED in 603.8 s, on the per-prompt two-way check (2/2 prompts within the bounds) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 1,085.6 s, on the per-prompt two-way check (2/2 prompts within the bounds in all 4 rows) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/falcon_mamba`, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server: one 1,450-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,450 prompt tokens in one prefill step, 512 completion tokens (1,962 of the 2,048 positions), `finish_reason` `length`, 151.0 s |
 
 #### Logit validation
 
-Pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0044 at token 3 | 0.0057 at token 8 | 0.0057 at token 8 | 0.0058 at token 13 | 0.5000 at token 15 |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0069 at token 7 | 0.0075 at token 2 | 0.0075 at token 2 | 0.0075 at token 2 | 0.5000 at token 6 |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0081 at token 7 (row 3) | 0.0081 at token 7 (row 3) | 0.0081 at token 7 (row 3) | 0.0081 at token 7 (row 3) | 0.5000 at token 15 in all 4 rows |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0076 at token 2 (row 0) | 0.0081 at token 7 (row 0) | 0.0081 at token 7 (row 0) | 0.0081 at token 7 (row 0) | 0.0000 at token 2 in all 4 rows; 0.5000 at token 6 in rows 0 and 3 |
+
+Neuron against the CPU BF16 reference over the 16 generated tokens of each
+prompt (token 0 is the first; the `[4-2048]` maxima are over the 4 rows). Both
+cases pass on the per-prompt two-way check: 2/2 prompts within every bound.
+They do not pass on the aggregate score: the aggregate σ-ratio is 1.0496
+(`[1-2048]`) and 1.0153 (`[4-2048]`), above 1.0, and `agg_bc` is FAIL in
+both; `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both. At each
+divergence Neuron picks a different token than the CPU BF16 reference, and
+Neuron's logits for the two tokens differ by 0.5000, or are equal (0.0000), so
+the gap is within one BF16 ULP; the validation then continues along the
+reference tokens.
+
+Error against the FP32 reference, max over the 16 generated tokens (the
+`[4-2048]` rows are batch row 0):
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | 0.0070 | 0.0058 | 0.83x | 0.0055 | 0.0044 | 0.80x |
+| `[1-2048]` | 2/2 | 0.0044 | 0.0046 | 1.05x | 0.0024 | 0.0027 | 1.13x |
+| `[4-2048]` | 1/2 | 0.0070 | 0.0052 | 0.74x | 0.0055 | 0.0031 | 0.56x |
+| `[4-2048]` | 2/2 | 0.0044 | 0.0046 | 1.05x | 0.0024 | 0.0031 | 1.29x |
 
 #### Serve smoke
 
-Pending: `The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):`.
+| Prompt | `/v1/completions`, `temperature` 0, `max_tokens` 32: first 60 characters |
+|---|---|
+| `The capital of France is` | `' Paris.\nThe capital of Germany is Berlin.\nThe capital of Ita'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
+| `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
+
+A batched request of the three prompts (`max_tokens` 16) returned a prefix of
+the same three texts. The long-prompt smoke checks the token counts and the
+finish reason only; its greedy completion starts
+`'The given ledger records the trade activities of 52 depots o'`.
 
 ### Exceptions
 
-- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only. Other TP degrees (CPU unit
-  tests only), LNC 2, multi-node, Trn3 and other plugin versions are untested.
-- **Context:** logits checked on two short prompts × 16 tokens at model length
-  2,048. Longer prompts and other model lengths are untested.
+- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only. Other TP degrees (built
+  on the meta device at TP 1, 2, 4 and 16 and run at TP 2 in the CPU unit
+  tests), LNC 2, more than one node, Trn3 and vLLM Neuron versions other than
+  0.32.0.1.3.0 are untested.
+- **Context:** logits are checked on two short prompts (6 and 11 tokens) × 16
+  generated tokens at model length 2,048, batch 1 and batch 4. Longer prompts
+  are untested for accuracy (the long-prompt smoke checks no logits), and so
+  are other model lengths and batch sizes.
 - **Not supported:** prefix caching, speculative decoding, quantization, the
   FP8 KV cache, prompt embeddings (all refused), LoRA and data parallelism.
-- **Untested on Neuron:** chunked prefill (CPU unit tests only) and non-greedy
-  sampling.
+- **Untested on Neuron:** chunked prefill (CPU unit tests only), non-greedy
+  on-device sampling and async scheduling (off in every run).
 - **Also untested:** checkpoints other than `tiiuae/falcon-mamba-7b` at the
   pinned revision, and the offline `LLM(...)` example as written.
 - **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
