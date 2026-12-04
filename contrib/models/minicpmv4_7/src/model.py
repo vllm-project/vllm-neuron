@@ -1148,7 +1148,9 @@ class MiniCPMV4_7SparseMoe(nn.Module):
         """Run the norm, the router and the local experts in moe_block_tkg.
 
         The kernel takes the hidden state before the post-attention norm. The
-        norm scales by ``1 + weight``, so gamma is ``1 + weight``.
+        norm scales by ``1 + weight``, so gamma is ``1 + weight``. With
+        ``skip_router_logits=True`` the call returns the ``[T, H]`` output
+        tensor alone, on the kernel path and on the torch path.
         """
         gamma = (1.0 + norm.weight.to(torch.float32)).unsqueeze(0)
         return NF.moe_block_tkg(
@@ -1171,7 +1173,7 @@ class MiniCPMV4_7SparseMoe(nn.Module):
             router_mm_dtype=nl.float32,
             is_all_expert=True,
             skip_router_logits=True,
-        )[0]
+        )
 
     def forward(
         self,

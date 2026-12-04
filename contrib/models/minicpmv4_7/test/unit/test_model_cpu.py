@@ -21,7 +21,9 @@ Each case runs the steps that the server runs:
 
 The FP32 model runs the torch path of every kernel (the NKI kernels take
 BF16 only). The factory refuses FP32, so the tests build the model class
-directly.
+directly. A second tiny checkpoint has an expert intermediate dim of 128, so
+that at TP 2 with EP 2 the routed experts go through the MoE kernel dispatch
+(``NF.moe_cte`` in prefill, ``NF.moe_block_tkg`` in decode) as on device.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \\
@@ -57,6 +59,8 @@ PROMPT_LEN = 37
 DECODE_TOKENS = [11, 222, 333, 444]
 # Largest logit error against HF FP32, as a fraction of the largest logit.
 FP32_REL_TOL = 1e-4
+# An expert intermediate dim for each rank that the MoE kernels take.
+MOE_KERNEL_INTERMEDIATE = 128
 
 
 def _prompt() -> list[int]:
@@ -67,6 +71,19 @@ def _prompt() -> list[int]:
 @pytest.fixture(scope="module")
 def tiny_checkpoint(tmp_path_factory) -> str:
     return make_tiny_checkpoint(str(tmp_path_factory.mktemp("tiny_minicpmv4_7")))
+
+
+@pytest.fixture(scope="module")
+def tiny_moe_kernel_checkpoint(tmp_path_factory) -> str:
+    """The tiny checkpoint with an expert intermediate dim of 128.
+
+    At TP 2 with EP 2 each rank holds 4 experts with the full intermediate
+    dim of 128, which the MoE kernel dispatch takes, as at TP 16 with EP 16.
+    """
+    return make_tiny_checkpoint(
+        str(tmp_path_factory.mktemp("tiny_minicpmv4_7_moe_kernel")),
+        moe_intermediate_size=MOE_KERNEL_INTERMEDIATE,
+    )
 
 
 def _layer_names(model):
@@ -123,6 +140,7 @@ class _Run(torch.nn.Module):
         chunks: tuple[int, ...],
         dtype: torch.dtype = torch.float32,
         nki_simulator: str = "0",
+        moe_kernels: bool | None = None,
     ):
         super().__init__()
         self.error = None
@@ -133,7 +151,7 @@ class _Run(torch.nn.Module):
             os.environ["NKI_SIMULATOR"] = nki_simulator
             if nki_simulator == "1":
                 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
-            self.logits = _run_steps(checkpoint, chunks, dtype)
+            self.logits = _run_steps(checkpoint, chunks, dtype, moe_kernels)
         except Exception as exc:  # noqa: BLE001 - report at the RUN step
             self.error = exc
 
@@ -183,14 +201,21 @@ def _bind_caches(model) -> None:
 
 @torch.no_grad()
 def _run_steps(
-    checkpoint: str, chunks: tuple[int, ...], dtype: torch.dtype
+    checkpoint: str,
+    chunks: tuple[int, ...],
+    dtype: torch.dtype,
+    moe_kernels: bool | None = None,
 ) -> torch.Tensor:
     """Prefill the prompt in ``chunks``, then decode ``DECODE_TOKENS``.
 
     Return the ``[1 + len(DECODE_TOKENS), vocab]`` logits of the last prompt
-    token and of each decode token.
+    token and of each decode token. If ``moe_kernels`` is set, check that
+    every MoE layer takes (True) or skips (False) the MoE kernel dispatch.
     """
     model = _build_model(checkpoint, dtype)
+    if moe_kernels is not None:
+        dispatch = [layer.mlp.use_kernels for layer in model.model.layers]
+        assert dispatch == [moe_kernels] * len(dispatch), dispatch
     _bind_caches(model)
     prompt = _prompt()
     assert sum(chunks) == PROMPT_LEN
@@ -276,6 +301,7 @@ def _run(
     ep_degree: int,
     dtype: torch.dtype = torch.float32,
     nki_simulator: str = "0",
+    moe_kernels: bool | None = None,
 ):
     from vllm_neuron.utils.executor import MPExecutor
 
@@ -287,6 +313,7 @@ def _run(
             chunks=chunks,
             dtype=dtype,
             nki_simulator=nki_simulator,
+            moe_kernels=moe_kernels,
         ),
         device="cpu",
         ep_degree=ep_degree,
@@ -305,9 +332,34 @@ def _run(
     "chunks", [(PROMPT_LEN,), (20, PROMPT_LEN - 20)], ids=["one-step", "two-chunks"]
 )
 def test_fp32_logits_match_hf(tiny_checkpoint, world_size, ep_degree, chunks):
-    """Prefill and decode logits match HF ``Qwen3_5MoeForCausalLM`` in FP32."""
-    outputs = _run(tiny_checkpoint, chunks, world_size, ep_degree)
-    reference = _hf_logits(tiny_checkpoint)
+    """Prefill and decode logits match HF ``Qwen3_5MoeForCausalLM`` in FP32.
+
+    The routed experts run the dense torch path: the intermediate dim for
+    each rank (64 or 32) is not a multiple of 128.
+    """
+    outputs = _run(tiny_checkpoint, chunks, world_size, ep_degree, moe_kernels=False)
+    _assert_fp32_match(outputs, _hf_logits(tiny_checkpoint), world_size)
+
+
+@pytest.mark.usefixtures("dist_cleanup")
+@pytest.mark.parametrize(
+    "chunks", [(PROMPT_LEN,), (20, PROMPT_LEN - 20)], ids=["one-step", "two-chunks"]
+)
+def test_fp32_moe_kernel_dispatch_matches_hf(tiny_moe_kernel_checkpoint, chunks):
+    """TP 2 with EP 2 through the MoE kernel dispatch, in FP32.
+
+    The prefill runs ``NF.router``, ``NF.build_blockwise_mapping`` and
+    ``NF.moe_cte``, and each decode step (two rows) runs ``NF.moe_block_tkg``.
+    On CPU they take their torch paths, so the logits match HF FP32 within
+    the FP32 bound.
+    """
+    outputs = _run(
+        tiny_moe_kernel_checkpoint, chunks, TINY_TP, TINY_TP, moe_kernels=True
+    )
+    _assert_fp32_match(outputs, _hf_logits(tiny_moe_kernel_checkpoint), TINY_TP)
+
+
+def _assert_fp32_match(outputs, reference: torch.Tensor, world_size: int) -> None:
     scale = reference.abs().max().item()
     assert len(outputs) == world_size
     for rank, logits in enumerate(outputs):

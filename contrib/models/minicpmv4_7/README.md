@@ -218,7 +218,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/minicpmv4_7/test/unit -v
 ```
 
-Result on the 0.32.0.1.3.0 image (host CPU): 45 passed, 0 failed, 0 skipped.
+Result on the 0.32.0.1.3.0 image (host CPU): 47 passed, 0 failed, 0 skipped.
 
 - `test_loading.py` (33 tests): the entry point, the `AutoConfig` and
   `ModelRegistry` entries and the hybrid flags; the config parse of the
@@ -228,13 +228,17 @@ Result on the 0.32.0.1.3.0 image (host CPU): 45 passed, 0 failed, 0 skipped.
   shapes of each layer type and the KV cache declaration, and refused at
   TP 3 and 32; the checkpoint mappings against the tensor names of the HF
   text model.
-- `test_model_cpu.py` (10 tests): a tiny random-weight checkpoint in the
+- `test_model_cpu.py` (12 tests): a tiny random-weight checkpoint in the
   layout of the real one, loaded through `load_weights` and run with step
   metadata in the Model Runner V2 format: a prefill in one step or in two
   chunks (the second chunk reads the state and the KV cache of the first),
   then four decode steps with a pad row (pad slot -1, null state page). In
   FP32 at TP 1, TP 2 and TP 2 with EP 2, the logits of every step match HF
-  `Qwen3_5MoeForCausalLM` within 1e-4 of the largest logit. In BF16 at TP 2,
+  `Qwen3_5MoeForCausalLM` within 1e-4 of the largest logit. The same check
+  runs at TP 2 with EP 2 on a checkpoint with an expert intermediate dim of
+  128, where the routed experts take the MoE kernel dispatch (`NF.moe_cte`
+  in prefill, `NF.moe_block_tkg` for the two decode rows) through the torch
+  paths of those functions. In BF16 at TP 2,
   the NKI kernels in the simulator (`NKI_SIMULATOR=1`) and the torch paths
   stay within 5x the HF BF16 error against HF FP32.
 - `test_tiny_e2e.py` (2 tests): a tiny checkpoint through `LLM(...)` on Model
