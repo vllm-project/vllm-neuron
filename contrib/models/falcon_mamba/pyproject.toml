@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``falcon_mamba_neuron`` package and
+# registers FalconMambaForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/falcon_mamba
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-falcon-mamba"
+version = "0.1.0"
+description = "FalconMambaForCausalLM (Falcon Mamba 7B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+falcon_mamba_neuron = "falcon_mamba_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"falcon_mamba_neuron" = "src"}
+packages = ["falcon_mamba_neuron"]
