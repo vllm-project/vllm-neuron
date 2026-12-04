@@ -62,7 +62,10 @@ dense per-token logits, and ``multi_prompt_logit_validation`` compares them
 three ways. The test asserts ``result.passed``, which is true when every
 prompt passes the two-way check against the BF16 reference (no argmax
 divergence and every top-K error within ``TOL_MAP``), or the aggregate
-sigma-ratio is at most 1.0, or the aggregate Bhattacharyya check passes.
+sigma-ratio is at most 1.0, or the aggregate Bhattacharyya check passes. It
+also asserts the per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt:
+the largest L-inf and L2 errors of the Neuron logits against FP32 are below
+1.5x those of the CPU BF16 reference.
 """
 
 import os
@@ -117,6 +120,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # Deterministic results across runs.
 torch.manual_seed(42)
@@ -308,6 +317,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 

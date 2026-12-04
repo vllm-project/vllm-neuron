@@ -186,7 +186,10 @@ K1000 0.08, All 0.09, atol 1e-5): two one-sentence prompts and one prompt of
 window, so the long prompt crosses the window in prefill and in every decode
 step. The test asserts `result.passed`: every prompt passes its two-way check
 against the tolerance map, or the aggregate sigma ratio is at most 1.0, or
-the aggregate Bhattacharyya check passes.
+the aggregate Bhattacharyya check passes. It also asserts the per-prompt
+checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt: the largest
+L-inf and L2 errors of the Neuron logits against FP32 are below 1.5x those of
+the CPU BF16 reference.
 
 One pytest run can collect only one contrib model's
 `test/integration/test_model.py` unless you pass `--import-mode=importlib`,
