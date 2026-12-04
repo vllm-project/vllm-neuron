@@ -97,7 +97,10 @@ TENSOR_PARALLEL_SIZE = 4
 LOGICAL_NC_CONFIG = 1
 
 # The prompts to validate. The HF reference logits are computed from these
-# same prompts, so no expected text or logits are hard-coded here.
+# same prompts, so no expected text or logits are hard-coded here. The genome
+# sentence replaces the template's "The color of the sky is": with this
+# checkpoint the CPU BF16 reference of that prompt is off FP32 at decoded
+# token 2 (FP32 top-2 gap 0.023, the two BF16 logits tie).
 PROMPTS = [
     "The human genome contains approximately three billion base pairs of DNA, "
     "encoding the genetic instructions for building and maintaining a human "
