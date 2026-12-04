@@ -120,9 +120,9 @@ The decode graph and the encoder graph compile at `-O3`
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text TP | TP 16 at LNC 1 on device (device results pending); TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 1 KV head. The TP degree must divide the 32 Q heads, the 9728 intermediate channels and the 151936 vocabulary rows, and divide or be a multiple of the 8 KV heads. |
+| Text TP | TP 16 at LNC 1 on device (integration test and serve smokes, vLLM Neuron 0.32.0.1.3.0); TP 2 in the CPU tests | TP 16 gives each rank 2 Q heads and 1 KV head. The TP degree must divide the 32 Q heads, the 9728 intermediate channels and the 151936 vocabulary rows, and divide or be a multiple of the 8 KV heads. |
 | Sequence parallelism (text prefill) | Yes | All-gather before attention and the MLP, reduce-scatter after. The prefill bucket must be larger than and divisible by the TP degree. |
-| Vision TP | Encoder TP 16 on device (device results pending); encoder TP 2 in the CPU tests | Set `"tp_size"` in `encoder_neuron_config`. The 16 heads, the 4096 intermediate channels and the 4096 merger channels must divide by it. |
+| Vision TP | Encoder TP 16 on device (integration test); encoder TP 2 in the CPU tests | Set `"tp_size"` in `encoder_neuron_config`. The 16 heads, the 4096 intermediate channels and the 4096 merger channels must divide by it. |
 | Vision DP | Untested | Without `"tp_size"` the encoder runs at TP 1 and scatters the attention blocks over the encoder DP group. |
 | Quantization | No | The factory refuses a quantization other than BF16 and a quantized checkpoint. |
 
@@ -149,15 +149,17 @@ The decode graph and the encoder graph compile at `-O3`
 
 | Feature | Status | Covered by |
 |---|---|---|
-| Text and image prompts, one 448 x 448 image per prompt, prompts of fewer than 300 tokens | Device results pending (TP 16, LNC 1; batch 1 and 4) | `test/integration/test_model.py` |
-| vLLM processor, encoder cache and image request through the model runner | CPU only (TP 1) | `test/unit/test_tiny_e2e_cpu.py` (tiny checkpoint) |
-| Image merge, prefill with padding slots, decode | CPU only | `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` (tiny checkpoint, TP 2) |
-| Text prefill and decode | CPU only | `test/unit/test_tiny_model_cpu.py::test_text_prefill_and_decode_match_reference` |
+| Text and image prompts through `LLM.generate`, one 448 x 448 image per prompt, up to 240 positions (a 224-token prompt and 16 generated tokens) | Working on device (TP 16, LNC 1; batch 1 and 4) | `test/integration/test_model.py` |
+| Text prompts through `vllm serve`, up to 1,959 positions in one prefill step | Working on device (TP 16, LNC 1); token counts only for the long prompt, no reference comparison | Serve smokes in the README validation report |
+| vLLM processor, encoder cache and image request through the model runner | Working on device (TP 16); CPU at TP 1 | `test/integration/test_model.py`; `test/unit/test_tiny_e2e_cpu.py` (tiny checkpoint) |
+| Image merge, prefill with padding slots, decode | Working on device (TP 16, one image); CPU at TP 2 | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py::test_image_prefill_and_decode_match_reference` (tiny checkpoint) |
+| Text prefill and decode | Working on device (TP 16); CPU at TP 2 | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py::test_text_prefill_and_decode_match_reference` |
 | Image tokens of images of different sizes, cache blocks of `encoder_attention_block_size` rows (128 in the test) and of 8 rows | CPU only | `test/unit/test_tiny_model_cpu.py::test_image_encoder_matches_reference` |
 | Several images in one encoder call | CPU only | `test/unit/test_tiny_model_cpu.py::test_images_of_one_step_split_into_bucket_runs` |
 | Vision RoPE and patch positions against the checkpoint's code | CPU only | `test/unit/test_vision_rope.py` |
 | Images other than 448 x 448, more than one image in one prompt | CPU only (tiny checkpoint); untested on device | `test/unit/test_tiny_model_cpu.py` |
-| Positions above the tested prompts, up to `max_position_embeddings` | Untested | - |
+| Image requests through `vllm serve` | Untested | - |
+| Positions above 240 (logits) and 1,959 (serve), model lengths above 2,048, up to `max_position_embeddings` | Untested | - |
 | Video, the StreamMind gate | Not supported | - |
 | Segmented (chunked) prefill | Untested | - |
 | Prefix caching, LoRA, speculative decoding, pipeline parallelism | Untested or not implemented | - |
