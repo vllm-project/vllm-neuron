@@ -77,9 +77,9 @@ the checkpoint's remote processor class.
 
 | Feature | Status | Covered by |
 |---------|--------|------------|
-| Text generation, TP 16, LNC 1 | Implemented; device results pending | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048); `test/unit/test_tiny_model_cpu.py` on CPU (TP 4 with the per-rank head geometry of TP 16) |
-| Prefill in one step (model length 2048) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two short prompts in the 2048-token prefill bucket. The long-prompt serve smoke (one 1,472-token prompt) checks only the token counts |
-| KV head replication (TP above 8) | Implemented | `test/unit/test_tiny_model_cpu.py` (2 ranks per KV head), `test/unit/test_weight_mapping.py` (loaders at TP 16) |
+| Text generation, TP 16, LNC 1 | Implemented and validated on Trn2 | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4 passed, model length 2048) and the `vllm serve` smoke in `../README.md`; `test/unit/test_tiny_model_cpu.py` on CPU (TP 4 with the per-rank head geometry of TP 16) |
+| Prefill in one step (model length 2048) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 24 and 11 tokens in the 2048-token prefill bucket. The long-prompt `vllm serve` smoke (1,447 prompt tokens and 512 generated, 1,959 positions) checks only the token counts |
+| KV head replication (TP above 8) | Implemented and validated on Trn2 | `test/integration/test_model.py` at TP 16 on Trn2 (2 ranks per KV head), `test/unit/test_tiny_model_cpu.py` (2 ranks per KV head), `test/unit/test_weight_mapping.py` (loaders at TP 16) |
 | Two-part token embedding | Implemented | `test/unit/test_tiny_model_cpu.py` (prompts use the additional rows), `test/unit/test_weight_mapping.py` |
 | Segmented (chunked) prefill | Implemented, untested on a device | `test/unit/test_tiny_model_cpu.py` on CPU (two 512-token chunks) |
 | Model lengths above 2048 | Untested | None |

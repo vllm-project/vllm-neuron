@@ -45,10 +45,10 @@ parallelism 16 at LNC 1 on one `trn2.48xlarge`: 16 logical NeuronCores (16
 physical NeuronCores) of the 128 logical NeuronCores that the instance has at
 LNC 1. 32 Q heads and 8 KV heads give each rank 2 Q heads and 1 KV head, and
 each KV head is on 2 ranks. The checkpoint stores FP32 weights; the model
-casts them to BF16 at load time, and the BF16 text decoder and `lm_head`
-weights are about 1.06 GB per rank (computed from the tensor shapes) in the
-12 GiB of HBM of each rank. The model length is 2048 tokens, and a prompt
-prefills in one step (`--max-num-batched-tokens` equals `--max-model-len`).
+casts them to BF16 at load time. After the BF16 text decoder and `lm_head`
+weights load, each rank uses 0.99 GiB of its 12 GiB of HBM. The model length
+is 2048 tokens, and a prompt prefills in one step (`--max-num-batched-tokens`
+equals `--max-model-len`).
 
 ### Serve with the OpenAI-compatible server
 
@@ -137,9 +137,9 @@ To iterate without Neuron hardware, run in CPU mode by setting
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3                   | Not tested                      | Not tested       |
-| Trn2                   | Device results pending (TP 16, LNC 1) | Not tested |
+| Trn2                   | Working (TP 16, LNC 1)          | Not tested       |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
@@ -176,8 +176,8 @@ with 16 generated tokens each at a 2048-token model length, batch 1 and batch
 replaces the template prompt `The color of the sky is`, on which the FP32
 logits of this checkpoint are themselves outside `TOL_MAP` against its CPU
 BF16 reference (K50 0.0524 at generated token 10). The test asserts
-`result.passed` of `multi_prompt_logit_validation`. It needs 16 NeuronCores of
-one `trn2.48xlarge`:
+`result.passed` of `multi_prompt_logit_validation`. It needs 16 logical
+NeuronCores (LNC 1) of one `trn2.48xlarge`:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \
@@ -228,28 +228,88 @@ This folder has no module tests.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-05)
 
 #### Environment
 
-Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC
-(`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`)
-on one `trn2.48xlarge` at LNC 1 and TP 16.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 16 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `allenai/Molmo2-8B` at the pinned revision
+`e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b`. The tests read a local snapshot
+of that revision (`MOLMO2_CHECKPOINT_DIR`), and the server loaded the Hub id
+with `--revision`. TP 16 uses 16 of the 128 logical NeuronCores of the
+instance. The integration test and the server also ran with
+`NEURON_LOGICAL_NC_CONFIG=1` and `VLLM_NEURON_BACKEND=neuron_native` in the
+environment, and every worker reported LNC 1. After the weights load, each of
+the 16 ranks uses 0.99 GiB of its 12 GiB of HBM. neuronx-cc compiles every
+graph at the default `-O2`.
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU, `MOLMO2_CHECKPOINT_DIR` set to the pinned snapshot | 46 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 16, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 24 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED in 301.2 s (145.2 s of HF reference logits on the host CPU, 84.7 s of graph compilation), on the per-prompt two-way check (2/2 prompts) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 225.4 s (66.3 s of graph compilation; the reference logits load from the golden cache), on the per-prompt two-way check (2/2 prompts) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/molmo2`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 4.9 s |
 
 #### Logit validation
 
-Device results pending.
+Prompt 1 is `The human genome contains approximately three billion base pairs of DNA,
+encoding the genetic instructions for building and maintaining a human
+organism.` (24 tokens), and prompt 2 is
+`A short summary of the history of the printing press:` (11 tokens).
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, human genome | PASSED | 0.0220 at token 3 | 0.0262 at token 13 | 0.0220 at token 0 | 0.0106 at token 3 | 0.0000 (no divergence) |
+| `[1-2048]` | 2/2, printing press | PASSED | 0.0246 at token 9 | 0.0248 at token 10 | 0.0213 at token 12 | 0.0123 at token 12 | 0.0000 (no divergence) |
+| `[4-2048]` | 1/2, human genome | PASSED | 0.0220 at token 3 | 0.0262 at token 13 | 0.0220 at token 0 | 0.0106 at token 3 | 0.0000 (no divergence) |
+| `[4-2048]` | 2/2, printing press | PASSED | 0.0246 at token 9 | 0.0248 at token 10 | 0.0213 at token 12 | 0.0123 at token 12 | 0.0000 (no divergence) |
+
+Tokens are generated tokens (0 is the first). All 4 batch rows of `[4-2048]`
+give the same values (64 tokens per prompt, 4 × 16), the same as `[1-2048]`.
+Both cases passed on the per-prompt two-way check, with both prompts within
+every bound, not on the aggregate score: `agg_sigma_ratio` is 1.1753 in both
+cases, above 1.0, and `agg_bc` failed in both. `pp_max_linf_1.5x` is 2/2 and
+`pp_max_l2_1.5x` is 1/2 in both cases (prompt 2 is over it); the test asserts
+only `result.passed`. The CPU BF16 reference casts only the parameters to
+BF16 and keeps the RoPE inverse frequencies (`rotary_emb.inv_freq`) in FP32,
+as a `from_pretrained(dtype=torch.bfloat16)` load and the Neuron model do.
+
+Error against the FP32 reference, max over the 16 generated tokens of batch
+row 0:
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | 0.0110 (token 6) | 0.0108 (token 4) | 0.98x | 0.0064 (token 6) | 0.0082 (token 14) | 1.28x |
+| `[1-2048]` | 2/2 | 0.0104 (token 12) | 0.0152 (token 12) | 1.46x | 0.0052 (token 12) | 0.0091 (token 12) | 1.75x |
+| `[4-2048]` | 1/2 | 0.0110 (token 6) | 0.0108 (token 4) | 0.98x | 0.0064 (token 6) | 0.0082 (token 14) | 1.28x |
+| `[4-2048]` | 2/2 | 0.0104 (token 12) | 0.0152 (token 12) | 1.46x | 0.0052 (token 12) | 0.0091 (token 12) | 1.75x |
+
+Per token, the largest ratio is the L2 error at generated token 12 of prompt
+1 (2.51x in both cases), where the CPU BF16 L2 error is 0.0019, the smallest
+of that prompt.
 
 #### Serve smoke
 
-Device results pending: the three prompts `The capital of France is`,
-`1, 2, 3, 4, 5,` and `def fibonacci(n):` at `max_tokens` 32 and `temperature`
-0, and one long-prompt request (a 1,472-token prompt, `max_tokens` 512) that
-checks the prompt and completion lengths only.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
+prompt; the first 60 characters of each output:
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris. Paris is a beautiful city with many famous landmarks'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output, 32 characters) |
+| `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
+
+The long-prompt completion starts
+`' Here is a detailed report summarizing the ledger by depot:\n'` and goes on
+with the records of each depot (day, action, units, goods and weather). That
+smoke checks only the token counts and the finish reason, and the serve
+outputs are not checked against a reference.
 
 ### Exceptions
 
@@ -266,11 +326,16 @@ checks the prompt and completion lengths only.
   2, 4 and 8 are built only in the loader tests and are untested on a device.
 - **LNC 2, Trn3, more than one node, and other plugin versions** are
   untested.
+- **The L2 error of prompt 2.** On the printing-press prompt, the Neuron L2
+  error against FP32 is 1.75x the CPU BF16 L2 error (`pp_max_l2_1.5x` 1/2 in
+  both cases). The test passes on the per-prompt two-way check and does not
+  assert the `pp_max_*` counts.
 - **Contexts longer than the tested prompts.** The logit test validates two
-  short prompts with 16 generated tokens each under a 2,048-token
-  `max_model_len`. Logit accuracy for longer sequences, up to the 2,048
-  positions, is untested; the long-prompt serve smoke checks only the prompt
-  and completion lengths, not the output.
+  short prompts (24 and 11 tokens) with 16 generated tokens each, up to 40
+  positions, under a 2,048-token `max_model_len`. Logit accuracy for longer
+  sequences, up to the 2,048 positions, is untested; the long-prompt serve
+  smoke reaches 1,959 positions and checks only the prompt and completion
+  lengths, not the output.
 - **Context beyond 2,048 tokens.** `max_position_embeddings` is 36,864, and
   every length above 2,048 is untested.
 - **Chunked and segmented prefill.** Every device test sets
