@@ -1839,8 +1839,7 @@ class MuseGlimmerTextModel(nn.Module):
         attn_metadata: dict,
         rank: torch.Tensor | None = None,
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         meta0 = attn_metadata["layers.0.self_attn"]
         is_prefill = meta0["max_query_len"] > meta0["decode_token_threshold"]
@@ -1850,19 +1849,18 @@ class MuseGlimmerTextModel(nn.Module):
         h = self.embed_norm(h)
 
         # Vision features replace placeholder rows AFTER embed_norm (HF order).
-        # 0.29 contract: the whole encoder-cache buffer + per-step block ids; the SP
+        # vllm-neuron 0.32 contract: the whole encoder-cache buffer + one flat cache
+        # slot per batch position (text positions hold an out-of-range slot). The SP
         # rank comes from the runtime tensor so every rank traces one graph (SPMD).
         if (
             is_prefill
             and encoder_embedding_buffer is not None
-            and encoder_block_ids is not None
-            and encoder_positions is not None
+            and encoder_slot_mapping is not None
         ):
             h, _ = merge_multimodal_embeddings(
                 h,
                 encoder_embedding_buffer,
-                encoder_block_ids,
-                encoder_positions,
+                encoder_slot_mapping,
                 rank=self.tp_group.rank_in_group_tensor,
             )
 
@@ -2038,10 +2036,14 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
         encoder_embedding_buffer: torch.Tensor | None = None,
-        encoder_block_ids: torch.Tensor | None = None,
-        encoder_positions: torch.Tensor | None = None,
+        encoder_slot_mapping: torch.Tensor | None = None,
         **kwargs,
     ):
+        if kwargs.get("encoder_block_ids") is not None:
+            raise ValueError(
+                "This vllm-neuron passes the 0.29 encoder merge inputs "
+                "(encoder_block_ids); the optimized Muse-Glimmer needs vllm-neuron >= 0.32."
+            )
         positions = positions.to(torch.int32)
         meta0 = attn_metadata["layers.0.self_attn"]
         is_prefill = meta0["max_query_len"] > meta0["decode_token_threshold"]
@@ -2057,8 +2059,7 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
             attn_metadata=attn_metadata,
             rank=rank,
             encoder_embedding_buffer=encoder_embedding_buffer,
-            encoder_block_ids=encoder_block_ids,
-            encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
         h = torch.index_select(h, dim=0, index=sampling_positions)
         logits = self._softcap(self.lm_head(h))

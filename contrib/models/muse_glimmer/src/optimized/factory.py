@@ -42,14 +42,15 @@ from .processing import (
 
 ARCHITECTURE = "MuseGlimmerForConditionalGeneration"
 
-# Merged tokens per on-device encoder-cache block (0 / unset: one attention block).
+# Merged tokens per on-device encoder-cache block.
+# vllm-neuron 0.32 rejects a request whose image or video frame does not fill whole
+# cache blocks (platform request validation), and Muse-Glimmer frames are 144 tokens
+# while images can be any size. The default is therefore 1 (every item packs with no
+# padding; the cache holds exactly the scheduler's token budget). The older 128-token
+# blocks can still be selected with MUSE_GLIMMER_ENC_CACHE_BLOCK=128 for image-only
+# serving with image sizes whose token count is a multiple of 128.
 ENC_CACHE_BLOCK_ENV = "MUSE_GLIMMER_ENC_CACHE_BLOCK"
-# 128 merged tokens: a 768-token image takes 6 blocks, a 224x224 image 1 (vs one 1024-token block each).
-# The scheduler admits by tokens (encoder_cache_size, 8192 by default), and each item rounds up to whole
-# blocks, so the worst case (many items of just over one block) needs about 2x the token budget in blocks.
-# Set encoder_cache_num_blocks >= 2 * encoder_cache_size / DEFAULT_ENC_CACHE_BLOCK + 1 (129 by default);
-# the runner's own minimum (one budget's worth) is too small at this granularity.
-DEFAULT_ENC_CACHE_BLOCK = 128
+DEFAULT_ENC_CACHE_BLOCK = 1
 
 
 def resolve_encoder_cache_block_size(attn_block: int, merge_factor: int) -> int:
@@ -66,10 +67,7 @@ def resolve_encoder_cache_block_size(attn_block: int, merge_factor: int) -> int:
         )
     full = attn_block // merge_factor
     v = os.environ.get(ENC_CACHE_BLOCK_ENV, "").strip()
-    if v:
-        b = int(v)
-    else:
-        b = DEFAULT_ENC_CACHE_BLOCK if full % DEFAULT_ENC_CACHE_BLOCK == 0 else 0
+    b = int(v) if v else DEFAULT_ENC_CACHE_BLOCK
     if not b or b == full:
         return full
     if b < 0 or full % b:
@@ -243,7 +241,8 @@ class MuseGlimmerForConditionalGeneration(
             // cls.get_vision_token_merge_factor(hf_config)
         )
         per_budget = math.ceil(encoder_cache_size / block)
-        return per_budget if block == full else 2 * per_budget
+        # Block 1 (default) and one-attention-block layouts pad nothing extra.
+        return per_budget if block in (1, full) else 2 * per_budget
 
     @classmethod
     def get_max_pixels_token_count(
