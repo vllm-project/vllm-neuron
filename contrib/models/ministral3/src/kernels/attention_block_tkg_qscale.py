@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# Vendored nkilib ``experimental.transformer.attention_block_tkg`` from the nkilib bundled with the
-# Neuron SDK 2.34 ``nki`` wheel, plus one addition: an optional per-token query scale ``q_scale``
-# [B, S_tkg], applied after RoPE together with ``softmax_scale`` (the Llama 4 attention temperature of
-# Ministral 3 past ``original_max_position_embeddings``). The core kernels it calls (attention_tkg,
-# qkv, ...) come from the installed nkilib; only the relative imports were made absolute.
-# Upstream change: jimburtoft/nki-library ``ministral3/tkg-q-scale-2.33`` (e614ca6). Remove this file
-# once the installed nkilib has ``q_scale``.
+# Vendored nkilib ``experimental.transformer.attention_block_tkg`` from nkilib 2.34 (aws-neuron/nki-library tag
+# 2.34, also bundled with the Neuron SDK 2.34 ``nki`` wheel), plus one addition: an optional per-token query scale
+# ``q_scale`` [B, S_tkg], applied after RoPE together with ``softmax_scale`` (the Llama 4 attention temperature of
+# Ministral 3 past ``original_max_position_embeddings``). The core kernels it calls (attention_tkg, qkv, ...) come
+# from the installed nkilib; only the relative imports were made absolute. Remove this file once the installed
+# nkilib has ``q_scale``.
 #
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 #
