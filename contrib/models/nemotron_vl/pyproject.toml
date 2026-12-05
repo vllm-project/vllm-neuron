@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``nemotron_vl_neuron`` package. The
+# general-plugin entry point registers the Llama_Nemotron_Nano_VL architecture
+# and its transformers config class in every process that vLLM starts (front
+# end, engine core, Neuron workers):
+#     pip install -e contrib/models/nemotron_vl
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-nemotron-vl"
+version = "0.1.0"
+description = "Llama-3.1-Nemotron-Nano-VL-8B-V1 text decoder (Llama_Nemotron_Nano_VL) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+nemotron_vl_neuron = "nemotron_vl_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"nemotron_vl_neuron" = "src"}
+packages = ["nemotron_vl_neuron"]
