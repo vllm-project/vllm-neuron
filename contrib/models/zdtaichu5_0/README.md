@@ -191,8 +191,10 @@ two short prompts against a HuggingFace reference of the text decoder
 against Neuron) with the template's BF16 tolerance map. Batch 4 runs four
 copies of each prompt. Each prompt is prefilled in one step. The test asserts
 `result.passed`: every prompt passes the two-way check, or the aggregate
-three-way score passes. Longer prompts, up to the 2,048-token model length,
-are untested for accuracy.
+three-way score passes. It also asserts, for every prompt, that the largest
+L-inf and L2 errors of the Neuron logits against FP32 are below 1.5x those
+of the CPU BF16 reference (`pp_max_linf_1.5x`, `pp_max_l2_1.5x`). Longer
+prompts, up to the 2,048-token model length, are untested for accuracy.
 
 ```bash
 ZDTAICHU5_0_CHECKPOINT=/data/ZDTaichu5.0-9B \
