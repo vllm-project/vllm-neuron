@@ -37,8 +37,8 @@ Spark2.5 has these differences from a Llama-style decoder:
 Supported parallelism: TP, SP. Supported input modality: text.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    Spark2.5-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Parallelism code that other models share.
+  # <-- MODEL-SPECIFIC: ...    Spark2.5-specific code.
 """
 
 import logging
