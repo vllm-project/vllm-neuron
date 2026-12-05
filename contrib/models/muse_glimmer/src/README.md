@@ -66,3 +66,26 @@ Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
 
 Multi-image prompts, MXFP8, encoder parallelism, EPD, segmented prefill,
 speculative decoding, Model Runner V2, TP above 2 (not validated).
+
+## Optimized implementation (`optimized/`, opt-in)
+
+A second implementation for trn2 throughput: FP8 MLP, FP8 KV cache, NKI decode
+kernels and bucketed vision. Select it with `MUSE_GLIMMER_IMPL=optimized` in every
+process (API server and engine); `register()` then registers
+`optimized.factory.MuseGlimmerForConditionalGeneration` and its own multimodal
+processor. The reference implementation above is unchanged.
+
+| File | What it holds |
+|---|---|
+| `optimized/factory.py` | Registry class, encoder sizing and encoder-cache layout hooks |
+| `optimized/model_bf16.py` | Text decoder (NKI decode path, FP8 KV writes, SWA table alignment), LM head, `embed_multimodal` |
+| `optimized/fp8.py`, `optimized/fp8_ops.py` | Load-time FP8 ROW weight quantization; ROW MLP and quantize-only calls into nkilib |
+| `optimized/kv_fp8.py` | FP8 KV cache: analytic K scale, per-layer V scales, cache writes |
+| `optimized/nki_attn_gate_tkg.py`, `optimized/gate_decode.py` | nkilib 0.7 `attention_block_tkg` copy with the sigmoid output gate fused into the decode kernel |
+| `optimized/vision_encoder_bf16.py`, `optimized/vision_packing.py`, `optimized/utils/` | Bucketed vision encoder with optional NKI MLP / fused LayerNorm |
+| `optimized/processing.py` | Multimodal processor (any image size up to `max_image_tokens`, videos) |
+| `optimized/dflash_model.py` | DFlash drafter class (needs runner support not in vLLM Neuron 0.32) |
+
+The knobs are environment variables read at startup (`MUSE_GLIMMER_*`); the
+main ones are listed under "Serving the optimized implementation" in
+[../README.md](../README.md).
