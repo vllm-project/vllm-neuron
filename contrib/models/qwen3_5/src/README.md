@@ -112,11 +112,13 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 
 | Feature | Status |
 |---------|--------|
-| Text generation, BF16, TP 2, LNC 1, two short prompts with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (device results pending) |
+| Text generation, BF16, TP 2, LNC 1, two short prompts with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` on one `trn2.48xlarge` with vLLM Neuron 0.32.0.1.3.0 (both cases passed) |
+| `vllm serve` through the plugin entry point, TP 2, LNC 1, up to 4 sequences | The serve smoke on one `trn2.48xlarge` after `pip install -e`: three short prompts with 32 generated tokens, and one 1,456-token prompt with 512 generated tokens. The outputs are not checked against a reference |
 | FP32 equivalence with HF `Qwen3_5ForCausalLM` (prefill in one step and in two chunks, decode with a pad row) at TP 1 and TP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | BF16 NKI kernels in the simulator and the torch paths at TP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | vLLM engine on Model Runner V2, TP 2, batch 2 | `test/unit/test_tiny_e2e.py` (CPU) |
-| Longer prompts and model lengths (the config allows 262,144 positions) | Untested |
+| Prompts longer than the two short prompts | Untested for accuracy, up to the 2,048-token model length. The long-prompt serve smoke (1,456 prompt tokens and 512 completion tokens) checks only the token counts |
+| Model lengths above 2,048 | Untested (the config allows 262,144 positions) |
 | Chunked prefill with segmented prefill | Untested on Neuron and through vLLM; the model-level state hand-off between two prefill chunks runs in `test_model_cpu.py` |
 | Prefix caching, speculative decoding | Not supported (refused) |
 | Quantized checkpoints, FP8 KV cache, other recurrent state dtypes | Not supported (refused) |
