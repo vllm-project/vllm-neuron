@@ -237,7 +237,8 @@ This folder has no module tests.
 Every result in this section comes from one run of the code and tests in this
 folder on one `trn2.48xlarge`, at TP 2 and LNC 1: the unit tests, the
 integration test, then the serve command under Usage with the requests
-described below.
+described below. The two comparisons with the checkpoint's own modeling code,
+at the end of Logit validation and of Serve smoke, ran on a CPU host.
 
 #### Environment
 
@@ -340,6 +341,20 @@ information, `pp_tok_linf_1.5x` and `pp_tok_l2_1.5x`, are 3/3 in both cases,
 and so are the static checks `pp_static_0.03` and `pp_static_0.05`. The test
 does not assert these checks.
 
+The reference matches the checkpoint's `modeling_spark.py` at the pinned
+revision, run on a CPU host with transformers 4.57.1 (the version in the
+checkpoint's `config.json`) and eager attention, on the pinned weights. With
+the loop of the golden reference (prefill, then 16 greedy decode steps on the
+KV cache), in FP32 and in BF16, the logits of the two short prompts, and of
+the three serve-smoke prompts over 32 steps, are bitwise equal at every step.
+For the 1,198-token prompt the prefill logits are bitwise equal, and so are the
+decode logits when the modeling code runs with a `DynamicCache` that keeps
+every key. With its default cache, which keeps the last 511 keys of each
+sliding layer, the decode logits differ by at most 9.9e-5 in FP32 and 0.5 in
+BF16 (the largest logit is about 53), with the same argmax at every step. A
+reference window of 511 or 513 tokens instead of 512 moves the FP32 logits by
+up to 0.28 and 0.26.
+
 #### Serve smoke
 
 `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt;
@@ -352,6 +367,17 @@ that the checkpoint ships. The smoke checks that each output is not empty.
 | `The capital of France is` | `' Paris.\nující\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n'` (the whole output) |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'nnnnnnnnnnnnnnnnnnnnnnnnnNnNnNnN'` (the whole output) |
+
+These are the continuations of the checkpoint itself. Its `modeling_spark.py`
+(transformers 4.57.1, eager attention, on a CPU host), given the same token
+IDs (the tokenizer adds no BOS token) and greedy decoding, returns the same 32
+tokens as the server for all three prompts in BF16, both with `generate()` and
+with the loop of the golden reference. In FP32 it returns the same text for
+the first two prompts, and `'nnnnnnnnnnnnnnnnnnnnnnnnnnNnNnNn'` (one more `n`
+before the `NnNn` tail) for `def fibonacci(n):`. The FP32 reference of the
+logit test shows the same `'\nující\n\n'` after a sentence:
+`The color of the sky is` continues with
+`' the same as the color of the sky in the picture.\nující\n\n'`.
 
 ### Model configuration
 
