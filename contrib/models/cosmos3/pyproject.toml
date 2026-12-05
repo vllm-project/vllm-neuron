@@ -1,0 +1,24 @@
+# Installs this folder's src/ as the ``cosmos3_neuron`` package and registers
+# Cosmos3ForConditionalGeneration with vLLM in every process (front end, engine
+# core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/cosmos3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-cosmos3"
+version = "0.1.0"
+description = "Cosmos3 (Cosmos3ForConditionalGeneration) text decoder contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name and drops one of two plugins with the same name.
+[project.entry-points."vllm.general_plugins"]
+cosmos3_neuron = "cosmos3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"cosmos3_neuron" = "src"}
+packages = ["cosmos3_neuron"]
