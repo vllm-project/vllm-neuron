@@ -64,14 +64,16 @@ the start, and the tail of its last block stays unused.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Text-only prompts | Tested | The integration test (two text prompts) |
-| One image per prompt | Tested | The integration test: one 448 x 448 page (1024 patches, 256 image tokens) |
+| Text-only prompts | Tested | The integration test on vLLM Neuron 0.32.0.1.3.0 (a chat-format prompt and a raw prompt, 16 generated tokens each); the serve smokes on 0.32.0.1.3.0 ran four raw prompts of up to 248 tokens with no reference comparison |
+| One image per prompt | Tested | The integration test on 0.32.0.1.3.0: one 448 x 448 page (1024 patches, 256 image tokens) through `LLM.generate`; not run through `vllm serve` |
 | Several images per prompt | Untested on device | The CPU unit tests encode two and three images in one call |
 | Video | Not supported | The checkpoint's code has no video path. The processor takes images only, and `embed_multimodal` rejects video inputs |
-| TP | Tested at TP 8, LNC 1 | The factory accepts TP 1, 2, 4, 8 and 16 (16 Q heads, 8 KV heads). The CPU unit tests run TP 1 and TP 2 |
-| Encoder parallelism | Tested at encoder DP 8 (encoder TP 1) | Encoder TP must divide the 12 vision heads. The CPU unit tests run encoder TP 2 and encoder DP 2 |
-| Context | Tested up to 291 tokens | The model length of the test is 2048; longer contexts are untested |
-| Prefill | One step per prompt | A chunked prefill needs segmented prefill (`kv_segment_size_buckets`), which is untested; the factory rejects a chunked prefill without it |
+| TP | Tested at TP 8, LNC 1 | The integration test and the serve smokes on 0.32.0.1.3.0. The factory accepts TP 1, 2, 4, 8 and 16 (16 Q heads, 8 KV heads). The CPU unit tests run TP 1 and TP 2 |
+| Encoder parallelism | Tested at encoder DP 8 (encoder TP 1) | The integration test on 0.32.0.1.3.0. Encoder TP must divide the 12 vision heads. The CPU unit tests run encoder TP 2 and encoder DP 2 |
+| Context | Tested up to 291 tokens | The integration test on 0.32.0.1.3.0: the 275-token OCR prompt and 16 generated tokens, at a model length of 2048; longer contexts are untested |
+| Prefill | One step per prompt | Used by the integration test and the serve smokes on 0.32.0.1.3.0. A chunked prefill needs segmented prefill (`kv_segment_size_buckets`), which is untested; the factory rejects a chunked prefill without it |
+| Batch decode | Tested at batch 4 | The batch-4 integration case on 0.32.0.1.3.0 (each prompt in 4 rows) |
+| On-device greedy sampling | Tested | The integration test and the serve smokes on 0.32.0.1.3.0; non-greedy sampling is untested |
 | Quantization | Not supported | The factory accepts BF16 only |
 | FP8 KV cache | Not supported | The factory accepts a BF16 KV cache only |
 | Disaggregated encoder roles | Not supported | The factory rejects `mm_encoder_only` and `mm_language_model_only` |

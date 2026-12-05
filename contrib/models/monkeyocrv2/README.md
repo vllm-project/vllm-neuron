@@ -199,7 +199,7 @@ the `VLLM_NEURON_*` environment variables.
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
 | ---------------------- | ------------------------------------- | ---------------- |
 | Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 8, LNC 1)  | Not tested       |
+| Trn2                   | Working (TP 8, LNC 1)                 | Not tested       |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -300,23 +300,79 @@ paths of the kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-04)
 
 #### Environment
 
-Device results pending.
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 (vision encoder DP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+The checkpoint is `zenosai/MonkeyOCRv2-B-Parsing` at revision
+`e8871a0057c98378219b369f924a25ba10f392bf`. The tests read a local snapshot
+of that revision; the server ran the serve command under Usage (the Hub id
+with `--revision`).
 
 #### Results
 
-Device results pending.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native`, on the host CPU of the instance | 42 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, one prefill step per prompt, 3 prompts × 16 greedy tokens | PASSED (197.0 s); per-prompt two-way check 3/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (251.1 s); per-prompt two-way check 3/3 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, 3 text prompts, `temperature` 0, `max_tokens` 32 | passed (3/3 prompts, 32 completion tokens each) |
+| `vllm serve` long-prompt smoke | The same server; a 248-token text prompt, `max_tokens` 16, `ignore_eos` | passed: one prefill step, 16 completion tokens (264 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The color of the sky is` (chat format) | PASSED | 0.0146 at token 4 | 0.0327 at token 6 | 0.0327 at token 6 | 0.0327 at token 6 | 0.0000 (none) |
+| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` (raw) | PASSED | 0.0241 at token 3 | 0.0352 at token 0 | 0.0352 at token 0 | 0.0480 at token 0 | 0.0000 (none) |
+| `[1-2048]` | 3/3, the OCR request (the 448 x 448 page and `Please output the text content from the image.`) | PASSED | 0.0198 at token 11 | 0.0315 at token 1 | 0.0359 at token 1 | 0.0319 at token 1 | 0.0000 (none) |
+| `[4-2048]` | 1/3, `The color of the sky is` (chat format) | PASSED | 0.0146 at token 4 | 0.0297 at token 6 | 0.0297 at token 6 | 0.0297 at token 6 | 0.0000 (none) |
+| `[4-2048]` | 2/3, `A short summary of the history of the printing press:` (raw) | PASSED | 0.0241 at token 3 | 0.0352 at token 0 | 0.0352 at token 0 | 0.0480 at token 0 | 0.0000 (none) |
+| `[4-2048]` | 3/3, the OCR request | PASSED | 0.0198 at token 11 | 0.0315 at token 1 | 0.0359 at token 1 | 0.0319 at token 1 | 0.0000 (none) |
+
+Both cases pass on the per-prompt two-way check against the CPU BF16
+reference (3/3 prompts; token 0 is the first generated token, and all 4 rows
+of `[4-2048]` give the same maxima). The aggregate `agg_sigma_ratio` is
+1.0337 (`[1-2048]`) and 1.0251 (`[4-2048]`), both > 1.0, and `agg_bc` is
+FAIL; `pp_max_linf_1.5x` is 2/3 and `pp_max_l2_1.5x` 3/3 in both cases.
+
+#### Error against FP32
+
+The largest error over the 16 generated tokens of each prompt, against the
+HF FP32 logits: L∞ is max|error| / max|FP32|, L2 is norm(error) / norm(FP32).
+
+| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Ratio | CPU BF16 L2 | Neuron L2 | Ratio |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, sky (chat format) | 0.0259 | 0.0245 | 0.95x | 0.0308 | 0.0435 | 1.41x |
+| `[1-2048]` | 2/3, printing press (raw) | 0.0322 | 0.0619 | 1.92x | 0.0418 | 0.0422 | 1.01x |
+| `[1-2048]` | 3/3, OCR | 0.0262 | 0.0126 | 0.48x | 0.0374 | 0.0338 | 0.90x |
+| `[4-2048]` | 1/3, sky (chat format) | 0.0259 | 0.0245 | 0.95x | 0.0308 | 0.0435 | 1.41x |
+| `[4-2048]` | 2/3, printing press (raw) | 0.0322 | 0.0619 | 1.92x | 0.0418 | 0.0422 | 1.01x |
+| `[4-2048]` | 3/3, OCR | 0.0262 | 0.0115 | 0.44x | 0.0374 | 0.0338 | 0.90x |
+
+On the printing-press prompt, Neuron's L∞ error is 1.92x that of CPU BF16 at
+generated token 0 (0.0619 against 0.0322), which is the `pp_max_linf_1.5x`
+miss; the same prompt is within every `TOL_MAP` bound.
 
 #### Serve smoke
 
-Device results pending.
+`/v1/completions`, `temperature` 0, `max_tokens` 32, raw text prompts:
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `'y전전정정정정정정정정정정정정정정정정정정정정정정정정정정정정'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `'�<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'` (the whole output) |
+| `def fibonacci(n):` | `'IAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIA'` |
+
+A batched request of the three prompts (`max_tokens` 16) gives a prefix of
+each text. The checkpoint's HF model in FP32 gives the same greedy text for
+these raw prompts (see Usage). The long-prompt smoke (a synthetic ledger of 7
+trade records and a request for a report) gives
+`'下\\\\\\\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\'` (the whole output).
 
 ### Model configuration
 
@@ -333,6 +389,14 @@ Device results pending.
 
 ### Exceptions
 
+- `pp_max_linf_1.5x` is 2/3 in both cases: on the printing-press prompt,
+  Neuron's L∞ error against FP32 is 1.92x that of CPU BF16 (0.0619 against
+  0.0322, at generated token 0). The test passes on the per-prompt two-way
+  check and does not assert the `pp_max_*` checks; the aggregate
+  `agg_sigma_ratio` (1.0337 and 1.0251) is above 1.0 and `agg_bc` is FAIL.
+- The serve smokes check only that each completion is non-empty and that the
+  long prompt returns all 16 tokens. They send raw prompts, which give no
+  meaningful text with this checkpoint (see Usage).
 - Only TP 8 at LNC 1 on one `trn2.48xlarge` is the tested setup. Other TP
   degrees, encoder TP (`tp_size` in `encoder_neuron_config`), other encoder DP
   degrees and LNC 2 are untested. The CPU unit tests run TP 1 and TP 2 with the
