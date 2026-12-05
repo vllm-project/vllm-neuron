@@ -167,11 +167,17 @@ and validates its logits against a HuggingFace reference: `transformers`'
 `Qwen3ForCausalLM` with the checkpoint's text tensors (the fused `att_proj`
 split into Q, K and V, the fused `ff_proj` split into up and gate, the
 two-part token embedding and the untied `lm_head`), which is what the
-checkpoint's own model computes for token ids without image inputs. It runs
-two short prompts with 16 generated tokens each at a 2048-token model length,
-batch 1 and batch 4, and asserts `result.passed` of
-`multi_prompt_logit_validation`. It needs 16 NeuronCores of one
-`trn2.48xlarge`:
+checkpoint's own model computes for token ids without image inputs. The BF16
+reference casts the weights and keeps the RoPE inverse frequencies in FP32, as
+`from_pretrained(dtype=torch.bfloat16)` does. The test runs two short prompts
+with 16 generated tokens each at a 2048-token model length, batch 1 and batch
+4: the human genome sentence and
+`A short summary of the history of the printing press:`. The genome sentence
+replaces the template prompt `The color of the sky is`, on which the FP32
+logits of this checkpoint are themselves outside `TOL_MAP` against its CPU
+BF16 reference (K50 0.0524 at generated token 10). The test asserts
+`result.passed` of `multi_prompt_logit_validation`. It needs 16 NeuronCores of
+one `trn2.48xlarge`:
 
 ```bash
 VLLM_NEURON_BACKEND=neuron_native \

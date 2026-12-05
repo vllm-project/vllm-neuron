@@ -28,8 +28,12 @@ the CPU, as the model runner does.
    - 3 decode steps of A and B together (batch 2), teacher-forced, which
      write the paged KV cache in place.
 
-   The prompts draw token ids from all 2064 embedding rows, so they also use
-   the rows of the second embedding part.
+   The prefill checks compare the logits of every prompt row (300 for A, 1000
+   for B over both chunks). The prompts draw token ids from all 2064
+   embedding rows, so they also use the rows of the second embedding part.
+3. ``test_reference_keeps_fp32_rope_frequencies``: the BF16 HF reference has
+   BF16 weights and the FP32 RoPE inverse frequencies of the FP32 reference
+   and of this model's rotary embedding.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -307,8 +311,9 @@ def test_logits_match_hf(tiny_checkpoint, executor):
     # The prompts use the rows of the second embedding part.
     assert (a_ids >= VOCAB).any() and (b_ids >= VOCAB).any()
 
-    a_rows = [A_PROMPT - 1] + [A_PROMPT + s for s in range(DECODE_STEPS)]
-    b_rows = [CHUNK - 1, B_PROMPT - 1] + [B_PROMPT + s for s in range(DECODE_STEPS)]
+    # Every prompt row, then the decode rows.
+    a_rows = list(range(A_PROMPT + DECODE_STEPS))
+    b_rows = list(range(B_PROMPT + DECODE_STEPS))
     ref = _hf_logits(tiny_checkpoint, [(a_ids, a_rows), (b_ids, b_rows)])
     (a_fp32, b_fp32), (a_bf16, b_bf16) = ref[torch.float32], ref[torch.bfloat16]
 
@@ -323,11 +328,9 @@ def test_logits_match_hf(tiny_checkpoint, executor):
     meta = _reference.attn_metadata(
         NUM_LAYERS, _block_table(A_BLOCKS), slots, BLOCK_SIZE, A_BUCKET
     )
-    logits = _run(
-        executor, "step", input_ids, positions, meta, torch.tensor([A_PROMPT - 1])
-    )
-    assert logits.shape == (1, VOCAB)
-    ours_a.append(logits[0].float())
+    logits = _run(executor, "step", input_ids, positions, meta, torch.arange(A_PROMPT))
+    assert logits.shape == (A_PROMPT, VOCAB)
+    ours_a.extend(logits.float().unbind(0))
     last_block = _run(executor, "last_block_abs_max")
     assert torch.all(last_block == 0), "A padding write reached the last KV block"
 
@@ -349,10 +352,9 @@ def test_logits_match_hf(tiny_checkpoint, executor):
             cached_seq_len=start,
             kv_segment_size=CHUNK,
         )
-        logits = _run(
-            executor, "step", input_ids, positions, meta, torch.tensor([n - 1])
-        )
-        ours_b.append(logits[0].float())
+        logits = _run(executor, "step", input_ids, positions, meta, torch.arange(n))
+        assert logits.shape == (n, VOCAB)
+        ours_b.extend(logits.float().unbind(0))
     last_block = _run(executor, "last_block_abs_max")
     assert torch.all(last_block == 0), "B padding write reached the last KV block"
 
@@ -369,13 +371,37 @@ def test_logits_match_hf(tiny_checkpoint, executor):
         ours_a.append(logits[0].float())
         ours_b.append(logits[1].float())
 
-    assert_close_three_way(a_fp32[:1], a_bf16[:1], ours_a[:1], name="tiny/prefill")
+    assert len(ours_a) == len(a_rows) and len(ours_b) == len(b_rows)
     assert_close_three_way(
-        b_fp32[:2], b_bf16[:2], ours_b[:2], name="tiny/segmented_prefill"
+        a_fp32[:A_PROMPT], a_bf16[:A_PROMPT], ours_a[:A_PROMPT], name="tiny/prefill"
     )
     assert_close_three_way(
-        a_fp32[1:] + b_fp32[2:],
-        a_bf16[1:] + b_bf16[2:],
-        ours_a[1:] + ours_b[2:],
+        b_fp32[:B_PROMPT],
+        b_bf16[:B_PROMPT],
+        ours_b[:B_PROMPT],
+        name="tiny/segmented_prefill",
+    )
+    assert_close_three_way(
+        a_fp32[A_PROMPT:] + b_fp32[B_PROMPT:],
+        a_bf16[A_PROMPT:] + b_bf16[B_PROMPT:],
+        ours_a[A_PROMPT:] + ours_b[B_PROMPT:],
         name="tiny/decode_batch2",
     )
+
+
+def test_reference_keeps_fp32_rope_frequencies(tiny_checkpoint):
+    """The BF16 reference casts the weights only, not the RoPE frequencies."""
+    fp32 = _reference.load_tiny_text_reference(tiny_checkpoint, torch.float32)
+    bf16 = _reference.load_tiny_text_reference(tiny_checkpoint, torch.bfloat16)
+    assert {p.dtype for p in bf16.parameters()} == {torch.bfloat16}
+    for name in ("inv_freq", "original_inv_freq"):
+        ours = getattr(bf16.model.rotary_emb, name)
+        assert ours.dtype == torch.float32, name
+        assert torch.equal(ours, getattr(fp32.model.rotary_emb, name)), name
+
+    config = _local_src.load("config").Molmo2TextConfig.from_configs(
+        _reference.read_config_json(tiny_checkpoint)
+    )
+    rope = _local_src.load("model").Molmo2RotaryEmbedding(config)
+    assert rope.inv_freq.dtype == torch.float32
+    assert torch.allclose(rope.inv_freq, fp32.model.rotary_emb.inv_freq, rtol=1e-6)

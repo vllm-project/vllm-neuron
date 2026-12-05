@@ -299,6 +299,12 @@ def load_hf_text_model(model_checkpoint: str, dtype: torch.dtype, config=None):
     The FP32 tensors of the checkpoint are cast to ``dtype``. The token
     embedding is replaced by an ``nn.Embedding`` of all its rows
     (``vocab_size + additional_vocab_size``), as in the checkpoint's model.
+
+    Only the parameters are cast. The RoPE inverse frequencies
+    (``rotary_emb.inv_freq``) stay FP32, as in the checkpoint's model loaded
+    with ``from_pretrained(dtype=...)`` and in the Neuron model. A BF16
+    ``inv_freq`` is off by up to 2**-8 of its value, which moves the RoPE
+    angle of position 30 by up to 0.035 rad.
     """
     from transformers import Qwen3ForCausalLM
 
@@ -316,7 +322,9 @@ def load_hf_text_model(model_checkpoint: str, dtype: torch.dtype, config=None):
     assert not unexpected, f"Unexpected text tensors: {unexpected[:8]}"
     assert not missing, f"Missing text tensors: {missing[:8]}"
     del state
-    return model.to(dtype).eval()
+    for param in model.parameters():
+        param.data = param.data.to(dtype)
+    return model.eval()
 
 
 # ============================================================================
