@@ -177,7 +177,7 @@ safetensors files of the pinned revision from the HuggingFace Hub (about
 2.6 GB). It serves the model through vLLM on Neuron at TP 2 and LNC 1 on one
 `trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length, and
 validates the raw logits of 16 decoded tokens for each of two short prompts
-(6 and 24 tokens) against a HuggingFace reference
+(6 and 11 tokens) against a HuggingFace reference
 (`multi_prompt_logit_validation`, FP32 and BF16 HF against Neuron) with the
 template's BF16 tolerance map. The reference is the
 `MiniCPMV4_6ForConditionalGeneration` class of transformers, the default
@@ -279,7 +279,7 @@ delta-rule state).
   checkpoint. Other TP degrees are refused: TP 3 does not divide the heads,
   and TP 4 and above do not divide the 248,094 vocabulary rows.
 - **Trn3 and other plugin versions:** untested.
-- **Context:** logits are checked on two short prompts (6 and 24 tokens)
+- **Context:** logits are checked on two short prompts (6 and 11 tokens)
   with 16 generated tokens at a 2048-token model length. Longer prompts and
   model lengths (the config allows 262,144 positions) are untested.
 - **Not supported:** images and video, quantization and the FP8 KV cache,

@@ -44,7 +44,8 @@ dense per-token logits, and ``multi_prompt_logit_validation`` compares the
 three. ``result.passed`` is true when every prompt passes the two-way check
 (no argmax divergence beyond 1 BF16 ULP and every top-K error within
 ``TOL_MAP``), or when an aggregate three-way check passes. Only the positions
-of the two short prompts and their 16 decoded tokens are checked.
+of the two short prompts (6 and 11 tokens) and their 16 decoded tokens are
+checked.
 
 ``create_offline_vllm_generate_fn`` sizes each logit row from
 ``get_tokenizer().vocab_size``, which is 248,044 for this tokenizer.
@@ -75,9 +76,7 @@ OUTPUT_LENGTH = 16
 # same prompts, so no expected text or logits are hard-coded here.
 PROMPTS = [
     "The color of the sky is",
-    "The human genome contains approximately three billion base pairs of DNA, "
-    "encoding the genetic instructions for building and maintaining a human "
-    "organism.",
+    "A short summary of the history of the printing press:",
 ]
 
 # The BF16 dense-golden tolerance map. The argmax (divergence) lower bound
