@@ -124,7 +124,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
-| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`). |
+| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`), and used on device by the serve smoke in the README's validation report (after `pip install -e`). |
 | Config parsing and the factory checks | Covered by `test/unit/test_loading.py` (the pinned `config.json` and the refused settings). |
 | TP sharding of every layer | Covered by `test/unit/test_loading.py` on the meta device at TP 1, 2, 4 and 8, and refused at TP 3 and 16. |
 | KV cache and recurrent state declaration, state page size | Covered by `test/unit/test_loading.py` (`test_kv_spec_and_state_binding`) at TP 8. |
@@ -133,13 +133,14 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Mamba-2 operations | Covered by `test/unit/test_components.py` against a step-by-step recurrence and `F.conv1d`. |
 | Mamba mixer on state pages, pad tokens and pad rows | Covered by `test/unit/test_components.py` (`test_mamba_mixer_state_pages`, TP 1 on CPU). |
 | Attention prefill with pad slots | Covered by `test/unit/test_components.py` (`test_attention_prefill_pad_slots`). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 1 with the KV head replicated, batch 1 and batch 2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
-| Prompts longer than the two short prompts | Untested for accuracy, up to the 2,048-token model length. |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 1 with the KV head replicated, batch 1 and batch 2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, prompts of 6 and 8 tokens with 16 decoded tokens each, batch 1 and batch 4 with the same prompt in every row). |
+| Prompts longer than the two short prompts | Logits untested, up to the 2,048-token model length. The long-prompt serve smoke in the README's validation report prefills a 1,472-token prompt in one step and decodes 512 tokens (1,984 of the 2,048 positions) at TP 8 and LNC 1, without a logit check. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Multi-step (chunked) prefill, segmented prefill, prefix caching | Not supported. The factory refuses them. |
 | Model lengths above the 2,048-token attention window | Not supported. The factory refuses them. |
 | Speculative decoding, prompt embeddings | Not supported. `forward` raises `ValueError`. |
-| Non-greedy on-device sampling | Untested. |
+| Different prompts in flight together | Covered on CPU by `test/unit/test_tiny_e2e.py` (batch 2: a 37-token and a 20-token prompt that decode together). On device only the 3-prompt serve request in the README's validation report runs them, without a logit check. |
+| Non-greedy on-device sampling, asynchronous scheduling | Untested. |
 | Quantization, FP8 KV cache | Not implemented. The factory refuses them (see below). |
 | Full-attention layers (`full_attention_idx`), the image projector | Not implemented. The factory refuses them. |
 | LoRA, data parallelism | Not implemented. |
