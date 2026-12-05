@@ -40,6 +40,7 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
@@ -126,6 +127,29 @@ def tp_head_layout(
             f"TP size ({tp_size}). Use a TP size that divides it."
         )
     return num_attention_heads // tp_size, num_key_value_heads // tp_size, 1
+
+
+def decode_qkv_bias(qkv_bias: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Return the ``[1, I]`` QKV bias to pass to ``NF.attention_decode``.
+
+    The decode QKV kernel seeds its BF16 output buffer with a bias of the
+    activation dtype and then adds the partial products of the projection to
+    that buffer one at a time. The K bias of MiniCPM-o 2.6 reaches 164, where
+    one BF16 step is 1.0, so each of these adds can move K by up to 0.5. With a
+    bias of another dtype the kernel adds the bias once, after the projection,
+    which rounds ``x @ W + b`` once, as the HF BF16 linear does. The checkpoint
+    values are BF16, so the FP32 copy holds the same numbers.
+
+    The torch fallback (CPU mode without the NKI simulator) adds the bias as it
+    is given, so it gets the BF16 bias and stays in BF16.
+
+    Args:
+        qkv_bias: The fused ``[I]`` QKV bias of the rank.
+        x: The kernel input, which decides between the kernel and the torch
+            fallback.
+    """
+    bias = qkv_bias.view(1, -1)
+    return bias.float() if can_run_kernel(x) else bias
 
 
 # =============================================================================
@@ -428,7 +452,7 @@ class MiniCPMOTextAttention(nn.Module):
         (``update_cache=True``). ``attention_decode`` builds the per-head
         mapping of the kernel when a rank holds more than one KV head. A
         padding slot (-1) becomes an out-of-range uint32 slot, which the
-        kernel skips.
+        kernel skips. The QKV bias goes through ``decode_qkv_bias``.
         """
         meta = attn_metadata[self.layer_name]
         slot_mapping = meta["slot_mapping"]
@@ -484,8 +508,8 @@ class MiniCPMOTextAttention(nn.Module):
             rmsnorm_X_eps=self.input_layernorm.variance_epsilon,
             rmsnorm_X_gamma=self.input_layernorm.weight.view(1, -1),
             W_qkv=self.qkv_proj_weight,
-            # <-- MODEL-SPECIFIC: QKV bias, added before RoPE.
-            bias_qkv=self.qkv_bias.view(1, -1),
+            # <-- MODEL-SPECIFIC: QKV bias, added once before RoPE.
+            bias_qkv=decode_qkv_bias(self.qkv_bias, X),
             rmsnorm_QK_pre_rope_enabled=False,
             rmsnorm_QK_post_rope_enabled=False,
             cos=cos_kernel,

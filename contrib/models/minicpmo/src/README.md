@@ -55,7 +55,12 @@ embedding scale. This module computes the same decoder.
   projection, then an all-reduce. The model gives the kernel the bound 4D
   cache, the 2D block table and the `[B, S]` write slots;
   `attention_decode` builds the per-head mapping when a rank holds more than
-  one KV head.
+  one KV head. The kernel gets the QKV bias in FP32 (`decode_qkv_bias`), so it
+  adds the bias once after the projection, as the HF BF16 linear does. A BF16
+  bias would seed the kernel's BF16 output buffer, and with a K bias of up to
+  164 each partial product added to it rounds at a step of 1.0: K then ends up
+  to 1.5 from the FP32 value instead of 0.5, which moves layer-0 attention
+  scores of about 3,500 by several units.
 - MLP: `NF.mlp`. The per-rank intermediate dimension (4,736 at TP 4) is
   padded with zero columns to a multiple of 128 and split into equal chunks
   of at most 3,200 columns (two chunks of 2,432 at TP 4), because the prefill

@@ -82,15 +82,19 @@ The model-specific arguments:
   branch, so to serve the weights of the pinned revision, download that
   revision and pass its local directory as the model.
 
-Then send a request:
+Then send a chat request. MiniCPM-o 2.6 is a chat model, and
+`/v1/chat/completions` applies the chat template of the checkpoint's
+tokenizer. Raw completions of short code prompts can loop: for
+`def fibonacci(n):` the HF FP32 reference of the checkpoint continues with
+`# # Fibonacci sequence` and then repeats `#`.
 
 ```bash
-curl http://127.0.0.1:8000/v1/completions \
+curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "openbmb/MiniCPM-o-2_6",
-        "prompt": "The capital of France is",
-        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "def fibonacci(n):"}],
+        "max_tokens": 64,
         "temperature": 0
     }'
 ```
@@ -120,8 +124,9 @@ llm = LLM(
     },
 )
 
-sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
-for output in llm.generate(["The capital of France is"], sampling_params):
+sampling_params = SamplingParams(temperature=0.0, max_tokens=64)
+messages = [{"role": "user", "content": "def fibonacci(n):"}]
+for output in llm.chat(messages, sampling_params):
     print(output.outputs[0].text)
 ```
 
@@ -210,6 +215,11 @@ code files and `model.safetensors.index.json` of the pinned revision from
   the checkpoint path; the rejected configurations; the TP head layout and
   the MLP chunks; the zero padding of the MLP loaders; and the pinned revision
   in the tests and this README.
+- `test_decode_qkv_bias.py`: the decode attention kernel in the NKI CPU
+  simulator on the TP 4 layout of one rank, with a K bias of the size of the
+  MiniCPM-o 2.6 one (up to 164). With the FP32 bias of `decode_qkv_bias` the
+  K that the kernel writes into the cache is the single BF16 rounding of the
+  FP32 projection plus bias, and the torch fallback keeps the BF16 bias.
 - `test_weight_mapping.py`: the mappings read exactly the 339 `llm.*` tensors
   of the checkpoint index and none of the vision, resampler, audio, audio
   projector or TTS tensors.
@@ -235,8 +245,9 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 In `test_tiny_model_cpu.py` the NKI kernels run their torch fallbacks, and
-`test_vllm_engine_cpu.py` runs them in the NKI CPU simulator. The unit tests
-thus cover how the model drives the kernels, not the compiled device graphs.
+`test_decode_qkv_bias.py` and `test_vllm_engine_cpu.py` run them in the NKI
+CPU simulator. The unit tests thus cover how the model drives the kernels,
+not the compiled device graphs.
 
 ### Module tests
 
@@ -281,5 +292,6 @@ Not tested or not supported:
   tests).
 - Non-greedy on-device sampling, asynchronous scheduling, and dataset
   accuracy evaluation.
-- Other MiniCPM-o and MiniCPM-V checkpoints, `/v1/chat/completions` with the
-  chat template, and the offline `LLM(...)` example as written.
+- Other MiniCPM-o and MiniCPM-V checkpoints. The serve smoke sends raw
+  prompts to `/v1/completions`; the `/v1/chat/completions` request and the
+  offline `LLM(...)` example above are not part of the device run.
