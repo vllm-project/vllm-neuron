@@ -9,7 +9,7 @@ BF16. It is registered for the architecture
 
 | File | Contents |
 |---|---|
-| `plugin.py` | `register()`, the `vllm.general_plugins` entry point: the architecture and the `ernie4_5_vl` tokenizer mode |
+| `plugin.py` | `register()`, the `vllm.general_plugins` entry point: the architecture, the `ernie4_5_vl` tokenizer mode and its renderer |
 | `factory.py` | `Ernie4_5_VLMoeForConditionalGeneration`, the registered class: config checks, then the build of the model |
 | `config.py` | `Ernie4_5_VLMoeConfig`, the text fields of the checkpoint config |
 | `model.py` | The decoder, the MoE blocks, the LM head, the KV cache wiring and the weight loading |
@@ -114,6 +114,11 @@ ImportError: This modeling file requires the following packages that were not fo
 `added_tokens.json`, and adds no BOS or EOS token, as the checkpoint class
 does. `plugin.register()` registers it with vLLM's `TokenizerRegistry` as the
 tokenizer mode `ernie4_5_vl`, so `--tokenizer-mode ernie4_5_vl` selects it.
+vLLM also builds an engine's renderer (prompt and chat rendering) from the
+tokenizer mode and has no renderer for a mode it does not ship, so
+`plugin.register()` maps `ernie4_5_vl` to vLLM's `HfRenderer`, the renderer of
+the `hf` mode, in vLLM's renderer registry. `Ernie4_5_VLTokenizer` is a
+transformers `PreTrainedTokenizer`, the tokenizer type that `HfRenderer` takes.
 A unit test checks that it gives the same ids, decoded text, vocabulary and
 special tokens as the checkpoint class.
 

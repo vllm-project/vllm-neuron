@@ -16,6 +16,13 @@ the platform adds for the ``vision_config``, the model build on 4 TP ranks
 loading, one prefill, decode steps, on-device greedy sampling and the
 raw-logit return.
 
+The engine loads the tokenizer of ``src/`` through the ``ernie4_5_vl``
+tokenizer mode (from the tokenizer files of the pinned revision) and builds
+its renderer from the same mode, as the integration test and ``vllm serve
+--tokenizer-mode ernie4_5_vl`` do. A second test checks that the engine's
+renderer is vLLM's ``HfRenderer`` and that it tokenizes text prompts as the
+tokenizer does.
+
 Accuracy rule: the test feeds the vLLM tokens back into the text-stack
 reference in FP32 and in BF16 (teacher forcing) and compares every
 vocabulary id of every step three-way with ``assert_close_three_way`` at its
@@ -23,9 +30,10 @@ default thresholds.
 
 The test registers the contrib architecture with vLLM's ``ModelRegistry``
 before it builds the engine (contrib/README.md, option 1), replacing vLLM's
-own ``Ernie4_5_VLMoeForConditionalGeneration`` entry. The engine core runs in
-this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``) and the TP workers are
-forked from it, so the registration is in effect where the model is built.
+own ``Ernie4_5_VLMoeForConditionalGeneration`` entry, and registers the
+tokenizer mode and its renderer. The engine core runs in this process
+(``VLLM_ENABLE_V1_MULTIPROCESSING=0``) and the TP workers are forked from it,
+so the registrations are in effect where the engine and the model are built.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -88,6 +96,13 @@ VOCAB_SIZE = _reference.TINY_CONFIG["vocab_size"]
 PROMPT = list(range(3, 40))
 MAX_TOKENS = 4
 MAX_MODEL_LEN = 128
+# Text prompts for the renderer check. The engine only tokenizes them: their
+# ids are outside the tiny 1024-token vocabulary.
+TEXTS = [
+    "The color of the sky is",
+    "A short summary of the history of the printing press:",
+    "1, 2, 3, 4, 5,",
+]
 
 
 @contextlib.contextmanager
@@ -113,7 +128,36 @@ def tiny_checkpoint(tmp_path_factory) -> str:
 
 
 @contextlib.contextmanager
-def _llm(model_dir: str):
+def _registered_tokenizer_mode():
+    """Register the tokenizer mode of ``src/`` and its renderer, then restore."""
+    from vllm.renderers.registry import RENDERER_REGISTRY
+    from vllm.tokenizers import TokenizerRegistry
+
+    tokenizer_module = _local_src.load("tokenizer")
+    mode = tokenizer_module.TOKENIZER_MODE
+    saved_tokenizer = TokenizerRegistry.tokenizers.get(mode)
+    saved_renderer = RENDERER_REGISTRY.renderers.get(mode)
+    # The registered tokenizer module is the one that _local_src loaded,
+    # because the folder is not installed as a package in the unit tests.
+    TokenizerRegistry.register(
+        mode, tokenizer_module.__name__, "Ernie4_5_VLTokenizerLoader"
+    )
+    _local_src.load("plugin").register_renderer()
+    try:
+        yield mode
+    finally:
+        if saved_tokenizer is None:
+            TokenizerRegistry.tokenizers.pop(mode, None)
+        else:
+            TokenizerRegistry.tokenizers[mode] = saved_tokenizer
+        if saved_renderer is None:
+            RENDERER_REGISTRY.renderers.pop(mode, None)
+        else:
+            RENDERER_REGISTRY.renderers[mode] = saved_renderer
+
+
+@contextlib.contextmanager
+def _llm(model_dir: str, tokenizer_mode: str):
     """Yield an LLM. Shut down its engine core at exit, also after a failure."""
     from vllm import LLM, ModelRegistry
 
@@ -128,6 +172,8 @@ def _llm(model_dir: str):
     )
     llm = LLM(
         model=model_dir,
+        tokenizer=_reference.config_dir(),
+        tokenizer_mode=tokenizer_mode,
         trust_remote_code=True,
         dtype="bfloat16",
         max_num_seqs=1,
@@ -139,7 +185,6 @@ def _llm(model_dir: str):
         block_size=32,
         tensor_parallel_size=TP_SIZE,
         enable_prefix_caching=False,
-        skip_tokenizer_init=True,
         num_gpu_blocks_override=64,
         max_logprobs=-1,
         logprobs_mode="raw_logits",
@@ -159,6 +204,14 @@ def _llm(model_dir: str):
         llm.llm_engine.engine_core.shutdown()
 
 
+@pytest.fixture(scope="module")
+def tiny_llm(tiny_checkpoint):
+    """The tiny checkpoint served by one vLLM engine for the tests below."""
+    with _env(_ENV_OVERRIDES), _registered_tokenizer_mode() as mode:
+        with _llm(tiny_checkpoint, mode) as llm:
+            yield llm
+
+
 def _reference_teacher_forced_logits(model_dir: str, tokens: list[int], dtype):
     """Return the reference logit rows that select each generated token."""
     model = _reference.load_reference_model(model_dir, dtype)
@@ -170,21 +223,19 @@ def _reference_teacher_forced_logits(model_dir: str, tokens: list[int], dtype):
 
 
 @pytest.mark.timeout(1800)
-def test_tp4_logits_match_reference(tiny_checkpoint):
+def test_tp4_logits_match_reference(tiny_checkpoint, tiny_llm):
     """The vLLM raw logits of every vocabulary id match the reference."""
     from vllm import SamplingParams
 
-    with _env(_ENV_OVERRIDES):
-        with _llm(tiny_checkpoint) as llm:
-            outputs = llm.generate(
-                [{"prompt_token_ids": PROMPT}],
-                SamplingParams(
-                    temperature=0.0,
-                    max_tokens=MAX_TOKENS,
-                    ignore_eos=True,
-                    logprobs=VOCAB_SIZE,
-                ),
-            )
+    outputs = tiny_llm.generate(
+        [{"prompt_token_ids": PROMPT}],
+        SamplingParams(
+            temperature=0.0,
+            max_tokens=MAX_TOKENS,
+            ignore_eos=True,
+            logprobs=VOCAB_SIZE,
+        ),
+    )
     assert len(outputs) == 1
     completion = outputs[0].outputs[0]
     tokens = list(completion.token_ids)
@@ -206,3 +257,26 @@ def test_tp4_logits_match_reference(tiny_checkpoint):
     for step, (token, row) in enumerate(zip(tokens, ours)):
         assert row[token] == row.max(), f"Step {step}: token is not the argmax."
     assert_close_three_way(ref_fp32, ref_bf16, ours, name="tiny_vllm/tp4")
+
+
+@pytest.mark.timeout(1800)
+def test_engine_renders_text_with_ernie_tokenizer(tiny_llm):
+    """The engine's renderer is HfRenderer over the tokenizer of ``src/``."""
+    from vllm.renderers.hf import HfRenderer
+
+    tokenizer_module = _local_src.load("tokenizer")
+    renderer = tiny_llm.llm_engine.renderer
+    assert type(renderer) is HfRenderer
+    assert isinstance(tiny_llm.get_tokenizer(), tokenizer_module.Ernie4_5_VLTokenizer)
+
+    # A completion prompt is tokenized as the tokenizer encodes it, with no
+    # BOS or EOS added.
+    expected = tokenizer_module.Ernie4_5_VLTokenizer.from_pretrained(
+        _reference.config_dir()
+    )
+    prompts = renderer.tokenize_prompts(
+        [{"prompt": text} for text in TEXTS], renderer.default_cmpl_tok_params
+    )
+    assert len(prompts) == len(TEXTS)
+    for text, prompt in zip(TEXTS, prompts):
+        assert prompt["prompt_token_ids"] == expected.encode(text), text

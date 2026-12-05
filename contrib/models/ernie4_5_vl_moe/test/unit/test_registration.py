@@ -8,8 +8,9 @@ These tests check:
    unique name, and maps the ``ernie4_5_vl_moe_neuron`` package to ``src/``.
 2. ``plugin.register()`` registers the checkpoint architecture with vLLM's
    ``ModelRegistry`` through the lazy ``"module:Class"`` string, registers the
-   ``ernie4_5_vl`` tokenizer mode with vLLM's ``TokenizerRegistry``, and is
-   safe to call more than once.
+   ``ernie4_5_vl`` tokenizer mode with vLLM's ``TokenizerRegistry`` and its
+   renderer (vLLM's ``HfRenderer``) with vLLM's renderer registry, and is safe
+   to call more than once.
 3. The factory passes vLLM's text generation checks and is not a multimodal
    model, so vLLM serves the checkpoint as a text model.
 
@@ -55,14 +56,16 @@ PACKAGE = "ernie4_5_vl_moe_neuron"
 
 @pytest.fixture
 def restore_registries():
-    """Restore vLLM's model and tokenizer registry entries after a test."""
+    """Restore vLLM's model, tokenizer and renderer registry entries after a test."""
     from vllm import ModelRegistry
+    from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers import TokenizerRegistry
 
     arch = _reference.ARCHITECTURE
     mode = _local_src.load("plugin").TOKENIZER_MODE
     saved_model = ModelRegistry.models.get(arch)
     saved_tokenizer = TokenizerRegistry.tokenizers.get(mode)
+    saved_renderer = RENDERER_REGISTRY.renderers.get(mode)
     yield arch, mode
     if saved_model is None:
         ModelRegistry.models.pop(arch, None)
@@ -72,6 +75,10 @@ def restore_registries():
         TokenizerRegistry.tokenizers.pop(mode, None)
     else:
         TokenizerRegistry.tokenizers[mode] = saved_tokenizer
+    if saved_renderer is None:
+        RENDERER_REGISTRY.renderers.pop(mode, None)
+    else:
+        RENDERER_REGISTRY.renderers[mode] = saved_renderer
 
 
 def test_entry_point_in_pyproject():
@@ -89,8 +96,10 @@ def test_entry_point_in_pyproject():
 
 
 def test_register_is_lazy_and_idempotent(restore_registries):
-    """register() names the factory and the tokenizer by string, once."""
+    """register() names the factory, the tokenizer and the renderer by string."""
     from vllm import ModelRegistry
+    from vllm.renderers.hf import HfRenderer
+    from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers import TokenizerRegistry
 
     plugin = _local_src.load("plugin")
@@ -110,6 +119,13 @@ def test_register_is_lazy_and_idempotent(restore_registries):
         f"{PACKAGE}.tokenizer",
         "Ernie4_5_VLTokenizerLoader",
     )
+    # vLLM builds an engine's renderer from the tokenizer mode, so the mode
+    # needs a renderer entry too. It is the renderer of vLLM's "hf" mode.
+    assert RENDERER_REGISTRY.renderers[mode] == ("vllm.renderers.hf", "HfRenderer")
+    assert RENDERER_REGISTRY.load_renderer_cls(mode) is HfRenderer
+    assert RENDERER_REGISTRY.load_renderer_cls(
+        "hf"
+    ) is RENDERER_REGISTRY.load_renderer_cls(mode)
 
     # The strings name the classes of src/factory.py and src/tokenizer.py.
     factory_module = _local_src.load("factory")

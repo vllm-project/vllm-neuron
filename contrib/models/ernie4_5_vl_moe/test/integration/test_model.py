@@ -12,10 +12,11 @@ Registering the model
 Contrib models are not in ``vllm_neuron/model/registry.py``, so the test loads
 the factory and the tokenizer from ``src/`` through ``test/_local_src.py``.
 Before it builds the engine, it registers the factory with
-``ModelRegistry.register_model`` (option 1 in ``contrib/README.md``) and the
-``ernie4_5_vl`` tokenizer mode with vLLM's ``TokenizerRegistry``. The engine
-core and the workers inherit the registrations because they are forked from
-this process. vLLM ships its own ``Ernie4_5_VLMoeForConditionalGeneration``,
+``ModelRegistry.register_model`` (option 1 in ``contrib/README.md``), the
+``ernie4_5_vl`` tokenizer mode with vLLM's ``TokenizerRegistry``, and the
+renderer of that mode (vLLM's ``HfRenderer``) with ``plugin.register_renderer``.
+The engine core and the workers inherit the registrations because they are
+forked from this process. vLLM ships its own ``Ernie4_5_VLMoeForConditionalGeneration``,
 so a spawned child would build vLLM's class instead; the test fails early
 unless ``VLLM_WORKER_MULTIPROC_METHOD`` is unset or ``fork``.
 
@@ -163,7 +164,7 @@ def _require_fork_start_method() -> None:
 
 
 def _register() -> str:
-    """Register the factory and the tokenizer mode of ``src/`` in this process.
+    """Register the factory, the tokenizer mode and its renderer in this process.
 
     Returns:
         The tokenizer mode.
@@ -182,6 +183,7 @@ def _register() -> str:
         tokenizer_module.__name__,
         "Ernie4_5_VLTokenizerLoader",
     )
+    _local_src.load("plugin").register_renderer()
     return tokenizer_module.TOKENIZER_MODE
 
 

@@ -25,7 +25,7 @@ pip install -e contrib/models/ernie4_5_vl_moe
 
 The install makes `src/` importable as the `ernie4_5_vl_moe_neuron` package
 and adds a `vllm.general_plugins` entry point (`src/plugin.py`) that runs in
-every vLLM process. It registers two things:
+every vLLM process. It registers three things:
 
 - `Ernie4_5_VLMoeForConditionalGeneration`, the architecture in the
   checkpoint's `config.json`. vLLM has its own multimodal class for this
@@ -40,6 +40,9 @@ every vLLM process. It registers two things:
   `--tokenizer-mode ernie4_5_vl`, vLLM loads the SentencePiece tokenizer of
   `src/tokenizer.py` instead, which reads the same tokenizer files and gives
   the same token ids (see `src/README.md`).
+- The renderer of the tokenizer mode `ernie4_5_vl`. vLLM builds the prompt
+  renderer of an engine from its tokenizer mode, so the plugin maps the mode
+  to vLLM's `HfRenderer`, the renderer of the `hf` mode.
 
 The config class of the checkpoint is remote code
 (`configuration_ernie4_5_vl.py`), so the commands below pass
@@ -89,7 +92,7 @@ curl http://127.0.0.1:8000/v1/completions \
 Model-specific serving arguments:
 
 - `--tokenizer-mode ernie4_5_vl` selects the tokenizer of `src/tokenizer.py`
-  (see above).
+  and vLLM's `HfRenderer` (see above).
 - `"logical_nc_config": 2` gives each rank 24 GiB of HBM. The model weights
   take 14.1 GiB per rank at TP 4 (`test/unit/test_weight_mapping.py`
   counts them), more than the 12 GiB per rank of the 0.32.0.1.3.0 default,
@@ -200,8 +203,8 @@ NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600 \
     -v -s --timeout=14400
 ```
 
-The test registers the architecture and the tokenizer mode in its own
-process, so it fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or
+The test registers the architecture, the tokenizer mode and its renderer in
+its own process, so it fails early unless `VLLM_WORKER_MULTIPROC_METHOD` is unset or
 `fork`. It asserts `result.passed` with the template's BF16 tolerance map
 (K5 0.03, K50 0.05, K1000 0.08, all 0.09, atol 1e-5). The reference is
 `test/ernie4_5_vl_reference.py`: the text stack of the checkpoint's remote
@@ -220,8 +223,9 @@ pass holds the text weights in FP32 in host memory.
 `test/unit/` needs no Neuron device:
 
 - `test_registration.py`: the entry point, the lazy and repeatable
-  `register()` of the architecture and the tokenizer mode, and vLLM's view of
-  the factory (a text generation model, not a pooling or multimodal model).
+  `register()` of the architecture, the tokenizer mode and its renderer, and
+  vLLM's view of the factory (a text generation model, not a pooling or
+  multimodal model).
 - `test_config.py`: the config of the pinned checkpoint from each config
   form, the rejected configurations, the TP 4 layout, and the pinned revision
   in the tests and this README.
@@ -237,8 +241,10 @@ pass holds the text weights in FP32 in host memory.
   4 and 16, with image patch tokens, against the remote-code math (FP32 and
   BF16, three-way).
 - `test_tiny_vllm_cpu.py`: the same tiny checkpoint, with the checkpoint's
-  remote config class, served through vLLM's `LLM(...)` at TP 4. The raw
-  logits of 4 greedy steps match the reference (FP32 and BF16, three-way).
+  remote config class, served through vLLM's `LLM(...)` at TP 4 with
+  `tokenizer_mode="ernie4_5_vl"`. The raw logits of 4 greedy steps match the
+  reference (FP32 and BF16, three-way), and the engine's renderer is
+  `HfRenderer` and tokenizes text prompts as the tokenizer of `src/` does.
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
@@ -246,7 +252,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 On the host CPU (no Neuron device) with vLLM Neuron 0.32.0.1.3.0:
-27 passed, 0 failed, 0 skipped.
+28 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
