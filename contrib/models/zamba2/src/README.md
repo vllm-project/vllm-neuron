@@ -40,8 +40,8 @@ The Mamba2 mixer of each layer:
 | `factory.py` | The `Zamba2ForCausalLM` factory that vLLM resolves. It validates the configs and the engine settings, builds the implementation, and passes the engine's `--revision` to it. |
 | `model.py` | The norms, RoPE, the shared attention and MLP, the Mamba2 mixer (prefill, decode and the weight loaders), the layers, and `Zamba2ForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `weight_mappings` and `load_weights`. |
 | `state_cache.py` | The layout of the conv and SSM states in the paged cache: the block-size arithmetic, the state block of each request, and the reads and writes. |
-| `mamba2_ssm.py` | The conv1d and SSD functions of one rank: the NKI kernels of `kernels/` when they can run, and torch paths otherwise. The FP32 time-step softplus. |
-| `kernels/` | NKI kernels: `causal_conv1d.py` (prefill and decode conv with bias and SiLU), `ssd_prefill.py` (chunked SSD scan, 128-token chunks), `ssd_decode.py` (one recurrence step per sequence). |
+| `mamba2_ssm.py` | The conv1d and SSD functions of one rank: the nkilib `depthwise_conv1d_implicit_gemm` kernel for the conv and the NKI kernels of `kernels/` for the SSD scan when they can run, and torch paths otherwise. The FP32 time-step softplus. |
+| `kernels/` | NKI kernels: `ssd_prefill.py` (chunked SSD scan, 128-token chunks), `ssd_decode.py` (one recurrence step per sequence). |
 | `attention.py` | Causal prefill attention for the 256-dim padded head: the nkilib `attention_cte` kernel, which tiles a head dimension above 128, or the torch path of `vllm_neuron.functional.flash_attention`. |
 | `checkpoint.py` | `IndexedSafetensorsCheckpoint`, a `SafetensorsCheckpoint` that reads only the shards that `model.safetensors.index.json` names (see below). |
 | `plugin.py` | The `vllm.general_plugins` entry point that registers the factory with vLLM in every process. |
@@ -131,7 +131,7 @@ the 2 groups; the factory raises `ValueError` otherwise.
 | Prefill and decode | Attention output projection | `NF.o_proj` (each 256-dim head as two 128-dim heads) |
 | Prefill and decode | Shared MLP (GELU) | `NF.mlp` |
 | Decode | QKV projection, RoPE and attention | `NF.attention_decode` (`W_out=None`) |
-| Prefill and decode | Causal conv1d | `mamba2_conv1d_prefill`, `mamba2_conv1d_decode` (`kernels/causal_conv1d.py`) |
+| Prefill and decode | Causal conv1d | `mamba2_conv1d_prefill`, `mamba2_conv1d_decode` (nkilib `depthwise_conv1d_implicit_gemm` in FP32; bias and SiLU in torch) |
 | Prefill | SSD scan | `mamba2_ssd_prefill` (`kernels/ssd_prefill.py`) |
 | Decode | SSD step | `mamba2_ssd_decode` (`kernels/ssd_decode.py`) |
 

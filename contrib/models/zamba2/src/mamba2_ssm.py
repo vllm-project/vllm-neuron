@@ -2,10 +2,11 @@
 # Created by Neuron Agentic Development (NAD)
 """Mamba-2 mixer compute of one rank: the causal conv1d and the SSD scan.
 
-Each function runs the NKI kernel in ``kernels/`` when the kernel can run (on
-a Neuron device, or on CPU with ``NKI_SIMULATOR=1``), and a torch path
-otherwise. Both paths compute the conv in FP32 and the scan and its state in
-FP32.
+Each function runs an NKI kernel when the kernel can run (on a Neuron device,
+or on CPU with ``NKI_SIMULATOR=1``), and a torch path otherwise. The conv runs
+the nkilib ``depthwise_conv1d_implicit_gemm`` kernel. The SSD scan runs the
+kernels in ``kernels/``. Both paths compute the conv in FP32 and the scan and
+its state in FP32.
 
 The functions take one group of ``B`` and ``C``. The mixer calls them once
 for each group that a rank holds.
@@ -16,17 +17,16 @@ from typing import Optional
 import nki
 import nki.language as nl
 import torch
+from nkilib.experimental.conv.depthwise_conv1d import depthwise_conv1d_implicit_gemm
 from torch import Tensor
 
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 from .kernels import (
     CHUNK,
     MAX_HEAD_DIM,
     MAX_STATE,
-    MAX_TAPS,
-    causal_conv1d_decode_impl,
-    causal_conv1d_prefill_impl,
     ssd_decode_impl,
     ssd_prefill_impl,
 )
@@ -42,6 +42,10 @@ __all__ = [
 # SBUF bytes that the decode kernel uses for the FP32 state of one head on one
 # partition. Keep this value well below the per-partition SBUF size.
 _MAX_DECODE_STATE_BYTES = 64 * 1024
+
+# Largest conv filter width that the depthwise conv path sends to the kernel:
+# one partition tile of taps.
+_MAX_TAPS = 128
 
 # Use the series for log1p(u) when u is below this value. The degree 8 series
 # then has a relative truncation error below 1.8e-6.
@@ -120,26 +124,12 @@ def _ssd_decode_trace(
     return ssd_decode_impl(state, x, dt, dt_a, b_mat, c_mat, d_bc)
 
 
-@nki.jit(mode="trace")
-def _conv1d_prefill_trace(xpad: nl.ndarray, weight: nl.ndarray, bias: nl.ndarray):
-    """Trace entry of the prefill conv kernel."""
-    return causal_conv1d_prefill_impl(xpad, weight, bias)
-
-
-@nki.jit(mode="trace")
-def _conv1d_decode_trace(window: nl.ndarray, weight: nl.ndarray, bias: nl.ndarray):
-    """Trace entry of the decode conv kernel."""
-    return causal_conv1d_decode_impl(window, weight, bias)
-
-
-def _launch(trace_fn, **kwargs):
+def _launch(kernel_fn, *args, **kwargs):
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-    from vllm_neuron.utils.hardware_config import get_logical_nc_config
-
     # The launch grid is the LNC degree of the graph. The kernels shard the
-    # heads or the channel tiles over the grid.
-    return wrap_nki(trace_fn)[get_logical_nc_config()](**kwargs)
+    # heads or the channels over the grid.
+    return wrap_nki(kernel_fn)[get_logical_nc_config()](*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -170,14 +160,54 @@ def _can_use_ssd_kernel(x: Tensor, num_heads: int, state_size: int) -> bool:
     return state_size * head_dim * 4 <= _MAX_DECODE_STATE_BYTES
 
 
-def _can_use_conv1d_kernel(x: Tensor, taps: int) -> bool:
-    """Return True if the causal conv1d kernels can run.
+def _can_use_conv1d_kernel(img: Tensor, taps: int) -> bool:
+    """Return True if the depthwise conv1d kernel can run on ``img``.
+
+    The kernel shards the channels over the launch grid, so the channel count
+    must divide by the LNC degree. The filter fits one partition tile and is
+    not wider than the input.
+
+    Args:
+        img: FP32 ``[N, C, W]`` input: the conv state, then the tokens.
+        taps: Filter width.
 
     Example:
-        >>> _can_use_conv1d_kernel(torch.zeros(4, 576), 4)  # CPU, no simulator
+        >>> _can_use_conv1d_kernel(torch.zeros(1, 576, 7), 4)  # CPU, no simulator
         False
     """
-    return can_run_kernel(x, is_lnc1_kernel=True) and taps <= MAX_TAPS
+    if not can_run_kernel(img, is_lnc1_kernel=True):
+        return False
+    channels, width = img.shape[1], img.shape[2]
+    if channels % get_logical_nc_config() != 0:
+        return False
+    return taps <= _MAX_TAPS and taps <= width
+
+
+def _depthwise_conv1d(img: Tensor, weight: Tensor) -> Tensor:
+    """Depthwise conv1d with no padding and no bias, in FP32.
+
+    Args:
+        img: FP32 ``[N, C, W]`` input.
+        weight: FP32 ``[C, K]`` filter. Tap ``K - 1`` multiplies the newest
+            input of a window.
+
+    Returns:
+        FP32 ``[N, C, W - K + 1]`` output.
+
+    Example:
+        >>> _depthwise_conv1d(torch.ones(1, 2, 5), torch.ones(2, 4)).shape
+        torch.Size([1, 2, 2])
+    """
+    channels, taps = weight.shape
+    if _can_use_conv1d_kernel(img, taps):
+        out = _launch(
+            depthwise_conv1d_implicit_gemm,
+            img.unsqueeze(2).contiguous(),
+            weight.reshape(channels, 1, 1, taps).contiguous(),
+            feature_group_count=channels,
+        )
+        return out.squeeze(2)
+    return torch.nn.functional.conv1d(img, weight.unsqueeze(1), groups=channels)
 
 
 # ---------------------------------------------------------------------------
@@ -417,22 +447,9 @@ def mamba2_conv1d_prefill(
     if conv_state is None:
         conv_state = torch.zeros(C, K - 1, dtype=x.dtype, device=x.device)
     xpad = torch.cat([conv_state.to(x.dtype), x.t()], dim=1)  # [C, K - 1 + T]
-    weight = weight.float()
-    bias = bias.float().view(C, 1)
-
-    if _can_use_conv1d_kernel(x, K):
-        out = _launch(
-            _conv1d_prefill_trace,
-            xpad=xpad.contiguous(),
-            weight=weight.contiguous(),
-            bias=bias.contiguous(),
-        )
-        out = out[0] if isinstance(out, (tuple, list)) else out
-        return out.t()
-    acc = torch.nn.functional.conv1d(
-        xpad.float().unsqueeze(0), weight.unsqueeze(1), bias.view(C), groups=C
-    ).squeeze(0)
-    return torch.nn.functional.silu(acc).to(x.dtype).t()
+    acc = _depthwise_conv1d(xpad.float().unsqueeze(0), weight.float())[0]  # [C, T]
+    out = torch.nn.functional.silu(acc + bias.float().view(C, 1))
+    return out.to(x.dtype).t()
 
 
 def mamba2_conv1d_decode(
@@ -462,20 +479,8 @@ def mamba2_conv1d_decode(
         (torch.Size([2, 3]), torch.Size([2, 3, 3]))
     """
     batch, C = x.shape
-    K = weight.shape[1]
     window = torch.cat([conv_state.to(x.dtype), x.unsqueeze(-1)], dim=-1)  # [Bs, C, K]
     new_conv_state = window[:, :, 1:].to(conv_state.dtype)
-    weight = weight.float()
-    bias = bias.float().view(C, 1)
-
-    if _can_use_conv1d_kernel(x, K):
-        out = _launch(
-            _conv1d_decode_trace,
-            window=window.permute(2, 1, 0).contiguous(),
-            weight=weight.contiguous(),
-            bias=bias.contiguous(),
-        )
-        out = out[0] if isinstance(out, (tuple, list)) else out
-        return out.t(), new_conv_state
-    acc = torch.einsum("bck,ck->bc", window.float(), weight) + bias.view(1, C)
-    return torch.nn.functional.silu(acc).to(x.dtype), new_conv_state
+    acc = _depthwise_conv1d(window.float(), weight.float())[:, :, 0]  # [Bs, C]
+    out = torch.nn.functional.silu(acc + bias.float().view(1, C))
+    return out.to(x.dtype), new_conv_state

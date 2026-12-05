@@ -11,8 +11,8 @@ kernels shard their heads or channel tiles over the launch grid):
 - ``mamba2_ssd_prefill`` on the SSD prefill kernel: 14 heads of 64, a state
   of 64, 200 tokens (padded to two 128-token chunks), from a non-zero state.
 - ``mamba2_ssd_decode`` on the SSD decode kernel: 4 sequences, FP32 state.
-- ``mamba2_conv1d_prefill`` and ``mamba2_conv1d_decode`` on the causal conv
-  kernels: 1024 channels, 4 taps.
+- ``mamba2_conv1d_prefill`` and ``mamba2_conv1d_decode`` on the nkilib
+  ``depthwise_conv1d_implicit_gemm`` kernel: 1024 channels, 4 taps.
 - ``causal_prefill_attention`` on nkilib ``attention_cte`` with the padded
   256-dim head: 4 heads, 256 tokens.
 
@@ -139,7 +139,7 @@ def test_conv1d_kernels(monkeypatch, lnc):
     want = conv_reference(x, weight, bias)
 
     _use_kernel(monkeypatch, True)
-    assert ssm._can_use_conv1d_kernel(x, TAPS)
+    assert ssm._can_use_conv1d_kernel(torch.zeros(1, CONV_CHANNELS, TAPS), TAPS)
     out = ssm.mamba2_conv1d_prefill(x, weight, bias)
     _use_kernel(monkeypatch, False)
     out_torch = ssm.mamba2_conv1d_prefill(x, weight, bias)

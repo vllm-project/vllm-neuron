@@ -26,7 +26,7 @@ KERNEL PATHS:
   attention decode   NF.attention_decode (W_out=None), NF.o_proj
   shared MLP         NF.mlp (GELU)
   mixer in_proj      NF.qkv_proj (the output width is padded to 128)
-  mixer conv1d       causal conv1d kernels (``mamba2_ssm.py``, ``kernels/``)
+  mixer conv1d       nkilib depthwise_conv1d_implicit_gemm (``mamba2_ssm.py``)
   mixer SSD scan     SSD prefill and decode kernels (``mamba2_ssm.py``)
   mixer out_proj     NF.qkv_proj (the input width is padded to 128)
 
