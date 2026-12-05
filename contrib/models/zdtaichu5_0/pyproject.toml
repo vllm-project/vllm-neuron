@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``zdtaichu5_0_neuron`` package and
+# registers ZDTaichu5_0_ForConditionalGeneration with vLLM in every process
+# (front end, engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/zdtaichu5_0
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-zdtaichu5_0"
+version = "0.1.0"
+description = "ZDTaichu5.0 text decoder (ZDTaichu5_0_ForConditionalGeneration, ZDTaichu5.0-9B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+zdtaichu5_0_neuron = "zdtaichu5_0_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"zdtaichu5_0_neuron" = "src"}
+packages = ["zdtaichu5_0_neuron"]
