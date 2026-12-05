@@ -25,13 +25,17 @@ In FP32 the two implementations must agree up to rounding, so the bound is
 tight: a wrong weight shard, a wrong head regrouping, a wrong state hand-off
 or a wrong norm gives an error many times larger. Without EP the routed
 experts run the dense torch path; with EP 2 each rank holds 4 experts with
-the full 128-wide intermediate dim, so the routed experts run the
-``moe_cte`` and ``moe_block_tkg`` paths (their torch implementations on
-CPU). The factory refuses FP32, so the tests build the model class directly.
+the full 128-wide intermediate dim, so a prefill step runs the ``moe_cte``
+path (its torch implementation on CPU) and a decode step runs the dense
+torch path. The factory refuses FP32, so the tests build the model class
+directly.
 
 ``test_bf16_kernel_paths_match_hf`` runs in BF16 at TP 2 with EP 2 and LNC 2,
 the LNC of the integration test, through the NKI kernels in the simulator
-(``NKI_SIMULATOR=1``) and through the torch paths.
+(``NKI_SIMULATOR=1``: ``moe_cte`` in prefill, the all-expert ``moe_tkg`` in
+decode) and through the torch paths. ``test_bf16_top10_routing_matches_hf``
+runs the same check on a checkpoint with the top-k of the real model: 10 of
+16 experts for each token.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \\
@@ -48,6 +52,7 @@ from vllm_neuron import envs
 
 from qwen3_next_test_utils import (
     DEVICE_LNC,
+    PINNED_CONFIG,
     TINY_OVERRIDES,
     TINY_TP,
     load_reference,
@@ -75,9 +80,23 @@ def _prompt() -> list[int]:
     return torch.randint(3, VOCAB_SIZE, (PROMPT_LEN,), generator=gen).tolist()
 
 
+# The experts of the top-10 checkpoint: 8 on each rank at EP 2.
+TOP10_NUM_EXPERTS = 16
+
+
 @pytest.fixture(scope="module")
 def tiny_checkpoint(tmp_path_factory) -> str:
     return make_tiny_checkpoint(str(tmp_path_factory.mktemp("tiny_qwen3_next")))
+
+
+@pytest.fixture(scope="module")
+def tiny_top10_checkpoint(tmp_path_factory) -> str:
+    """The tiny checkpoint with the top-k of the real model (10 experts)."""
+    return make_tiny_checkpoint(
+        str(tmp_path_factory.mktemp("tiny_qwen3_next_top10")),
+        num_experts=TOP10_NUM_EXPERTS,
+        num_experts_per_tok=PINNED_CONFIG["num_experts_per_tok"],
+    )
 
 
 def _layer_names(model):
@@ -337,6 +356,24 @@ LINF_RATIO = 5.0
 BASE_FLOOR_FRACTION = 0.01
 
 
+def _assert_bf16_close(checkpoint: str, outputs) -> None:
+    """Check each rank against HF FP32, with the HF BF16 error as the base."""
+    fp32 = _hf_logits(checkpoint, torch.float32)
+    bf16 = _hf_logits(checkpoint, torch.bfloat16)
+    floor = BASE_FLOOR_FRACTION * fp32.abs().max().item()
+    base = torch.clamp((bf16 - fp32).abs().max(dim=-1).values, min=floor)
+    assert len(outputs) == TINY_TP
+    for rank, logits in enumerate(outputs):
+        assert logits.shape == fp32.shape
+        error = (logits - fp32).abs().max(dim=-1).values
+        ratio = error / base
+        print(f"rank {rank}: error {error.tolist()}, base {base.tolist()}")
+        assert ratio.max().item() <= LINF_RATIO, (
+            f"Rank {rank}: the logit error {error.tolist()} is above {LINF_RATIO} x "
+            f"the HF BF16 error {base.tolist()}."
+        )
+
+
 @pytest.mark.usefixtures("dist_cleanup")
 @pytest.mark.parametrize("nki_simulator", ["1", "0"], ids=["nki", "torch"])
 @pytest.mark.parametrize(
@@ -346,8 +383,8 @@ def test_bf16_kernel_paths_match_hf(tiny_checkpoint, chunks, nki_simulator):
     """TP 2 with EP 2 at LNC 2 in BF16, through the NKI kernels and the torch paths.
 
     With ``NKI_SIMULATOR=1`` the kernels that accept the tiny shapes run in
-    the NKI simulator: the projections, the GDN conv, ``gdn_cte``, ``gdn_tkg``,
-    the router and the MoE kernels. The error against HF FP32 stays within
+    the NKI simulator: the projections, the GDN conv, ``gdn_cte``, ``gdn_tkg``
+    and the MoE kernels. The error against HF FP32 stays within
     ``LINF_RATIO`` times the HF BF16 error.
     """
     outputs = _run(
@@ -359,15 +396,26 @@ def test_bf16_kernel_paths_match_hf(tiny_checkpoint, chunks, nki_simulator):
         nki_simulator,
         logical_nc_config=DEVICE_LNC,
     )
-    fp32 = _hf_logits(tiny_checkpoint, torch.float32)
-    bf16 = _hf_logits(tiny_checkpoint, torch.bfloat16)
-    floor = BASE_FLOOR_FRACTION * fp32.abs().max().item()
-    base = torch.clamp((bf16 - fp32).abs().max(dim=-1).values, min=floor)
-    for rank, logits in enumerate(outputs):
-        error = (logits - fp32).abs().max(dim=-1).values
-        ratio = error / base
-        print(f"rank {rank}: error {error.tolist()}, base {base.tolist()}")
-        assert ratio.max().item() <= LINF_RATIO, (
-            f"Rank {rank}: the logit error {error.tolist()} is above {LINF_RATIO} x "
-            f"the HF BF16 error {base.tolist()}."
-        )
+    _assert_bf16_close(tiny_checkpoint, outputs)
+
+
+@pytest.mark.usefixtures("dist_cleanup")
+@pytest.mark.parametrize("nki_simulator", ["1", "0"], ids=["nki", "torch"])
+def test_bf16_top10_routing_matches_hf(tiny_top10_checkpoint, nki_simulator):
+    """The real model's top-k of 10, TP 2 with EP 2 at LNC 2 in BF16.
+
+    The router runs in torch. With ``NKI_SIMULATOR=1`` the prefill runs
+    ``moe_cte`` and each decode step runs the all-expert ``moe_tkg`` with
+    the ``[T, 10]`` expert ids. The bound is the one of
+    ``test_bf16_kernel_paths_match_hf``.
+    """
+    outputs = _run(
+        tiny_top10_checkpoint,
+        (PROMPT_LEN,),
+        TINY_TP,
+        TINY_TP,
+        torch.bfloat16,
+        nki_simulator,
+        logical_nc_config=DEVICE_LNC,
+    )
+    _assert_bf16_close(tiny_top10_checkpoint, outputs)

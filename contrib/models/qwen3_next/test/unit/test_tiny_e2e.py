@@ -14,7 +14,8 @@ The checkpoint of this test routes each token to all 8 experts
 (``num_experts_per_tok`` 8). A top-k choice with a near tie can flip under
 BF16 rounding and move the logits far more than the rounding itself, so the
 test removes that discontinuity. ``test_model_cpu.py`` checks the top-2
-routing of the default tiny checkpoint in FP32.
+routing of the default tiny checkpoint and the top-10 routing of the real
+model.
 
 The test runs without and with expert parallelism (``enable_expert_parallel``:
 4 experts on each rank, which takes the MoE kernel paths).

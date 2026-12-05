@@ -81,7 +81,8 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 |-------|---------|--------|
 | Full attention (head_dim 256) | `NF.qkv_proj` (q, gate, k, v), torch path of `NF.flash_attention` over the paged context with per-query bounds, `NF.o_proj` | the same |
 | GDN mixer | `NF.qkv_proj` (qkv, z, b, a), `gdn_conv1d`, `gdn_prefill` (gdn_cte), `NF.o_proj` | `NF.qkv_proj`, `gdn_conv1d`, `gdn_decode` (gdn_tkg, which also does the L2 norm, the gates and the gated RMSNorm), `NF.o_proj` |
-| MoE routed experts (EP) | `NF.router`, `NF.build_blockwise_mapping`, `NF.moe_cte` | `NF.moe_block_tkg` (post-attention norm, router and experts in one kernel), for up to 128 tokens |
+| MoE router | torch (the HF precision) | the same |
+| MoE routed experts (EP) | `NF.build_blockwise_mapping`, `NF.moe_cte` | `NF.moe_tkg` (all-expert), for up to 128 tokens |
 | MoE shared expert | `NF.mlp`, and `NF.qkv_proj` for the sigmoid gate | the same |
 
 - The GDN functions come from `vllm_neuron.functional.gated_delta_net`. Each
@@ -99,8 +100,12 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
   the prefill MoE path.
 - The fused GDN input projection and the shared-expert gate weight have zero
   columns up to a multiple of 128; the model drops their outputs.
-- The decode router of `moe_block_tkg` runs in fp32, as the prefill router
-  does.
+- The router follows HF `Qwen3NextTopKRouter`: logits in BF16, softmax over
+  the 512 experts, top-10 and renormalization in fp32, and the weights
+  rounded to BF16. It runs in torch: the router_topk kernel, which
+  `moe_block_tkg` also uses, takes a top-k of at most 8. A decode step runs
+  the expert MLPs of all local experts (32 at EP 16) in `moe_tkg`; an expert
+  that the router does not select has weight 0.
 - On CPU each layer runs its torch path. With `NKI_SIMULATOR=1` in CPU mode,
   the NKI kernels that accept the shapes run in the simulator.
 
@@ -119,7 +124,7 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 |---------|--------|
 | Text generation, BF16, TP 16 with EP 16, LNC 2, two short prompts (6 and 11 tokens) with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (device results pending) |
 | FP32 equivalence with HF `Qwen3NextForCausalLM` (prefill in one step and in two chunks, decode with a pad row) at TP 1, TP 2, TP 2 with EP 2 | `test/unit/test_model_cpu.py` (CPU) |
-| BF16 NKI kernels in the simulator and the torch paths at TP 2 with EP 2 and LNC 2 | `test/unit/test_model_cpu.py` (CPU) |
+| BF16 NKI kernels in the simulator and the torch paths at TP 2 with EP 2 and LNC 2, top-2 and top-10 routing | `test/unit/test_model_cpu.py` (CPU) |
 | vLLM engine on Model Runner V2, TP 2 with and without EP, batch 2 | `test/unit/test_tiny_e2e.py` (CPU) |
 | Checkpoint layout (the 74,391 tensor names of the pinned checkpoint), the mappings at TP 16 with and without EP | `test/unit/test_loading.py` (CPU) |
 | Longer prompts and model lengths (the config allows 262,144 positions) | Untested |

@@ -72,8 +72,8 @@ vllm serve Qwen/Qwen3-Coder-Next \
   shard, and the routed experts run a dense torch path.
 - `"logical_nc_config": 2` selects LNC 2 (the vLLM Neuron 0.32 default is
   LNC 1). A rank then has 24 GiB of HBM for about 10 GB of BF16 weights, and
-  the `moe_cte` and `moe_block_tkg` kernels run: for BF16 weights they need 2
-  physical cores, and at LNC 1 they take their torch paths.
+  the `moe_cte` and `moe_tkg` kernels run: for BF16 weights they need 2
+  physical cores, and at LNC 1 the routed experts take torch paths.
 - The model is hybrid, so vLLM Neuron serves it on Model Runner V2 with a
   recurrent state cache. The platform sets the KV block size so that an
   attention page holds one recurrent state page; do not pass `--block-size`.
@@ -219,7 +219,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/qwen3_next/test/unit -v
 ```
 
-Result on the 0.32.0.1.3.0 image (host CPU): 53 passed, 0 failed, 0 skipped.
+Result on the 0.32.0.1.3.0 image (host CPU): 55 passed, 0 failed, 0 skipped.
 
 - `test_loading.py` (41 tests): the entry point, the
   `ModelRegistry` entry and the hybrid flags; the config parse of the pinned
@@ -231,24 +231,26 @@ Result on the 0.32.0.1.3.0 image (host CPU): 53 passed, 0 failed, 0 skipped.
   74,391 tensor names of the checkpoint (from the HF model on the meta
   device, in the per-expert layout of the checkpoint): each rank reads only
   its own experts, and the 16 EP ranks together read every tensor.
-- `test_model_cpu.py` (10 tests): a tiny random-weight checkpoint in
+- `test_model_cpu.py` (12 tests): a tiny random-weight checkpoint in
   the layout of the real one, loaded through `load_weights` and run with step
   metadata in the Model Runner V2 format: a prefill in one step or in two
   chunks (the second chunk reads the state and the KV cache of the first),
   then four decode steps with a pad row (pad slot -1, null state page). In
   FP32 at TP 1, TP 2 and TP 2 with EP 2, the logits of every step match HF
-  `Qwen3NextForCausalLM` within 1e-4 of the largest logit; with EP 2 the
-  routed experts take the `moe_cte` and `moe_block_tkg` paths. In BF16 at
-  TP 2 with EP 2 and LNC 2, the NKI kernels in the simulator
-  (`NKI_SIMULATOR=1`) and the torch paths stay within 5x the HF BF16 error
-  against HF FP32.
+  `Qwen3NextForCausalLM` within 1e-4 of the largest logit; with EP 2 a
+  prefill step takes the `moe_cte` path and a decode step the dense torch
+  path. In BF16 at TP 2 with EP 2 and LNC 2, the NKI kernels in the
+  simulator (`NKI_SIMULATOR=1`: `moe_cte` in prefill, the all-expert
+  `moe_tkg` in decode) and the torch paths stay within 5x the HF BF16 error
+  against HF FP32, with top-2 routing over 8 experts and with the real
+  model's top-10 over 16 experts.
 - `test_tiny_e2e.py` (2 tests): a tiny checkpoint through `LLM(...)`
   on Model Runner V2 at TP 2, without and with expert parallelism: two
   prompts (37 and 42 tokens) prefilled and decoded together, 4 greedy tokens
   each, the raw logits of every vocabulary id against FP32 and BF16 HF
   references (at most 5x the BF16 error). Its checkpoint routes each token to
   all 8 experts, so BF16 rounding cannot flip a top-k choice;
-  `test_model_cpu.py` checks the top-2 routing in FP32.
+  `test_model_cpu.py` checks the top-2 and the top-10 routing.
 
 This folder has no module tests.
 

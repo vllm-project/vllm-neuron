@@ -98,7 +98,7 @@ TENSOR_PARALLEL_SIZE = DEVICE_TP
 
 # The Logical NeuronCore degree. vLLM Neuron 0.32 defaults to LNC 1. The test
 # runs at LNC 2: a rank then has 24 GiB of HBM for about 10 GB of BF16 weights,
-# and the moe_cte and moe_block_tkg kernels run (they need 2 cores for BF16
+# and the moe_cte and moe_tkg kernels run (they need 2 cores for BF16
 # weights).
 LOGICAL_NC_CONFIG = DEVICE_LNC
 

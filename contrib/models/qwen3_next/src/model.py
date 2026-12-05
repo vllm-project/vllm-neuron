@@ -31,7 +31,8 @@ Kernels on the device (each has a torch path, which CPU mode uses):
   - GDN: ``NF.qkv_proj`` for the fused qkv|z|b|a input projection,
     ``gdn_conv1d``, ``gdn_prefill`` (gdn_cte), ``gdn_decode`` (gdn_tkg) and
     ``NF.o_proj`` for out_proj, from ``vllm_neuron.functional.gated_delta_net``.
-  - MoE with EP: moe_cte (prefill) and moe_block_tkg (decode, T <= 128).
+  - MoE with EP: a torch router, then moe_cte (prefill) or the all-expert
+    moe_tkg (decode, T <= 128).
     ``NF.mlp`` for the shared expert and ``NF.qkv_proj`` for the shared-expert
     gate.
 
@@ -46,11 +47,7 @@ import nki.language as nl
 import torch
 import torch.nn.functional as F
 from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
-from nkilib.core.utils.common_types import (
-    ActFnType,
-    ExpertAffinityScaleMode,
-    RouterActFnType,
-)
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
@@ -58,7 +55,6 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.functional import gated_delta_net as gdn
-from vllm_neuron.functional.moe.router import RouterComputationOrder
 from vllm_neuron.functional.recurrent_state import (
     prepare_mamba_state_cache_access,
     read_mamba_state_pages,
@@ -75,6 +71,8 @@ from vllm_neuron.parallel.neuron_parallel_state import (
     get_neuron_ep_tp_group,
 )
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.lnc import use_lnc1_fallback
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -93,7 +91,7 @@ logger = logging.getLogger(__name__)
 
 # Token block size of the blockwise MoE prefill kernel (moe_cte).
 MOE_BLOCK_SIZE = 256
-# Largest token count of the all-expert moe_block_tkg decode kernel.
+# Largest token count of the decode MoE path (the all-expert moe_tkg kernel).
 MOE_DECODE_MAX_TOKENS = 128
 # The MoE kernels need an intermediate dim for each rank that is a multiple
 # of this value.
@@ -897,12 +895,16 @@ class Qwen3NextSparseMoe(nn.Module):
       is sharded on its intermediate dim over the TP group.
     - The routed and shared partial sums share one fp32 TP all-reduce.
 
+    Router: torch, in the precision of HF ``Qwen3NextTopKRouter``. The
+    router_topk kernel (also inside ``moe_block_tkg``) takes a top-k of at
+    most 8, and the model routes each token to 10 experts.
+
     Kernels (EP only, because the kernels need an intermediate dim for each
     rank that is a multiple of 128):
-    - Prefill: ``NF.router`` -> ``NF.build_blockwise_mapping`` ->
-      ``NF.moe_cte`` (shard_on_block).
-    - Decode with T <= 128: ``NF.moe_block_tkg``. The kernel also does the
-      post-attention RMSNorm and the router of the routed experts.
+    - Prefill: ``NF.build_blockwise_mapping`` -> ``NF.moe_cte``
+      (shard_on_block).
+    - Decode with T <= 128: ``NF.moe_tkg`` in all-expert mode, at LNC 2 with
+      BF16 weights. Otherwise the dense torch path.
     - A decode step with T > 128 uses the prefill path.
     - Without EP, the routed experts use a dense torch path. The intermediate
       dim for each rank is then 32 at TP 16, and the kernels refuse it.
@@ -1060,17 +1062,23 @@ class Qwen3NextSparseMoe(nn.Module):
         """
         return get_neuron_ep_group().rank_in_group_tensor.reshape(1).to(torch.int32)
 
-    def _route(self, x: torch.Tensor) -> torch.Tensor:
-        """Return the dense ``[T, E]`` fp32 affinities of all experts."""
-        # <-- MODEL-SPECIFIC: softmax -> top-k -> renormalize.
-        return NF.router(
-            hidden_states=x,
-            router_weights=self.router_weight,
-            top_k=self.top_k,
-            activation="softmax",
-            computation_dtype=torch.float32,
-            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
-        )
+    def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the dense ``[T, E]`` affinities and the ``[T, K]`` expert ids.
+
+        <-- MODEL-SPECIFIC: HF ``Qwen3NextTopKRouter``. The logits are in the
+        model dtype; the softmax over all experts, the top-k and the
+        renormalization are in fp32; the weights are then rounded to the
+        model dtype. The affinities hold those weights in fp32, the dtype that
+        the MoE kernels take. An expert that is not selected has weight 0.
+        """
+        logits = x @ self.router_weight
+        probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
+        top_w, top_i = torch.topk(probs, self.top_k, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        top_w = top_w.to(self.dtype).to(torch.float32)
+        affinities = torch.zeros_like(probs)
+        affinities.scatter_(1, top_i, top_w)
+        return affinities, top_i
 
     def _local_expert_indices(self, device: torch.device) -> torch.Tensor:
         """Return the global ids of the experts that this EP rank holds."""
@@ -1086,7 +1094,7 @@ class Qwen3NextSparseMoe(nn.Module):
         each rank keeps the affinities of its own experts, and the TP
         all-reduce sums the outputs of all ranks.
         """
-        affinities = self._route(x)
+        affinities, _ = self._route(x)
         if self.ep_degree > 1:
             affinities = NF.get_local_expert_affinities(
                 affinities, self._local_expert_indices(x.device)
@@ -1098,7 +1106,7 @@ class Qwen3NextSparseMoe(nn.Module):
 
     def _routed_prefill(self, x: torch.Tensor) -> torch.Tensor:
         """Run the local experts with the blockwise moe_cte kernel."""
-        affinities = self._route(x)
+        affinities, _ = self._route(x)
         # >>> PARALLELISM: Keep the affinities of the local experts <<<
         affinities = NF.get_local_expert_affinities(
             affinities, self._local_expert_indices(x.device)
@@ -1133,64 +1141,49 @@ class Qwen3NextSparseMoe(nn.Module):
             compute_dtype=nl.bfloat16,
         )
 
-    def _routed_decode(
-        self, residual_in: torch.Tensor, norm: "Qwen3NextRMSNorm"
-    ) -> torch.Tensor:
-        """Run the norm, the router and the local experts in moe_block_tkg.
+    def _use_decode_kernel(self, x: torch.Tensor) -> bool:
+        """Return True when the all-expert moe_tkg kernel takes this step."""
+        if not can_run_kernel(x) or self.down_weight.dtype != torch.bfloat16:
+            return False
+        return not use_lnc1_fallback("moe_tkg", "BF16 expert weights need 2 cores")
 
-        The kernel takes the hidden state before the post-attention norm. The
-        norm scales by ``1 + weight``, so gamma is ``1 + weight``.
+    def _routed_decode(self, x: torch.Tensor) -> torch.Tensor:
+        """Run all local experts with the all-expert moe_tkg kernel.
+
+        The kernel takes the ``[T, E]`` affinities of all experts and keeps
+        the columns of the experts of this EP rank (``rank_id``). In
+        all-expert mode it reads only the shape of ``expert_index``.
         """
-        gamma = (1.0 + norm.weight.to(torch.float32)).unsqueeze(0)
-        routed = NF.moe_block_tkg(
-            inp=residual_in.to(self.dtype).unsqueeze(0),
-            gamma=gamma,
-            # The kernel casts the norm output to router_mm_dtype. The router
-            # matmul needs the same dtype for the weight, so give an fp32 copy.
-            # This keeps the fp32 routing of the prefill path.
-            router_weights=self.router_weight.to(torch.float32),
+        affinities, top_i = self._route(x)
+        return NF.moe_tkg(
+            hidden_input=x,
             expert_gate_up_weights=self._gate_up_4d(),
             expert_down_weights=self.down_weight,
-            rank_id=self._ep_rank_tensor().reshape(1, 1),
-            top_k=self.top_k,
-            eps=norm.variance_epsilon,
-            router_act_fn=RouterActFnType.SOFTMAX,
-            router_pre_norm=True,
-            norm_topk_prob=True,
-            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-            hidden_act_fn=ActFnType.SiLU,
-            router_mm_dtype=nl.float32,
+            expert_affinities=affinities,
+            expert_index=top_i.to(torch.int32),
             is_all_expert=True,
-            skip_router_logits=True,
+            rank_id=self._ep_rank_tensor().reshape(1, 1),
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+            activation_fn=ActFnType.SiLU,
         )
-        # The torch path (a CPU tensor, or LNC 1) returns [T, H]. Reshape the
-        # output of either path to [T, H]; do not index its first dim.
-        if isinstance(routed, (tuple, list)):
-            routed = routed[0]
-        return routed.reshape(residual_in.shape[0], self.hidden_size)
 
-    def forward(
-        self,
-        residual_in: torch.Tensor,
-        normed: torch.Tensor,
-        norm: "Qwen3NextRMSNorm",
-        is_prefill: bool,
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
         """Return the MoE output of the post-attention hidden states.
 
         Args:
-            residual_in: ``[T, H]`` hidden states before the post-attention norm.
-            normed: ``[T, H]`` output of the post-attention norm.
-            norm: The post-attention norm. The decode kernel applies it again.
+            hidden_states: ``[T, H]`` output of the post-attention norm.
             is_prefill: True for a prefill step.
         """
-        x = normed.to(self.dtype)
+        x = hidden_states.to(self.dtype)
         tokens = x.shape[0]
 
         if not self.use_kernels:
             routed = self._routed_dense(x)
         elif not is_prefill and tokens <= MOE_DECODE_MAX_TOKENS:
-            routed = self._routed_decode(residual_in, norm)
+            if self._use_decode_kernel(x):
+                routed = self._routed_decode(x)
+            else:
+                routed = self._routed_dense(x)
         else:
             routed = self._routed_prefill(x)
 
@@ -1253,9 +1246,7 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(residual)
-        hidden_states = self.mlp(
-            residual, hidden_states, self.post_attention_layernorm, is_prefill
-        )
+        hidden_states = self.mlp(hidden_states, is_prefill)
         return residual + hidden_states
 
 
