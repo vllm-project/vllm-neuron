@@ -95,6 +95,20 @@ TOL_MAP = {
 # Muse-Glimmer contrib tiny test uses a logit margin for the same reason.
 DIVERGENCE_N_ULPS = 2 if CPU_MODE else 1
 
+# MISTRAL_FP8_MLP=1 quantizes the MLP weights to FP8 per output channel, which
+# moves the logits by more than BF16 rounding: wider top-K bounds, the same
+# strict argmax lower bound. On device the FP8 check is the argmax divergence
+# plus the GSM8K and serving results in the README.
+FP8_MLP = os.environ.get("MISTRAL_FP8_MLP") == "1"
+if FP8_MLP:
+    TOL_MAP = {
+        "5": (1e-5, 0.15),
+        "50": (1e-5, 0.20),
+        "1000": (1e-5, 0.25),
+        "all": (1e-5, 0.30),
+    }
+    DIVERGENCE_N_ULPS = 4 if CPU_MODE else 2
+
 # (batch_size, seq_len) pairs. Each pair compiles a separate graph on device.
 # CPU mode pads every prefill to seq_len tokens, so it uses shorter lengths.
 DEVICE_CASES = [(1, 2048), (4, 2048), (2, 8192)]
