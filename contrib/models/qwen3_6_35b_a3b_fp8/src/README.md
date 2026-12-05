@@ -164,16 +164,16 @@ the quantization config from vLLM (`--hf-overrides '{"quantization_config":
 
 | Feature | Status |
 |---|---|
-| Text generation | Supported. The integration test validates the logits at TP 16 and LNC 2 on Trn2 (device results pending). |
+| Text generation | Supported. On vLLM Neuron 0.32.0.1.3.0, the integration test validates the logits at TP 16 and LNC 2 on Trn2, and the serve smoke runs `vllm serve` with the same setup. |
 | Image and video input | Not supported. The vision tower is not implemented, and the factory does not declare vLLM's multimodal interface, so vLLM serves the checkpoint as a text model. |
-| FP8 checkpoint | Supported: dequantized to BF16 at load time. The serve command needs `--hf-overrides '{"quantization_config": {}}'`. The CPU tests compare the dequantized weights with transformers and run an FP8 tiny checkpoint end to end. |
+| FP8 checkpoint | Supported: dequantized to BF16 at load time. The serve command needs `--hf-overrides '{"quantization_config": {}}'`. The integration test and the serve smoke load the pinned FP8 checkpoint; the CPU tests compare the dequantized weights with transformers and run an FP8 tiny checkpoint end to end. |
 | BF16 checkpoint of the architecture | The CPU tests run a BF16 tiny checkpoint end to end. No BF16 checkpoint runs on device. |
-| Tensor parallelism | TP 16 in the integration test; TP 2 in the CPU tests. TP 1, 2, 4 and 8 are accepted and untested on device. |
-| Context length | Two short prompts and 16 generated tokens each, at a 2048-token model length. Longer contexts are untested (the config allows 262,144 positions). |
-| Prefill | One step per prompt in the integration test. Chunked prefill runs in the CPU tests only. |
-| Batch size | Batch 1 and batch 4 in the integration test (the same prompt in every row); a batch of two different prompts in the CPU tests. |
+| Tensor parallelism | TP 16 in the integration test and the serve smoke; TP 2 in the CPU tests. TP 1, 2, 4 and 8 are accepted and untested on device. |
+| Context length | The integration test validates the logits of two short prompts (6 and 11 tokens) and 16 generated tokens each, up to 27 positions, at a 2048-token model length. The long-prompt serve smoke reaches 1,968 positions (1,456 prompt tokens and 512 generated tokens) with no reference check. Logit accuracy at longer contexts and model lengths above 2048 are untested (the config allows 262,144 positions). |
+| Prefill | One step per prompt in the integration test and the serve smoke. Chunked prefill runs in the CPU tests only. |
+| Batch size | Batch 1 and batch 4 in the integration test (the same prompt in every row); one serve request with three different prompts; a batch of two different prompts in the CPU tests. |
 | On-device sampling | Greedy (`all_greedy`) in the tests and the serve command. Other sampling settings are untested. |
 | Prefix caching | Not supported: the factory refuses it. |
 | Speculative decoding, pipeline parallelism | Not supported: the factory refuses them. |
 | FP8 KV cache, LoRA | Not supported: the factory refuses them. |
-| LNC 1 | Untested. The prefill experts run in PyTorch at LNC 1. |
+| LNC | LNC 2 in the integration test and the serve smoke, set with `NEURON_LOGICAL_NC_CONFIG=2` and `"logical_nc_config": 2`. LNC 1 is untested; the prefill experts run in PyTorch at LNC 1. |
