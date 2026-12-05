@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``alice_ai_neuron`` package and registers
+# AliceAIForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/alice_ai
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-alice-ai"
+version = "0.1.0"
+description = "AliceAIForCausalLM (AliceAI-Foundation-80B-A3B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+alice_ai_neuron = "alice_ai_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"alice_ai_neuron" = "src"}
+packages = ["alice_ai_neuron"]
