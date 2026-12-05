@@ -116,8 +116,8 @@ another model package.
   divide the KV heads or be a multiple of them. For Cosmos3-Nano that leaves
   TP 1, 2, 4, 8, 16 and 32.
 - The BF16 text weights are 8.19 billion parameters (about 16.4 GB), so a
-  rank holds about 2.0 GB of them at TP 8, of the 12 GiB of HBM of a logical
-  NeuronCore at LNC 1.
+  rank holds 1.91 GiB of them at TP 8 (measured on Trn2 after the weights
+  load), of the 12 GiB of HBM of a logical NeuronCore at LNC 1.
 
 ## Limits
 
@@ -135,16 +135,16 @@ smaller than `max_model_len` in that case.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Supported; device validation on Trn2 at TP 8 and LNC 1 with vLLM Neuron 0.32.0.1.3.0 pending (the integration test and the serve smoke); CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
-| One-step prefill (segmented prefill off) | Supported; used by the integration test (two short prompts) and the serve smoke, device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Supported; Trn2 at TP 8 and LNC 1 with vLLM Neuron 0.32.0.1.3.0: the integration test (batch 1 and batch 4) and the serve smokes; CPU: a tiny checkpoint through the vLLM engine in `test/unit/test_engine_cpu.py` |
+| One-step prefill (segmented prefill off) | Supported; Trn2: the integration test (prompts of 6 and 11 tokens) and the serve smokes (prompts of up to 1,447 tokens); CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Supported; CPU only (`test/unit/test_tiny_model_cpu.py`), untested on a device |
-| Batch decode | Supported; the batch-4 integration case (the same prompt in all 4 rows), device results pending; CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Two short prompts, model length 2048 | The integration test on Trn2 (TP 8, LNC 1), device results pending |
-| Contexts longer than the test prompts | Logit accuracy untested |
+| Batch decode | Supported; Trn2: the batch-4 integration case (the same prompt in all 4 rows); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Two short prompts, model length 2048 | Passed: the integration test on Trn2 (TP 8, LNC 1), batch 1 and batch 4 |
+| Contexts longer than the test prompts | Logit accuracy untested; the long-prompt serve smoke reaches 1,959 positions with no reference check |
 | Model length beyond 2048 tokens (up to 262144) | Untested |
-| Separate LM head | Supported; CPU: `test/unit/test_tiny_model_cpu.py`; device results pending |
+| Separate LM head | Supported; Trn2: the integration test; CPU: `test/unit/test_tiny_model_cpu.py` |
 | Tied LM head | Mapped; CPU mapping test only (`test/unit/test_weight_mapping.py`), untested on a device |
-| On-device greedy sampling | Used by the integration test (`all_greedy`) |
+| On-device greedy sampling | Used by the integration test on Trn2 (`all_greedy`) |
 | Non-greedy on-device sampling | Untested |
 | Image or video input | Not implemented |
 | Video, sound and action generation | Not implemented |
