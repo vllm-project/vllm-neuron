@@ -50,10 +50,11 @@ ids.
 
 Running
 -------
-The test needs 4 logical NeuronCores at LNC 1 (the vLLM Neuron 0.32 default)
-on one trn2.48xlarge:
+The test needs 4 logical NeuronCores at LNC 2 on one trn2.48xlarge. vLLM
+Neuron reads the LNC from ``NEURON_LOGICAL_NC_CONFIG`` (1 when it is unset):
 
-    pytest contrib/models/qwen2_audio/test/integration/test_model.py \\
+    NEURON_LOGICAL_NC_CONFIG=2 \\
+        pytest contrib/models/qwen2_audio/test/integration/test_model.py \\
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
 
 Set ``QWEN2_AUDIO_CHECKPOINT_DIR`` to a local snapshot of the pinned revision;

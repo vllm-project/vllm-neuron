@@ -99,7 +99,8 @@ size, and the block count comes from the scheduler's encoder cache budget.
 - Tensor parallelism of the text decoder over the Q and KV heads, the MLP
   intermediate dimension and the vocabulary (embedding and `lm_head`). TP 4
   gives each rank 8 Q heads and 8 KV heads. The factory accepts a TP degree
-  that divides the 32 Q heads and the 32 KV heads; only TP 4 is tested.
+  that divides the 32 Q heads and the 32 KV heads; only TP 4 at LNC 2 is
+  tested.
 - Sequence parallelism of the prefill residual stream: a prefill step needs a
   token count that is larger than the TP degree and a multiple of it.
 - Tensor parallelism of the audio encoder over its 20 heads and the MLP
@@ -133,9 +134,9 @@ context lengths.
 
 | Feature | Status |
 |---|---|
-| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; integration test on Trn2 (through `LLM.generate`, device results pending) and the CPU unit tests. Audio through `vllm serve` is untested |
-| Text prompt, model length 2048 | Supported; integration test and `vllm serve` smokes (device results pending) |
-| Batch decode | Supported; batch-4 integration case (device results pending) |
+| Audio request (one clip of up to 30 seconds and an instruction), BF16 | Supported; integration test on Trn2 (through `LLM.generate`, a 4-second clip, 131 prompt tokens) and the CPU unit tests. Audio through `vllm serve` is untested |
+| Text prompt, model length 2048 | Supported; integration test (logits on prompts of up to 131 tokens, 147 positions) and `vllm serve` smokes (the long-prompt smoke reaches 1,897 positions and checks the token counts only) |
+| Batch decode | Supported; batch-4 integration case (each prompt in all 4 rows) |
 | One-step prefill, on-device greedy sampling | Supported; the tested setup |
 | Contexts beyond the tested lengths, model length other than 2048 | Untested |
 | Several clips per prompt, encoder graphs with more than one block | In the code, untested |

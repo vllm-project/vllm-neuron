@@ -56,7 +56,7 @@ the `export` line raises them to the values that the integration test uses.
 ```bash
 export VLLM_ENGINE_READY_TIMEOUT_S=5400 NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
-OMP_NUM_THREADS=1 vllm serve Qwen/Qwen2-Audio-7B-Instruct \
+OMP_NUM_THREADS=1 NEURON_LOGICAL_NC_CONFIG=2 vllm serve Qwen/Qwen2-Audio-7B-Instruct \
     --host 127.0.0.1 --port 8000 \
     --revision 0a095220c30b7b31434169c3086508ef3ea5bf0a \
     --dtype bfloat16 --tensor-parallel-size 4 \
@@ -84,9 +84,11 @@ The model-specific arguments:
   `repetition_penalty` 1.1) that vLLM otherwise applies to every request that
   does not set them. The tested setup compiles greedy on-device sampling
   (`"all_greedy": true`), so the flag keeps vLLM's neutral defaults.
-- No `logical_nc_config`: the setup runs at LNC 1, the vLLM Neuron 0.32
-  default. TP 4 uses 4 of the 128 logical NeuronCores of a `trn2.48xlarge`.
-  The bucket lists compile one prefill size and one decode batch size.
+- `NEURON_LOGICAL_NC_CONFIG=2` runs the tested setup at LNC 2: each rank is
+  one logical NeuronCore of two physical cores with 24 GiB of HBM, and TP 4
+  uses 4 of the 64 logical NeuronCores of a `trn2.48xlarge`. vLLM Neuron 0.32
+  defaults to LNC 1 when the variable is unset, which is untested for this
+  model. The bucket lists compile one prefill size and one decode batch size.
 - `--revision` pins the config, the tokenizer and the processor. The vLLM
   Neuron weight loader reads the safetensors files of a Hub id from the
   default branch; to serve the weights of the pinned revision, pass a local
@@ -125,8 +127,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### Offline inference with the Python API
 
-Set `OMP_NUM_THREADS=1` in the environment before you start Python, or before
-the first torch operation of the script.
+Start Python with `OMP_NUM_THREADS=1 NEURON_LOGICAL_NC_CONFIG=2` in the
+environment, as for `vllm serve`.
 
 ```python
 import numpy as np
@@ -177,10 +179,13 @@ To iterate without Neuron hardware, run in CPU mode by setting
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
-| ---------------------- | ------------------------------------- | ---------------- |
-| Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 4, LNC 1)  | Not tested       |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
+| ---------------------- | ------------------------------- | ---------------- |
+| Trn3                   | Not tested                      | Not tested       |
+| Trn2                   | Working (TP 4, LNC 2)           | Not tested       |
+
+The code in this folder has run on 0.32.0.1.3.0 only; everything outside the
+tested cell is untested, not known-broken.
 
 ## Example Checkpoints
 
@@ -198,10 +203,12 @@ and the factory reject the settings the code does not implement (see
 
 The integration test serves the model through vLLM on Neuron and validates
 its logits against the HuggingFace `Qwen2AudioForConditionalGeneration`
-reference. It needs 4 logical NeuronCores at LNC 1 on one `trn2.48xlarge`:
+reference. It needs 4 logical NeuronCores at LNC 2 on one `trn2.48xlarge`,
+set with `NEURON_LOGICAL_NC_CONFIG` as for `vllm serve`:
 
 ```bash
-pytest contrib/models/qwen2_audio/test/integration/test_model.py \
+NEURON_LOGICAL_NC_CONFIG=2 \
+    pytest contrib/models/qwen2_audio/test/integration/test_model.py \
     -v -s --timeout=10800
 ```
 
@@ -258,31 +265,72 @@ kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-05)
 
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 | 4 (audio encoder TP 4) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`NEURON_LOGICAL_NC_CONFIG=2`) | 4 (audio encoder TP 4) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `Qwen/Qwen2-Audio-7B-Instruct` at the pinned revision
+`0a095220c30b7b31434169c3086508ef3ea5bf0a`. The tests read a local snapshot
+of it; the server's weight loader read the default branch, which is at the
+same revision.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | Device results pending (CPU container of the same image: 28 passed, 0 failed, 0 skipped) |
-| `test_model_accuracy[1-2048]` | TP 4, LNC 1, audio encoder TP 4, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | Device results pending |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | Device results pending |
-| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Device results pending |
-| `vllm serve` long-prompt smoke | The same server, a text prompt of about 1,400 tokens, `max_tokens` 512, `temperature` 0, `ignore_eos` | Device results pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native`, on the host CPU of the same container | 28 passed, 0 failed, 0 skipped (81.8 s) |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 2, audio encoder TP 4, BF16, batch 1, model length 2,048, 3 prompts × 16 greedy tokens | PASSED (389.6 s), two-way validation 3/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (452.4 s), two-way validation 3/3 prompts |
+| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed, 3 of 3 prompts: 4 completion tokens (end of sequence), 32 and 32. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,385-token text prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: one prefill step, 512 completion tokens (1,897 of the 2,048 positions), `finish_reason` `length`, 9.2 s |
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, audio: the 4-second clip and `Describe this audio.` (131 tokens) | PASSED | 0.0145 at token 11 | 0.0206 at token 4 | 0.0245 at token 4 | 0.0221 at token 0 | 0.0000 (one divergence, at token 8) |
+| `[1-2048]` | 2/3, `The color of the sky is` | PASSED | 0.0081 at token 14 | 0.0102 at token 0 | 0.0110 at token 4 | 0.0195 at token 5 | 0.0000 (one divergence, at token 10) |
+| `[1-2048]` | 3/3, `A short summary of the history of the printing press:` | PASSED | 0.0121 at token 0 | 0.0128 at token 1 | 0.0148 at token 0 | 0.0157 at token 3 | none |
+| `[4-2048]` | 1/3, audio (as above) | PASSED | 0.0145 at token 11 | 0.0206 at token 4 | 0.0245 at token 4 | 0.0221 at token 0 | 0.0000 (one divergence in each row, at token 8) |
+| `[4-2048]` | 2/3, `The color of the sky is` | PASSED | 0.0081 at token 14 | 0.0102 at token 0 | 0.0110 at token 4 | 0.0195 at token 5 | 0.0000 (one divergence in each row, at token 10) |
+| `[4-2048]` | 3/3, `A short summary of the history of the printing press:` | PASSED | 0.0121 at token 0 | 0.0128 at token 1 | 0.0148 at token 0 | 0.0157 at token 3 | none |
+
+Token N is the N-th generated token (0 is the first); the maxima are the same
+in all 4 rows of `[4-2048]`. Both cases pass on the per-prompt two-way check
+against the CPU BF16 reference (3/3 prompts). The aggregate σ-ratio is 0.7934
+(≤ 1.0) in both cases, `agg_bc` is FAIL, and `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` are 3/3 in both. At both divergences Neuron's logits for its
+own top token and for the reference token are equal (Δ 0.0000), and the
+validation continues on the reference tokens.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens; the same in all 4 rows of `[4-2048]`):
+
+| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3 (audio) | 0.0258 | 0.0137 | 0.53x | 0.0150 | 0.0089 | 0.59x |
+| `[1-2048]` | 2/3 | 0.0175 | 0.0120 | 0.69x | 0.0117 | 0.0092 | 0.79x |
+| `[1-2048]` | 3/3 | 0.0157 | 0.0100 | 0.64x | 0.0136 | 0.0114 | 0.84x |
+| `[4-2048]` | 1/3 (audio) | 0.0258 | 0.0137 | 0.53x | 0.0150 | 0.0089 | 0.59x |
+| `[4-2048]` | 2/3 | 0.0175 | 0.0120 | 0.69x | 0.0117 | 0.0092 | 0.79x |
+| `[4-2048]` | 3/3 | 0.0157 | 0.0100 | 0.64x | 0.0136 | 0.0114 | 0.84x |
 
 #### Serve smoke
 
-Device results pending.
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' __________.'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `' return n < 2 else fibonacci(n-1) + fibonacci(n-2) def main('` |
+
+The prompts are raw text, without the chat template that the instruction
+checkpoint is tuned on. The long-prompt smoke (a synthetic ledger of 44 trade
+records) checks the lengths and the finish reason only; its completion starts
+`'\n\n\nThe ledger provides a record of trade transactions betwee'`.
 
 ### Model configuration
 
@@ -290,8 +338,9 @@ The architecture class is `Qwen2AudioForConditionalGeneration`
 (`src/factory.py` checks the config and the engine settings, then builds
 `src/model.py`). At TP 4 each rank holds 8 Q heads and 8 KV heads of the text
 decoder, a 2,752-column MLP shard (zero-padded to 2,816 for the kernel) and 5
-of the 20 audio encoder heads. The BF16 weights (16.8 GB) take about 4.2 GB
-per rank, of the 12 GiB of HBM that a rank has at LNC 1.
+of the 20 audio encoder heads. The BF16 weights (16.8 GB) take 3.98 GiB per
+rank on the device, of the 24 GiB of HBM that a rank has at LNC 2 (12 GiB at
+LNC 1, the default of vLLM Neuron 0.32).
 
 ### Exceptions
 
@@ -302,11 +351,12 @@ per rank, of the 12 GiB of HBM that a rank has at LNC 1.
   holds one clip per cache block; concurrent requests with more distinct
   clips than the derived cache blocks are untested.
 - **Context.** Logits are validated on prompts of up to 131 tokens (147
-  positions with the 16 generated tokens), and the long-prompt serve smoke
-  checks only token counts; a `--max-model-len` other than 2048 (the config
-  allows 8192) is untested.
+  positions with the 16 generated tokens). The long-prompt serve smoke reaches
+  1,897 positions and checks only the token counts and the finish reason; a
+  `--max-model-len` other than 2048 (the config allows 8192) is untested.
 - **Parallelism and versions:** TP degrees other than 4, other encoder TP
-  degrees, encoder data parallelism, LNC 2, Trn3, other vLLM Neuron versions.
+  degrees, encoder data parallelism, LNC 1 (the vLLM Neuron 0.32 default),
+  Trn3, other vLLM Neuron versions.
 - **Features:** quantization, the FP8 KV cache, prefix caching, segmented
   (chunked) prefill, LoRA, speculative decoding, disaggregated encoder roles,
   disaggregated prefill and decode.
