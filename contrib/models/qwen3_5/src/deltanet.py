@@ -323,8 +323,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         rec, conv = read_mamba_state_pages(
             self.state_cache_bases, self.state_cache_layout, page_ids, cold=cold
         )
+        # The conv window is the first K-1 rows of a padded conv page. Take them
+        # from the flattened rows: on SDK 2.34 a row slice of the row-kernel read
+        # (``conv[:, :K-1]``, narrow, index) returns wrong values for rows 3-7 of
+        # every 8 once B > 4 (397B-A17B at TP 64, the one shape whose conv page is
+        # padded); the flat slice is exact.
+        window = self.conv_kernel_size - 1
+        rows = conv.shape[0]
+        conv = conv.reshape(rows, -1)[:, : window * conv.shape[-1]].reshape(rows, window, conv.shape[-1])
         # The recurrence runs in float32 whatever the state dtype of the cache.
-        return conv[:, : self.conv_kernel_size - 1], rec.float()
+        return conv, rec.float()
 
     def _write_state_columns(
         self, meta: dict, conv: torch.Tensor, rec: torch.Tensor
