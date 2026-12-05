@@ -1,0 +1,293 @@
+# Qwen3.5 (Text, MiniCPM-V-4.6)
+
+Serve the Qwen3.5 dense text stack of
+[MiniCPM-V-4.6](https://huggingface.co/openbmb/MiniCPM-V-4.6)
+(`MiniCPMV4_6ForConditionalGeneration`) with vLLM on AWS Trainium2 through the
+`vllm-neuron` plugin, in BF16 with tensor parallelism. The text stack is a
+hybrid dense decoder (`qwen3_5_text`): 18 gated-delta-net (GDN)
+linear-attention layers with a recurrent state, 6 gated full-attention layers
+and a dense SiLU MLP in each layer, with an LM head tied to the embedding.
+The vision tower is not implemented: the model takes text prompts only. The
+implementation is in `src/`, and [src/README.md](src/README.md) describes the
+architecture, the kernels and the feature status.
+
+> **Note:** Contrib models are community contributions and may have limited
+> testing or performance optimization compared to the officially-supported
+> models under `vllm_neuron/model/`. The compatibility matrix and the
+> validation report below record exactly what was tested.
+
+## Usage
+
+Install `vllm-neuron` 0.32.0.1.3.0 in your Neuron environment (see the
+top-level `README.md`), for example the Neuron Deep Learning Container
+`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`,
+then install this folder:
+
+```bash
+pip install -e contrib/models/qwen3_5
+```
+
+The install adds a `vllm.general_plugins` entry point that runs in every vLLM
+process and registers `MiniCPMV4_6ForConditionalGeneration`, so `vllm serve`
+and `LLM(...)` find the model with no other setup. transformers ships the
+`minicpmv4_6` config class, so `--trust-remote-code` is not needed. vLLM 0.32
+ships its own `MiniCPMV4_6ForConditionalGeneration`, which also takes images
+and video; while this folder is installed, the entry point replaces vLLM's
+class for that architecture with this text-only one, and
+`pip uninstall vllm-neuron-contrib-qwen3_5` removes the replacement.
+
+### Serve with the OpenAI-compatible server
+
+The configuration of the tests: TP 2 at LNC 1 on one `trn2.48xlarge` (2 of
+its 128 logical NeuronCores), a 2048-token model length, up to 4 sequences.
+
+```bash
+VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+vllm serve openbmb/MiniCPM-V-4.6 \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --revision 97328f3c2d70c4645b6a35594807eb6932068635 \
+    --dtype bfloat16 \
+    --tensor-parallel-size 2 \
+    --max-model-len 2048 \
+    --max-num-batched-tokens 2048 \
+    --max-num-seqs 4 \
+    --no-enable-prefix-caching \
+    --no-async-scheduling \
+    --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
+```
+
+- `--host 127.0.0.1` keeps the server on the local machine.
+- `--revision` pins the config and the tokenizer. The plugin's checkpoint
+  loader downloads the safetensors files of a Hub id from its default branch;
+  to pin the weights as well, pass the directory that
+  `huggingface_hub.snapshot_download("openbmb/MiniCPM-V-4.6", revision="97328f3c2d70c4645b6a35594807eb6932068635")`
+  returns as the model.
+- `--tensor-parallel-size 2`: the LM head shares the embedding weight and
+  shards the 248,094 vocabulary rows without padding, so the factory accepts
+  TP 1 and TP 2 only.
+- The model is hybrid, so vLLM Neuron serves it on Model Runner V2 with a
+  recurrent state cache. The platform sets the KV block size so that an
+  attention page holds one recurrent state page; do not pass `--block-size`.
+- `--no-enable-prefix-caching` is required: the factory refuses prefix
+  caching, because the GDN layers do not save intermediate state
+  checkpoints.
+- `--max-num-batched-tokens` equals the model length, so every prompt is
+  prefilled in one step. Without segmented prefill
+  (`kv_segment_size_buckets`), the factory refuses a smaller value.
+- `"logical_nc_config": 1` sets LNC 1 explicitly, because a Kubernetes Neuron
+  device plugin can set `NEURON_LOGICAL_NC_CONFIG=2`.
+- The two bucket lists compile one prefill graph (2048 tokens; shorter
+  prompts are padded to it) and one decode graph (batch 4).
+- `all_greedy` selects greedy on-device sampling, which the tests use.
+- The first start compiles the Neuron graphs. `VLLM_ENGINE_READY_TIMEOUT_S`
+  raises vLLM's engine startup timeout (600 s by default) for a cold compile.
+
+Then send a request:
+
+```bash
+curl http://127.0.0.1:8000/v1/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "openbmb/MiniCPM-V-4.6",
+        "prompt": "The capital of France is",
+        "max_tokens": 32,
+        "temperature": 0
+    }'
+```
+
+### Offline inference with the Python API
+
+```python
+from vllm import LLM, SamplingParams
+
+# With this folder installed (pip install -e contrib/models/qwen3_5), the
+# plugin entry point registers the model in every vLLM process.
+llm = LLM(
+    model="openbmb/MiniCPM-V-4.6",
+    revision="97328f3c2d70c4645b6a35594807eb6932068635",
+    dtype="bfloat16",
+    tensor_parallel_size=2,
+    max_model_len=2048,
+    max_num_batched_tokens=2048,
+    max_num_seqs=4,
+    enable_prefix_caching=False,
+    async_scheduling=False,
+    additional_config={
+        "logical_nc_config": 1,
+        "neuron_config": {
+            "on_device_sampling_config": {"all_greedy": True},
+            "num_batched_tokens_buckets": [2048],
+            "num_seqs_buckets": [4],
+        },
+    },
+)
+
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The capital of France is"], sampling_params)
+for output in outputs:
+    print(output.outputs[0].text)
+```
+
+Without the install, copy `src/` into your application as a package and call
+`ModelRegistry.register_model("MiniCPMV4_6ForConditionalGeneration", MiniCPMV4_6ForConditionalGeneration)`
+before you construct `LLM(...)` (option 1 in [contrib/README.md](../../README.md)).
+That registration reaches vLLM's engine-core and worker processes only through
+the default `fork` start method; with `VLLM_WORKER_MULTIPROC_METHOD=spawn`,
+install the folder instead.
+
+To iterate without Neuron hardware, set `VLLM_NEURON_CPU_MODE=1` (see
+`test/unit/test_tiny_e2e.py`). `vllm_neuron/envs.py` lists the
+`VLLM_NEURON_*` environment variables.
+
+## Compatibility Matrix
+
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
+| ---------------------- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested |
+| Trn2 | Device results pending (TP 2, LNC 1) | Not tested |
+
+The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
+outside the tested cell is untested, not known-broken.
+
+## Example Checkpoints
+
+- <https://huggingface.co/openbmb/MiniCPM-V-4.6> at revision
+  `97328f3c2d70c4645b6a35594807eb6932068635`, the revision the tests pin.
+  The checkpoint is published under Apache 2.0.
+
+No other checkpoint was run. The factory refuses a text config other than
+`qwen3_5_text` (for example the `qwen3_5_moe_text` MoE stack), a dtype other
+than bfloat16, a `quantization_config`, a `neuron_config` quantization other
+than `bf16`, attention biases, a RoPE type other than `default`, a head_dim of
+128 or less, a recurrent state dtype other than float32, a layer type other
+than `linear_attention` and `full_attention`, speculative decoding, prefix
+caching and an FP8 KV cache. The model refuses a tensor-parallel degree that
+does not divide the 8 attention heads, the 16 GDN key and value heads, the
+intermediate dim (3,584) and the vocabulary (248,094), or that is neither a
+divisor nor a multiple of the 2 KV heads.
+
+## Testing
+
+### Integration test
+
+The integration test reads the checkpoint from `QWEN3_5_CHECKPOINT` (a local
+directory with the pinned revision), or downloads the JSON, tokenizer and
+safetensors files of the pinned revision from the HuggingFace Hub (about
+2.6 GB). It serves the model through vLLM on Neuron at TP 2 and LNC 1 on one
+`trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length, and
+validates the raw logits of 16 decoded tokens for each of two short prompts
+(6 and 11 tokens) against a HuggingFace reference
+(`multi_prompt_logit_validation`, FP32 and BF16 HF against Neuron) with the
+template's BF16 tolerance map. The reference is the
+`MiniCPMV4_6ForConditionalGeneration` class of transformers, the default
+reference loader of `get_cached_reference_goldens`. Batch 4 runs four copies
+of each prompt. Each prompt is prefilled in one step. The test asserts
+`result.passed`: every prompt passes the two-way check, or the aggregate
+three-way score passes. Longer prompts, up to the 2048-token model length,
+are untested for accuracy.
+
+```bash
+QWEN3_5_CHECKPOINT=/data/minicpm-v-4.6 \
+    pytest contrib/models/qwen3_5/test/integration/test_model.py \
+    -v -s --timeout=7200
+```
+
+The test registers the factory itself (it does not need the `pip install`).
+The registration reaches the engine processes through the `fork` start
+method, so the test fails if `VLLM_WORKER_MULTIPROC_METHOD` selects another
+one.
+
+### Unit tests (CPU mode)
+
+No Neuron hardware and no download:
+
+```bash
+VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
+    pytest contrib/models/qwen3_5/test/unit -v
+```
+
+Result on the 0.32.0.1.3.0 image (host CPU): 40 passed, 0 failed, 0 skipped.
+
+- `test_loading.py` (31 tests): the entry point, the `ModelRegistry` entry
+  and the hybrid flags; the config parse of the pinned `config.json`; the
+  config, factory and engine-setting refusals; the recurrent state geometry at
+  TP 2 from the model and from the factory; the model built on the meta
+  device at TP 1 and 2 with the shard shapes of each layer type and the KV
+  cache declaration, and refused at TP 3, 4 and 8; the checkpoint mappings
+  against the tensor names of the HF text model.
+- `test_model_cpu.py` (8 tests): a tiny random-weight checkpoint in the
+  layout of the real one, loaded through `load_weights` and run with step
+  metadata in the Model Runner V2 format: a prefill in one step or in two
+  chunks (the second chunk reads the state and the KV cache of the first),
+  then four decode steps with a pad row (pad slot -1, null state page). In
+  FP32 at TP 1 and TP 2, the logits of every step match HF
+  `Qwen3_5ForCausalLM` within 1e-4 of the largest logit. In BF16 at TP 2,
+  the NKI kernels in the simulator (`NKI_SIMULATOR=1`) and the torch paths
+  stay within 5x the HF BF16 error against HF FP32.
+- `test_tiny_e2e.py` (1 test): a tiny checkpoint through `LLM(...)` on Model
+  Runner V2 at TP 2: two prompts (37 and 42 tokens) prefilled and decoded
+  together, 4 greedy tokens each, the raw logits of every vocabulary id
+  against FP32 and BF16 HF references (at most 5x the BF16 error).
+
+This folder has no module tests.
+
+### Test layout
+
+Every test reaches the implementation through `test/_local_src.py`, which
+loads `src/` by file location under the module name `contrib_qwen3_5_src`,
+so no test needs the repository root on `sys.path` or the folder installed.
+`test/qwen3_5_test_utils.py` holds the pinned config, the HF text-stack
+loader and the tiny checkpoint. `test/conftest.py` puts `test/` on
+`sys.path`, registers the `integration` marker, and shuts down the plugin's
+`MPExecutor` worker pool when the session ends.
+
+Collect one contrib model per pytest invocation, or pass
+`--import-mode=importlib`: every contrib folder has a
+`test/integration/test_model.py`, and the default `prepend` import mode gives
+those files the same module name.
+
+## Validation report
+
+### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+
+Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC
+(`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`)
+on one `trn2.48xlarge` at LNC 1 and TP 2, with the checkpoint at the pinned
+revision. It runs the unit tests, the two integration test cases and a serve
+smoke: the serve command under Usage, the three prompts
+`The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):` to
+`/v1/completions` with `temperature` 0 and `max_tokens` 32, then one prompt of
+about 1,470 tokens with `max_tokens` 512.
+
+### Model configuration
+
+The architecture class is `MiniCPMV4_6ForConditionalGeneration`
+(`src/factory.py` validates the config and builds `src/model.py`). At TP 2
+each rank holds 4 query heads and 1 KV head of the attention layers, 8 GDN
+key heads and 8 GDN value heads, 1,792 of the 3,584 MLP channels and 124,047
+vocabulary rows in the embedding and in the LM head (which keeps its own copy
+of the embedding shard), about 1.0 GB of BF16 weights per rank, with 12 GiB
+of HBM per rank at LNC 1. The recurrent state of a GDN layer takes one
+542,720-byte page per request on each rank (a BF16 conv state and an fp32
+delta-rule state).
+
+### Exceptions
+
+- **Other parallel layouts:** TP 1, LNC 2 and more than one node are untested
+  on device; TP 1 runs only in the CPU unit tests, on a tiny random-weight
+  checkpoint. Other TP degrees are refused: TP 3 does not divide the heads,
+  and TP 4 and above do not divide the 248,094 vocabulary rows.
+- **Trn3 and other plugin versions:** untested.
+- **Context:** logits are checked on two short prompts (6 and 11 tokens)
+  with 16 generated tokens at a 2048-token model length. Longer prompts and
+  model lengths (the config allows 262,144 positions) are untested.
+- **Not supported:** images and video, quantization and the FP8 KV cache,
+  prefix caching and speculative decoding (each refused by the factory),
+  LoRA and data parallelism.
+- **Untested on Neuron:** chunked prefill with segmented prefill, prompt
+  embeddings, non-greedy sampling. The state hand-off between two prefill
+  chunks runs only in the CPU unit tests.
+- **Also untested:** checkpoints other than `openbmb/MiniCPM-V-4.6` at the
+  pinned revision, and the offline `LLM(...)` example as written.
+- **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
