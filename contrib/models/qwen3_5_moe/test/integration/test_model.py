@@ -49,8 +49,11 @@ vLLM ``LLM`` so that it returns dense per-token logits, and
 ``multi_prompt_logit_validation`` compares the three. ``result.passed`` is
 true when every prompt passes the two-way check (no argmax divergence beyond
 1 BF16 ULP and every top-K error within ``TOL_MAP``), or when an aggregate
-three-way check passes. Only the positions of the two short prompts and their
-16 decoded tokens are checked.
+three-way check passes. The test also asserts the per-prompt checks
+``PER_PROMPT_CHECKS`` for every prompt: the largest L-inf and L2 errors of the
+Neuron logits against FP32 are below 1.5x those of the CPU BF16 reference.
+Only the positions of the two short prompts and their 16 decoded tokens are
+checked.
 
 ``create_offline_vllm_generate_fn`` sizes each logit row from
 ``get_tokenizer().vocab_size``, which is 248,044 for this tokenizer.
@@ -95,6 +98,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # TP 16 on one trn2.48xlarge node. 16 query heads and 2 KV heads: TP 16 gives
 # 1 query head on each rank, and each KV head is on 8 ranks. The 16 GDN key
@@ -272,6 +281,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
