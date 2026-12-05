@@ -129,7 +129,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
-| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`). |
+| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`), and used on device by the `vllm serve` smoke (TP 2 and LNC 2, after `pip install -e`). |
 | Config parsing and the factory checks | Covered by `test/unit/test_loading.py` (the pinned `config.json`, the transformers config class and the refused settings). |
 | TP sharding of every layer | Covered by `test/unit/test_loading.py` on the meta device at TP 1 and 2, and refused at TP 3, 4 and 8. |
 | K/V cache and recurrent state declaration and binding | Covered by `test/unit/test_loading.py` (`test_kv_spec_and_state_binding`, TP 2). |
@@ -141,7 +141,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Attention K/V write with pad slots | Covered on CPU by `test/unit/test_components.py`. |
 | Decode context check (a multiple of 128 tokens per logical core) | Covered on CPU by `test/unit/test_components.py` (`test_decode_context_check`). |
 | Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 2, Model Runner V2, through the NKI kernels in the simulator and through the torch fallbacks), and on device by `test/integration/test_model.py` (TP 2 and LNC 2, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
-| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (1,448 prompt tokens and 512 completion tokens) checks only the token counts. |
 | Model lengths other than 2,048 | Untested. The checkpoint config allows 131,072 positions. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Prefix caching, speculative decoding, chunked and segmented prefill | Not supported. The factory refuses them. |
