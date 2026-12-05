@@ -103,6 +103,12 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 - The MoE kernels need an expert intermediate dim per rank that is a multiple
   of 128. Without EP, TP 16 gives 32, and the routed experts run a dense torch
   path. A decode step with more than 128 tokens uses the prefill MoE path.
+- The vLLM Neuron 0.32 wrappers run `moe_cte` (shard_on_block) and
+  `moe_block_tkg` with BF16 weights only at LNC 2. At LNC 1, the tested
+  setup, each wrapper logs a `[lnc1-fallback]` warning and runs its torch
+  implementation of the same math.
+- With `skip_router_logits`, `moe_block_tkg` returns the `[T, H]` output
+  alone; the decode MoE uses it as returned, one row per token.
 - The fused GDN input projection and the shared-expert gate weight have zero
   columns up to a multiple of 128; the model drops their outputs.
 - The decode router of `moe_block_tkg` runs in fp32, as the prefill router
@@ -123,12 +129,14 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 
 | Feature | Status |
 |---------|--------|
-| Text generation, BF16, TP 16 with EP 16, LNC 1, two short prompts with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (device results pending) |
+| Text generation, BF16, TP 16 with EP 16, LNC 1, two short prompts (6 and 11 tokens) with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py`, passed on vLLM Neuron 0.32.0.1.3.0 on `trn2.48xlarge` (on the aggregate score, with prompt 2 outside the two-way bounds; see the validation report) |
+| Serving through `vllm serve`: three short prompts one at a time and in one request, and a 1,456-token prompt with 512 generated tokens (1,968 positions) | `vllm serve` smoke and long-prompt smoke on vLLM Neuron 0.32.0.1.3.0 (outputs and token counts only, no reference check) |
+| NKI MoE kernels (`moe_cte`, `moe_block_tkg`) on device | Untested: at LNC 1 the vLLM Neuron 0.32 wrappers run their torch implementation for BF16 weights |
 | FP32 equivalence with HF `Qwen3_5MoeForCausalLM` (prefill in one step and in two chunks, decode with a pad row) at TP 1, TP 2, TP 2 with EP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | FP32 equivalence on the MoE kernel paths (`moe_cte`, `moe_block_tkg`) at TP 2 with EP 2, batch 1 and 4 | `test/unit/test_model_cpu.py` (CPU) |
 | BF16 NKI kernels in the simulator and the torch paths at TP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | vLLM engine on Model Runner V2, TP 2 with and without EP, batch 2 | `test/unit/test_tiny_e2e.py` (CPU) |
-| Longer prompts and model lengths (the config allows 262,144 positions) | Untested |
+| Logit accuracy beyond 27 positions, and model lengths above 2,048 (the config allows 262,144 positions) | Untested |
 | Chunked prefill with segmented prefill | Untested on Neuron and through vLLM; the model-level state hand-off between two prefill chunks runs in `test_model_cpu.py` |
 | Prefix caching, speculative decoding (including the MTP head) | Not supported (refused) |
 | Quantized checkpoints, FP8 KV cache, other recurrent state dtypes | Not supported (refused) |
