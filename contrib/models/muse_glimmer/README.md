@@ -118,12 +118,75 @@ print(outputs[0].outputs[0].text.rsplit("to=user", 1)[-1].strip())
 
 Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (with `src/` on the path as `muse_glimmer_neuron`); this works for TP=1 only, because TP worker processes register through the installed entry point.
 
+## Serving the optimized implementation (Trn2)
+
+`src/optimized/` is a second implementation of the same model for Trn2 throughput: FP8 MLP weights quantized at load time, an FP8 KV cache, NKI decode kernels with the output gate fused in, and bucketed vision (any image size). Select it with `MUSE_GLIMMER_IMPL=optimized`. It needs vLLM Neuron 0.32.0.1.3.0 or later (Neuron SDK 2.34), and runs on Model Runner V1 like the reference implementation.
+
+Measured on one `trn2.3xlarge` (4 logical NeuronCores at LNC=2, TP=4), vLLM Neuron 0.32.0.1.3.0:
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_IMPL=optimized
+export MUSE_GLIMMER_FP8=mlp                          # FP8 (ROW) MLP weights, quantized at load
+export MUSE_GLIMMER_KV_SCALES=/path/to/kv_scales.json # per-layer V scales for the FP8 KV cache (see below)
+export MUSE_GLIMMER_VIS_SMALL_BLOCK=1 MUSE_GLIMMER_VIS_MLP=nki MUSE_GLIMMER_VIS_LN=fused
+export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.21
+export VLLM_NEURON_BARRIER_TIMEOUT=28800             # FP8 graphs compile slowly
+
+vllm serve meta-models/Muse-Glimmer-30B --served-model-name muse \
+    --tensor-parallel-size 4 --max-model-len 8192 --max-num-batched-tokens 8192 \
+    --max-num-seqs 64 --kv-cache-dtype fp8 --max-logprobs 0 --no-enable-prefix-caching \
+    --limit-mm-per-prompt '{"image": 1, "video": 0}' --mm-processor-kwargs '{"max_image_tokens": 1024}' \
+    --reasoning-parser muse_glimmer \
+    --additional-config '{
+        "neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096, 8192],
+                          "num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64],
+                          "decode_context_length_buckets": [4096],
+                          "on_device_sampling_config": {"all_greedy": true}},
+        "encoder_neuron_config": {"encoder_attention_block_size": 4096,
+                                  "num_encoder_input_buckets": [1024, 2048, 3072, 4096],
+                                  "encoder_cache_num_blocks": 8193, "tp_size": 4}}'
+```
+
+The first start compiles about 45 minutes of graphs (cold cache). Results, greedy, `vllm bench serve` random dataset with `--ignore-eos`, concurrency doubled until throughput stopped growing:
+
+| Metric | Result |
+|---|---|
+| Single-stream TPOT | 21.0 ms |
+| TTFT at 1k / 4k / 8k prompt tokens | 116 / 425 / 844 ms |
+| 128 in / 128 out, output tok/s at concurrency 32 / 64 / 128 | **667** / 658 / 643 (TPOT 42 / 59 / 60 ms) |
+| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 / 128 | **814** / 796 / 777 (TPOT 37 / 54 / 54 ms) |
+| GSM8K (200 questions, chat, greedy) | 92.5-94.0 % (two server configs) |
+
+No request failed in any run. With `--max-num-seqs 32` and cap 0.12 the server uses less HBM and peaks at 569 / 664 tok/s on the same two shapes.
+
+Accuracy against HF transformers BF16 (66 prompts: 43 text, 17 image, 6 video; 16 greedy tokens each): prompt token ids equal on all 66, the first generated token equal on all 66, and all 16 tokens equal on 60. All 6 divergences are near-ties (HF's top two logits within the FP8 noise). FP8 is close to BF16 but not identical; run a task-level eval before relying on it.
+
+**FP8 KV cache.** K is stored after the weight-less Q/K norm, so it is bounded by `sqrt(head_dim)` and uses an analytic scale. V needs per-layer scales: a JSON with `{"head_dim": 128, "layers": [{"v_absmax": ...}, ...]}`, one entry per layer, measured from a calibration run of the BF16 model. Without `--kv-cache-dtype fp8`, drop `MUSE_GLIMMER_KV_SCALES` and use a BF16 KV cache (validated at `--max-num-seqs` 1 here; use cap 0.12 and `--max-num-seqs` 32 as a starting point).
+
+**Main switches** (environment variables, read at startup):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MUSE_GLIMMER_IMPL` | `reference` | `optimized` selects `src/optimized/` |
+| `MUSE_GLIMMER_FP8` | unset | `mlp`: FP8 (ROW) MLP weights. `mlp,attn` also quantizes the attention projections (no gain measured) |
+| `MUSE_GLIMMER_KV_SCALES` | unset | Per-layer V scales; required with `--kv-cache-dtype fp8` |
+| `MUSE_GLIMMER_DECODE_FUSE` | `gate` | Sigmoid gate and `o_proj` inside the decode attention kernel; `off` runs the gate in PyTorch |
+| `MUSE_GLIMMER_DECODE_OPT` | `3` | neuronx-cc `-O` level of the decode graph only |
+| `MUSE_GLIMMER_PREFILL_QUANT_BEFORE_AG` | `1` with FP8 MLP | Quantize each rank's prefill rows to FP8 before the MLP all-gather |
+| `MUSE_GLIMMER_KV_PACKED` | `0` | Packed FP8 K layout. Slower on vLLM Neuron 0.32 (batch-1 decode 86 ms vs 21 ms); keep off |
+| `MUSE_GLIMMER_KV_INKERNEL` | `0` | Write decode K/V inside the attention kernel. Much slower on vLLM Neuron 0.32; keep off |
+| `MUSE_GLIMMER_SWA_TABLE_TOKENS` | `256` | Pad the trimmed sliding-window decode table to this many tokens (multiple of 256) |
+| `MUSE_GLIMMER_ENC_CACHE_BLOCK` | `1` | Tokens per encoder-cache block. vLLM Neuron 0.32 needs each image / video frame to fill whole blocks |
+| `MUSE_GLIMMER_VIS_SMALL_BLOCK`, `MUSE_GLIMMER_VIS_MLP=nki`, `MUSE_GLIMMER_VIS_LN=fused` | off | Faster vision encoder: smallest bucket for small images, NKI MLP, LayerNorm fused into the kernels |
+
+**Limits on vLLM Neuron 0.32.** Higher concurrency needs runner and scheduler features that are not in this release: sliding-window KV admission and early free, a per-request sliding-window ring buffer, and packing several short prompts into one prefill step. The model already supports them (it reads the packed-prefill segment bounds and checks for the ring), so they take effect once the plugin provides them. Until then, throughput peaks at about 32 concurrent requests. Prefix caching, chunked prefill with an unpacked FP8 cache, and speculative decoding (DFlash) are not supported with this release.
+
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2) | Working | Not tested |
-| Trn2 | Not tested | Not tested |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | ------------------------------- | ------------------------------- | ---------------- |
+| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2) | Not tested | Working (reference) | Not tested |
+| Trn2 (`trn2.3xlarge`, LNC=2, TP=4) | Working (optimized implementation) | Not tested | Not tested |
 
 Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0 with the `muse_glimmer` model), with only this folder installed.
 
