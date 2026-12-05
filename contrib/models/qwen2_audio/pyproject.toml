@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``qwen2_audio_neuron`` package and
+# registers Qwen2AudioForConditionalGeneration with vLLM in every process (front
+# end, engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/qwen2_audio
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-qwen2-audio"
+version = "0.1.0"
+description = "Qwen2-Audio (Qwen2AudioForConditionalGeneration) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+qwen2_audio_neuron = "qwen2_audio_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"qwen2_audio_neuron" = "src"}
+packages = ["qwen2_audio_neuron"]
