@@ -29,7 +29,8 @@ with ``trust_remote_code=True``.
 
 Running
 -------
-TP 8 at LNC 1 on one trn2.48xlarge node (8 of its 128 logical NeuronCores):
+TP 8 at LNC 1 on one trn2.48xlarge node (8 of its 128 logical NeuronCores),
+with 512-token KV blocks:
 
     pytest contrib/models/zdtaichu5_0/test/integration/test_model.py \\
         -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
@@ -103,6 +104,11 @@ TENSOR_PARALLEL_SIZE = DEVICE_TP
 # test sets it explicitly, because some environments (for example the
 # Kubernetes Neuron device plugin) set NEURON_LOGICAL_NC_CONFIG=2.
 LOGICAL_NC_CONFIG = 1
+
+# The KV block size. The decode attention kernel needs a power of two. A
+# 512-token attention page (524,288 bytes at TP 8) holds the 268,288-byte GDN
+# state page, so vLLM keeps the block; without it, vLLM picks a 288-token block.
+BLOCK_SIZE = 512
 
 # Deterministic results across runs.
 torch.manual_seed(42)
@@ -223,8 +229,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #
     # trust_remote_code loads the checkpoint config. max_num_batched_tokens
     # equals seq_len, so each prompt prefills in one step, as the model
-    # requires. The block size is the hybrid block that the platform chooses,
-    # so that one attention page holds one GDN state page. The two bucket lists
+    # requires. block_size is BLOCK_SIZE (see above). The two bucket lists
     # pin compilation to the one prefill shape and the one decode batch this
     # case uses. logical_nc_config overrides NEURON_LOGICAL_NC_CONFIG.
     llm = LLM(
@@ -235,6 +240,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         max_model_len=seq_len,
         max_num_batched_tokens=seq_len,
         max_num_seqs=batch_size,
+        block_size=BLOCK_SIZE,
         max_logprobs=-1,
         logprobs_mode="raw_logits",
         enable_prefix_caching=False,

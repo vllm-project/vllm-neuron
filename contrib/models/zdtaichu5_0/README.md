@@ -35,7 +35,8 @@ architecture.
 ### Serve with the OpenAI-compatible server
 
 The configuration of the tests: TP 8 at LNC 1 on one `trn2.48xlarge` (8 of
-its 128 logical NeuronCores), a 2048-token model length, up to 4 sequences.
+its 128 logical NeuronCores), a 2048-token model length, 512-token KV blocks,
+up to 4 sequences.
 
 ```bash
 VLLM_ENGINE_READY_TIMEOUT_S=7200 NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \
@@ -49,6 +50,7 @@ vllm serve TaichuAI/ZDTaichu5.0-9B \
     --max-model-len 2048 \
     --max-num-batched-tokens 2048 \
     --max-num-seqs 4 \
+    --block-size 512 \
     --no-enable-prefix-caching \
     --no-async-scheduling \
     --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
@@ -72,8 +74,11 @@ vllm serve TaichuAI/ZDTaichu5.0-9B \
   must be at least `--max-model-len`, so that every prompt is prefilled in
   one step: the factory refuses prefix caching and a smaller batched-token
   limit.
-- No `--block-size`: the platform sets the block so that one attention page
-  holds one GDN state page (288 tokens at TP 8).
+- `--block-size 512` is required. The decode attention kernel needs a
+  power-of-two KV block size, and the model refuses another one at startup.
+  The attention page of a block must also hold one GDN state page (268,288
+  bytes at TP 8, 262 tokens of K/V). 512 is the smallest power of two that
+  does; without `--block-size`, vLLM picks a 288-token block.
 - The two bucket lists compile one prefill graph (2048 tokens; shorter
   prompts are padded to it) and one decode graph (batch 4).
 - `all_greedy` selects greedy on-device sampling, which the tests use.
@@ -111,6 +116,7 @@ llm = LLM(
     max_model_len=2048,
     max_num_batched_tokens=2048,
     max_num_seqs=4,
+    block_size=512,
     enable_prefix_caching=False,
     async_scheduling=False,
     additional_config={
@@ -165,10 +171,10 @@ text decoder dtype other than BF16, tied embeddings, an attention bias, a RoPE
 type other than `default`, an activation other than SiLU, a serving dtype
 other than BF16, a KV cache dtype or a GDN state cache dtype other than the
 default, prefix caching, segmented prefill, a batched-token limit below the
-model length and speculative decoding. The model refuses a tensor-parallel
-degree that does not divide the 16 Q heads, the 16 GDN key heads, the 32 GDN
-value heads, the MLP size and the vocabulary, or that is not a divisor or a
-multiple of the 4 KV heads.
+model length and speculative decoding. The model refuses a KV block size
+that is not a power of two, and a tensor-parallel degree that does not divide
+the 16 Q heads, the 16 GDN key heads, the 32 GDN value heads, the MLP size and
+the vocabulary, or that is not a divisor or a multiple of the 4 KV heads.
 
 ## Testing
 
@@ -178,9 +184,9 @@ The integration test reads the checkpoint from `ZDTAICHU5_0_CHECKPOINT` (a
 local directory with the pinned revision), or downloads the JSON, Python and
 safetensors files of the pinned revision from the HuggingFace Hub (about
 20 GB). It serves the model through vLLM on Neuron at TP 8 and LNC 1 on one
-`trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length, and
-validates the raw logits of 16 decoded tokens for each of two short prompts
-against a HuggingFace reference of the text decoder
+`trn2.48xlarge` with 512-token KV blocks, batch 1 and batch 4 at a 2048-token
+model length, and validates the raw logits of 16 decoded tokens for each of
+two short prompts against a HuggingFace reference of the text decoder
 (`multi_prompt_logit_validation`, FP32 and BF16 HF `Qwen3_5ForCausalLM`
 against Neuron) with the template's BF16 tolerance map. Batch 4 runs four
 copies of each prompt. Each prompt is prefilled in one step. The test asserts
@@ -209,22 +215,27 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/zdtaichu5_0/test/unit -v
 ```
 
+The NKI simulator launches the kernels on the grid of
+`NEURON_LOGICAL_NC_CONFIG` (1 when unset); the tests pass at 1 and at 2.
+
 - `test_loading.py`: the entry point, the `ModelRegistry` entry and the
   hybrid interface; the config parse of the pinned config; the factory
   refusals of the checkpoint config and of the engine settings; the model
   built on the meta device at TP 1, 2, 4, 8 and 16 with the shard shapes of
-  every layer, and refused at TP 3 and 32; the cache declaration and binding;
-  the checkpoint mappings; the fused attention and GDN loaders at TP 2 and 8;
-  and a TP 2 CPU `load_weights` of a tiny random-weight checkpoint.
+  every layer, and refused at TP 3 and 32; the cache declaration and binding,
+  and the refusal of a 288-token KV block; the decode block-table padding at
+  LNC 1 and LNC 2; the checkpoint mappings; the fused attention and GDN
+  loaders at TP 2 and 8; and a TP 2 CPU `load_weights` of a tiny random-weight
+  checkpoint.
 - `test_components.py`: one GDN mixer and one attention layer of the tiny
   checkpoint at TP 1 against the HF layers in FP32 and BF16 (two right-padded
   prefills, then batched decode with a padding row), through the torch paths
   and through the NKI kernels in the NKI simulator.
 - `test_tiny_e2e.py`: the tiny checkpoint through `LLM(...)` at TP 2 on Model
-  Runner V2: one prompt, and two prompts in one decode batch, through the NKI
-  kernels in the NKI simulator and through the torch paths. The raw logits of
-  every vocabulary id are checked against FP32 and BF16 HF
-  `Qwen3_5ForCausalLM` references.
+  Runner V2 with 256-token KV blocks: one prompt, and two prompts in one
+  decode batch, through the NKI kernels in the NKI simulator and through the
+  torch paths. The raw logits of every vocabulary id are checked against FP32
+  and BF16 HF `Qwen3_5ForCausalLM` references.
 
 This folder has no module tests.
 
@@ -262,7 +273,7 @@ Device results pending.
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | Pending |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 short prompts × 16 greedy tokens | Pending |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, 512-token KV blocks, one 2,048-token prefill bucket, 2 short prompts × 16 greedy tokens | Pending |
 | `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | Pending |
 | `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Pending |
 | `vllm serve` long-prompt smoke | The same server, one prompt of about 1,470 tokens, `max_tokens` 512, `temperature` 0, `ignore_eos` | Pending |
@@ -277,8 +288,9 @@ Pending: `The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):`.
 
 ### Exceptions
 
-- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only. Other TP degrees (CPU unit
-  tests only), LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Device:** TP 8, LNC 1, 512-token KV blocks, one `trn2.48xlarge` only.
+  Other TP degrees and LNC 2 (CPU unit tests only), other block sizes,
+  multi-node, Trn3 and other plugin versions are untested.
 - **Context:** logits checked on two short prompts × 16 tokens at model length
   2,048. Longer prompts, other model lengths and the 262,144 positions of the
   config are untested.

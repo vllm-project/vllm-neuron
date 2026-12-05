@@ -5,8 +5,8 @@
 The test runs the full vLLM pipeline on CPU at TP 2 with a random-weight tiny
 checkpoint: registration, the hybrid cache layout of Model Runner V2 (a K/V
 cache for each attention layer and a recurrent state page for each GDN layer,
-with the attention block sized to hold one state page), weight loading,
-prefill, decode, on-device greedy sampling and the raw-logit return.
+in 256-token blocks whose attention page holds one state page), weight
+loading, prefill, decode, on-device greedy sampling and the raw-logit return.
 ``transformers`` ``Qwen3_5ForCausalLM`` gives the independent reference.
 
 The tiny checkpoint keeps the ZDTaichu5.0 paths (see
@@ -82,6 +82,10 @@ _ENV_OVERRIDES = {
 VOCAB_SIZE = TINY_LLM_OVERRIDES["vocab_size"]
 MAX_TOKENS = 6
 MAX_MODEL_LEN = 256
+# A power of two, as the decode attention kernel needs. Its attention page
+# (262,144 bytes at TP 2) holds the 134,144-byte GDN state page of the tiny
+# checkpoint, so vLLM keeps it.
+BLOCK_SIZE = 256
 # A small block pool: the NKI simulator copies a whole cache tensor for each
 # state page access.
 NUM_BLOCKS = 32
@@ -131,6 +135,7 @@ def _llm(model_dir: str, batch_size: int):
         max_num_seqs=batch_size,
         max_model_len=MAX_MODEL_LEN,
         max_num_batched_tokens=MAX_MODEL_LEN,
+        block_size=BLOCK_SIZE,
         tensor_parallel_size=TINY_TP,
         enable_prefix_caching=False,
         skip_tokenizer_init=True,

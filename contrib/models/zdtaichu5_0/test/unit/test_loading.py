@@ -16,7 +16,11 @@
 5. ``test_kv_spec``: a K/V cache for each attention layer and a recurrent
    state page for each GDN layer, with the page that the factory reports to
    vLLM.
-6. ``test_bind_kv_cache``: the binding of the K/V caches and of the state views.
+6. ``test_bind_kv_cache``: the binding of the K/V caches and of the state
+   views, and the refusal of a KV block size that is not a power of two.
+   ``test_decode_block_table_padding``: at LNC 1 and LNC 2, the decode block
+   table is padded to a multiple of LNC blocks and to a context of a multiple
+   of 128 * LNC tokens.
 7. ``test_checkpoint_mapping_coverage``: each model parameter has checkpoint
    tensors, and the mappings use each text decoder tensor of the HF model. The
    HF tensor names come from an HF model built on the meta device.
@@ -471,7 +475,7 @@ def test_bind_kv_cache(monkeypatch, pinned_config_dir):
     layers = model.get_kv_spec().layers
     pages = 3
 
-    def caches(kv_dtype=torch.bfloat16, conv_width=3):
+    def caches(kv_dtype=torch.bfloat16, conv_width=3, block_size=32):
         out = {}
         for layer in layers:
             if hasattr(layer, "state_shapes"):
@@ -482,7 +486,8 @@ def test_bind_kv_cache(monkeypatch, pinned_config_dir):
                 ]
             else:
                 out[layer.name] = [
-                    torch.zeros(pages, 1, 32, 256, dtype=kv_dtype) for _ in range(2)
+                    torch.zeros(pages, 1, block_size, 256, dtype=kv_dtype)
+                    for _ in range(2)
                 ]
         return out
 
@@ -492,6 +497,9 @@ def test_bind_kv_cache(monkeypatch, pinned_config_dir):
         model.bind_kv_cache(caches(kv_dtype=torch.float16))
     with pytest.raises(ValueError, match="It needs \\(1024, 3\\)"):
         model.bind_kv_cache(caches(conv_width=4))
+    # 288 tokens: the hybrid block that vLLM picks at TP 8 without --block-size.
+    with pytest.raises(ValueError, match="Pass --block-size 512"):
+        model.bind_kv_cache(caches(block_size=288))
 
     bound = caches()
     model.bind_kv_cache(bound)
@@ -501,6 +509,31 @@ def test_bind_kv_cache(monkeypatch, pinned_config_dir):
     gdn = model.model.layers[5].linear_attn
     assert gdn.state_cache_bases
     assert len(gdn.state_cache_layout) == 2
+
+
+@pytest.mark.parametrize(
+    "lnc, block_size, width, padded",
+    [
+        (1, 128, 3, 3),
+        (2, 128, 3, 4),
+        (1, 32, 5, 8),
+        (2, 32, 5, 8),
+        (1, 512, 1, 1),
+        (2, 512, 1, 2),
+        (2, 512, 3, 4),
+        (2, 512, 4, 4),
+    ],
+)
+def test_decode_block_table_padding(monkeypatch, lnc, block_size, width, padded):
+    """Block 0 pads the decode table to a multiple of LNC blocks and 128 * LNC tokens."""
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", str(lnc))
+    table = torch.arange(1, width + 1, dtype=torch.int32).view(1, width)
+    out = src_module("model")._pad_block_table(table, block_size)
+    assert out.shape == (1, padded)
+    assert (out[0, padded - 1] == 0) == (padded > width)
+    assert torch.equal(out[:, :width], table)
+    assert out.shape[1] % lnc == 0
+    assert out.shape[1] * block_size % (128 * lnc) == 0
 
 
 # =============================================================================

@@ -58,8 +58,16 @@ and `vllm_neuron.model.kv_cache` of vLLM Neuron 0.32.0.1.3.0.
   the conv state `[conv channels / TP, 3]` in BF16 (the last three inputs of
   the convolution) and the recurrent state `[value heads / TP, 128, 128]` in
   FP32. At TP 8 a state page is 268,288 bytes. The factory reports the same
-  page to vLLM (`get_mamba_specs_from_config`), and the platform aligns the
-  block size so that one attention page holds one state page.
+  page to vLLM (`get_mamba_specs_from_config`), and vLLM makes the attention
+  block large enough that one attention page holds one state page.
+- The KV block size must be a power of two: `attention_block_tkg` splits each
+  block so that every core reads a multiple of 128 blocks, and the split
+  length must be at most 8 or a multiple of 8. `bind_kv_cache` refuses
+  another block size. Without `--block-size`, vLLM picks 288 tokens at TP 8,
+  so the tested configuration passes `--block-size 512`. The kernel can split
+  the context across the cores of the logical NeuronCore, so the decode block
+  table is padded with block 0 to a multiple of LNC blocks and to a context
+  of a multiple of 128 * LNC tokens.
 
 Model Runner V2 keeps one state page for each request, and gives each GDN
 layer the read page, the write page and the cold flag of each request row in
@@ -130,7 +138,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | `load_weights` | Covered by `test/unit/test_loading.py` (`test_full_model_load`, TP 2 on CPU, against the safetensors files), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
 | GDN mixer: prefill with padding tokens, batched decode with a padding row, the state pages | Covered on CPU by `test/unit/test_components.py` (TP 1, against the HF layer in FP32 and BF16, through the torch paths and through the NKI kernels in the simulator). |
 | Attention layer: prefill, batched decode, KV writes with padding slots | Covered on CPU by `test/unit/test_components.py` (the same setup). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, batch 1 and 2, through the NKI kernels in the simulator and through the torch paths), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, 256-token KV blocks, batch 1 and 2, through the NKI kernels in the simulator and through the torch paths), and on device by `test/integration/test_model.py` (TP 8, LNC 1 and 512-token KV blocks, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
 | Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
 | Model lengths other than 2,048, up to the 262,144 positions of the config | Untested. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |

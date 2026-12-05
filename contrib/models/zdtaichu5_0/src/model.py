@@ -70,6 +70,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     set_weight_loader,
@@ -83,7 +84,8 @@ logger = logging.getLogger(__name__)
 # <-- MODEL-SPECIFIC: checkpoint prefix of the text decoder in the VLM checkpoint.
 CHECKPOINT_PREFIX = "language_model."
 
-# The decode attention mask and kernel need a context that is a multiple of 128.
+# The decode attention mask and kernel split the context across the logical
+# cores of the launch grid: each core takes a multiple of 128 tokens.
 _DECODE_CTX_MULTIPLE = 128
 # The fused GDN input projection pads its output columns to this multiple.
 _PROJ_COLUMN_MULTIPLE = 128
@@ -119,16 +121,47 @@ def _out_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def _pad_block_table(block_table: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Pad the block table so that the decode context is a multiple of 128.
+    """Pad the block table for the decode kernel.
 
+    The decode kernel can split the context across the cores of the logical
+    NeuronCore (``NEURON_LOGICAL_NC_CONFIG``). Each core then takes whole
+    blocks and a multiple of 128 context tokens, so the padded table has a
+    multiple of LNC blocks and a context of a multiple of 128 * LNC tokens.
     The pad uses block 0. The decode mask removes the pad slots, because each
-    of them is after every position.
+    of them is after every position. At LNC 2, a table of one 512-token block
+    or of three 128-token blocks gets one pad block.
     """
-    step = _DECODE_CTX_MULTIPLE // math.gcd(_DECODE_CTX_MULTIPLE, block_size)
+    lnc = get_logical_nc_config()
+    multiple = _DECODE_CTX_MULTIPLE * lnc
+    step = math.lcm(multiple // math.gcd(multiple, block_size), lnc)
     pad = -block_table.shape[-1] % step
     if pad == 0:
         return block_table
     return F.pad(block_table, (0, pad), value=0)
+
+
+def _check_decode_block_size(block_size: int) -> None:
+    """Refuse a KV block size that the decode attention kernel cannot split.
+
+    ``attention_block_tkg`` splits each KV block so that every core reads a
+    multiple of 128 blocks, and the split block length must be at most 8 or a
+    multiple of 8. A power-of-two block size always meets this rule. The
+    hybrid block that vLLM picks so that one attention page holds one GDN
+    state page (288 tokens at TP 8) does not.
+
+    Raises:
+        ValueError: ``block_size`` is not a power of two.
+
+    Example:
+        >>> _check_decode_block_size(512)
+    """
+    if block_size & (block_size - 1):
+        fix = 1 << block_size.bit_length()
+        raise ValueError(
+            f"ZDTaichu5.0 on Neuron needs a power-of-two KV block size for its "
+            f"decode attention kernel. The KV cache has {block_size}-token "
+            f"blocks. Pass --block-size {fix} (block_size={fix})."
+        )
 
 
 # =============================================================================
@@ -1309,7 +1342,13 @@ class ZDTaichu5_0ForCausalLM(nn.Module):
         return KVSpec(layers=layers)
 
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
-        """Bind the K/V caches of the attention layers and the GDN state views."""
+        """Bind the K/V caches of the attention layers and the GDN state views.
+
+        Raises:
+            ValueError: The KV block size is not a power of two (see
+                ``_check_decode_block_size``), or a state view does not have
+                the shape or the dtype of ``gdn_state_layout``.
+        """
         from vllm_neuron.functional.recurrent_state import (
             prepare_mamba_state_cache_access,
         )
@@ -1332,6 +1371,8 @@ class ZDTaichu5_0ForCausalLM(nn.Module):
                         f"KV cache dtype {views[0].dtype} is not supported for "
                         f"ZDTaichu5.0. Use kv_cache_dtype='auto' ({attn.dtype})."
                     )
+                # [num_blocks, nkh, block_size, d]
+                _check_decode_block_size(views[0].shape[2])
                 attn.k_cache, attn.v_cache = views[0], views[1]
                 continue
 
