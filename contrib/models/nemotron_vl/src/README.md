@@ -101,21 +101,21 @@ and larger than it. Only TP 8 runs on device.
 
 | Feature | Status |
 |---|---|
-| Text input | TP 8 device test (device results pending); TP 2 CPU test `test_tiny_e2e.py` on a tiny checkpoint |
+| Text input | TP 8 at LNC 1 on Trn2: the integration test (`test_model_accuracy[1-2048]` and `[4-2048]`) and the serve smoke passed on 0.32.0.1.3.0; TP 2 CPU test `test_tiny_e2e.py` on a tiny checkpoint |
 | Image input | Not supported: the vision tower and the projector are not implemented |
-| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 is the device setup (device results pending); TP 2 runs in the CPU unit tests; other TP sizes are untested |
+| Tensor parallelism (TP) | Heads, MLP and vocabulary are sharded. TP 8 is the device setup (the integration test and the serve smoke); TP 2 runs in the CPU unit tests; other TP sizes are untested |
 | Sequence parallelism (SP) in prefill | On in every prefill at TP > 1 (the TP 8 device test and the TP 2 CPU test) |
-| Context length | Logits validated up to 28 positions under a 2,048-token `max_model_len`; logit accuracy at longer contexts, and any `max_model_len` above 2,048, is untested (see `../README.md`) |
+| Context length | Logits validated up to 28 positions under a 2,048-token `max_model_len`. The long-prompt serve smoke runs a 1,454-token prompt and 512 generated tokens (1,966 positions) and checks only the lengths. Logit accuracy at longer contexts, and any `max_model_len` above 2,048, is untested (see `../README.md`) |
 | Expert parallelism (EP) | N/A, dense model |
 | Attention, MLP, embedding and LM-head DP | Not supported; the factory rejects them |
 | Decode context parallelism | Not supported; the factory rejects it |
 | Segmented (chunked) prefill | `NF.segmented_attention` when `kv_segment_size` is set. Untested. Without segmented prefill the factory rejects `max_num_batched_tokens` below `max_model_len` |
 | Prefix caching | Untested; every test turns it off |
-| On-device sampling | The shared `Sampler`; only greedy sampling (`"all_greedy": true`) is tested |
+| On-device sampling | The shared `Sampler`; only greedy sampling (`"all_greedy": true`) is tested, at decode batch 1 and 4 |
 | Speculative decoding | Not supported; the factory rejects it |
 | LoRA | Not supported; the factory rejects it |
 | FP8 KV cache | Not supported; the factory rejects it |
 | Quantized weights | Not supported; the factory rejects them |
 | `inputs_embeds` | Not supported, the model raises a `ValueError` |
-| LNC | LNC 1 is the device setup (device results pending); LNC 2 is untested |
+| LNC | LNC 1 is the device setup (the integration test and the server log LNC 1); LNC 2 is untested |
 | Trn3 | Untested |
