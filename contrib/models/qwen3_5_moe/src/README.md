@@ -125,6 +125,7 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 |---------|--------|
 | Text generation, BF16, TP 16 with EP 16, LNC 1, two short prompts with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (device results pending) |
 | FP32 equivalence with HF `Qwen3_5MoeForCausalLM` (prefill in one step and in two chunks, decode with a pad row) at TP 1, TP 2, TP 2 with EP 2 | `test/unit/test_model_cpu.py` (CPU) |
+| FP32 equivalence on the MoE kernel paths (`moe_cte`, `moe_block_tkg`) at TP 2 with EP 2, batch 1 and 4 | `test/unit/test_model_cpu.py` (CPU) |
 | BF16 NKI kernels in the simulator and the torch paths at TP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | vLLM engine on Model Runner V2, TP 2 with and without EP, batch 2 | `test/unit/test_tiny_e2e.py` (CPU) |
 | Longer prompts and model lengths (the config allows 262,144 positions) | Untested |

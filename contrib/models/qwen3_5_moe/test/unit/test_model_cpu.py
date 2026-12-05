@@ -19,6 +19,11 @@ Each case runs the steps that the server runs:
   slot -1 and the null state page, so it must not change any state;
 * the logits of the last prompt token and of each decode token.
 
+The batch case uses a tiny checkpoint with an expert intermediate dim of 128,
+so that at TP 2 with EP 2 the MoE layers take the kernel paths of the device
+(``NF.moe_cte`` in prefill, ``NF.moe_block_tkg`` in decode). It prefills 1 or
+4 requests in one step and decodes them together, 1 or 4 rows for each step.
+
 The FP32 model runs the torch path of every kernel (the NKI kernels take
 BF16 only). The factory refuses FP32, so the tests build the model class
 directly.
@@ -57,16 +62,33 @@ PROMPT_LEN = 37
 DECODE_TOKENS = [11, 222, 333, 444]
 # Largest logit error against HF FP32, as a fraction of the largest logit.
 FP32_REL_TOL = 1e-4
+# The prompt lengths of the batch case. Request b has the KV blocks
+# 2b + 1 and 2b + 2 and the state page b + 1.
+BATCH_PROMPT_LENS = (37, 30, 45, 23)
+# An expert intermediate dim of 128 on each rank: the MoE kernel paths.
+MOE_KERNEL_INTERMEDIATE = 128
 
 
-def _prompt() -> list[int]:
-    gen = torch.Generator().manual_seed(PROMPT_LEN)
-    return torch.randint(3, VOCAB_SIZE, (PROMPT_LEN,), generator=gen).tolist()
+def _prompt(length: int = PROMPT_LEN) -> list[int]:
+    gen = torch.Generator().manual_seed(length)
+    return torch.randint(3, VOCAB_SIZE, (length,), generator=gen).tolist()
+
+
+def _decode_tokens(request: int) -> list[int]:
+    return [(token + 31 * request) % VOCAB_SIZE for token in DECODE_TOKENS]
 
 
 @pytest.fixture(scope="module")
 def tiny_checkpoint(tmp_path_factory) -> str:
     return make_tiny_checkpoint(str(tmp_path_factory.mktemp("tiny_qwen3_5_moe")))
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoint_moe_kernels(tmp_path_factory) -> str:
+    return make_tiny_checkpoint(
+        str(tmp_path_factory.mktemp("tiny_qwen3_5_moe_kernels")),
+        moe_intermediate_size=MOE_KERNEL_INTERMEDIATE,
+    )
 
 
 def _layer_names(model):
@@ -117,13 +139,7 @@ def _slots(blocks: list[int], positions: list[int]) -> list[int]:
 class _Run(torch.nn.Module):
     """Build, load and run the model at construction. Return the logits at each call."""
 
-    def __init__(
-        self,
-        checkpoint: str,
-        chunks: tuple[int, ...],
-        dtype: torch.dtype = torch.float32,
-        nki_simulator: str = "0",
-    ):
+    def __init__(self, steps, nki_simulator: str = "0"):
         super().__init__()
         self.error = None
         self.logits = None
@@ -133,7 +149,7 @@ class _Run(torch.nn.Module):
             os.environ["NKI_SIMULATOR"] = nki_simulator
             if nki_simulator == "1":
                 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
-            self.logits = _run_steps(checkpoint, chunks, dtype)
+            self.logits = steps()
         except Exception as exc:  # noqa: BLE001 - report at the RUN step
             self.error = exc
 
@@ -158,12 +174,12 @@ def _build_model(checkpoint: str, dtype: torch.dtype):
     return model.eval()
 
 
-def _bind_caches(model) -> None:
+def _bind_caches(model, num_blocks: int = NUM_BLOCKS, num_pages: int = NUM_PAGES):
     caches = {}
     for layer in model.model.layers:
         if hasattr(layer, "self_attn"):
             attn = layer.self_attn
-            shape = (NUM_BLOCKS, attn.num_kv_heads_per_rank, BLOCK_SIZE, attn.head_dim)
+            shape = (num_blocks, attn.num_kv_heads_per_rank, BLOCK_SIZE, attn.head_dim)
             caches[attn.layer_name] = [
                 torch.zeros(shape, dtype=attn.dtype),
                 torch.zeros(shape, dtype=attn.dtype),
@@ -171,7 +187,7 @@ def _bind_caches(model) -> None:
         else:
             gdn = layer.linear_attn
             caches[gdn.layer_name] = [
-                torch.full((NUM_PAGES, *shape), float("nan"), dtype=dtype)
+                torch.full((num_pages, *shape), float("nan"), dtype=dtype)
                 for shape, dtype in zip(gdn.state_shapes, gdn.state_dtypes)
             ]
             # Page 0 is the null page. A cold read must not depend on it.
@@ -256,13 +272,93 @@ def _run_steps(
     return torch.stack(logits).float()
 
 
-def _hf_logits(checkpoint: str, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Return the HF logits of the positions that ``_run_steps`` returns."""
+@torch.no_grad()
+def _run_batch_steps(checkpoint: str, batch: int, dtype: torch.dtype):
+    """Prefill ``batch`` requests in one step, then decode them together.
+
+    Each request has its own prompt length, KV blocks, state page and decode
+    tokens. The prefill pads each request to 128 tokens. Each decode step
+    has one row for each request and no pad row.
+
+    Return ``(logits, kernel_layers)``: the ``[batch, 1 + len(DECODE_TOKENS),
+    vocab]`` logits of the last prompt token and of each decode token, and the
+    number of MoE layers that take the kernel paths (a 0-d tensor).
+    """
+    model = _build_model(checkpoint, dtype)
+    _bind_caches(model, num_blocks=2 * batch + 1, num_pages=batch + 1)
+    kernel_layers = torch.tensor(
+        sum(layer.mlp.use_kernels for layer in model.model.layers)
+    )
+    lengths = BATCH_PROMPT_LENS[:batch]
+    blocks = [[2 * b + 1, 2 * b + 2] for b in range(batch)]
+    table = torch.tensor(blocks, dtype=torch.int32)
+    pages = torch.arange(1, batch + 1)
+
+    padded = 128
+    ids = torch.zeros(batch * padded, dtype=torch.long)
+    pos = torch.zeros(batch * padded, dtype=torch.long)
+    slots = torch.zeros(batch * padded, dtype=torch.long)
+    for b, length in enumerate(lengths):
+        start = b * padded
+        ids[start : start + length] = torch.tensor(_prompt(length))
+        pos[start : start + length] = torch.arange(length)
+        slots[start : start + length] = torch.tensor(
+            _slots(blocks[b], list(range(length)))
+        )
+    meta = _metadata(
+        model,
+        slot_mapping=slots,
+        block_table=table,
+        max_query_len=padded,
+        pages=pages,
+        cold=torch.ones(batch, dtype=torch.bool),
+    )
+    out = model(
+        input_ids=ids,
+        positions=pos,
+        attn_metadata=meta,
+        sampling_positions=torch.tensor(
+            [b * padded + length - 1 for b, length in enumerate(lengths)]
+        ),
+    )
+    logits = [out]
+
+    for step in range(len(DECODE_TOKENS)):
+        positions = [length + step for length in lengths]
+        ids = torch.tensor([_decode_tokens(b)[step] for b in range(batch)])
+        slots = torch.tensor(
+            [_slots(blocks[b], [p])[0] for b, p in enumerate(positions)]
+        )
+        meta = _metadata(
+            model,
+            slot_mapping=slots,
+            block_table=table,
+            max_query_len=1,
+            pages=pages,
+            cold=torch.zeros(batch, dtype=torch.bool),
+        )
+        out = model(
+            input_ids=ids,
+            positions=torch.tensor(positions),
+            attn_metadata=meta,
+            sampling_positions=torch.arange(batch),
+        )
+        logits.append(out)
+    return torch.stack(logits, dim=1).float(), kernel_layers
+
+
+def _hf_logits(
+    checkpoint: str,
+    dtype: torch.dtype = torch.float32,
+    prompt_len: int = PROMPT_LEN,
+    decode_tokens: list[int] = DECODE_TOKENS,
+) -> torch.Tensor:
+    """Return the HF logits of the last prompt token and of each decode token."""
     model = load_text_stack_reference(checkpoint, dtype)
-    tokens = _prompt() + DECODE_TOKENS
+    tokens = _prompt(prompt_len) + decode_tokens
     with torch.no_grad():
         logits = model(input_ids=torch.tensor([tokens])).logits[0].float()
-    return logits[PROMPT_LEN - 1 : PROMPT_LEN + len(DECODE_TOKENS)]
+    return logits[prompt_len - 1 : prompt_len + len(decode_tokens)]
 
 
 def _run(
@@ -273,17 +369,20 @@ def _run(
     dtype: torch.dtype = torch.float32,
     nki_simulator: str = "0",
 ):
+    return _execute(
+        partial(_run_steps, checkpoint, chunks, dtype),
+        world_size,
+        ep_degree,
+        nki_simulator,
+    )
+
+
+def _execute(steps, world_size: int, ep_degree: int, nki_simulator: str = "0"):
     from vllm_neuron.utils.executor import MPExecutor
 
     executor = MPExecutor(
         world_size=world_size,
-        model_load=partial(
-            _Run,
-            checkpoint=checkpoint,
-            chunks=chunks,
-            dtype=dtype,
-            nki_simulator=nki_simulator,
-        ),
+        model_load=partial(_Run, steps=steps, nki_simulator=nki_simulator),
         device="cpu",
         ep_degree=ep_degree,
     )
@@ -315,6 +414,45 @@ def test_fp32_logits_match_hf(tiny_checkpoint, world_size, ep_degree, chunks):
             f"above {FP32_REL_TOL} x the largest logit ({scale:.3f})."
         )
         assert torch.equal(logits.argmax(-1), reference.argmax(-1))
+
+
+@pytest.mark.usefixtures("dist_cleanup")
+@pytest.mark.parametrize("batch", [1, 4], ids=["batch1", "batch4"])
+def test_fp32_moe_kernel_paths_batch_match_hf(tiny_checkpoint_moe_kernels, batch):
+    """TP 2 with EP 2 on the MoE kernel paths: batch 1 and 4 match HF in FP32.
+
+    All requests are prefilled in one step and decoded together, so each
+    decode step runs ``moe_block_tkg`` on ``batch`` tokens.
+    """
+    checkpoint = tiny_checkpoint_moe_kernels
+    outputs = _execute(
+        partial(_run_batch_steps, checkpoint, batch, torch.float32), TINY_TP, TINY_TP
+    )
+    references = [
+        _hf_logits(checkpoint, prompt_len=length, decode_tokens=_decode_tokens(b))
+        for b, length in enumerate(BATCH_PROMPT_LENS[:batch])
+    ]
+    num_layers = TINY_TEXT_OVERRIDES["num_hidden_layers"]
+    assert len(outputs) == TINY_TP
+    for rank, (logits, kernel_layers) in enumerate(outputs):
+        assert kernel_layers.item() == num_layers, (
+            f"Rank {rank}: {kernel_layers} of {num_layers} MoE layers take the "
+            "kernel paths."
+        )
+        assert logits.shape == (batch, 1 + len(DECODE_TOKENS), VOCAB_SIZE)
+        for b, reference in enumerate(references):
+            scale = reference.abs().max().item()
+            error = (logits[b] - reference).abs().max(dim=-1).values
+            print(
+                f"rank {rank} request {b}: per-step max error {error.tolist()}, "
+                f"scale {scale:.3f}"
+            )
+            assert error.max().item() <= FP32_REL_TOL * scale, (
+                f"Rank {rank}, request {b}: the largest logit error "
+                f"{error.max().item():.2e} is above {FP32_REL_TOL} x the largest "
+                f"logit ({scale:.3f})."
+            )
+            assert torch.equal(logits[b].argmax(-1), reference.argmax(-1))
 
 
 # The BF16 check: the error of the Neuron model against HF FP32 must be at most

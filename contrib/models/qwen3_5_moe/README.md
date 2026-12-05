@@ -219,7 +219,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/qwen3_5_moe/test/unit -v
 ```
 
-Result on the 0.32.0.1.3.0 image (host CPU): 46 passed, 0 failed, 0 skipped.
+Result on the 0.32.0.1.3.0 image (host CPU): 48 passed, 0 failed, 0 skipped.
 
 - `test_loading.py` (34 tests): the entry point, the `ModelRegistry`
   entry, the replacement of vLLM's class and the hybrid flags; the config
@@ -229,15 +229,19 @@ Result on the 0.32.0.1.3.0 image (host CPU): 46 passed, 0 failed, 0 skipped.
   with the shard shapes of each layer type and the KV cache declaration, and
   refused at TP 3 and 32; the checkpoint mappings against the tensor names of
   the HF text model.
-- `test_model_cpu.py` (10 tests): a tiny random-weight checkpoint
+- `test_model_cpu.py` (12 tests): a tiny random-weight checkpoint
   in the layout of the real one, loaded through `load_weights` and run with
   step metadata in the Model Runner V2 format: a prefill in one step or in
   two chunks (the second chunk reads the state and the KV cache of the
   first), then four decode steps with a pad row (pad slot -1, null state
   page). In FP32 at TP 1, TP 2 and TP 2 with EP 2, the logits of every step
-  match HF `Qwen3_5MoeForCausalLM` within 1e-4 of the largest logit. In BF16
-  at TP 2, the NKI kernels in the simulator (`NKI_SIMULATOR=1`) and the torch
-  paths stay within 5x the HF BF16 error against HF FP32.
+  match HF `Qwen3_5MoeForCausalLM` within 1e-4 of the largest logit. At TP 2
+  with EP 2 on a checkpoint whose expert intermediate dim selects the MoE
+  kernel paths (`moe_cte` in prefill, `moe_block_tkg` in decode), batch 1 and
+  4 (the requests prefilled in one step, then decoded together) match HF in
+  FP32 within the same bound. In BF16 at TP 2, the NKI kernels in the
+  simulator (`NKI_SIMULATOR=1`) and the torch paths stay within 5x the HF
+  BF16 error against HF FP32.
 - `test_tiny_e2e.py` (2 tests): a tiny checkpoint through `LLM(...)`
   on Model Runner V2 at TP 2, without and with expert parallelism: two
   prompts (37 and 42 tokens) prefilled and decoded together, 4 greedy tokens
