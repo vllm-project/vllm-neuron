@@ -84,7 +84,7 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 |-------|---------|--------|
 | MLA | `NF.qkv_proj` (absorbed q, q_pe, latent, k_pe), the nkilib dense MLA latent attention kernel over the request's cache rows (`mla.py`), `NF.o_proj` | the same, one request per kernel call |
 | KDA | `NF.qkv_proj` (q, k, v, f_a, gate, b), torch convolution in fp32, the KDA recurrence kernel (`kda.py`, `kernels/kda_recurrent.py`) over the tokens of the request, `NF.o_proj` | the same kernel with one token for each request and head |
-| MoE routed experts (EP) | `NF.build_blockwise_mapping`, `NF.moe_cte` (shard_on_block) | `NF.moe_tkg` (all experts of the rank) |
+| MoE routed experts (EP) | `NF.build_blockwise_mapping`, `NF.moe_cte` (shard_on_block; at LNC 1 its PyTorch fallback) | `NF.moe_tkg` (all experts of the rank) |
 | MoE shared expert, layer 0 MLP | `NF.mlp` | the same |
 
 - `src/kda.py` is the torch entry point of the KDA recurrence kernel in
@@ -101,6 +101,10 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 - The routed-expert weights have zero rows up to a hidden dim of 2,560, a
   multiple of the 512-column tiles of `moe_cte`. The prefill kernel takes an
   fp32 input, so the expert outputs and their sum stay in fp32.
+- The BF16 shard_on_block kernel of `moe_cte` needs 2 cores. At LNC 1, the
+  setup of the tests, `NF.moe_cte` runs its PyTorch fallback on the BF16
+  input instead, and logs a `[lnc1-fallback] moe_cte.shard_on_block`
+  warning. The decode kernel `moe_tkg` runs at LNC 1.
 - The MoE kernels need an expert intermediate dim per rank that is a
   multiple of 128. Without EP, TP 16 gives 64, and the routed experts run a
   dense torch path.
@@ -124,11 +128,13 @@ model on Model Runner V2, which keeps the recurrent state in its own cache.
 
 | Feature | Status |
 |---------|--------|
-| Text generation, BF16, TP 16 with EP 16, LNC 1, two short prompts with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (device results pending) |
+| Text generation, BF16, TP 16 with EP 16, LNC 1, two short prompts (6 and 11 tokens) with 16 generated tokens, batch 1 and 4, model length 2,048 | `test/integration/test_model.py` (on device, passed on vLLM Neuron 0.32.0.1.3.0; see the README validation report) |
+| Registration through the plugin entry point, `vllm serve` at TP 16 with EP 16, LNC 1 | `test/unit/test_loading.py` (`test_registration_contract`, CPU); used on device by the `vllm serve` smoke (after `pip install -e`) |
 | FP32 equivalence with HF `KimiLinearForCausalLM` (prefill in one step and in two chunks, decode with a pad row) at TP 1, TP 2, TP 2 with EP 2 | `test/unit/test_model_cpu.py` (CPU) |
 | KDA and dense MLA kernels in the NKI simulator, torch KDA against the transformers KDA functions | `test/unit/test_kernels_cpu.py` (CPU) |
 | vLLM engine on Model Runner V2, TP 2 with and without EP, batch 2 | `test/unit/test_tiny_e2e.py` (CPU) |
-| Longer prompts and model lengths (the config allows 1,048,576 positions) | Untested |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (1,467 prompt tokens and 512 completion tokens) checks only the token counts. |
+| Model lengths other than 2,048 (the config allows 1,048,576 positions) | Untested |
 | Prefix caching, chunked and segmented prefill, speculative decoding | Not supported (refused) |
 | Quantized checkpoints, FP8 KV cache, other recurrent state dtypes | Not supported (refused) |
 | Kimi-Linear-48B-A3B-Instruct (same config) | Untested |
