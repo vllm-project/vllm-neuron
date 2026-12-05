@@ -100,18 +100,19 @@ The draft folder is a one-layer Llama EAGLE-3 head with the target's `rope_param
 | Trn3                   | Not tested | Not tested |
 | Trn2                   | Working | Not tested (this folder needs the 2.34 multimodal contract) |
 
-Validated on trn2.3xlarge with the SDK 2.34 release:
+Validated on trn2.3xlarge, SDK 2.34 DLAMI (`Deep Learning AMI Neuron (Ubuntu 24.04) SDK 2.34.0 20261203`, vLLM
+venv: vllm 0.32.0, vllm-neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866), `NEURON_LOGICAL_NC_CONFIG=2`, TP=4 unless noted:
 
 | Configuration | Result |
 | --- | --- |
-| Integration test (`test/integration/test_model.py`), BF16, TP=4: (1, 2048), (4, 2048), (1, 20480) | 3/3 passed; no argmax divergence, max top-5 logit error 0.005-0.009 (tolerance 0.03) |
-| GSM8K (1319, greedy, chat), TP=4: BF16 | 89.5 % |
-| GSM8K: BF16 + packed FP8 KV (`--kv-cache-dtype fp8_e4m3`, `"fp8_packed_kv": true`) | 89.1-89.3 % (same with either prefill write) |
+| Unit tests (`test/unit/`) | 18 passed |
+| Integration test (`test/integration/test_model.py`), BF16: (1, 2048), (4, 2048), (1, 20480) | 3/3 passed; no argmax divergence, max top-5 logit error 0.005-0.020 (tolerance 0.03) |
+| GSM8K (1319, greedy, chat), BF16 + packed FP8 KV (`--kv-cache-dtype fp8_e4m3`, `"fp8_packed_kv": true`) | 88.9 % (BF16 KV on the 2.34 release image: 89.5 %) |
 | GSM8K: converted FP8 weights + packed FP8 KV | 88.6 % |
 | GSM8K: BF16 + EAGLE-3 (k=3) | 89.8 %, mean acceptance length 2.6 |
 | Needle retrieval, `--max-model-len 32768` (Llama 4 scaling on), 3.8k-28.6k tokens | 15/15 |
 | Images: 5 prompts (one with two images), 215 tokens, teacher-forced vs HF fp32 on the same pixels | argmax match 98.6 %, 0 non-tie mismatches (HF bf16 vs HF fp32: 98.1 %, 1) |
-| Throughput, 1024 in / 1024 out, BF16 weights + packed FP8 KV, peak over concurrency | TP=4 2,901 tok/s (c=64-128); TP=2 x DP=2 3,563 (c=128, plateau to c=512). Server: `--max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 64` (128 for DP=2), `decode_context_length_buckets` [512, 1024], `on_device_sampling_config` `{"max_top_k": 32}` |
+| Throughput, 1024 in / 1024 out, BF16 weights + packed FP8 KV, peak over concurrency | TP=4 2,896 tok/s (c=128); TP=2 x DP=2 3,574 (c=128, flat to c=512). Server: `--max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 64` (128 for DP=2), `decode_context_length_buckets` [512, 1024], `on_device_sampling_config` `{"max_top_k": 32}` |
 
 CPU mode (`VLLM_NEURON_CPU_MODE=1`), tiny random checkpoints against HF fp64, teacher-forced:
 
