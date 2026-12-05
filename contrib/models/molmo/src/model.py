@@ -255,10 +255,6 @@ class MolmoTextAttention(nn.Module):
         # KV caches, bound by bind_kv_cache().
         self.k_cache = None
         self.v_cache = None
-        # 3D views [num_blocks, block_size, head_dim] of the one-head caches,
-        # for the decode attention.
-        self.k_cache_3d = None
-        self.v_cache_3d = None
 
         self._setup_weight_loaders()
 
@@ -467,14 +463,16 @@ class MolmoTextAttention(nn.Module):
             start_pos=None,
             block_len=block_size,
         )
-        k_cache = self.k_cache_3d if self.k_cache_3d is not None else self.k_cache
-        v_cache = self.v_cache_3d if self.v_cache_3d is not None else self.v_cache
+        # The decode attention takes the one-head cache as 3D
+        # [num_blocks, block_size, head_dim]. Take the view in the forward, so
+        # the bound 4D caches stay the only graph inputs that hold the KV
+        # storage.
         output = attention_decode_qkv_in(
             q,
             k,
             v,
-            K_cache=k_cache,
-            V_cache=v_cache,
+            K_cache=self.k_cache.squeeze(1),
+            V_cache=self.v_cache.squeeze(1),
             attention_mask=attention_mask,
             active_blocks_table=block_table.to(torch.int32),
             softmax_scale=self.scaling,
@@ -879,12 +877,8 @@ class MolmoTextForCausalLM(nn.Module):
                     f"rank), got {tuple(k_cache.shape)}. A packed FP8 K cache is "
                     "not supported. Unset fp8_packed_kv."
                 )
-            attn = layer.self_attn
-            attn.k_cache = k_cache
-            attn.v_cache = v_cache
-            # The decode attention takes a 3D cache. Make the views one time.
-            attn.k_cache_3d = k_cache.squeeze(1)
-            attn.v_cache_3d = v_cache.squeeze(1)
+            layer.self_attn.k_cache = k_cache
+            layer.self_attn.v_cache = v_cache
 
     # ── Weight loading ─────────────────────────────────────────────────
 

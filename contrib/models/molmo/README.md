@@ -210,9 +210,10 @@ the safetensors headers of the pinned checkpoint, not its weights:
 - `test_tiny_model_cpu.py`: a tiny random FP32 checkpoint with the decoder
   geometry of Molmo-7B-D (head_dim 128, 4 KV heads, intermediate size 37888)
   and 2 layers, on 4 CPU ranks. It checks that the weight shards reassemble
-  the checkpoint, and it compares the logits with the HF reference in FP32
-  and BF16 for a padded prefill, a two-chunk segmented prefill and batch-2
-  decode. On CPU, the fused QKV projection runs a torch fallback that
+  the checkpoint and that the bound K and V caches are the only module
+  tensors on the KV storage, and it compares the logits with the HF reference
+  in FP32 and BF16 for a padded prefill, a two-chunk segmented prefill and
+  batch-2 decode. On CPU, the fused QKV projection runs a torch fallback that
   normalizes in BF16, so the test bounds the error of each logit vector
   against FP32 (L-inf below 5x and L2 below 3x the BF16 reference error) and
   the RMS error ratio of each group (below 1.6), instead of the overlap

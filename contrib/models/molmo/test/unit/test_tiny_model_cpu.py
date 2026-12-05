@@ -15,7 +15,12 @@ the CPU, as the model runner does.
 
 1. ``test_weight_shards_reconstruct_checkpoint``: the shards of the 4 ranks
    put back together give the checkpoint tensors, cast to BF16.
-2. ``test_logits_match_hf``: the model runs the CPU fallback paths of the
+2. ``test_bound_caches_are_the_only_kv_tensors``: after ``bind_kv_cache``, the
+   bound K and V caches of each layer are the only module tensors on the KV
+   storage. The compiled forward takes each module tensor as a graph input,
+   and the model runner keeps the caches of all layers in one buffer, so a
+   second tensor on the memory of a cache (a stored view) fails the trace.
+3. ``test_logits_match_hf``: the model runs the CPU fallback paths of the
    kernels, and its logits match the HF reference (the remote ``Molmo``
    module, FP32 and BF16, three-way, see ``_assert_cpu_close``) for:
 
@@ -134,6 +139,22 @@ class _Harness(nn.Module):
         if kind == "params":
             params = dict(self.model.named_parameters())
             return tuple(params[name].detach().clone() for name in args[0])
+        if kind == "kv_tensors":
+            # The names of the module tensor attributes on a KV cache storage,
+            # one per line, as UTF-8 bytes (the executor returns tensors).
+            storages = {
+                cache.untyped_storage().data_ptr()
+                for pair in self.caches.values()
+                for cache in pair
+            }
+            names = sorted(
+                f"{module_name}.{attr}"
+                for module_name, module in self.model.named_modules()
+                for attr, value in vars(module).items()
+                if isinstance(value, torch.Tensor)
+                and value.untyped_storage().data_ptr() in storages
+            )
+            return torch.tensor(list("\n".join(names).encode()), dtype=torch.uint8)
         raise ValueError(f"Unknown kind {kind!r}")
 
 
@@ -322,6 +343,19 @@ def test_weight_shards_reconstruct_checkpoint(tiny_checkpoint, executor):
         assert torch.equal(branch("up").T, ff_proj[:BRANCH])
         assert torch.equal(branch("gate").T, ff_proj[BRANCH:])
         assert torch.equal(branch("down").T, tensors[f"{hf}.ff_out.weight"])
+
+
+def test_bound_caches_are_the_only_kv_tensors(executor):
+    """Each layer holds its bound K and V caches and no other KV tensor."""
+    expected = sorted(
+        f"language_model.layers.{layer}.self_attn.{name}"
+        for layer in range(NUM_LAYERS)
+        for name in ("k_cache", "v_cache")
+    )
+    executor.dispatch("kv_tensors")
+    for rank, out in enumerate(executor.collect(timeout=900)):
+        found = bytes(out.tolist()).decode().split("\n")
+        assert found == expected, f"rank {rank}: KV storage held by {found}"
 
 
 def _hf_logits(checkpoint_dir, sequences: list[tuple[torch.Tensor, list[int]]]):
