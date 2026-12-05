@@ -222,6 +222,9 @@ Each case validates 16 decoded tokens for three prompts:
 `"The color of the sky is"`,
 `"A short summary of the history of the printing press:"`, and a 718-token
 prose prompt (`LONG_PROMPT`; the test checks that it has 650 to 800 tokens).
+The test tokenizes with the checkpoint's `tokenizer.json` as it is
+(`TokenizersBackend`, as the vLLM engine does for this model type) and checks
+that every prompt decodes back to its text.
 Only the long prompt crosses the 512-token sliding window of 33 of the 45
 layers, in the prefill and in every decode step. With the template tolerance
 map (K5 0.03, K50 0.05, K1000 0.08, All 0.09, atol 1e-5), the test asserts

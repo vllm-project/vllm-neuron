@@ -20,7 +20,8 @@ Scope
 * Three prompts: two short prompts and one prompt of 650 to 800 tokens. Only
   the long prompt crosses the 512-token sliding window of 33 of the 45 layers,
   in the prefill and in every decode step. Logit accuracy at longer prompts
-  is untested.
+  is untested. The test checks the long prompt's token count and that every
+  prompt decodes back to its text with the checkpoint's ``tokenizer.json``.
 * 16 decoded tokens for each prompt and the template tolerance map.
 
 The test asserts ``result.passed``, which is true when every prompt passes its
@@ -225,7 +226,13 @@ def _require_fork_start_method() -> None:
         )
 
 
-def _check_long_prompt(tokenizer) -> None:
+def _check_prompts(tokenizer) -> None:
+    """Check that every prompt round-trips and the long prompt's length."""
+    for prompt in PROMPTS:
+        ids = tokenizer(prompt)["input_ids"]
+        assert tokenizer.decode(ids, skip_special_tokens=True) == prompt, (
+            f"The tokenizer does not decode {prompt[:40]!r} back to its text."
+        )
     ids = tokenizer([LONG_PROMPT], return_tensors="pt", padding=True)["input_ids"]
     n = ids.shape[1]
     assert LONG_PROMPT_MIN_TOKENS <= n <= LONG_PROMPT_MAX_TOKENS, (
@@ -319,7 +326,7 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         batch_size: Number of prompts to run in a single batch.
         seq_len: Maximum model (context + generation) length to configure.
     """
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoConfig, TokenizersBackend
     from vllm import LLM, ModelRegistry
 
     from vllm_neuron.accuracy import (
@@ -349,12 +356,17 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
     model_config.torch_dtype = torch.bfloat16
     vocab_size = model_config.text_config.vocab_size
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    # The checkpoint's tokenizer_config.json names LlamaTokenizerFast. From a
+    # local snapshot path, AutoTokenizer then builds a Llama tokenizer with a
+    # Metaspace pre-tokenizer in place of the byte-level one in tokenizer.json,
+    # and the prompts lose their spaces. TokenizersBackend loads tokenizer.json
+    # as it is, as the vLLM engine does for this model type.
+    tokenizer = TokenizersBackend.from_pretrained(model_path)
     if tokenizer.pad_token is None:
         # The reference tokenizes one prompt per call, so the pad token does
         # not change the input ids.
         tokenizer.pad_token = tokenizer.eos_token
-    _check_long_prompt(tokenizer)
+    _check_prompts(tokenizer)
 
     # ``model_id`` only builds the golden cache key, so it stays the Hub id
     # even when the checkpoint is a local snapshot.
