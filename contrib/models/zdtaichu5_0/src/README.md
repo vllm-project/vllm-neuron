@@ -64,10 +64,12 @@ and `vllm_neuron.model.kv_cache` of vLLM Neuron 0.32.0.1.3.0.
   block so that every core reads a multiple of 128 blocks, and the split
   length must be at most 8 or a multiple of 8. `bind_kv_cache` refuses
   another block size. Without `--block-size`, vLLM picks 288 tokens at TP 8,
-  so the tested configuration passes `--block-size 512`. The kernel can split
-  the context across the cores of the logical NeuronCore, so the decode block
-  table is padded with block 0 to a multiple of LNC blocks and to a context
-  of a multiple of 128 * LNC tokens.
+  so the tested configuration passes `--block-size 512`: 512 is the smallest
+  power of two whose attention page (524,288 bytes at TP 8) holds the
+  268,288-byte state page, and vLLM pads the state page to the attention
+  page. The kernel can split the context across the cores of the logical
+  NeuronCore, so the decode block table is padded with block 0 to a multiple
+  of LNC blocks and to a context of a multiple of 128 * LNC tokens.
 
 Model Runner V2 keeps one state page for each request, and gives each GDN
 layer the read page, the write page and the cold flag of each request row in
@@ -130,7 +132,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
-| Registration through the plugin entry point, the hybrid interface | Covered by `test/unit/test_loading.py` (`test_registration_contract`). |
+| Registration through the plugin entry point, the hybrid interface | Covered by `test/unit/test_loading.py` (`test_registration_contract`). The `vllm serve` smokes of the validation report load the model through the entry point. |
 | Config parsing and the factory checks | Covered by `test/unit/test_loading.py` (the pinned config and the refused settings). |
 | TP sharding of every layer | Covered by `test/unit/test_loading.py` on the meta device at TP 1, 2, 4, 8 and 16, and refused at TP 3 and 32. |
 | Cache declaration and binding | Covered by `test/unit/test_loading.py` (`test_kv_spec` at TP 2 and 8, `test_bind_kv_cache`). |
@@ -138,8 +140,9 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | `load_weights` | Covered by `test/unit/test_loading.py` (`test_full_model_load`, TP 2 on CPU, against the safetensors files), and run by the model runner in `test/unit/test_tiny_e2e.py`. |
 | GDN mixer: prefill with padding tokens, batched decode with a padding row, the state pages | Covered on CPU by `test/unit/test_components.py` (TP 1, against the HF layer in FP32 and BF16, through the torch paths and through the NKI kernels in the simulator). |
 | Attention layer: prefill, batched decode, KV writes with padding slots | Covered on CPU by `test/unit/test_components.py` (the same setup). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, 256-token KV blocks, batch 1 and 2, through the NKI kernels in the simulator and through the torch paths), and on device by `test/integration/test_model.py` (TP 8, LNC 1 and 512-token KV blocks, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
-| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, 256-token KV blocks, batch 1 and 2, through the NKI kernels in the simulator and through the torch paths), and on device by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (TP 8, LNC 1 and 512-token KV blocks, prompts of 6 and 11 tokens with 16 decoded tokens each, batch 1 and batch 4, each batch row with the same prompt). |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (1,456 prompt tokens, 512 generated tokens) checks only the token counts and the finish reason. |
+| Different prompts in one decode batch on device | Run only in the serve smoke request with three prompts, without a reference comparison. |
 | Model lengths other than 2,048, up to the 262,144 positions of the config | Untested. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Image and video inputs | Not implemented. The vision encoder and the projector are not part of this implementation. |
@@ -148,6 +151,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Non-greedy on-device sampling | Untested. |
 | Quantization, FP8 KV cache, a serving dtype other than BF16 | Not supported. The factory refuses them. |
 | LoRA, data parallelism | Not implemented. |
+| LNC 2 | The decode block-table padding is covered by `test/unit/test_loading.py` at LNC 1 and 2. Untested on device. |
 | Trn3 | Not tested. |
 
 ## Configurations the factory rejects

@@ -40,8 +40,8 @@ otherwise:
     reference functions of that module and the convolution in this file.
 
 ANNOTATION GUIDE:
-  # >>> PARALLELISM: ... <<<   Reusable parallelism code. Keep when porting.
-  # <-- MODEL-SPECIFIC: ...    ZDTaichu5.0-specific. Change when porting.
+  # >>> PARALLELISM: ... <<<   Reusable parallelism code.
+  # <-- MODEL-SPECIFIC: ...    ZDTaichu5.0-specific code.
 """
 
 import logging
