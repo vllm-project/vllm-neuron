@@ -81,10 +81,10 @@ and `vllm_neuron.nn`.
 
 | Feature | Status |
 |---|---|
-| Text generation, BF16, TP 8 at LNC 1 on Trn2 | `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each) and the `vllm serve` smoke of `README.md`; device results pending |
-| Contexts above the 27 tokens of the logit test | Untested for accuracy. Model lengths above 2048 tokens are untested |
-| Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
-| Weight mappings and TP 8 shards | Covered by `test/unit/test_loading.py` |
+| Text generation, BF16, TP 8 at LNC 1 on Trn2 | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and 4, 2048-token model length, prompts of 6 and 11 tokens with 16 generated tokens each; both cases passed) and the `vllm serve` smoke of `README.md` |
+| Contexts above the 27 tokens of the logit test | Untested for accuracy; the 1,448-token serve smoke checks lengths only. Model lengths above 2048 tokens are untested |
+| Loading, prefill, decode and greedy sampling on CPU | Covered by `test/unit/test_tiny_e2e.py` on vLLM Neuron 0.32.0.1.3.0 (tiny checkpoint, TP 2, NKI simulator and torch fallbacks) |
+| Weight mappings and TP 8 shards | Covered by `test/unit/test_loading.py` on vLLM Neuron 0.32.0.1.3.0 |
 | Audio input, LoRA adapter | Not implemented |
 | Segmented (chunked) prefill | Implemented, untested (the unit tests check only the prefill-step rule of the factory) |
 | Prompt embeddings | Implemented, untested |
