@@ -44,9 +44,10 @@ LOAD-TIME FOLDS (the math does not change):
 NUMERICS:
   The model computes in BF16, the serving dtype. FP32 is used where the HF
   reference uses it: the RMSNorm statistics, the gated RMSNorm of the mixer,
-  ``A = -exp(A_log)``, the SSD scan and its state. The time step ``dt`` is a
-  BF16 softplus, as in the HF reference. The TP reductions of the projection
-  outputs add the BF16 partial sums in FP32.
+  ``A = -exp(A_log)``, the SSD scan and its state. The time step ``dt`` adds
+  the bias in BF16 and computes the softplus in FP32 with one rounding to
+  BF16, as the HF reference does. The TP reductions of the projection outputs
+  add the BF16 partial sums in FP32.
 
 CACHE AND STATE (see ``state_cache.py``):
   Every cache layer has the same spec, the KV heads of one rank at the padded
@@ -93,6 +94,7 @@ from .mamba2_ssm import (
     mamba2_conv1d_prefill,
     mamba2_ssd_decode,
     mamba2_ssd_prefill,
+    time_step_softplus,
 )
 from .state_cache import (
     min_block_size,
@@ -741,8 +743,14 @@ class Zamba2Mamba2Mixer(nn.Module):
         return xbc[:, :I_r], xbc[:, I_r : I_r + bc], xbc[:, I_r + bc :]
 
     def _time_step(self, dt_raw: torch.Tensor) -> torch.Tensor:
-        """Return ``softplus(dt + dt_bias)`` in the serving dtype, as in HF."""
-        return F.softplus(dt_raw.to(self.dtype) + self.dt_bias.to(self.dtype))
+        """Return ``softplus(dt + dt_bias)`` in the serving dtype, as in HF.
+
+        The add is in the serving dtype. The softplus is computed in FP32
+        (``time_step_softplus``) and rounded once to the serving dtype, which
+        are the rounding points of the HF BF16 forward.
+        """
+        x = dt_raw.to(self.dtype) + self.dt_bias.to(self.dtype)
+        return time_step_softplus(x).to(self.dtype)
 
     def _gated_norm(self, y: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Grouped RMS norm of ``y * silu(gate)`` (HF Zamba2RMSNormGated).

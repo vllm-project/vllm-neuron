@@ -36,11 +36,53 @@ __all__ = [
     "mamba2_conv1d_prefill",
     "mamba2_ssd_decode",
     "mamba2_ssd_prefill",
+    "time_step_softplus",
 ]
 
 # SBUF bytes that the decode kernel uses for the FP32 state of one head on one
 # partition. Keep this value well below the per-partition SBUF size.
 _MAX_DECODE_STATE_BYTES = 64 * 1024
+
+# Use the series for log1p(u) when u is below this value. The degree 8 series
+# then has a relative truncation error below 1.8e-6.
+_LOG1P_SERIES_LIMIT = 0.25
+
+
+# ---------------------------------------------------------------------------
+# Time step
+# ---------------------------------------------------------------------------
+
+
+def time_step_softplus(x: Tensor) -> Tensor:
+    """Return ``softplus(x)`` in FP32 with a small relative error.
+
+    The Mamba2 time step ``dt = softplus(x)`` is often between 1e-3 and 1e-2.
+    The input of each scan step is proportional to ``dt``, so the scan keeps
+    the relative error of ``dt``. A device ``log`` can have an absolute error
+    that is large next to such a small value, and in BF16 ``1 + u`` is 1 for
+    ``u`` below 2**-8. The function therefore computes
+    ``max(x, 0) + log1p(exp(-|x|))`` in FP32, with a series of multiply and
+    add operations for a small ``log1p`` argument.
+
+    Args:
+        x: Input of any shape and floating dtype.
+
+    Returns:
+        ``softplus(x)`` with the shape of ``x``, in FP32.
+
+    Example:
+        >>> x = torch.tensor([-12.0, -6.9, -3.0, 0.0, 2.0, 30.0])
+        >>> torch.allclose(time_step_softplus(x), torch.nn.functional.softplus(x))
+        True
+    """
+    x = x.float()
+    u = torch.exp(-x.abs())  # (0, 1]
+    # log1p(u) / u = 1 - u/2 + u^2/3 - ... - u^7/8
+    series = torch.full_like(u, -1.0 / 8.0)
+    for k in range(6, -1, -1):
+        series = (-1.0) ** k / (k + 1) + u * series
+    log1p_u = torch.where(u < _LOG1P_SERIES_LIMIT, u * series, torch.log(1.0 + u))
+    return torch.clamp(x, min=0.0) + log1p_u
 
 
 # ---------------------------------------------------------------------------

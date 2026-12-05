@@ -13,6 +13,9 @@ own cache: a prefill, then one decode step at a time.
 - Three batched decode steps of both requests and a padding row.
 - A decode token at position 0 on a block with a stale state gives the same
   output as on a zero block.
+- The time-step softplus against an FP64 softplus over time steps from 1e-6
+  to 30, and its BF16 rounding against the BF16 softplus of torch, which is
+  the rounding of the HF reference.
 
 Run with:
     VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \\
@@ -174,6 +177,34 @@ def test_decode_at_position_zero_starts_from_zero(mixers):
     assert torch.equal(outs[0], outs[1])
     assert torch.equal(mixer.k_cache[stale_block], mixer.k_cache[fresh_block])
     assert torch.equal(mixer.v_cache[stale_block], mixer.v_cache[fresh_block])
+
+
+def test_time_step_softplus():
+    """The time-step softplus keeps FP32 accuracy for a small time step.
+
+    The inputs span time steps from 1e-6 to 30, and the Zamba2 range 1e-3 to
+    0.1 in the BF16 inputs of the mixer. Rounded to BF16, the result is the
+    BF16 softplus of torch (the HF reference) to within one BF16 ULP.
+    """
+    ssm = src_module("mamba2_ssm")
+    dt = torch.logspace(-6, 0, 2001, dtype=torch.float64)
+    x = torch.cat(
+        [torch.log(torch.expm1(dt)), torch.linspace(-20.0, 30.0, 501).double()]
+    )
+    want = torch.nn.functional.softplus(x)
+    got = ssm.time_step_softplus(x.float())
+    assert got.dtype == torch.float32
+    rel = ((got.double() - want).abs() / want).max().item()
+    assert rel <= 4e-6, f"relative error {rel:.3e} > 4e-6"
+
+    gen = torch.Generator().manual_seed(3)
+    dt_bf16 = torch.exp(torch.rand(4096, generator=gen) * (-2.3 + 6.9) - 6.9)
+    xb = torch.log(torch.expm1(dt_bf16)).to(torch.bfloat16)
+    xb = xb + (0.1 * torch.randn(4096, generator=gen)).to(torch.bfloat16)
+    got_bf16 = ssm.time_step_softplus(xb).to(torch.bfloat16).float()
+    want_bf16 = torch.nn.functional.softplus(xb).float()
+    ulp = ((got_bf16 - want_bf16).abs() / want_bf16).max().item()
+    assert ulp <= 2.0**-7, f"BF16 time step differs by {ulp:.3e} > one BF16 ULP"
 
 
 def test_golden_generator_runs_hf_zamba2(tmp_path):

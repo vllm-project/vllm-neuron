@@ -40,7 +40,7 @@ The Mamba2 mixer of each layer:
 | `factory.py` | The `Zamba2ForCausalLM` factory that vLLM resolves. It validates the configs and the engine settings, builds the implementation, and passes the engine's `--revision` to it. |
 | `model.py` | The norms, RoPE, the shared attention and MLP, the Mamba2 mixer (prefill, decode and the weight loaders), the layers, and `Zamba2ForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `weight_mappings` and `load_weights`. |
 | `state_cache.py` | The layout of the conv and SSM states in the paged cache: the block-size arithmetic, the state block of each request, and the reads and writes. |
-| `mamba2_ssm.py` | The conv1d and SSD functions of one rank: the NKI kernels of `kernels/` when they can run, and torch paths otherwise. |
+| `mamba2_ssm.py` | The conv1d and SSD functions of one rank: the NKI kernels of `kernels/` when they can run, and torch paths otherwise. The FP32 time-step softplus. |
 | `kernels/` | NKI kernels: `causal_conv1d.py` (prefill and decode conv with bias and SiLU), `ssd_prefill.py` (chunked SSD scan, 128-token chunks), `ssd_decode.py` (one recurrence step per sequence). |
 | `attention.py` | Causal prefill attention for the 256-dim padded head: the nkilib `attention_cte` kernel, which tiles a head dimension above 128, or the torch path of `vllm_neuron.functional.flash_attention`. |
 | `checkpoint.py` | `IndexedSafetensorsCheckpoint`, a `SafetensorsCheckpoint` that reads only the shards that `model.safetensors.index.json` names (see below). |
@@ -139,9 +139,12 @@ The kernel grid is the configured LNC degree (`get_logical_nc_config`); each
 API runs its kernel when `can_run_kernel` allows it and the shapes match, and
 its torch path otherwise. The model computes in BF16. FP32 is used where the
 HF reference uses it: the RMSNorm statistics, the gated RMSNorm,
-`A = -exp(A_log)`, the SSD scan and its state. The time step is a BF16
-softplus, as in the HF reference. The conv accumulates in FP32 and rounds its
-output to BF16.
+`A = -exp(A_log)`, the SSD scan and its state. The time step adds `dt_bias`
+in BF16 and rounds the softplus to BF16 once, as the HF reference does; the
+softplus itself is FP32 (`time_step_softplus` in `mamba2_ssm.py`), with a
+series of multiply and add operations for its `log1p` term, so that a time
+step near 1e-3 keeps its digits on a device. The conv accumulates in FP32 and
+rounds its output to BF16.
 
 ## Feature status
 
@@ -158,7 +161,8 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Checkpoint mappings, folds and padding | Covered by `test/unit/test_loading.py` (every parameter maps to indexed tensors and every indexed tensor is read; the attention, MLP and mixer loaders against mock slices; `test_full_model_load` at TP 2 on CPU). |
 | Indexed shard set only | Covered by `test/unit/test_loading.py` (`test_checkpoint_reader_reads_indexed_shards`) and by the decoy shard set of the tiny checkpoint in `test/unit/test_tiny_e2e.py`. |
 | Mixer prefill and decode with padding tokens and padding rows | Covered on CPU by `test/unit/test_components.py` (TP 1 against the HF mixer and its cache, FP32). |
-| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V1 eager and Model Runner V2 compiled, the Mamba2 kernels in the simulator and the torch paths, one and two Mamba2 groups), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
+| Time-step softplus (FP32, one BF16 rounding) | Covered on CPU by `test/unit/test_components.py` (`test_time_step_softplus`). |
+| Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 1, Model Runner V1 eager and Model Runner V2 compiled, the Mamba2 kernels in the simulator and the torch paths, one and two Mamba2 groups), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
 | Conv1d, SSD and wide-head attention NKI kernels | Covered on CPU in the NKI simulator by `test/unit/test_kernels_simulator.py` (TP 8 shapes, LNC 1 and 2) and `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs them at TP 8 and LNC 1. |
 | SSD chunk boundaries (prompts over 128 tokens) | Covered on CPU by `test/unit/test_kernels_simulator.py` (200 tokens) and `test/unit/test_tiny_e2e.py` (a 300-token prompt). Untested for accuracy on device. |
 | Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |

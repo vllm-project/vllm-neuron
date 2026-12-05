@@ -223,10 +223,12 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   LNC 1 and 2, against token-by-token references.
 - `test_components.py`: one mixer at TP 1 against the HF `Zamba2MambaMixer`
   and its cache in FP32 (two right-padded prefills, then batched decode with a
-  padding row; a new request on a stale state block); and the golden
-  generator of the integration test on HF Zamba2.
+  padding row; a new request on a stale state block); the time-step softplus
+  against an FP64 softplus and against the BF16 rounding of the HF reference;
+  and the golden generator of the integration test on HF Zamba2.
 - `test_tiny_e2e.py`: a tiny random-weight Zamba2 checkpoint (two shared
-  blocks, two hybrid layers, a decoy shard set) through `LLM(...)` at TP 2:
+  blocks, two hybrid layers, a decoy shard set) through `LLM(...)` at TP 2
+  and LNC 1:
   one prompt, two prompts in one decode batch (on Model Runner V1 through the
   Mamba2 kernels in the simulator and through the torch paths, and on Model
   Runner V2 compiled), a 300-token prompt, and a checkpoint with one Mamba2

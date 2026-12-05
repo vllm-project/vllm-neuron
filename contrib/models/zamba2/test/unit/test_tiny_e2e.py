@@ -28,6 +28,12 @@ The setups:
   ranks hold heads of the same group and the gated RMSNorm adds its sums of
   squares over the ranks, as at TP 8 on the 7B model (2 groups).
 
+Every setup runs at LNC 1 (``"logical_nc_config": 1``), the degree of the
+integration test and the README serve command. The configured degree
+overrides a ``NEURON_LOGICAL_NC_CONFIG=2`` in the environment (a Kubernetes
+Neuron device plugin can set it). The decode mask follows the degree: at LNC 2
+the 384-token decode context of ``long`` is not a multiple of 256 tokens.
+
 Accuracy rule: the test feeds the vLLM tokens back into HF in FP32 and in
 BF16 (teacher forcing, with the HF cache). On every vocabulary id, the error
 of vLLM against FP32 must be at most 5x the BF16 reference error, the default
@@ -82,6 +88,11 @@ _ENV_OVERRIDES = {
     "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
 }
 
+# The engine writes this variable from additional_config["logical_nc_config"].
+# _env restores it after each setup.
+_LNC_ENV = "NEURON_LOGICAL_NC_CONFIG"
+LOGICAL_NC_CONFIG = 1
+
 VOCAB_SIZE = TINY_OVERRIDES["vocab_size"]
 MAX_TOKENS = 8
 LINF_RATIO = 5.0
@@ -106,7 +117,7 @@ def _prompt(num_tokens: int) -> list[int]:
 
 @contextlib.contextmanager
 def _env(overrides: dict[str, str]):
-    old = {k: os.environ.get(k) for k in overrides}
+    old = {k: os.environ.get(k) for k in (*overrides, _LNC_ENV)}
     os.environ.update(overrides)
     try:
         yield
@@ -157,11 +168,12 @@ def _llm(model_dir: str, max_model_len: int, batch: int, eager: bool):
         # The async sampler output has no logprobs. Use sync scheduling.
         async_scheduling=False,
         additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
             "neuron_config": {
                 "num_batched_tokens_buckets": [max_model_len],
                 "num_seqs_buckets": [batch],
                 "on_device_sampling_config": {"all_greedy": True},
-            }
+            },
         },
     )
     try:
