@@ -48,7 +48,10 @@ key apart. ``create_offline_vllm_generate_fn`` wraps the vLLM ``LLM`` so that
 it returns dense per-token logits, and ``multi_prompt_logit_validation``
 compares the three. ``result.passed`` is true when every prompt passes the
 two-way check (no argmax divergence beyond 1 BF16 ULP and every top-K error
-within ``TOL_MAP``), or when an aggregate three-way check passes.
+within ``TOL_MAP``), or when an aggregate three-way check passes. The test
+also asserts the per-prompt checks ``PER_PROMPT_CHECKS`` for every prompt:
+the largest L-inf and L2 errors of the Neuron logits against FP32 are below
+1.5x those of the CPU BF16 reference.
 
 The prompts are two short prompts (6 and 11 tokens) and one long prompt of
 1,980 tokens (``_long_prompt`` keeps it between 1,952 and 2,016 tokens). The
@@ -103,6 +106,12 @@ TOL_MAP = {
     "1000": (1e-5, 0.08),
     "all": (1e-5, 0.09),
 }
+
+# Per-prompt checks of the three-way validation. Each one compares the
+# largest error of one prompt against 1.5x the largest error of the CPU BF16
+# reference for the same prompt. ``result.passed`` also accepts an aggregate
+# pass when a prompt misses ``TOL_MAP``; these checks still bound every prompt.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
 
 # TP 8 on one trn2.48xlarge node. Ling-3.0-tiny has 16 attention heads in each
 # MLA and KDA layer: TP 8 gives 2 heads of each mixer on each rank. The MLA
@@ -330,6 +339,12 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         assert result.passed, (
             f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
         )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
     finally:
         llm.llm_engine.engine_core.shutdown()
 
