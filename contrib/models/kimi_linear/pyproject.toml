@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``kimi_linear_neuron`` package and
+# registers KimiLinearForCausalLM with vLLM in every process (front end, engine
+# core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/kimi_linear
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-kimi_linear"
+version = "0.1.0"
+description = "Kimi-Linear (KimiLinearForCausalLM, Kimi-Linear-48B-A3B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+kimi_linear_neuron = "kimi_linear_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"kimi_linear_neuron" = "src"}
+# src/kernels holds the KDA recurrence NKI kernel.
+packages = ["kimi_linear_neuron", "kimi_linear_neuron.kernels"]
