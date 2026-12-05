@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``granitemoehybrid_neuron`` package and
+# registers GraniteMoeHybridForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/granitemoehybrid
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-granitemoehybrid"
+version = "0.1.0"
+description = "GraniteMoeHybridForCausalLM (Granite 4.0 Tiny Preview) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+granitemoehybrid_neuron = "granitemoehybrid_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"granitemoehybrid_neuron" = "src", "granitemoehybrid_neuron.kernels" = "src/kernels"}
+packages = ["granitemoehybrid_neuron", "granitemoehybrid_neuron.kernels"]
