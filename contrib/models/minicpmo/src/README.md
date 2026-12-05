@@ -56,11 +56,8 @@ embedding scale. This module computes the same decoder.
   cache, the 2D block table and the `[B, S]` write slots;
   `attention_decode` builds the per-head mapping when a rank holds more than
   one KV head. The kernel gets the QKV bias in FP32 (`decode_qkv_bias`), so it
-  adds the bias once after the projection, as the HF BF16 linear does. A BF16
-  bias would seed the kernel's BF16 output buffer, and with a K bias of up to
-  164 each partial product added to it rounds at a step of 1.0: K then ends up
-  to 1.5 from the FP32 value instead of 0.5, which moves layer-0 attention
-  scores of about 3,500 by several units.
+  adds the BF16 checkpoint bias once after the projection, as the HF BF16
+  linear does.
 - MLP: `NF.mlp`. The per-rank intermediate dimension (4,736 at TP 4) is
   padded with zero columns to a multiple of 128 and split into equal chunks
   of at most 3,200 columns (two chunks of 2,432 at TP 4), because the prefill
@@ -98,12 +95,13 @@ that case.
 
 | Feature | Status |
 |---|---|
-| BF16 text generation | Implemented; device results pending (TP 4, LNC 1, vLLM Neuron 0.32.0.1.3.0); CPU: `test/unit/test_tiny_model_cpu.py` |
-| One-step prefill (segmented prefill off) | Implemented; device results pending; CPU: `test/unit/test_tiny_model_cpu.py` |
+| BF16 text generation | Implemented; device: `test/integration/test_model.py` (TP 4, LNC 1, vLLM Neuron 0.32.0.1.3.0, 2 prompts of 6 and 11 tokens, 16 generated tokens each) and the serve smoke; CPU: `test/unit/test_tiny_model_cpu.py` |
+| One-step prefill (segmented prefill off) | Implemented; device: the integration test (prompts of 6 and 11 tokens) and the 1,447-token serve request (no logit check); CPU: `test/unit/test_tiny_model_cpu.py` |
 | Segmented prefill | Implemented; CPU only (`test/unit/test_tiny_model_cpu.py`) |
-| Batch decode | Implemented; device results pending (batch-4 integration case); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| Contexts longer than the two test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
-| The vLLM `LLM(...)` engine path with `trust_remote_code=True` | CPU only at TP 1 (`test/unit/test_vllm_engine_cpu.py`); device results pending |
+| Batch decode | Implemented; device: `test_model_accuracy[4-2048]` (the same prompt in all 4 rows); CPU: batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| Logits of prompts longer than the two test prompts; model length beyond 2048 tokens (up to 32768) | Untested |
+| The vLLM `LLM(...)` engine path with `trust_remote_code=True` | Device: the integration test at TP 4; CPU: TP 1 in `test/unit/test_vllm_engine_cpu.py` |
+| `vllm serve` with the `pip install` entry point | Device: the serve smoke at TP 4 (`/v1/completions`) |
 | On-device greedy sampling | Used by the integration test |
 | Non-greedy on-device sampling | Untested |
 | Image, video or audio input; speech output | Not implemented |
