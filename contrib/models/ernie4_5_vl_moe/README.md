@@ -39,7 +39,10 @@ every vLLM process. It registers three things:
   video reader, and the vLLM Neuron 0.32.0.1.3.0 DLC has no `decord`. With
   `--tokenizer-mode ernie4_5_vl`, vLLM loads the SentencePiece tokenizer of
   `src/tokenizer.py` instead, which reads the same tokenizer files and gives
-  the same token ids (see `src/README.md`).
+  the same token ids (see `src/README.md`). The LM head has 103,424 rows and
+  the tokenizer 101,310 tokens (100,295 SentencePiece pieces and the added
+  tokens); an id past both decodes to an empty string, as in the `tokenizers`
+  backend of transformers.
 - The renderer of the tokenizer mode `ernie4_5_vl`. vLLM builds the prompt
   renderer of an engine from its tokenizer mode, so the plugin maps the mode
   to vLLM's `HfRenderer`, the renderer of the `hf` mode.
@@ -230,8 +233,11 @@ pass holds the text weights in FP32 in host memory.
   form, the rejected configurations, the TP 4 layout, and the pinned revision
   in the tests and this README.
 - `test_tokenizer.py`: the tokenizer of `src/` against the checkpoint's own
-  tokenizer class (ids, decoded text, vocabulary and special tokens), and
-  vLLM's `get_tokenizer` with `tokenizer_mode="ernie4_5_vl"`.
+  tokenizer class (ids, decoded text, vocabulary and special tokens), the
+  decoded text of each of the 103,424 LM head ids against the `tokenizers`
+  backend of transformers, vLLM's logprobs and incremental detokenizer paths
+  over all LM head ids, and vLLM's `get_tokenizer` with
+  `tokenizer_mode="ernie4_5_vl"`.
 - `test_weight_mapping.py`: the weight mappings of the 4 ranks of TP 4
   against the checkpoint index of the pinned revision, and the weight bytes
   of one rank.
@@ -252,7 +258,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
 ```
 
 On the host CPU (no Neuron device) with vLLM Neuron 0.32.0.1.3.0:
-28 passed, 0 failed, 0 skipped.
+30 passed, 0 failed, 0 skipped.
 
 ### Module tests
 

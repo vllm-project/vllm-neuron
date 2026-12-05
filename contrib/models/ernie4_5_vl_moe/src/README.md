@@ -122,6 +122,14 @@ transformers `PreTrainedTokenizer`, the tokenizer type that `HfRenderer` takes.
 A unit test checks that it gives the same ids, decoded text, vocabulary and
 special tokens as the checkpoint class.
 
+The LM head has 103,424 rows. Ids 0 to 100,294 are the SentencePiece pieces,
+ids 100,295 to 101,309 are added tokens, and the ids after them are padding
+rows with no token. vLLM decodes every id that it returns a logprob for, so
+`Ernie4_5_VLTokenizer` maps a padding id to an empty piece and decodes it to
+an empty string, as the `tokenizers` backend of transformers does; the
+checkpoint class raises `IndexError` for these ids. A unit test checks the
+decoded text of every LM head id against that backend.
+
 ## Limits
 
 The factory refuses a configuration that the model cannot run, rather than

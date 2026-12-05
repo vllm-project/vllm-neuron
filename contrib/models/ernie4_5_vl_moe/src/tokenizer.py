@@ -13,7 +13,9 @@ folder needs only the tokenizer.
 (Apache-2.0). It keeps the tokenization, the vocabulary and the decode
 behaviour of that class, and drops its image and video code. It reads the
 same files: ``tokenizer.model``, ``tokenizer_config.json``,
-``special_tokens_map.json`` and ``added_tokens.json``.
+``special_tokens_map.json`` and ``added_tokens.json``. One change: an id of
+the LM head past the pieces and the added tokens decodes to ``""``, where
+that class raises ``IndexError``.
 
 ``Ernie4_5_VLTokenizerLoader`` is the class that vLLM's ``TokenizerRegistry``
 loads for ``--tokenizer-mode ernie4_5_vl``. ``plugin.register()`` registers
@@ -94,7 +96,18 @@ class Ernie4_5_VLTokenizer(PreTrainedTokenizer):
         return self.sp_model.piece_to_id(token)
 
     def _convert_id_to_token(self, index):
-        return self.sp_model.id_to_piece(index)
+        """Return the piece of an id that is not an added token.
+
+        The base class looks up the added tokens before it calls this method.
+        The LM head (``config.vocab_size`` rows) is larger than the
+        SentencePiece pieces and the added tokens together, and vLLM decodes
+        every id that it returns a logprob for. An id past both is a padding
+        row: it maps to an empty piece and decodes to ``""``, as in the
+        ``tokenizers`` backend of transformers.
+        """
+        if 0 <= index < self.sp_model.get_piece_size():
+            return self.sp_model.id_to_piece(index)
+        return ""
 
     def convert_tokens_to_string(self, tokens):
         """Decode pieces. A special token is kept as its text."""
