@@ -153,7 +153,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 
 | Feature | Status |
 | --- | --- |
-| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`). |
+| Registration through the plugin entry point | Covered by `test/unit/test_loading.py` (`test_registration_contract`). On device, the serve smoke of the README validation report ran `vllm serve` with the folder installed. |
 | Config parsing and the factory checks | Covered by `test/unit/test_loading.py` (the pinned `config.json` and the refused settings). |
 | TP sharding of every layer | Covered by `test/unit/test_loading.py` on the meta device at TP 1, 2, 4, 8 and 16, and refused at TP 3 and 32. |
 | Cache declaration, binding and block size | Covered by `test/unit/test_loading.py` (`test_kv_spec`, `test_bind_kv_cache_checks_the_block_shape`, `test_required_block_size`). |
@@ -163,9 +163,9 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Mixer prefill and decode with padding tokens and padding rows | Covered on CPU by `test/unit/test_components.py` (TP 1 against the HF mixer and its cache, FP32). |
 | Time-step softplus (FP32, one BF16 rounding) | Covered on CPU by `test/unit/test_components.py` (`test_time_step_softplus`). |
 | Full prefill, decode and the logits | Covered on CPU by `test/unit/test_tiny_e2e.py` (TP 2 and LNC 1, Model Runner V1 eager and Model Runner V2 compiled, the Mamba2 kernels in the simulator and the torch paths, one and two Mamba2 groups), and on device by `test/integration/test_model.py` (TP 8 and LNC 1, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
-| Conv1d, SSD and wide-head attention NKI kernels | Covered on CPU in the NKI simulator by `test/unit/test_kernels_simulator.py` (TP 8 shapes, LNC 1 and 2) and `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs them at TP 8 and LNC 1. |
-| SSD chunk boundaries (prompts over 128 tokens) | Covered on CPU by `test/unit/test_kernels_simulator.py` (200 tokens) and `test/unit/test_tiny_e2e.py` (a 300-token prompt). Untested for accuracy on device. |
-| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke checks only the token counts. |
+| Kernels: the nkilib conv1d (`depthwise_conv1d_implicit_gemm`) and wide-head attention (`attention_cte`) kernels, and the SSD prefill and decode kernels of `kernels/` | Covered on CPU in the NKI simulator by `test/unit/test_kernels_simulator.py` (TP 8 shapes, LNC 1 and 2) and `test/unit/test_tiny_e2e.py`. On device, `test/integration/test_model.py` runs them at TP 8 and LNC 1. |
+| SSD chunk boundaries (prompts over 128 tokens) | Covered on CPU by `test/unit/test_kernels_simulator.py` (200 tokens) and `test/unit/test_tiny_e2e.py` (a 300-token prompt). Untested for accuracy on device: the long-prompt serve smoke prefills 1,462 tokens on device and checks no logits. |
+| Prompts longer than the two short prompts | Untested for accuracy on device, up to the 2,048-token model length. The long-prompt serve smoke (1,462 prompt tokens and 512 generated tokens) checks only the token counts and the finish reason. |
 | Model lengths other than 2,048 | Untested. The checkpoint config sets `max_position_embeddings` 4,096. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Prefix caching, chunked prefill, speculative decoding | Not supported. The factory refuses them. |

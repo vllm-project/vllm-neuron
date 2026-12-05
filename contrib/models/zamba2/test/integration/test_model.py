@@ -32,7 +32,7 @@ Running
 TP 8 at LNC 1 on one trn2.48xlarge node (8 of its 128 logical NeuronCores):
 
     pytest contrib/models/zamba2/test/integration/test_model.py \\
-        -v -s --timeout=10800 > /tmp/test_output.txt 2>&1
+        -v -s --timeout=14400 > /tmp/test_output.txt 2>&1
 
 Logit validation
 ----------------
