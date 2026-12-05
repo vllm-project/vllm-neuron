@@ -138,13 +138,13 @@ the tokens of the current step, so the factory rejects
 
 | Feature | Status | Covered by |
 |---|---|---|
-| BF16 text generation, TP 4 at LNC 1 | Implemented; device results pending | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048); `test/unit/test_tiny_model_cpu.py` on CPU (TP 4) |
-| One-step prefill (segmented prefill off) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two short prompts in the 2048-token prefill bucket. The long-prompt serve smoke checks only the token counts |
+| BF16 text generation, TP 4 at LNC 1 | Implemented; passed on Trn2 with vLLM Neuron 0.32.0.1.3.0 | `test/integration/test_model.py` (batch 1 and batch 4, model length 2048, both passed) and the `vllm serve` smoke in `../README.md`; `test/unit/test_tiny_model_cpu.py` on CPU (TP 4) |
+| One-step prefill (segmented prefill off) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 6 and 11 tokens in the 2048-token prefill bucket. The long-prompt `vllm serve` smoke prefills 1,447 tokens in one step and checks only the token counts |
 | Segmented (chunked) prefill | Implemented, untested on a device | `test/unit/test_tiny_model_cpu.py` on CPU (two 512-token chunks) |
-| Batch decode | Implemented; device results pending at batch 4 | `test/integration/test_model.py`; batch 2 in `test/unit/test_tiny_model_cpu.py` |
-| MLP chunks (4096 and 640 columns per rank at TP 4) | Implemented; device results pending | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` on CPU (the same split), `test/unit/test_config.py` |
-| On-device greedy sampling | Implemented; device results pending | `test/integration/test_model.py` |
-| Tokenizer mode `opencua` | Implemented; device results pending | `test/integration/test_model.py`; `test/unit/test_tokenizer.py` and `test/unit/test_engine_cpu.py` on CPU |
+| Batch decode | Implemented; passed on device at batch 4 | `test/integration/test_model.py` (batch 4); batch 2 in `test/unit/test_tiny_model_cpu.py` |
+| MLP chunks (4096 and 640 columns per rank at TP 4) | Implemented; passed on device | `test/integration/test_model.py`; `test/unit/test_tiny_model_cpu.py` on CPU (the same split), `test/unit/test_config.py` |
+| On-device greedy sampling | Implemented; passed on device | `test/integration/test_model.py` |
+| Tokenizer mode `opencua` | Implemented; passed on device | `test/integration/test_model.py` and the `vllm serve` smoke; `test/unit/test_tokenizer.py` and `test/unit/test_engine_cpu.py` on CPU |
 | Model length beyond 2048 tokens (up to 128000) | Untested | None |
 | Tied LM head | Implemented, untested on a device | `test/unit/test_weight_mapping.py`, `test/unit/test_config.py` |
 | TP 1, 2 and 28; LNC 2 | Accepted, untested | `test/unit/test_config.py` (head layout) |
