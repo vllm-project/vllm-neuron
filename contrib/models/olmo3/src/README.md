@@ -108,13 +108,13 @@ position `i` when `j <= i` and `j > i - 4096`, the HF semantics.
 | Feature | Status |
 |---------|--------|
 | BF16 checkpoint, BF16 KV cache | Supported. The factory rejects other dtypes, a `quantization_config`, a non-BF16 `--kv-cache-dtype`, attention bias, tied embeddings, a `hidden_act` other than `silu` and unknown layer types |
-| TP 8 at LNC 1, one `trn2.48xlarge` | Covered by `test/integration/test_model.py` (device results pending) |
-| Prompts past the 4096-token window | Covered by the long prompt (4,480 to 4,736 tokens) of `test/integration/test_model.py` at an 8192-token model length (device results pending). The window mask is also checked on CPU with a 16-token window (`test/unit/test_olmo3_layer_cpu.py`, `test/unit/test_olmo3_tiny_e2e.py`) |
+| TP 8 at LNC 1, one `trn2.48xlarge` | Covered by `test/integration/test_model.py` on vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4 passed) and by the `vllm serve` smoke in `../README.md` |
+| Prompts past the 4096-token window | Covered by the long prompt of `test/integration/test_model.py` (4,480 to 4,736 tokens; 4,602 with the pinned tokenizer) at an 8192-token model length on vLLM Neuron 0.32.0.1.3.0. The long-prompt `vllm serve` smoke (7,092 prompt tokens, 1,024 generated) also runs past the window, with no reference check. The window mask is also checked on CPU with a 16-token window (`test/unit/test_olmo3_layer_cpu.py`, `test/unit/test_olmo3_tiny_e2e.py`) |
 | Model lengths above 8192 | Untested |
 | One-step prefill | Covered by `test/integration/test_model.py` (`max_num_batched_tokens` equals the model length) |
 | Chunked prefill with segmented prefill | Untested. The code path exists (`NF.segmented_attention`) |
 | Chunked prefill without segmented prefill | Rejected by the factory: the prefill attention sees only the tokens of its step |
 | Padding slots (`slot_mapping` -1) | Redirected to the null block by `paged_slot_indices`; covered by `test/unit/test_olmo3_attention_cpu.py` |
-| Chat template | `../chat_template.jinja`, passed to `vllm serve` with `--chat-template`: the checkpoint's template with an undefined `tools` treated like `None`, so that the server's startup render succeeds. Same text as the checkpoint's template, and accepted by the startup render, in `test/unit/test_olmo3_chat_template.py`. Chat requests are untested on device |
+| Chat template | `../chat_template.jinja`, passed to `vllm serve` with `--chat-template`: the checkpoint's template with an undefined `tools` treated like `None`, so that the server's startup render succeeds. Same text as the checkpoint's template, and accepted by the startup render, in `test/unit/test_olmo3_chat_template.py`. `vllm serve` started with it on device; chat requests are untested on device |
 | Prefix caching, speculative decoding, LoRA, non-greedy on-device sampling | Untested |
 | Other TP degrees, LNC 2, Trn3 | Untested on device. TP 2 runs in the CPU tests |
