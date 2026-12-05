@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``qwen3_5_neuron`` package and registers
+# MiniCPMV4_6ForConditionalGeneration (Qwen3.5 dense text stack) with vLLM in
+# every process (front end, engine core, Neuron workers) through a
+# general-plugin entry point:
+#     pip install -e contrib/models/qwen3_5
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-qwen3_5"
+version = "0.1.0"
+description = "Qwen3.5 dense text stack (MiniCPMV4_6ForConditionalGeneration, MiniCPM-V-4.6) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+qwen3_5_neuron = "qwen3_5_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"qwen3_5_neuron" = "src"}
+packages = ["qwen3_5_neuron"]
