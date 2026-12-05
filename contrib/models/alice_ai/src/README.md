@@ -141,7 +141,7 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 | Full attention, KDA and MoE at TP 1 and TP 2 | Covered on CPU by `test/unit/test_components.py` (FP32, against the reference, through the paged KV cache and the state pages, with a prefill split over two steps, two decode rows next to a pad row and pad slots). |
 | Full prefill, decode and the logits | Covered on CPU by `test/unit/test_components.py` (TP 1, FP32) and `test/unit/test_tiny_e2e.py` (TP 2, Model Runner V2, BF16), and on device by `test/integration/test_model.py` (TP 16 and LNC 2, model length 256, two short prompts with 16 decoded tokens each, batch 1 and batch 4). |
 | Prompts longer than the two short prompts | Untested for accuracy on device, up to the 256-token model length. The long-prompt serve smoke checks only the token counts. |
-| Model lengths other than 256 | Untested. The checkpoint config allows 262,144 positions. |
+| Model lengths other than 256 | Untested. The checkpoint config allows 262,144 positions. The tests keep 256 tokens to bound the compile time of the one prefill graph, whose KDA chunk loop unrolls one step per 64 tokens. |
 | Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and greedy on-device sampling | Covered on CPU by `test/unit/test_tiny_e2e.py`, and used on device by `test/integration/test_model.py`. |
 | Prefix caching, speculative decoding, chunked and segmented prefill | Not supported. The factory refuses them. The multi-token prediction head (`mtp.*`) is not loaded. |
 | Prompt embeddings | Untested. |

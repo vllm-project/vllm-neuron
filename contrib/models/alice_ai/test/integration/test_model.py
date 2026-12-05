@@ -189,7 +189,11 @@ class _ModelVocabLLM:
 
 
 # Batch 1 and batch 4 (four copies of each prompt) at a 256-token model
-# length. Each pair compiles its own graphs.
+# length. Each pair compiles its own graphs. Each prompt prefills in one step,
+# so the model length is also the token count of the one prefill graph, and
+# the KDA chunk loop of that graph unrolls one step per 64 tokens in each of
+# the 36 KDA layers: the cases use 256 tokens instead of the template's 2048
+# to bound the compile time.
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "batch_size, seq_len",
@@ -227,6 +231,11 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     model_config.torch_dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    # The checkpoint tokenizer has no pad token, and the reference tokenizes
+    # with ``padding=True``. It tokenizes one prompt at a time, so no pad token
+    # reaches the input ids.
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
     # ``model_id`` only builds the golden cache key; ``model_checkpoint`` is
     # what the reference model loads from.
     cached_goldens = get_cached_reference_goldens(

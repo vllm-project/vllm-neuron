@@ -183,7 +183,13 @@ Neuron at TP 16 and LNC 2 on one `trn2.48xlarge`, batch 1 and batch 4 at a
 each of two short prompts against a HuggingFace reference on the host CPU
 (`multi_prompt_logit_validation`, FP32 and BF16 HF against Neuron) with the
 template's BF16 tolerance map. Batch 4 runs four copies of each prompt. Each
-prompt is prefilled in one step. The test asserts `result.passed`: every
+prompt is prefilled in one step, so the model length is also the token count
+of the one prefill graph. The cases use 256 tokens instead of the template's
+2048 to bound the compile time: the KDA chunk loop of the prefill graph
+unrolls one step per 64 tokens in each of the 36 KDA layers, and at 256 tokens
+the prefill graph and the batch-4 decode graph take about 13 minutes to
+compile at TP 16. The limit comes from the compile, not the checkpoint, whose
+config allows 262,144 positions. The test asserts `result.passed`: every
 prompt passes the two-way check, or the aggregate three-way score passes.
 Longer prompts, up to the 256-token model length, are untested for
 accuracy. The FP32 reference holds the 80B model in host memory (about
