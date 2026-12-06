@@ -323,7 +323,7 @@ def _swap_adjacent_dims(tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
 # =============================================================================
 
 
-_ATTN_DECODE_KERNELS = ("torch", "tkg")
+_ATTN_DECODE_KERNELS = ("torch", "tkg", "ragged")
 
 
 class Qwen3_5FullAttention(nn.Module):
@@ -417,13 +417,18 @@ class Qwen3_5FullAttention(nn.Module):
                 "VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL="
                 f"{self._attn_decode_kernel!r} is not valid. Set it to one of {_ATTN_DECODE_KERNELS}."
             )
+        self._attn_decode_ragged_kt_dma = (
+            envs.VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA
+        )
         layer_types = getattr(config, "layer_types", None) or []
         if "full_attention" in layer_types and layer_idx == layer_types.index(
             "full_attention"
         ):
             logger.info(
-                "Full attention decode kernel at construction: ATTN_DECODE_KERNEL=%r",
+                "Full attention decode kernel at construction: ATTN_DECODE_KERNEL=%r, "
+                "ATTN_DECODE_RAGGED_KT_DMA=%r",
                 self._attn_decode_kernel,
+                self._attn_decode_ragged_kt_dma,
             )
 
         self._setup_weight_loaders()
@@ -680,14 +685,29 @@ class Qwen3_5FullAttention(nn.Module):
             v_flat,
         )
 
-        if (
-            getattr(self, "_attn_decode_kernel", "torch") == "tkg"
-            and S_decode == 1
-            and nkh == 1
-        ):
+        decode_kernel = getattr(self, "_attn_decode_kernel", "torch")
+        if decode_kernel in ("tkg", "ragged") and S_decode == 1 and nkh == 1:
             q_rows = q.reshape(
                 self.num_attention_heads_per_rank, B, self.head_dim
             ).transpose(0, 1)
+            kt_dma = getattr(self, "_attn_decode_ragged_kt_dma", True)
+            if decode_kernel == "ragged" and NF.can_use_attention_decode_ragged(
+                q_rows, self.k_cache, kt_dma
+            ):
+                # Attend to the cached tokens of each row only (its real context),
+                # not to the whole context bucket. See attention_decode_ragged.py.
+                attn_output = NF.attention_decode_ragged(
+                    q_rows,
+                    k_flat,
+                    v_flat,
+                    self.k_cache,
+                    self.v_cache,
+                    block_table,
+                    positions.reshape(B),
+                    self.scaling,
+                    kt_dma=kt_dma,
+                )
+                return self._decode_output(hidden_states, attn_output)
             if NF.can_use_attention_decode_block_kv(q_rows, self.k_cache):
                 attn_output = NF.attention_decode_block_kv(
                     q_rows,
@@ -792,8 +812,10 @@ class Qwen3_5FullAttention(nn.Module):
         weight of 0, also from a block that is not in the table of the row, and
         0 * NaN is NaN. A padded row can give NaN or Inf, and its write goes to
         the null block. So with the "tkg" decode kernel, replace NaN and Inf by 0.
+        The "ragged" decode kernel needs finite cached values too, and it falls back
+        to attention_tkg for a shape that it cannot take.
         """
-        if getattr(self, "_attn_decode_kernel", "torch") == "tkg":
+        if getattr(self, "_attn_decode_kernel", "torch") in ("tkg", "ragged"):
             return torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
         return x
 

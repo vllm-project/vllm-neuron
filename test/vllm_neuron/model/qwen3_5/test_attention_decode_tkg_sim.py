@@ -119,6 +119,40 @@ def test_tkg_decode_matches_torch_decode():
     assert torch.isfinite(k_after).all() and torch.isfinite(v_after).all()
 
 
+@pytest.mark.skipif(
+    not SIM, reason="Set NKI_SIMULATOR=1 to run the ragged decode kernels."
+)
+@pytest.mark.parametrize("kt_dma", (False, True), ids=("pe_transpose", "kt_dma"))
+def test_ragged_decode_matches_torch_and_tkg_decode(kt_dma):
+    layer, k_cache, v_cache, hidden, positions, rope, meta = _layer_and_inputs()
+    ref, _, _ = _decode(layer, "torch", k_cache, v_cache, hidden, positions, rope, meta)
+    tkg, _, _ = _decode(layer, "tkg", k_cache, v_cache, hidden, positions, rope, meta)
+    layer._attn_decode_ragged_kt_dma = kt_dma
+    out, k_after, v_after = _decode(
+        layer, "ragged", k_cache, v_cache, hidden, positions, rope, meta
+    )
+    real = slice(0, 2)
+    assert torch.isfinite(out[real]).all()
+    err = ((out[real] - ref[real]).norm() / ref[real].norm()).item()
+    err_tkg = ((tkg[real] - ref[real]).norm() / ref[real].norm()).item()
+    assert err < 2e-2 and err <= 1.5 * err_tkg + 1e-4
+    # As with tkg, the NaN of the padded row must not reach the cache.
+    assert torch.isfinite(k_after).all() and torch.isfinite(v_after).all()
+
+
+def test_ragged_setting_is_valid(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL", "ragged")
+    monkeypatch.delenv(
+        "VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA", raising=False
+    )
+    layer = m.Qwen3_5FullAttention(_config(), layer_idx=3)
+    assert layer._attn_decode_kernel == "ragged"
+    assert layer._attn_decode_ragged_kt_dma is True
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA", "0")
+    layer = m.Qwen3_5FullAttention(_config(), layer_idx=3)
+    assert layer._attn_decode_ragged_kt_dma is False
+
+
 def test_torch_decode_keeps_nan_writes():
     # The default path does not change: it writes the padded row as it is.
     layer, k_cache, v_cache, hidden, positions, rope, meta = _layer_and_inputs()

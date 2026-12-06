@@ -143,6 +143,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN: int = 512
     VLLM_NEURON_BACKEND_PROFILER_DRAIN: bool = False
     VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL: str = "tkg"
+    VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA: bool = True
     VLLM_NEURON_BACKEND_ASYNC_SKIP_PREFILL_READBACK: bool | None = None
     VLLM_NEURON_BACKEND_ASYNC_DEVICE_TOKEN_MERGE: bool | None = None
     VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN: bool | None = None
@@ -711,13 +712,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ============ Full attention decode kernel (Qwen3.5) ===============
     # Select the decode attention of the Qwen3.5 full attention layers: "tkg"
     # (nkilib attention_tkg, see
-    # vllm_neuron/functional/attention/attention_decode_block_kv.py; the default)
-    # or "torch" (gather the cache and attend in torch, the reference). With
-    # "tkg", the layer also replaces NaN and Inf by 0 in the keys and values that
-    # it writes to the cache. A layer that tkg cannot take uses "torch".
+    # vllm_neuron/functional/attention/attention_decode_block_kv.py; the default),
+    # "ragged" (attend to the cached tokens of each row only, not to the whole
+    # context bucket; see attention_decode_ragged.py; a shape that the ragged
+    # kernel cannot take uses tkg) or "torch" (gather the cache and attend in
+    # torch, the reference). With "tkg" and "ragged", the layer also replaces NaN
+    # and Inf by 0 in the keys and values that it writes to the cache. A layer
+    # that tkg cannot take uses "torch".
     "VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL": lambda: os.getenv(
         "VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL", "tkg"
     ).lower(),
+    # With VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL=ragged: 1 (the default)
+    # loads K transposed by DMA in the ragged kernel (decode_ragged_kt.py), 0
+    # transposes K on the Tensor Engine (decode_ragged.py).
+    "VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA": lambda: (
+        os.getenv("VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_RAGGED_KT_DMA", "1").strip()
+        != "0"
+    ),
     # ============ Async scheduling: prefill steps ===============
     # Skip the read of the previous step's sampled tokens before a step that
     # only prefills new requests. Such a step reads prompt tokens only, so the

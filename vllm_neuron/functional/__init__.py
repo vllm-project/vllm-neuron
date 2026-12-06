@@ -12,6 +12,10 @@ from .attention.attention_decode_block_kv import (
     attention_decode_block_kv,
     can_use_attention_decode_block_kv,
 )
+from .attention.attention_decode_ragged import (
+    attention_decode_ragged,
+    can_use_attention_decode_ragged,
+)
 from .attention.qkv import qkv_proj
 from .attention.o_proj import o_proj
 from .attention.attention_cte import flash_attention
@@ -80,6 +84,8 @@ __all__ = [
     "attention_decode",
     "attention_decode_block_kv",
     "can_use_attention_decode_block_kv",
+    "attention_decode_ragged",
+    "can_use_attention_decode_ragged",
     "build_all2all_combine_metadata",
     "build_all2all_dispatch_metadata",
     "build_all_gatherv_metadata",
