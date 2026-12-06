@@ -55,7 +55,7 @@ def attention_decode_ragged_kt(
     k_chunks=4,  # NQ: DMA chunks of K^T for each item and head-dimension tile (token chunks)
     pe_tokens=0,  # T: the tokens 0 to T - 1 of each block get a plain K DMA and a transpose on the Tensor Engine
     small_dma_hwdge=False,  # the small DMAs use the hardware DGE
-    revision=2,
+    revision=3,
 ):
     """Compute the partial attention result of each item. The contract of decode_ragged.attention_decode_ragged.
 
@@ -146,15 +146,6 @@ def attention_decode_ragged_kt(
         nisa.memset(dst=vbuf[x], value=0.0, engine=nisa.vector_engine)
     kc = k_cache.reshape((NBLK, BL * D))
 
-    # The PSUM tiles of the K transposes on the Tensor Engine (pe_tokens > 0), allocated before the loop: with one
-    # PSUM tile for each transpose in the loop body, some copies read the wrong transpose on the device.
-    tp_ps = []
-    if TPE > 0:
-        for j in nl.static_range(NTP):
-            tp_ps.append(
-                nl.ndarray((P_MAX, TPG * P_MAX), dtype=k_cache.dtype, buffer=nl.psum)
-            )
-
     def small_dma(dst, src):
         # A DMA of a few elements (records, block IDs, q columns, outputs).
         if small_dma_hwdge:
@@ -173,6 +164,18 @@ def attention_decode_ragged_kt(
 
     def iteration(n, view, base, j):
         # Do n items. Their records are at element `base` of `view` (shape (G, rows, n * 4)), row j.
+        # The PSUM tiles of the K transposes on the Tensor Engine (pe_tokens > 0): NTP tiles for each loop
+        # iteration, shared by the transposes of the iteration (with one PSUM tile for each transpose, some copies
+        # read the wrong transpose on the device). They are allocated in the loop body, not before the loop:
+        # neuronx-cc 2.29 rejects a PSUM tile that lives across the loop (NCC_IBIR092).
+        tp_ps = []
+        if TPE > 0:
+            for x in nl.static_range(NTP):
+                tp_ps.append(
+                    nl.ndarray(
+                        (P_MAX, TPG * P_MAX), dtype=k_cache.dtype, buffer=nl.psum
+                    )
+                )
         recs = nl.ndarray((1, n * 4), dtype=nl.int32, buffer=nl.sbuf)
         small_dma(
             recs,

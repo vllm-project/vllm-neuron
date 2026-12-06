@@ -61,7 +61,7 @@ def attention_decode_ragged(
     num_q_heads=3,  # HQ, the q columns of a row (q heads x new tokens of the row)
     items_per_iter=4,
     num_q_groups=1,  # QG: the softmax runs on QG groups of HQ / QG q columns, over one load and transpose of K
-    revision=11,
+    revision=12,
 ):
     """Compute the partial attention result of each item.
 
@@ -150,15 +150,6 @@ def attention_decode_ragged(
         vbuf.append(nl.ndarray((P_MAX, BL * D), dtype=v_cache.dtype, buffer=nl.sbuf))
         nisa.memset(dst=vbuf[x], value=0.0, engine=nisa.vector_engine)
 
-    # The PSUM tiles of the K transposes, allocated before the loop: with one PSUM tile for each transpose in the
-    # loop body, some copies read the wrong transpose on the device. The matmul tiles are allocated in the loop
-    # body: the compiler sets their accumulate flags for each iteration (the NKI simulator also needs a new tile).
-    tp_ps = []
-    for j in nl.static_range(NTP):
-        tp_ps.append(
-            nl.ndarray((P_MAX, TPG * P_MAX), dtype=k_cache.dtype, buffer=nl.psum)
-        )
-
     # The iteration count of each loop. All programs run the same counts: the loop of a program waits for the
     # other program in each iteration, so unequal counts do not end.
     trips_sb = nl.ndarray((1, NL), dtype=nl.int32, buffer=nl.sbuf)
@@ -170,6 +161,17 @@ def attention_decode_ragged(
 
     def iteration(n, view, base, j):
         # Do n items. Their records are at element `base` of `view` (shape (G, rows, n * 4)), row j.
+        # The PSUM tiles of the K transposes: NTP tiles for each loop iteration, shared by the transposes of the
+        # iteration (with one PSUM tile for each transpose, some copies read the wrong transpose on the device).
+        # They are allocated in the loop body, not before the loop: neuronx-cc 2.29 rejects a PSUM tile that
+        # lives across the loop (NCC_IBIR092, "Live-in/Live-out MemoryLocation ... not allocated to DRAM"). The
+        # matmul tiles are also allocated in the loop body: the compiler sets their accumulate flags for each
+        # iteration (the NKI simulator also needs a new tile).
+        tp_ps = []
+        for x in nl.static_range(NTP):
+            tp_ps.append(
+                nl.ndarray((P_MAX, TPG * P_MAX), dtype=k_cache.dtype, buffer=nl.psum)
+            )
         recs = nl.ndarray((1, n * 4), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(
             dst=recs,
