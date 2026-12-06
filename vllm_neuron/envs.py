@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_TAIL_MARGIN: int = 64
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_POLICY: str = "both"
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN: int = 512
+    VLLM_NEURON_BACKEND_PROFILER_DRAIN: bool = False
     VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL: str = "tkg"
     VLLM_NEURON_BACKEND_ASYNC_SKIP_PREFILL_READBACK: bool | None = None
     VLLM_NEURON_BACKEND_ASYNC_DEVICE_TOKEN_MERGE: bool | None = None
@@ -698,6 +699,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # extra prefill step for less than one prefill bucket of tokens.
     "VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_JUNCTION_MIN", "512")
+    ),
+    # 1 = before a Neuron profiler session starts, wait until the executions in
+    # flight on the core end (torch.neuron.synchronize), and retry the start a
+    # few times. Runtime 2.36 refuses to start a device profile while executions
+    # are queued ("Execution Locked"), and with async scheduling a decode engine
+    # always has some. Host only: the graphs do not change. Default 0.
+    "VLLM_NEURON_BACKEND_PROFILER_DRAIN": lambda: (
+        os.getenv("VLLM_NEURON_BACKEND_PROFILER_DRAIN", "0").strip() == "1"
     ),
     # ============ Full attention decode kernel (Qwen3.5) ===============
     # Select the decode attention of the Qwen3.5 full attention layers: "tkg"

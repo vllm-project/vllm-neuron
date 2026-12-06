@@ -19,6 +19,7 @@ Usage:
 """
 
 import os
+import time
 from typing import Any
 
 import torch
@@ -84,18 +85,57 @@ class NeuronProfiler(WorkerProfiler):
         # ensures only the configured ranks invoke profiling. Each worker
         # has a single visible NeuronCore, so we profile all visible cores
         # (i.e., the one core this worker owns).
-        runtime.start_profiling(
+        args = (
             self._neuron_profiler_config.output_dir,
             self._neuron_profiler_config.activities,
             None,
             self._neuron_profiler_config.sys_trace_max_events_per_nc,
             neff_cache_dir,
         )
+        if not envs.VLLM_NEURON_BACKEND_PROFILER_DRAIN:
+            runtime.start_profiling(*args)
+        else:
+            self._start_drained(runtime, args)
         logger.info(
             "Neuron profiling started. Output dir: %s",
             self._neuron_profiler_config.output_dir,
         )
         self._profiling = True
+
+    @staticmethod
+    def _start_drained(runtime: Any, args: tuple, tries: int = 5) -> None:
+        """Start a profiler session after the executions in flight on the core end.
+
+        Runtime 2.36 refuses a device profile while executions are queued on the
+        core (status 1005, "Execution Locked"). Wait for them with
+        torch.neuron.synchronize(), then start; retry a few times if a new
+        execution came in between.
+
+        Raises:
+            RuntimeError: The last start failed.
+        """
+        for i in range(tries):
+            t0 = time.perf_counter()
+            torch.neuron.synchronize()
+            try:
+                runtime.start_profiling(*args)
+            except RuntimeError as e:
+                if i == tries - 1:
+                    raise
+                logger.warning(
+                    "Neuron profiler start %d of %d failed after a drain of %.1f ms: %s",
+                    i + 1,
+                    tries,
+                    1e3 * (time.perf_counter() - t0),
+                    e,
+                )
+                continue
+            logger.info(
+                "Neuron profiler started after a drain of %.1f ms (try %d)",
+                1e3 * (time.perf_counter() - t0),
+                i + 1,
+            )
+            return
 
     def _stop(self) -> None:
         if not self._profiling:
