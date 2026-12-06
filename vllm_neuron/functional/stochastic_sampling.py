@@ -65,6 +65,19 @@ def stochastic_sample_kernel(
         ranks = nl.ndarray((batch, 1), nl.int32, buffer=nl.shared_hbm)
     full_tiles = vocab // tile_size
     tail = vocab % tile_size
+    # Constants of every request, made once. indices[t, i] = t * tile_size + i is the
+    # vocabulary ID of each slot. The selections below use reverse = vocab - ID and
+    # next_id = ID + 1 with a 0/1 mask and a max reduction instead of nl.where with a
+    # constant tile: the values are integers below 2**24, so the results are exact and
+    # the same as before, and each selection is one multiply and one reduction.
+    indices = nl.ndarray((tiles, tile_size), nl.float32, buffer=nl.sbuf)
+    nisa.iota(indices, [[1, tile_size]], offset=0)
+    offsets = nl.ndarray((1, tiles), nl.float32, buffer=nl.sbuf)
+    nisa.iota(offsets, [[tile_size, tiles]], offset=0)
+    indices = nl.add(indices, nl.transpose(offsets))
+    reverse = nl.subtract(float(vocab), indices)
+    next_id = nl.add(indices, 1.0)
+    scan_ones = nl.full((tiles, tile_size), 1.0, nl.float32)
     for row in range(batch):
         # 3. Load this request into on-chip SBUF as [tiles, tile_size].
         # Initialize padding to -inf so it receives zero probability.
@@ -122,7 +135,7 @@ def stochastic_sample_kernel(
         local_cdf = nl.ndarray((tiles, tile_size), nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor_scan(
             local_cdf,
-            nl.full((tiles, tile_size), 1.0, nl.float32),
+            scan_ones,
             weights,
             0.0,
             nl.multiply,
@@ -134,48 +147,34 @@ def stochastic_sample_kernel(
         # CDF > uniform * Z. Using unnormalized values avoids dividing by Z.
         threshold = nl.multiply(nl.load(uniforms[row : row + 1, :]), total)
         threshold = nl.broadcast_to(threshold, (tiles, 1))
-        # Convert each tile's local positions into original vocabulary IDs.
-        indices = nl.ndarray((tiles, tile_size), nl.float32, buffer=nl.sbuf)
-        nisa.iota(indices, [[1, tile_size]], offset=0)
-        offsets = nl.ndarray((1, tiles), nl.float32, buffer=nl.sbuf)
-        nisa.iota(offsets, [[tile_size, tiles]], offset=0)
-        indices = nl.add(indices, nl.transpose(offsets))
         positive = nl.greater(weights, 0.0)
         crossing = nl.multiply(nl.greater(cdf, threshold), positive)
-        # vocab is an out-of-range sentinel for tiles without a crossing.
-        # Reduce once within tiles, then across tiles to get the earliest ID.
-        candidates = nl.min(
-            nl.where(
-                crossing, indices, nl.full(indices.shape, float(vocab), nl.float32)
-            ),
-            axis=1,
-            keepdims=True,
+        # The earliest crossing ID is vocab - max(crossing * (vocab - ID)); a tile
+        # without a crossing gives vocab, an out-of-range sentinel. Reduce once
+        # within tiles, then across tiles.
+        candidates = nl.max(nl.multiply(crossing, reverse), axis=1, keepdims=True)
+        best = nl.subtract(
+            float(vocab),
+            nl.max(nl.transpose(candidates), axis=1, keepdims=True),
         )
-        best = nl.min(nl.transpose(candidates), axis=1, keepdims=True)
 
         # 8. Handle endpoint rounding: the final CDF can be slightly below Z.
         # If no crossing exists, use the last positive-weight token, never a
         # masked or padded token. Then retrieve its original logit.
-        last = nl.max(
-            nl.where(positive, indices, nl.full(indices.shape, -1.0, nl.float32)),
-            axis=1,
-            keepdims=True,
-        )
-        last = nl.max(nl.transpose(last), axis=1, keepdims=True)
+        # The last positive-weight ID is max(positive * (ID + 1)) - 1 (-1 if none).
+        last = nl.max(nl.multiply(positive, next_id), axis=1, keepdims=True)
+        last = nl.subtract(nl.max(nl.transpose(last), axis=1, keepdims=True), 1.0)
         best = nl.where(nl.less(best, float(vocab)), best, last)
         if greedy_rows is not None:
             # The caller sets T=1 for greedy rows. Their score
             # is model confidence, matching vLLM's processed-logprob convention.
-            maxima = nl.min(
-                nl.where(
-                    nl.equal(values, maximum),
-                    indices,
-                    nl.full(indices.shape, float(vocab), nl.float32),
-                ),
-                axis=1,
-                keepdims=True,
+            # The first ID of the maximum: vocab - max((value == max) * (vocab - ID)).
+            maxima = nl.max(
+                nl.multiply(nl.equal(values, maximum), reverse), axis=1, keepdims=True
             )
-            greedy_best = nl.min(nl.transpose(maxima), axis=1, keepdims=True)
+            greedy_best = nl.subtract(
+                float(vocab), nl.max(nl.transpose(maxima), axis=1, keepdims=True)
+            )
             best = nl.where(nl.load(greedy_rows[row : row + 1, :]), greedy_best, best)
         chosen = nl.sum(
             # Clamp masked/padded -inf before multiplying by the selection
