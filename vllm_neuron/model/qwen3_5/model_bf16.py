@@ -1018,6 +1018,9 @@ class Qwen3_5DeltaNet(nn.Module):
                 f"VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE={self._dn_conv_write!r} "
                 f"is not valid. Set it to one of {_DELTANET_CONV_STATE_WRITES}."
             )
+        self._dn_conv_in_kernel = (
+            envs.VLLM_NEURON_BACKEND_DELTANET_DECODE_CONV_IN_KERNEL
+        )
 
         # Log the kernel toggles once, here: forward() is traced, and a log call
         # there is a Dynamo graph break. forward() re-reads the first three from
@@ -1027,7 +1030,8 @@ class Qwen3_5DeltaNet(nn.Module):
                 "DeltaNet kernel toggles at construction: "
                 "DISABLE_NKI_DELTANET=%r NKI_PREFILL=%r NKI_DECODE=%r CPU_MODE=%r "
                 "PREFILL_KERNEL=%r FORMULATION=%r GEMM_DTYPE=%r INVERSE_DTYPE=%r "
-                "LOOKAHEAD=%r KGROUPS_PER_LAUNCH=%r DECODE_KERNEL=%r CONV_STATE_WRITE=%r",
+                "LOOKAHEAD=%r KGROUPS_PER_LAUNCH=%r DECODE_KERNEL=%r CONV_STATE_WRITE=%r "
+                "DECODE_CONV_IN_KERNEL=%r",
                 os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", ""),
                 os.environ.get("VLLM_NEURON_NKI_PREFILL", "1"),
                 os.environ.get("VLLM_NEURON_NKI_DECODE", "1"),
@@ -1040,6 +1044,7 @@ class Qwen3_5DeltaNet(nn.Module):
                 self._dn_kgroups_per_launch,
                 self._dn_decode_kernel,
                 self._dn_conv_write,
+                self._dn_conv_in_kernel,
             )
 
         # DeltaNet dimensions
@@ -1671,6 +1676,84 @@ class Qwen3_5DeltaNet(nn.Module):
                 self.recurrent_state.copy_(new_state)
         return out.reshape(B, Hv * V)
 
+    def _conv_kernel_decode_grid(self, hidden_states: torch.Tensor) -> int:
+        """Return the grid of the conv decode kernel for hidden_states (B, hidden), or 0 if it cannot run.
+
+        The kernel needs DECODE_CONV_IN_KERNEL=1, the conditions of the in-place
+        kernel (DECODE_KERNEL=inplace and the NKI decode switches), a bf16 conv
+        state, conv channels that are the q, k and v heads of 128, and a hidden
+        size that is a multiple of 128.
+        """
+        if not getattr(self, "_dn_conv_in_kernel", False):
+            return 0
+        if not can_run_kernel(hidden_states):
+            return 0
+        if getattr(self, "_dn_decode_kernel", "v1") != "inplace":
+            return 0
+        if os.environ.get("VLLM_NEURON_DISABLE_NKI_DELTANET", "") == "1":
+            return 0
+        if os.environ.get("VLLM_NEURON_NKI_DECODE", "1") != "1":
+            return 0
+        if self.conv_state.dtype != torch.bfloat16:
+            return 0
+        channels = self.conv_state.shape[1]
+        if channels % 128 != 0 or channels // 128 > _BATCHED_DECODE_MAX_ROWS:
+            return 0
+        if hidden_states.shape[-1] % 128 != 0:
+            return 0
+        return self._inplace_decode_grid(hidden_states)
+
+    def _nki_conv_inplace_decode_forward(
+        self, hidden_states: torch.Tensor, slot_idx: torch.Tensor, grid: int
+    ) -> torch.Tensor:
+        """Do one decode step with the conv decode kernel, then o_proj.
+
+        The kernel does the a and b projections, the causal conv, the gates, the
+        l2norm of q and k, the recurrence and the gated norm for the whole batch in
+        one call. It reads the conv window rows and the recurrent state rows of
+        slot_idx, and writes the new rows back in place.
+
+        Returns:
+            The output of the layer (B, hidden), after the TP all-reduce.
+        """
+        from vllm_neuron.nki.deltanet.decode_conv_inplace import (
+            deltanet_decode_conv_inplace,
+        )
+
+        B = hidden_states.shape[0]
+        Hv, V = self.num_value_heads_per_rank, self.value_dim
+        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
+        z = torch.matmul(hidden_states, self.z_proj_weight)
+        # The kernel does the a and b projections (Hv columns each). In the graph,
+        # each of these 2 small matmuls is a separate matmul over the hidden size.
+        out, new_conv, new_state = wrap_nki(deltanet_decode_conv_inplace)[grid](
+            qkv,
+            z,
+            hidden_states,
+            self.a_proj_weight,
+            self.b_proj_weight,
+            self.conv_state,
+            self.conv_weight,
+            self.a_log.float(),
+            self.dt_bias.float(),
+            self.group_norm.weight.reshape(1, V),
+            self.recurrent_state,
+            slot_idx.to(torch.int32).reshape(B, 1),
+            num_k_heads=self.num_key_heads_per_rank,
+            norm_eps=float(self.group_norm.variance_epsilon),
+        )
+        if envs.VLLM_NEURON_CPU_MODE:
+            # The NKI simulator returns copies of the buffers. On the device the
+            # kernel outputs alias the buffers, so the copies are not needed there.
+            with torch.no_grad():
+                self.conv_state.copy_(new_conv)
+                self.recurrent_state.copy_(new_state)
+        output = out.to(self.dtype).reshape(B, Hv * V)
+        output = torch.matmul(output, self.o_proj_weight)
+        if self.world_size > 1:
+            self.tp_group.all_reduce(output)
+        return output
+
     def _batched_decode_groups(
         self, query: torch.Tensor
     ) -> tuple[int, tuple[int, ...]]:
@@ -2072,6 +2155,15 @@ class Qwen3_5DeltaNet(nn.Module):
             slot_idx = torch.arange(batch_size, device=hidden_states.device)
         else:
             slot_idx = batch_slot_indices
+
+        if not is_prefill:
+            # VLLM_NEURON_BACKEND_DELTANET_DECODE_CONV_IN_KERNEL=1: one kernel does
+            # the conv, the recurrence and the gated norm of the whole step.
+            conv_grid = self._conv_kernel_decode_grid(hidden_states)
+            if conv_grid:
+                return self._nki_conv_inplace_decode_forward(
+                    hidden_states, slot_idx, conv_grid
+                )
 
         # ── Projections ──
         # QKV: [tokens, hidden] @ [hidden, qkv_per_rank] → [tokens, qkv_per_rank]

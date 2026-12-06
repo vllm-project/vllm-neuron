@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_DELTANET_KGROUPS_PER_LAUNCH: int = 0
     VLLM_NEURON_BACKEND_DELTANET_DECODE_KERNEL: str = "inplace"
     VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE: str = "select"
+    VLLM_NEURON_BACKEND_DELTANET_DECODE_CONV_IN_KERNEL: bool = False
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS: int | None = None
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ALIGN: int = 128
     VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_TAIL_MARGIN: int = 64
@@ -670,6 +671,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE": lambda: os.getenv(
         "VLLM_NEURON_BACKEND_DELTANET_CONV_STATE_WRITE", "select"
     ).lower(),
+    # 1: a DeltaNet decode step (one token per row) runs one NKI kernel for the a
+    # and b projections, the causal conv with the conv window rows of the batch,
+    # the recurrence and the gated norm (vllm_neuron/nki/deltanet/decode_conv_inplace.py).
+    # The kernel reads and writes the conv window rows and the state rows in
+    # place by slot, so the torch conv and the conv state reads and writes of
+    # CONV_STATE_WRITE do not run. Needs DECODE_KERNEL=inplace and a batch that
+    # the in-place kernel takes; other steps use the default path. Default 0.
+    "VLLM_NEURON_BACKEND_DELTANET_DECODE_CONV_IN_KERNEL": lambda: (
+        os.getenv("VLLM_NEURON_BACKEND_DELTANET_DECODE_CONV_IN_KERNEL", "0").strip()
+        == "1"
+    ),
     # ============ DeltaNet state snapshots for prefix caching ===============
     # Rows of the DeltaNet snapshot buffers, row 0 included (row 0 is a scratch
     # row). 0 disables the snapshots. Prefix caching (--enable-prefix-caching)
