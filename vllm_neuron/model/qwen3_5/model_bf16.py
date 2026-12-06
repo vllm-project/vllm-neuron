@@ -324,6 +324,15 @@ def _swap_adjacent_dims(tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
 
 
 _ATTN_DECODE_KERNELS = ("torch", "tkg", "ragged")
+# The "ragged" decode kernel runs for batch buckets of at least this many rows; a
+# bucket of 1 row uses attention_tkg. One row splits into items of 128 blocks,
+# and the two programs of LNC 2 get uneven items: on one trn2 core, 1 row of
+# 12K tokens in the 16K bucket takes 145 us with the ragged op and 70 us with
+# attention_tkg. With more rows the ragged op reads only the cached tokens and
+# skips padded rows: 5 of 8 rows at 26K tokens in the 32K bucket take 448 us
+# against 541 us, rows of (9000, 4000, 2000) in a bucket of 8 take 214 us
+# against 502 us, and a full bucket of equal rows is within 3%.
+_ATTN_DECODE_RAGGED_MIN_BATCH = 2
 
 
 class Qwen3_5FullAttention(nn.Module):
@@ -691,8 +700,10 @@ class Qwen3_5FullAttention(nn.Module):
                 self.num_attention_heads_per_rank, B, self.head_dim
             ).transpose(0, 1)
             kt_dma = getattr(self, "_attn_decode_ragged_kt_dma", True)
-            if decode_kernel == "ragged" and NF.can_use_attention_decode_ragged(
-                q_rows, self.k_cache, kt_dma
+            if (
+                decode_kernel == "ragged"
+                and B >= _ATTN_DECODE_RAGGED_MIN_BATCH
+                and NF.can_use_attention_decode_ragged(q_rows, self.k_cache, kt_dma)
             ):
                 # Attend to the cached tokens of each row only (its real context),
                 # not to the whole context bucket. See attention_decode_ragged.py.

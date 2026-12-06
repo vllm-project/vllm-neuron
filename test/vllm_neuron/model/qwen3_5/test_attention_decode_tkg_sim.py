@@ -166,3 +166,43 @@ def test_attn_decode_kernel_setting_rejects_invalid_value(monkeypatch):
     monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN3_5_ATTN_DECODE_KERNEL", "flash")
     with pytest.raises(ValueError):
         m.Qwen3_5FullAttention(_config(), layer_idx=3)
+
+
+@pytest.mark.parametrize("rows,expected", ((1, "tkg"), (3, "ragged")))
+def test_ragged_setting_uses_tkg_for_a_batch_of_one_row(monkeypatch, rows, expected):
+    # One row splits unevenly over the two programs of the ragged kernel, so a
+    # batch bucket of 1 row takes attention_tkg (see _ATTN_DECODE_RAGGED_MIN_BATCH).
+    layer, k_cache, v_cache, hidden, positions, rope, meta = _layer_and_inputs()
+    calls = []
+
+    def stub(name):
+        def fn(q, *args, **kwargs):
+            calls.append(name)
+            return torch.zeros(q.shape[0], q.shape[1] * q.shape[2], dtype=q.dtype)
+
+        return fn
+
+    monkeypatch.setattr(m.NF, "attention_decode_ragged", stub("ragged"))
+    monkeypatch.setattr(m.NF, "attention_decode_block_kv", stub("tkg"))
+    monkeypatch.setattr(m.NF, "can_use_attention_decode_ragged", lambda *a: True)
+    monkeypatch.setattr(m.NF, "can_use_attention_decode_block_kv", lambda *a: True)
+    lm = meta["layers.3.self_attn"]
+    meta = {
+        "layers.3.self_attn": dict(
+            lm,
+            slot_mapping=lm["slot_mapping"][:rows],
+            block_table_tensor=lm["block_table_tensor"][:rows],
+        )
+    }
+    cos, sin = rope
+    _decode(
+        layer,
+        "ragged",
+        k_cache,
+        v_cache,
+        hidden[:rows],
+        positions[:rows],
+        (cos[:rows], sin[:rows]),
+        meta,
+    )
+    assert calls == [expected]
