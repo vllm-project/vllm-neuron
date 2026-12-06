@@ -150,10 +150,9 @@ VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ministral3/test/unit/ -v
 - Chunked prefill needs segmented prefill (BF16 KV, or FP8 KV with `"fp8_packed_kv": true`); without it the model
   refuses `--max-num-batched-tokens` below `--max-model-len`, because each chunk would ignore the earlier ones.
 - Llama 4 query scaling is not supported together with attention DP or decode context parallelism.
-- Packed FP8 KV: with more than one KV head per rank the plugin's packed K prefill write (`scatter_packed_k`) goes out
-  of bounds on Trn2 (`nrta status=1006` at the first prefill warmup). This folder writes whole token pairs with one
-  indexed store instead (no read-back), which also halves packed-FP8 prefill time (186 -> 96 ms per 512-token
-  prompt at TP=4, the same as a BF16 KV cache). The 128-token prefill bucket does not compile with that store on
-  neuronx-cc 2.29 (`NCC_IIGCA117`) and writes through the unpacked layout. `MINISTRAL3_FP8_PACKED_PREFILL_WRITE=layer`
-  uses the unpacked-layout write for every bucket; `MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0` restores the plugin's
-  write.
+- Packed FP8 KV: with more than one KV head per rank, the plugin's packed K prefill write (`scatter_packed_k`, a
+  gather + store with three index tensors on the 5-D packed cache) goes out of bounds on Trn2 (`nrta status=1006` at
+  the first prefill warmup; the stock Llama 3 model reproduces it). This folder runs the same gather-merge-store
+  through one flattened index, which is correct and as fast as a BF16 KV cache (96 vs 93 ms per 512-token prompt at
+  TP=4). `MINISTRAL3_FP8_PACKED_PREFILL_WRITE=layer` writes through the unpacked layout instead (2x slower prefill);
+  `MINISTRAL3_FP8_PACKED_PREFILL_ROUNDTRIP=0` restores the plugin's write.

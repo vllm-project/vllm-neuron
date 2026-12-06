@@ -220,37 +220,37 @@ def _packed_roundtrip() -> bool:
 
 
 def _packed_write_mode() -> str:
-    """``MINISTRAL3_FP8_PACKED_PREFILL_WRITE``: ``flat`` (default), ``pairs`` or ``layer``; see below."""
-    return os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_WRITE", "flat")
+    """``MINISTRAL3_FP8_PACKED_PREFILL_WRITE``: ``merge`` (default), ``flat``, ``pairs`` or ``layer``; see below."""
+    return os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_WRITE", "merge")
 
 
-# Smallest prefill bucket (tokens) that uses the pair write in ``flat`` mode; smaller buckets use ``layer``.
+# Smallest prefill bucket (tokens) that uses the pair store in ``flat`` mode; smaller buckets use ``layer``.
 _FLAT_MIN_TOKENS = int(os.environ.get("MINISTRAL3_FP8_PACKED_PREFILL_FLAT_MIN", "256"))
 
 
 def _scatter_packed_k_roundtrip(k_cache, k_flat, block_indices, head_indices, position_indices):
-    """Packed-FP8 K prefill write without the plugin's read-merge pair scatter.
+    """Packed-FP8 K prefill write that does not go out of bounds on trn2.
 
-    The plugin's ``scatter_packed_k`` reads the target pairs back (``k_cache[index]``) to merge half-valid pairs, and
-    goes out of bounds on trn2 with more than one KV head per rank (``nrta status=1006``, vector DGE out-of-bound, at
-    the first prefill warmup; Ministral-3-8B at TP=4 and TP=2).
-
-    A prefill step writes its tokens contiguously from an even position (single-shot prefill starts at 0; chunk and
-    prefix-cache boundaries are multiples of the even block / bucket sizes), so every [d_head, 2] pair it touches is
-    either fully new, or new in lane 0 with lane 1 a future position that decode writes later. Writing whole pairs
-    with no read-back is then exact. Padding rows point at block 0 (the null block) and are written there.
+    The plugin's ``scatter_packed_k`` gathers the target pairs with three index tensors (``k_cache[(block, head,
+    pair)]``), merges the new lanes in, and stores them back with ``index_put_`` on the same three indices. With more
+    than one KV head per rank this reads out of bounds on trn2 (``nrta status=1006``, vector DGE out-of-bound, at the
+    first prefill warmup; reproduced on the stock Llama 3 model, Llama-3.1-8B with 4 layers, TP=4). Doing both the
+    gather and the store through one flattened index over the cache viewed [blocks * Nkh * block_len // 2, d_head, 2]
+    runs correctly, as does a flattened store without the gather. A mix (one flattened, one 3-index) still fails.
 
     Modes (``MINISTRAL3_FP8_PACKED_PREFILL_WRITE``):
-      * ``flat`` (default): one ``index_put_`` on the cache viewed as [blocks * Nkh * block_len // 2, d_head, 2].
-      * ``pairs``: the same write with three index tensors (block, head, pair).
+      * ``merge`` (default): the plugin's algorithm (gather, keep the stored byte for a padding lane, store), both
+        through the flattened index. Same contract as ``scatter_packed_k``: the two lanes of a pair share a block.
+      * ``flat``: store whole pairs through the flattened index, no gather. Exact when every pair the step touches is
+        new in both lanes or new in lane 0 with lane 1 a future position (a single-prompt prefill from an even
+        position). The 128-token bucket keeps ``layer`` (neuronx-cc 2.29 rejected it there once: NCC_IIGCA117).
+      * ``pairs``: ``flat`` with three index tensors.
       * ``layer``: un-swizzle -> scatter -> re-swizzle of the whole layer (traffic = the K cache of the layer).
     """
     from vllm_neuron.functional.attention.attention_decode import _swizzle_packed_k, _unswizzle_packed_k
 
     mode = _packed_write_mode()
     if mode == "flat" and k_flat.shape[0] // k_cache.shape[1] < _FLAT_MIN_TOKENS:
-        # neuronx-cc 2.29 rejects the pair write for the 128-token prefill bucket ([NCC_IIGCA117] Conflicting
-        # AP-level partition constraints). Small buckets use the whole-layer round trip.
         mode = "layer"
     if mode == "layer":
         k_unpacked = _unswizzle_packed_k(k_cache)
@@ -260,15 +260,24 @@ def _scatter_packed_k_roundtrip(k_cache, k_flat, block_indices, head_indices, po
     nblk, nkh, half, d, two = k_cache.shape
     k_pairs = k_flat.view(-1, 2, d).transpose(1, 2).contiguous()  # [rows / 2, d, 2]
     b2, h2, p2 = block_indices.view(-1, 2), head_indices.view(-1, 2), position_indices.view(-1, 2)
-    lane0 = b2[:, 0] > 0  # take the coordinate of a valid lane (lane 0 unless it is padding)
+    valid = b2 > 0  # a row in block 0 (the null block) is padding
+    lane0 = valid[:, 0]  # take the coordinate of a valid lane (lane 0 unless it is padding)
     blk = torch.where(lane0, b2[:, 0], b2[:, 1])
     head = torch.where(lane0, h2[:, 0], h2[:, 1])
     outer = torch.div(torch.where(lane0, p2[:, 0], p2[:, 1]), 2, rounding_mode="floor")
     if mode == "pairs":
         k_cache.index_put_((blk, head, outer), k_pairs)
         return
+    if mode == "merge":
+        # All-padding pairs go to the block-0 scratch slot (byte-identical self-writes, as in the plugin).
+        any_valid = valid.any(dim=1)
+        blk = torch.where(any_valid, blk, torch.zeros_like(blk))
+        outer = torch.where(any_valid, outer, torch.zeros_like(outer))
     flat = (blk * nkh + head) * half + outer
-    k_cache.view(nblk * nkh * half, d, two).index_put_((flat,), k_pairs)
+    view = k_cache.view(nblk * nkh * half, d, two)
+    if mode == "merge":
+        k_pairs = torch.where(valid.unsqueeze(1), k_pairs, view.index_select(0, flat)).contiguous()
+    view.index_put_((flat,), k_pairs)
 
 
 class Ministral3Attention(_Llama4ScalingMixin, _llama.LlamaAttention):
