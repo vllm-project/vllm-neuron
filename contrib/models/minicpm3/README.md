@@ -322,14 +322,12 @@ KV cache. The residual stream stays in FP32.
 
 - **Not tested on device:** TP 1, 2 and 4 (CPU unit tests only), LNC 2, more
   than one node, Trn3, and vLLM Neuron versions other than 0.32.0.1.3.0.
-- **Context:** logits are validated for two short prompts at a 2,048-token
-  model length; the long-prompt smoke reaches 1,965 positions without a logit
-  check. Longer model lengths, up to the checkpoint's 32,768, are untested.
+- **Context:** logits are checked only for the 7- and 12-token prompts; model
+  lengths above 2,048, up to the checkpoint's 32,768, are untested.
 - **Not supported:** quantized or non-BF16 weights and the FP8 KV cache (the
   factory rejects them), and `inputs_embeds`.
-- **Not tested:** prefix caching, chunked and segmented prefill (segmented
-  prefill runs only in the CPU unit tests), LoRA, speculative decoding,
-  non-greedy sampling and async scheduling.
+- **Not tested:** prefix caching, chunked and segmented prefill (CPU unit tests
+  only), LoRA, speculative decoding, non-greedy sampling, async scheduling.
 - **No dataset evaluation and no performance figures.** The serve outputs are
   not compared with a reference.
 - **Not run:** other `MiniCPM3ForCausalLM` checkpoints, and the offline
