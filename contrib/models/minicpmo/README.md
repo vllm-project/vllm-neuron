@@ -34,10 +34,9 @@ as a text model that takes text prompts only, where vLLM's class also takes
 image, video and audio input.
 
 The commands below use the configuration that the tests set up: TP 4 at LNC 1
-on one `trn2.48xlarge` (4 of its 128 logical NeuronCores; 7 Q heads and 1 KV
-head per rank), a 2048-token model length and one-step prefill. Each rank
-holds about 3.9 GB of the BF16 text decoder and `lm_head` weights in its
-12 GiB of HBM.
+on one `trn2.48xlarge` (4 of its 128 logical NeuronCores), a 2048-token model
+length and one-step prefill. Each rank holds about 3.9 GB of the BF16 text
+decoder and `lm_head` weights in its 12 GiB of HBM.
 
 ### Serve with the OpenAI-compatible server
 
@@ -264,19 +263,17 @@ assembled decoder on the CPU fallback paths.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint `openbmb/MiniCPM-o-2_6` at revision
-`cf0b69a6118cd3b2c90bb37f3f4366e2fba802ab`, the head of its default branch,
-for the tests and the server. TP 4 at LNC 1 uses 4 of the 128 logical
-NeuronCores of the instance.
+Checkpoint: `openbmb/MiniCPM-o-2_6` at revision
+`cf0b69a6118cd3b2c90bb37f3f4366e2fba802ab`, for the tests and the server.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 20 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED (189.3 s) on the per-prompt two-way check, 2/2 prompts within the bounds |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED (253.1 s) on the per-prompt two-way check, 2/2 prompts within the bounds |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/minicpmo`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one raw prompt per request | Passed, 3 of 3 prompts, 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED, on the per-prompt two-way check (2/2 prompts) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, on the per-prompt two-way check (2/2 prompts) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/minicpmo`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one raw prompt per request | Passed (3/3 prompts), 32 completion tokens each |
 | `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,447 prompt tokens, 512 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
@@ -288,39 +285,22 @@ NeuronCores of the instance.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0131 at token 0 | 0.0160 at token 7 | 0.0167 at token 9 | 0.0167 at token 9 | none in any of the 4 rows (max 0.0000) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0078 at token 1 | 0.0105 at token 0 | 0.0106 at token 8 | 0.0115 at token 1 | none in any of the 4 rows (max 0.0000) |
 
-Neuron against the CPU BF16 reference (FP32 baseline), 16 generated tokens
-per prompt and batch row (token 0 is the first generated token); the maxima
-of `[4-2048]` are the same in all 4 rows. Both cases pass on the per-prompt
-two-way check: both prompts are within every bound, and the Neuron greedy
-token equals the FP32 greedy token and the CPU BF16 argmax at every generated
-token, in every row. The aggregate criteria do not pass: the aggregate
-σ-ratio is 1.0092 (above 1.0) and `agg_bc` fails in both cases.
-`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases; the test
-asserts only `result.passed`.
-
-Largest error against the FP32 reference over the 16 generated tokens of each
-prompt (normalized L∞ and L2, from the three-way table of `[1-2048]` and of
-row 0 of `[4-2048]`, which have the same maxima). `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` count a prompt when its Neuron maximum is below 1.5x its CPU
-BF16 maximum:
-
-| Prompt | CPU BF16 L∞ | Neuron L∞ | Ratio | CPU BF16 L2 | Neuron L2 | Ratio |
-|---|---|---|---|---|---|---|
-| 1/2, `The color of the sky is` | 0.0708 (token 13) | 0.0650 (token 13) | 0.92 | 0.1170 (token 13) | 0.1067 (token 13) | 0.91 |
-| 2/2, `A short summary of the history of the printing press:` | 0.0242 (token 8) | 0.0185 (token 8) | 0.76 | 0.0407 (token 8) | 0.0318 (token 8) | 0.78 |
+Both cases pass on the per-prompt two-way check, 2/2 prompts within every
+bound (Neuron against the CPU BF16 reference, token 0 the first generated
+token, the same maxima in all 4 rows of `[4-2048]`). The aggregate σ-ratio is
+1.0092 in both cases (above 1.0), `agg_bc` is FAIL in both, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both.
 
 #### Serve smoke
 
-| Prompt | Start of the completion (first 60 characters) |
+| Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' Paris.  The capital of the United States is Washington, D.C'` |
-| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` |
 | `def fibonacci(n):` | `' # # Fibonacci sequence # # # # # # # # # # # # # # # # # # '` |
 
-The 32-token output for `def fibonacci(n):` is the same text as the greedy
-output of the HF FP32 reference for that raw prompt, which is why the request
-under Usage goes to `/v1/chat/completions`. The long-prompt smoke checks only
-the token counts and the finish reason, not the text; its completion starts
+The long-prompt smoke checks the token counts and the finish reason, not the
+text; its completion starts
 `' The following is a detailed report that summarizes the ledg'`.
 
 ### Model configuration
@@ -334,27 +314,15 @@ chunks of 2,432) and 37,925 vocabulary rows of the embedding and the
 
 ### Exceptions
 
-- **Text only.** Image, video and audio input and speech output are not
-  implemented; the checkpoint's vision, resampler, audio and TTS tensors are
-  not loaded.
-- **Not tested on device:** TP 1 (it runs only in the CPU unit tests) and
-  TP 2 (the model accepts it), LNC 2, more than one node, Trn3, and vLLM
-  Neuron versions other than 0.32.0.1.3.0.
-- **Context and batch:** logits are validated for 2 short prompts at batch 1
-  and 4 (the same prompt in every row), 16 generated tokens each; the
-  1,447-token serve request has no logit check. Longer prompts, other batch
-  sizes, a sequence that fills all 2,048 positions, and model lengths above
-  2048 (the checkpoint has 32768) are untested.
+- **Text only:** image, video and audio input and speech output are not
+  implemented; the vision, resampler, audio and TTS tensors are not loaded.
+- **Not tested on device:** TP 1 and TP 2, LNC 2, more than one node, Trn3,
+  other vLLM Neuron versions, and the chat and `LLM(...)` examples under Usage.
+- **Context and batch:** only 2 short prompts at batch 1 and 4 are validated;
+  longer prompts, other batches and model lengths above 2048 are untested.
 - **Not supported:** quantization, sliding windows, RoPE scaling and tied
-  embeddings (the config and the factory refuse them); the FP8 KV cache is
-  not implemented.
-- **Not tested:** prefix caching, LoRA, speculative decoding, segmented
-  (chunked) prefill on a device (it runs only in the CPU unit tests),
-  non-greedy on-device sampling and asynchronous scheduling.
-- **No dataset evaluation and no performance figures.** The serve smoke
-  checks that each completion is non-empty; it does not compare the outputs
-  with a reference.
-- **Not run on device:** other MiniCPM-o and MiniCPM-V checkpoints, the
-  `/v1/chat/completions` request under Usage, and the `LLM(...)` example as
-  written (`test_model_accuracy[4-2048]` builds an engine with its settings
-  plus the logit options of the test, and calls `generate`, not `chat`).
+  embeddings (the config and the factory refuse them), and the FP8 KV cache.
+- **Not tested:** prefix caching, segmented (chunked) prefill on device, LoRA,
+  speculative decoding, non-greedy sampling and asynchronous scheduling.
+- **Not run:** dataset evaluation, performance runs, a reference check of the
+  serve outputs, and other MiniCPM-o and MiniCPM-V checkpoints.
