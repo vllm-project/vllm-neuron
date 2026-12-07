@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``iquestloopcoder_neuron`` package and
+# registers IQuestLoopCoderForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/iquestloopcoder
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-iquestloopcoder"
+version = "0.1.0"
+description = "IQuest Loop Coder (IQuestLoopCoderForCausalLM, IQuest-Coder-V1-40B-Loop-Instruct) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+iquestloopcoder_neuron = "iquestloopcoder_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"iquestloopcoder_neuron" = "src"}
+packages = ["iquestloopcoder_neuron"]
