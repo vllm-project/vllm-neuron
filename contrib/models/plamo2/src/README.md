@@ -27,9 +27,9 @@ HF `is_mamba` function).
   weight: 1 before the mixer and the MLP, 1/5 after the mixer and 1/5**1.5
   after the MLP. The final norm has offset 1.
 - **Attention window.** The config has a 2,048-token `attention_window_size`
-  (and `sliding_window`). The attention layers apply no window mask, and the
-  factory refuses a `max_model_len` above the window, where the mask has no
-  effect.
+  (and `sliding_window`). Within the window a window mask has no effect, so
+  the attention layers apply none, and the factory refuses a `max_model_len`
+  above the window.
 
 | File | Contents |
 | --- | --- |
