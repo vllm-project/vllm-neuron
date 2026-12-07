@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``chatglm_neuron`` package and registers
+# the ChatGLM architectures with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/chatglm
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-chatglm"
+version = "0.1.0"
+description = "ChatGLM (ChatGLM3-6B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+chatglm_neuron = "chatglm_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"chatglm_neuron" = "src"}
+# src/kernels holds the NKI kernel of the decode projections.
+packages = ["chatglm_neuron", "chatglm_neuron.kernels"]

@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
+"""Integration test for the MiniMax-M2 contrib model, served through vLLM on Neuron.
+
+The test serves ``MiniMaxAI/MiniMax-M2.5`` with the implementation in
+``contrib/models/minimax_m2/src/`` and compares the raw per-token logits with a
+HuggingFace golden reference, as the template in
+``contrib/models/template/test/integration/test_model.py`` does.
+
+Configuration
+-------------
+One trn2.48xlarge at TP 64 and LNC 2, a 2,048-token model length at batch 1
+and batch 4, and single-step prefill (``max_num_batched_tokens`` equals the
+model length). ``HF_OVERRIDES`` gives vLLM the padded Q slot count (64) as the
+head count, keeps the real count (48) in ``unpadded_num_attention_heads``, and
+clears ``quantization_config`` because the model converts the FP8 weights to
+BF16 itself.
+
+The test asserts ``result.passed``, which holds when every prompt passes its
+two-way check against ``TOL_MAP``, or on the aggregate sigma ratio or
+Bhattacharyya check. It then asserts ``PER_PROMPT_CHECKS`` for every prompt:
+the largest Neuron error against the FP32 reference is below 1.5x the largest
+CPU BF16 error, in L-inf and in L2.
+
+HF reference
+------------
+The reference is the transformers ``MiniMaxM2ForCausalLM`` on CPU.
+``_reference_config`` maps the checkpoint's ``rotary_dim`` to
+``partial_rotary_factor``. ``load_hf_fp8_reference`` dequantizes the FP8
+weights with the transformers ``Fp8Dequantize`` operation, without
+``accelerate``. ``_SingleLoadReference`` loads the model once in FP32 (about
+920 GB of host memory) and casts that copy to BF16 for the second pass.
+
+Registering the model
+---------------------
+The test registers the factory from ``src/`` with ``ModelRegistry`` before it
+builds the engine (option 1 in ``contrib/README.md``). The engine core and the
+workers inherit the registration because they are forked from this process.
+vLLM ships its own ``MiniMaxM2ForCausalLM``, so a spawned child would build
+vLLM's class instead; the test skips unless ``VLLM_WORKER_MULTIPROC_METHOD`` is
+unset or ``fork``.
+
+Running
+-------
+The first run computes the HF reference and compiles the Neuron graphs, so
+raise the engine-start, compile and first-step time limits::
+
+    NEURON_LOGICAL_NC_CONFIG=2 VLLM_ENGINE_READY_TIMEOUT_S=7200 \\
+    NEURON_LIBTORCH_COMPILATION_TIMEOUT=2400 \\
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1200 \\
+        pytest contrib/models/minimax_m2/test/integration/test_model.py \\
+        -v -s --timeout=21600
+
+Set ``MINIMAX_M2_CHECKPOINT_DIR`` to a local snapshot of the pinned revision.
+Without it, the test downloads the pinned revision from the Hugging Face Hub
+(about 230 GB).
+"""
+
+import importlib.util
+import os
+import pathlib
+import sys
+import time
+
+import pytest
+import torch
+from minimax_m2_test_utils import load_hf_fp8_reference
+
+
+def _load_local_src():
+    """Load this model folder's ``test/_local_src.py`` by file location.
+
+    Every contrib model ships a file with this name, so a plain
+    ``import _local_src`` would bind whichever copy entered ``sys.modules``
+    first. The per-model name used here cannot collide.
+    """
+    name = "contrib_minimax_m2_local_src"
+    if name not in sys.modules:
+        path = pathlib.Path(__file__).resolve().parents[1] / "_local_src.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+_local_src = _load_local_src()
+
+# The architecture string in the checkpoint's config.json. vLLM resolves the
+# model class through this string.
+ARCHITECTURE = "MiniMaxM2ForCausalLM"
+
+MODEL_ID = "MiniMaxAI/MiniMax-M2.5"
+# The HF revision that the tests and the README pin.
+REVISION = "36f171c15db66576b4b40a4011eb77fe9ac770c2"
+# A local snapshot of REVISION. When unset, the test downloads REVISION.
+CHECKPOINT_ENV = "MINIMAX_M2_CHECKPOINT_DIR"
+
+# One trn2.48xlarge, TP 64 at LNC 2: one Q slot and one KV head per rank.
+TENSOR_PARALLEL_SIZE = 64
+LOGICAL_NC_CONFIG = 2
+
+# vLLM checks the head count against the TP size. Give it the padded slot
+# count, keep the real head count for the model, and leave vLLM quantization
+# off (the model converts the FP8 weights to BF16 at load time).
+HF_OVERRIDES = {
+    "quantization_config": {},
+    "num_attention_heads": 64,
+    "unpadded_num_attention_heads": 48,
+}
+
+# The model length of both cases.
+CONTEXT_LENGTH = 2048
+
+# Number of tokens to decode and validate per prompt.
+OUTPUT_LENGTH = 16
+
+# The prompts to validate. The HF reference logits come from these same
+# prompts, so no expected text or logits are hard-coded here.
+PROMPTS = [
+    "The color of the sky is",
+    "A short summary of the history of the printing press:",
+]
+
+# The template tolerance map.
+TOL_MAP = {
+    "5": (1e-5, 0.03),
+    "50": (1e-5, 0.05),
+    "1000": (1e-5, 0.08),
+    "all": (1e-5, 0.09),
+}
+
+# Per-prompt FP32 checks asserted after ``result.passed``.
+PER_PROMPT_CHECKS = ("pp_max_linf_1.5x", "pp_max_l2_1.5x")
+
+# The golden cache key of this reference (transformers class, partial RoPE
+# config, one FP32 load). It keeps these goldens apart from the default loader.
+GOLDEN_VARIANT = "transformers-partial-rope-fp32-load"
+
+# Deterministic results across runs.
+torch.manual_seed(42)
+
+
+def _checkpoint_path() -> str:
+    """Return a local directory that holds the pinned checkpoint revision."""
+    local = os.environ.get(CHECKPOINT_ENV)
+    if local:
+        return local
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(MODEL_ID, revision=REVISION)
+
+
+def _require_fork_start_method() -> None:
+    """Skip unless vLLM's child processes inherit this process's registry.
+
+    A spawned child would resolve vLLM's own ``MiniMaxM2ForCausalLM``, which has
+    no ``from_configs``, and fail with an error that does not name the cause.
+    """
+    method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    if method != "fork":
+        pytest.skip(
+            f"This test registers {ARCHITECTURE!r} in this process, which reaches "
+            f"vLLM's child processes only with the fork start method. "
+            f"VLLM_WORKER_MULTIPROC_METHOD={method!r}. Unset it, or install the "
+            f"folder (pip install -e contrib/models/minimax_m2) and serve the model."
+        )
+
+
+def _reference_config(model_path: str):
+    """Return the transformers config of the checkpoint for the HF reference.
+
+    The checkpoint gives the RoPE width as ``rotary_dim`` (64 of the 128 head
+    channels). The transformers config keeps that key but does not use it, so
+    its RoPE would cover all channels. This function writes
+    ``partial_rotary_factor = rotary_dim / head_dim`` into ``rope_parameters``.
+    The modeling code is used as it is.
+    """
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(model_path, trust_remote_code=False)
+    rope = dict(config.rope_parameters or {})
+    rotary_dim = getattr(config, "rotary_dim", None)
+    if rotary_dim and "partial_rotary_factor" not in rope:
+        rope["partial_rotary_factor"] = rotary_dim / config.head_dim
+    config.rope_parameters = rope
+    config.torch_dtype = torch.bfloat16
+    return config
+
+
+class _SingleLoadReference:
+    """Load the HF model once in FP32, then cast that copy for the BF16 pass.
+
+    ``get_cached_reference_goldens`` calls the loader once in FP32 and once in
+    the target dtype. This loader keeps the FP32 model and casts its parameters
+    and persistent buffers in place for the second call. The non-persistent
+    buffers (the RoPE ``inv_freq``) stay in FP32, as in a BF16 load.
+    """
+
+    def __init__(self):
+        self._fp32 = None
+
+    def __call__(self, model_checkpoint: str, dtype: torch.dtype, config=None):
+        start = time.time()
+        if dtype == torch.float32 or self._fp32 is None:
+            model = self._load(model_checkpoint, dtype, config)
+            if dtype == torch.float32:
+                self._fp32 = model
+        else:
+            model, self._fp32 = self._fp32, None
+            persistent = set(model.state_dict(keep_vars=True))
+            for param in model.parameters():
+                param.data = param.data.to(dtype)
+            for prefix, module in model.named_modules():
+                for name, buf in list(module.named_buffers(recurse=False)):
+                    full = f"{prefix}.{name}" if prefix else name
+                    if full in persistent and buf.is_floating_point():
+                        module._buffers[name] = buf.to(dtype)
+            model.config.dtype = dtype
+        print(f"[Goldens] {dtype} reference ready after {time.time() - start:.0f}s")
+        return model
+
+    @staticmethod
+    def _load(model_checkpoint: str, dtype: torch.dtype, config):
+        # Applies the block scales with ``Fp8Dequantize`` (no ``accelerate``).
+        return load_hf_fp8_reference(
+            model_checkpoint, config, dtype, attn_implementation="sdpa"
+        )
+
+
+def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
+    """Return a ``generate_fn`` that packs the logprobs of every vocabulary id.
+
+    This is the plugin's ``create_offline_vllm_generate_fn`` with two changes:
+
+    * It requests all ``vocab_size`` ids (200,064, more than the tokenizer
+      reports) and builds every row with that width, the width of the HF
+      reference.
+    * It sets ``ignore_eos=True``, so that vLLM returns ``output_length``
+      tokens for each prompt, as the HF reference does.
+
+    Args:
+        llm: The running vLLM ``LLM``.
+        output_length: The number of tokens to decode for each prompt.
+        vocab_size: The vocabulary size of the model (``config.vocab_size``).
+
+    Returns:
+        ``generate_fn(input_ids) -> (logits, sampled_token_ids)``. ``logits``
+        has the shape ``[output_length, num_prompts, vocab_size]``.
+    """
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    def generate_fn(input_ids: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        prompts = [TokensPrompt(prompt_token_ids=ids) for ids in input_ids]
+        sampling_params = SamplingParams(
+            temperature=0,
+            max_tokens=output_length,
+            logprobs=vocab_size,
+            ignore_eos=True,
+        )
+        outputs = llm.generate(prompts, sampling_params)
+
+        batch_logits = []
+        batch_tokens = []
+        for output in outputs:
+            completion = output.outputs[0]
+            assert len(completion.token_ids) == output_length, (
+                f"vLLM returned {len(completion.token_ids)} tokens, expected "
+                f"{output_length}."
+            )
+            rows = []
+            for step, logprob_dict in enumerate(completion.logprobs):
+                assert len(logprob_dict) == vocab_size, (
+                    f"Step {step} returned {len(logprob_dict)} logprobs, expected "
+                    f"all {vocab_size}. Check max_logprobs=-1."
+                )
+                row = torch.full((vocab_size,), -float("inf"))
+                row[torch.tensor(list(logprob_dict.keys()))] = torch.tensor(
+                    [lp.logprob for lp in logprob_dict.values()]
+                )
+                rows.append(row)
+            batch_logits.append(torch.stack(rows, dim=0))
+            batch_tokens.append(
+                torch.tensor(completion.token_ids[:output_length], dtype=torch.long)
+            )
+        return torch.stack(batch_logits, dim=1), torch.stack(batch_tokens, dim=0)
+
+    return generate_fn
+
+
+# TP 64 at LNC 2 with the 2,048-token model length, at batch 1 and at batch 4.
+# Each pair compiles its own graphs, so the list stays short.
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "batch_size, seq_len",
+    [
+        (1, CONTEXT_LENGTH),
+        (4, CONTEXT_LENGTH),
+    ],
+)
+def test_model_accuracy(batch_size: int, seq_len: int) -> None:
+    """Serve MiniMax-M2.5 through vLLM on Neuron and validate its logits.
+
+    Args:
+        batch_size: Number of prompts to run in a single batch.
+        seq_len: Maximum model (context + generation) length to configure.
+    """
+
+    from transformers import AutoTokenizer
+    from vllm import LLM, ModelRegistry
+
+    from vllm_neuron.accuracy import (
+        get_cached_reference_goldens,
+        multi_prompt_logit_validation,
+    )
+
+    print(f"Testing model with parameters: {batch_size=}, {seq_len=}")
+
+    _require_fork_start_method()
+
+    # Replace vLLM's own entry for this architecture. Pass the class object:
+    # vLLM inspects a ``"module:Class"`` string in a fresh interpreter, which
+    # cannot import a module that ``_local_src`` loaded by file location.
+    ModelRegistry.register_model(
+        ARCHITECTURE, getattr(_local_src.src_package(), ARCHITECTURE)
+    )
+
+    model_path = _checkpoint_path()
+
+    # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
+    # The engine serves BF16, so the same-dtype reference is BF16.
+    model_config = _reference_config(model_path)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    if tokenizer.pad_token is None:
+        # The reference tokenizes one prompt per call, so the pad token does
+        # not change the input ids.
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # ``model_id`` only builds the golden cache key, so it stays the Hub id
+    # even when the checkpoint is a local snapshot.
+    cached_goldens = get_cached_reference_goldens(
+        model_id=MODEL_ID,
+        model_checkpoint=model_path,
+        model_config=model_config,
+        tokenizer=tokenizer,
+        prompts=PROMPTS,
+        output_length=OUTPUT_LENGTH,
+        golden_variant=GOLDEN_VARIANT,
+        model_loader=_SingleLoadReference(),
+    )
+
+    # Four of these arguments are required by logit validation, not optional
+    # tuning. Do not remove them:
+    #   * max_logprobs=-1 gathers the full vocabulary instead of a top-K slice.
+    #   * logprobs_mode="raw_logits" returns raw logits. Without it vLLM returns
+    #     normalized log-probabilities, which do not match the HF reference.
+    #   * async_scheduling=False keeps logprobs available. The async path returns
+    #     before it computes logprobs, so generate_fn gets no logits.
+    #   * on_device_sampling_config={"all_greedy": True} makes sampling greedy
+    #     and deterministic, so repeated runs compare the same token sequence.
+    #
+    # The two bucket lists pin compilation to the one shape this case uses.
+    llm = LLM(
+        model=model_path,
+        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
+        dtype="bfloat16",
+        max_model_len=seq_len,
+        max_num_batched_tokens=seq_len,
+        max_num_seqs=batch_size,
+        max_logprobs=-1,
+        logprobs_mode="raw_logits",
+        enable_prefix_caching=False,
+        async_scheduling=False,
+        hf_overrides=HF_OVERRIDES,
+        additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
+            "neuron_config": {
+                "on_device_sampling_config": {"all_greedy": True},
+                "num_batched_tokens_buckets": [seq_len],
+                "num_seqs_buckets": [batch_size],
+            },
+        },
+    )
+    try:
+        generate_fn = _full_vocab_generate_fn(
+            llm, OUTPUT_LENGTH, model_config.vocab_size
+        )
+        prompts_input_ids = [
+            [list(ids) for ids in prompt] for prompt in cached_goldens["input_ids"]
+        ]
+        result = multi_prompt_logit_validation(
+            prompts_input_ids=prompts_input_ids,
+            generate_fn=generate_fn,
+            prompts_expected_logits=cached_goldens["dtype_logits"],
+            prompts_baseline_logits=cached_goldens["fp32_logits"],
+            colorize=True,
+            replicate_to_batch_size=batch_size,
+            tol_map=TOL_MAP,
+        )
+        assert result.passed, (
+            f"Logit validation failed for parameters: {batch_size=}, {seq_len=}"
+        )
+        n_prompts = len(result.per_prompt_results)
+        for check in PER_PROMPT_CHECKS:
+            value = result.aggregate_metrics.get(check)
+            assert value == f"{n_prompts}/{n_prompts}", (
+                f"{check} is {value} for parameters: {batch_size=}, {seq_len=}"
+            )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+    print(f"Test passed for parameters: {batch_size=}, {seq_len=}")

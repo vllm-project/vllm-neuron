@@ -1,0 +1,24 @@
+# Installs this folder's src/ as the ``dots_ocr_neuron`` package and registers
+# DotsOCRForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/dots_ocr
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-dots-ocr"
+version = "0.1.0"
+description = "dots.ocr (DotsOCRForCausalLM) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name and drops one of two plugins with the same name.
+[project.entry-points."vllm.general_plugins"]
+dots_ocr_neuron = "dots_ocr_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"dots_ocr_neuron" = "src"}
+packages = ["dots_ocr_neuron"]
