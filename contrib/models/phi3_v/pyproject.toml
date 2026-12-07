@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``phi3_v_neuron`` package and registers
+# Phi3VForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/phi3_v
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-phi3-v"
+version = "0.1.0"
+description = "Phi3VForCausalLM (Phi-3-Vision) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+phi3_v_neuron = "phi3_v_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"phi3_v_neuron" = "src"}
+packages = ["phi3_v_neuron"]
