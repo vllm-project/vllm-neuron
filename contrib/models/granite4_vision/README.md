@@ -223,16 +223,15 @@ invocation, or pass `--import-mode=importlib`.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `ibm-granite/granite-vision-4.1-4b` at the pinned revision
-`12e928afb004ac65a44effbf50ca3a70375fa0bd`. Each rank holds 0.85 GiB of
-weights of the 12 GiB of HBM of a logical NeuronCore at LNC 1.
+`12e928afb004ac65a44effbf50ca3a70375fa0bd`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU | 24 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048; prompts of 6 and 11 tokens, 16 greedy tokens each | PASSED (137.0 s), two-way validation 2/2 prompts |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (268.2 s), two-way validation 2/2 prompts |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048; prompts of 6 and 11 tokens, 16 greedy tokens each | PASSED (137.0 s) on the per-prompt two-way check, 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (268.2 s) on the per-prompt two-way check, 2/2 prompts |
 | `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
 | `vllm serve` long-prompt smoke | The same server, a 1,452-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 512 completion tokens (1,964 of the 2,048 positions), `finish_reason` `length` |
 
@@ -247,27 +246,12 @@ weights of the 12 GiB of HBM of a logical NeuronCore at LNC 1.
 
 Both cases passed on the per-prompt two-way check against the CPU BF16
 reference: 2/2 prompts within `TOL_MAP` and the 1 ULP divergence bound (token
-0 is the first generated token). At token 5 of prompt 2, Neuron's logits for
-its own token and for the reference token are equal (gap 0.0000), and the
-validation continues along the reference tokens. The aggregate σ-ratio, 0.9281
-(`[1-2048]`) and 0.9030 (`[4-2048]`), is also at most 1.0; `agg_bc` is FAIL in
-both cases. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases; the
-test does not assert them.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens of batch row 0):
-
-| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0264 | 0.0177 | 0.67x | 0.0326 | 0.0222 | 0.68x |
-| `[1-2048]` | 2/2 | 0.0091 | 0.0084 | 0.92x | 0.0140 | 0.0165 | 1.18x |
-| `[4-2048]` | 1/2 | 0.0264 | 0.0213 | 0.81x | 0.0326 | 0.0254 | 0.78x |
-| `[4-2048]` | 2/2 | 0.0091 | 0.0094 | 1.03x | 0.0140 | 0.0152 | 1.09x |
+0 is the first generated token; at token 5 of prompt 2, Neuron's logits for
+its own token and the reference token are equal, gap 0.0000). The aggregate
+σ-ratio is 0.9281 (`[1-2048]`) and 0.9030 (`[4-2048]`), at most 1.0, `agg_bc`
+is FAIL, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases.
 
 #### Serve smoke
-
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt; the first 60 characters of each output:
 
 | Prompt | Output (first 60 characters) |
 |---|---|
@@ -275,34 +259,29 @@ prompt; the first 60 characters of each output:
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n <= 0:\n        return 0\n    elif n == 1:\n        re'` |
 
-The long-prompt completion starts
-`'\n\n1. Quito Depot:\n   - On day 126, weighed 955 units of tea.'`.
+The long-prompt smoke checks the token counts and the finish reason only; its
+completion starts `'\n\n1. Quito Depot:\n   - On day 126, weighed 955 units of tea.'`.
 
 ### Model configuration
 
-The architecture class is `Granite4VisionForConditionalGeneration` (the
-`architectures` field of the checkpoint), registered by the
-`vllm.general_plugins` entry point, not in `vllm_neuron/model/registry.py`. It
-runs the text decoder and the tied `lm_head` in BF16 at TP 8 and LNC 1 (5 Q
-heads and 1 KV head per rank), with `--max-model-len 2048` and
-`--max-num-batched-tokens 2048` (one prefill step per prompt), prefill bucket
+`Granite4VisionForConditionalGeneration` is registered by the
+`vllm.general_plugins` entry point, not in `vllm_neuron/model/registry.py`.
+The tested configuration is BF16 at TP 8 and LNC 1, a 2,048-token model length
+and batched-token limit (one prefill step per prompt), prefill bucket
 `[2048]`, and decode batch bucket `[1]` or `[4]` in the test and `[4]` in the
-server.
+server, with prefix caching off.
 
 ### Exceptions
 
-- **Image input is not implemented.** Text only: the vision tower, the
-  projectors and the image-feature injection are not in this folder. The chat
-  template and `/v1/chat/completions` are untested.
-- **Context.** Logits are validated up to 27 positions (11 + 16). The
-  long-prompt smoke reaches 1,964 positions but checks only the token counts.
-  Model lengths above 2,048 tokens are untested.
-- **Not tested on a device:** TP 1, 2 and 4 (TP 2 runs only in the CPU unit
-  tests, on a tiny random checkpoint), LNC 2, model lengths other than 2,048,
-  batch sizes other than 1 and 4, Trn3, other vLLM Neuron versions.
-- **Not tested:** prefix caching, segmented (chunked) prefill, prompt
-  embeddings, decode context-length buckets. Quantization and the FP8 KV cache
-  are rejected.
-- **Not run:** LoRA, speculative decoding, non-greedy sampling, a dataset
-  accuracy evaluation, latency and throughput, the offline `LLM(...)` example.
-- **Checkpoints:** other Granite Vision checkpoints are untested.
+- **Image input is not implemented** (vision tower, projectors, image-feature
+  injection). The chat template and `/v1/chat/completions` are untested.
+- **Context:** logits are validated up to 27 positions (11 + 16) at batch 1
+  and 4; longer contexts, other batch sizes and model lengths are untested.
+- **Platform:** TP 1, 2 and 4 (TP 2 ran only in the CPU unit tests), LNC 2,
+  Trn3 and vLLM Neuron versions other than 0.32.0.1.3.0 are untested.
+- **Untested:** prefix caching, segmented (chunked) prefill, prompt embeddings,
+  decode context-length buckets, LoRA, speculative decoding, non-greedy sampling.
+- **Rejected:** quantization, the FP8 KV cache and the other configurations
+  listed under Example Checkpoints.
+- **Not run:** other Granite Vision checkpoints, a dataset accuracy
+  evaluation, latency and throughput, the offline `LLM(...)` example.
