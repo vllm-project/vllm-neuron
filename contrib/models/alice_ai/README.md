@@ -144,7 +144,7 @@ To iterate without Neuron hardware, set `VLLM_NEURON_CPU_MODE=1` (see
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 | Not tested | Not tested |
-| Trn2 | Device results pending (TP 16, LNC 2) | Not tested |
+| Trn2 | Working (TP 16, LNC 2) | Not tested |
 
 The code in this folder has run on 0.32.0.1.3.0 only, in the Neuron Deep
 Learning Container named under Usage: vLLM 0.32.0, transformers 5.17.0, torch
@@ -184,16 +184,13 @@ each of two short prompts against a HuggingFace reference on the host CPU
 (`multi_prompt_logit_validation`, FP32 and BF16 HF against Neuron) with the
 template's BF16 tolerance map. Batch 4 runs four copies of each prompt. Each
 prompt is prefilled in one step, so the model length is also the token count
-of the one prefill graph. The cases use 256 tokens instead of the template's
-2048 to bound the compile time: the KDA chunk loop of the prefill graph
-unrolls one step per 64 tokens in each of the 36 KDA layers, and at 256 tokens
-the prefill graph and the batch-4 decode graph take about 13 minutes to
-compile at TP 16. The limit comes from the compile, not the checkpoint, whose
-config allows 262,144 positions. The test asserts `result.passed`: every
-prompt passes the two-way check, or the aggregate three-way score passes.
-Longer prompts, up to the 256-token model length, are untested for
-accuracy. The FP32 reference holds the 80B model in host memory (about
-320 GB).
+of the one prefill graph. The cases use a 256-token model length instead of
+the template's 2,048 to bound the compile time: the KDA chunk loop of the
+prefill graph unrolls one step per 64 tokens in each of the 36 KDA layers, and
+at 256 tokens the graphs of one case take 14 to 15 minutes to compile at
+TP 16. The test asserts `result.passed`: every prompt passes the two-way
+check, or the aggregate σ-ratio is at most 1.0, or the aggregate BC check
+passes. The FP32 reference holds the 80B model in host memory (about 320 GB).
 
 ```bash
 ALICE_AI_80B_CHECKPOINT=/data/AliceAI-Foundation-80B-A3B-Base \
@@ -260,47 +257,67 @@ those files the same module name.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
-
-Device results pending.
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-05)
 
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 16 | 0.32.0 | 0.32.0.1.3.0 | pending | pending | pending |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 16 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+The checkpoint is `yandex/AliceAI-Foundation-80B-A3B-Base` at revision `6feae06f7971c4e3c739c9630f3d22a058030643`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | Pending |
-| `test_model_accuracy[1-256]` | TP 16, LNC 2, BF16, batch 1, model length 256, one 256-token prefill bucket, 2 short prompts × 16 greedy tokens | Pending |
-| `test_model_accuracy[4-256]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | Pending |
-| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Pending |
-| `vllm serve` long-prompt smoke | The same server, one prompt of up to 128 tokens, `max_tokens` 64, `temperature` 0, `ignore_eos` | Pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 51 passed (37 in `test_loading.py`, 12 in `test_components.py`, 2 in `test_tiny_e2e.py`) |
+| `test_model_accuracy[1-256]` | TP 16, LNC 2, BF16, batch 1, model length 256, 2 prompts (7 and 12 tokens) × 16 greedy tokens | PASSED, 2/2 prompts within bounds |
+| `test_model_accuracy[4-256]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts within bounds |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32 | passed (3/3 prompts), 32 tokens each; a batched request of all 3 at `max_tokens` 16 returned a prefix of each |
+| `vllm serve` long-prompt smoke | The same server, a 106-token prompt, `max_tokens` 64, `temperature` 0, `ignore_eos` | passed: 64 completion tokens, `finish_reason` `length` |
 
 #### Logit validation
 
-Pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-256]` | 1/2, `The color of the sky is` | PASSED | 0.0215 at token 11 | 0.0234 at token 0 | 0.0369 at token 11 | 0.0396 at token 11 | 0.0000 |
+| `[1-256]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0145 at token 1 | 0.0430 at token 5 | 0.0479 at token 5 | 0.0628 at token 5 | 0.0000 |
+| `[4-256]` | 1/2, `The color of the sky is` | PASSED | 0.0266 at token 11 | 0.0266 at token 11 | 0.0567 at token 11 | 0.0567 at token 11 | 0.0000 |
+| `[4-256]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0137 at token 5 | 0.0426 at token 0 | 0.0563 at token 5 | 0.0713 at token 5 | 0.0000 |
+
+Tokens are generated-token indices from 0, and the batch-4 values are the
+maximum over the 4 rows. Both cases pass on the per-prompt two-way check (2/2
+prompts); the aggregate `agg_sigma_ratio` is 1.0068 at batch 1 and 0.9756 at
+batch 4 against 1.0, `agg_bc` fails in both, and the informational
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` counts are 2/2 at batch 1 and 1/2 at
+batch 4.
 
 #### Serve smoke
 
-Pending: `The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):`.
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' _____.\n- **A)** Paris\\n- **B)** London\\n- **C)** Berlin\\n- '` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, you delete 8 numbers to leave a 10-digit number'` |
+| `def fibonacci(n):` | `'\n    """\n    Calculate the nth Fibonacci number.\n\n    Args:\n'` |
+
+The long-prompt smoke completion starts
+`"\n\nOkay, let's tackle this problem. So, the user provided two"`.
 
 ### Exceptions
 
-- **Device:** TP 16, LNC 2, one `trn2.48xlarge` only. TP 1 and TP 2 (CPU unit
-  tests with a tiny model only), TP 4 and TP 8, LNC 1, multi-node, Trn3 and
-  other plugin versions are untested.
-- **Context:** logits checked on two short prompts × 16 tokens at model length
-  256. Longer prompts and other model lengths are untested for accuracy; the
-  long-prompt serve smoke checks only the token counts, and the checkpoint
-  config allows 262,144 positions.
-- **Not supported:** prefix caching, speculative decoding (the multi-token
-  prediction head is not loaded), chunked and segmented prefill, quantization
-  and the FP8 KV cache (all refused), LoRA and data parallelism.
-- **Untested:** prompt embeddings, non-greedy sampling, checkpoints other than
-  `yandex/AliceAI-Foundation-80B-A3B-Base` at the pinned revision, and the
-  offline `LLM(...)` example as written.
-- **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
+- **Parallelism, hardware and versions:** only TP 16 at LNC 2 on one
+  `trn2.48xlarge` ran on device. Other TP degrees (TP 1 and 2 ran in the CPU
+  unit tests only), LNC 1, multi-node, Trn3 and other vLLM Neuron versions are
+  untested.
+- **Context:** the logits are checked on two prompts of 7 and 12 tokens at a
+  256-token model length. Longer prompts and other model lengths (the config
+  allows 262,144 positions) are untested for accuracy.
+- **Not supported:** quantization, the FP8 KV cache, prefix caching, chunked
+  and segmented prefill and speculative decoding (the factory refuses each;
+  the `mtp.*` head is not loaded), LoRA and data parallelism.
+- **Untested:** non-greedy sampling, prompt embeddings, other checkpoints and
+  revisions, and the offline `LLM(...)` example as written.
+- **No dataset evaluation (accuracy-benchmark score) and no performance
+  figures.** The serve smoke checks only that each completion is non-empty,
+  and the long-prompt smoke only its token count.
