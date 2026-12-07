@@ -66,8 +66,31 @@ loader permutes the Q and K head dimensions so that the HF pairs go to the
 kernel pairs. The 32 dimensions that do not rotate get cos 1 and sin 0. The
 permutation does not change Q.K, and V is not permuted.
 
-The long factor applies when a position in the step is 4096 or more. This is
-the same selection as HF `longrope_frequency_update`.
+The factor set is chosen once from `max_model_len`, as upstream vLLM does: the
+long factors for every position when `max_model_len` is larger than
+`original_max_position_embeddings` (4096), the short factors otherwise. A
+per-step choice (HF `longrope_frequency_update`) would mix the two sets in the
+KV cache. Without a vLLM config (unit tests), the per-step HF rule applies.
+
+`PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` scales the long factors to the served
+context: `f = 1 + a (long - 1)`, `a = (max_model_len / 4096 - 1) / 31`.
+
+## Llama 3-backed implementation (`llama3_backed.py`)
+
+`factory.py` builds this one instead of `model.py` when the KV heads do not
+divide TP (Phi-4: 10 KV heads at TP 4), with an FP8 KV cache, or with
+`PHI3_IMPL=llama3`. It runs Phi-3 on the plugin's Llama 3 model:
+
+- A checkpoint wrapper splits the fused `qkv_proj` and `gate_up_proj` into the
+  Llama names, so the Llama 3 loaders and TP sharding are reused.
+- The same Q/K row permutation as `model.py` maps the partial-rotary pairs onto
+  the full-head rotate-half pairs.
+- KV heads that do not divide TP are replicated at load (Phi-4: 10 -> 20).
+  `PHI3_SHARED_KV=1` keeps only the KV heads each rank's Q heads use (3 per rank
+  at TP 4, adjacent ranks share one) and pads Q to 4 per KV head with zero Q
+  rows and zero O columns.
+- Everything the Llama 3 path supports applies, including the packed FP8 KV
+  cache (`"fp8_packed_kv": true`).
 
 ## Limits
 

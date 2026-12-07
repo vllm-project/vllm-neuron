@@ -10,6 +10,37 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from .config import SUPPORTED_ROPE_TYPES, Phi3Config
 
 
+def _use_llama3_backed(
+    hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
+) -> bool:
+    """Pick the Llama 3-backed implementation (``llama3_backed.py``).
+
+    The native implementation (``model.py``) needs the KV heads to divide TP and
+    a BF16 KV cache. The Llama 3-backed one also serves KV heads that do not
+    divide TP (Phi-4: 10 KV heads at TP 4) and the packed FP8 KV cache.
+    ``PHI3_IMPL=native`` or ``PHI3_IMPL=llama3`` forces one.
+    """
+    import os
+
+    forced = os.environ.get("PHI3_IMPL", "").lower()
+    if forced in ("native", "llama3"):
+        return forced == "llama3"
+    packed = bool(neuron_config is not None and getattr(neuron_config, "fp8_packed_kv", False))
+    if packed:
+        return True
+    try:
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        fp8_kv = str(vllm_config.cache_config.cache_dtype).startswith("fp8")
+    except Exception:  # no vLLM config (tests that build the model directly)
+        return False
+    config = Phi3Config.from_configs(hf_config, None)
+    num_kv = config.num_key_value_heads
+    return fp8_kv or (num_kv % tp != 0 and tp % num_kv != 0)
+
+
 class Phi3ForCausalLM(nn.Module):
     """Factory that validates the config and selects the Phi3 implementation.
 
@@ -57,6 +88,11 @@ class Phi3ForCausalLM(nn.Module):
     ) -> nn.Module:
         """Validate the config. Then make the BF16 implementation."""
         cls._validate_config(hf_config, neuron_config)
+
+        if _use_llama3_backed(hf_config, neuron_config):
+            from .llama3_backed import _Phi3Model
+
+            return _Phi3Model.from_configs(hf_config, neuron_config)
 
         from .model import Phi3ForCausalLM as Model
 
