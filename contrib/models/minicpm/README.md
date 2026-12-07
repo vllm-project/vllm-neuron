@@ -290,14 +290,12 @@ tokens and all 512 completion tokens); its completion starts
 
 - **TP and LNC:** only TP 2 at LNC 1 on one node ran on device. TP 1, 3, 6, 9
   and 18 (layer shapes checked on CPU only), LNC 2 and multi-node are untested.
-- **Context and batches:** logits are validated on 7- and 12-token prompts
-  plus 16 decode tokens, one prompt per batch; longer contexts, model lengths
-  other than 2,048 and batches of different prompts are untested.
+- **Context and batches:** logits past 12-token prompts plus 16 decode tokens,
+  model lengths other than 2,048 and mixed-prompt batches are untested.
 - **Not supported:** quantization, the FP8 KV cache, RoPE scaling, MiniCPM-MoE
   checkpoints (the factory refuses them), LoRA and pipeline parallelism.
-- **Not tested:** prefix caching, segmented (chunked) prefill on device (CPU
-  unit tests only), speculative decoding, prompt embeddings, non-greedy
-  sampling and asynchronous scheduling.
+- **Not tested:** prefix caching, segmented (chunked) prefill on device,
+  speculative decoding, `inputs_embeds`, non-greedy sampling, async scheduling.
 - **Versions and hardware:** Trn3 and vLLM Neuron versions other than
   0.32.0.1.3.0 (Neuron SDK 2.34) are untested.
 - **Not run:** dataset evaluation, latency and throughput, the offline
