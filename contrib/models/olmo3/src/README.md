@@ -76,12 +76,11 @@ tested degree.
 The kernels read BF16 input and give BF16 output. The O projection and the
 MLP give the partial sum of their rank, and the collective adds the partials
 in FP32. The residual stream stays FP32, so it is not rounded after each of
-the 64 residual adds. The RoPE module computes its
-cos and sin tables one time on the CPU in FP32, for every position up to
-`max_position_embeddings` (65536), with the HF math. The tables are
-non-persistent buffers, so the meta default device of the model runner and
-the weight loading do not touch them; the runner moves them to the device
-with the model.
+the 64 residual adds. The RoPE module computes its cos and sin tables one
+time on the CPU in FP32, for every position up to `max_position_embeddings`
+(65536), with the HF math. The tables are non-persistent buffers, so the meta
+default device of the model runner and the weight loading do not touch them;
+the runner moves them to the device with the model.
 
 The implementation is tested at neuronx-cc `-O3` (`OLMO3_OPTIMIZATION_LEVEL`
 in `config.py`). vLLM Neuron maps the vLLM optimization level 1:1 onto the
