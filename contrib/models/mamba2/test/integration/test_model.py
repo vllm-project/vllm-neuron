@@ -29,10 +29,13 @@ the three HF shards, about 14.6 GB.
 
 Running
 -------
-TP 8 at LNC 1 on one trn2.48xlarge node (8 of its 128 logical NeuronCores):
+TP 8 at LNC 1 on one trn2.48xlarge node (8 of its 128 logical NeuronCores).
+The two environment variables raise the engine startup and per-graph compile
+timeouts for a cold compile:
 
-    pytest contrib/models/mamba2/test/integration/test_model.py \\
-        -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
+    VLLM_ENGINE_READY_TIMEOUT_S=10800 NEURON_LIBTORCH_COMPILATION_TIMEOUT=3600 \\
+        pytest contrib/models/mamba2/test/integration/test_model.py \\
+        -v -s --timeout=10800
 
 Logit validation
 ----------------

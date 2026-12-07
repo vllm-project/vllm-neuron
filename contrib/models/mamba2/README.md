@@ -201,11 +201,9 @@ validates the raw logits of 16 decoded tokens for each of two short prompts
 template's BF16 tolerance map. The reference is the transformers 5.17
 `Mamba2ForCausalLM` with the gated RMSNorm of each mixer replaced by the group
 norm of the Mamba-2 reference implementation (`golden_model_loader` in
-`test/mamba2_test_utils.py`). Batch 4 runs four
-copies of each prompt. Each prompt is prefilled in one step. The test asserts
-`result.passed`: every prompt passes the two-way check, or the aggregate
-three-way score passes. Longer prompts, up to the 2,048-token model length,
-are untested for accuracy.
+`test/mamba2_test_utils.py`). Batch 4 runs four copies of each prompt. Each
+prompt is prefilled in one step. The test asserts `result.passed`: every
+prompt passes the two-way check, or the aggregate three-way score passes.
 
 ```bash
 MAMBA2_CODESTRAL_CHECKPOINT=/data/Mamba-Codestral-7B-v0.1 \
@@ -278,33 +276,18 @@ those files the same module name.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: [mistralai/Mamba-Codestral-7B-v0.1](https://huggingface.co/mistralai/Mamba-Codestral-7B-v0.1)
-at revision `4f086c08c1e0f07bdc50ca25125dbbf7475d21da`, the revision that the
-tests pin. The integration test read a local snapshot of that revision
-through `MAMBA2_CODESTRAL_CHECKPOINT`; the server loaded the checkpoint by its
-Hub id with `--revision`, and the Hub's default branch is at the same
-revision. The unit tests read the pinned `config.json` in
-`test/mamba2_test_utils.py` and tiny random-weight checkpoints, and no
-checkpoint weights.
-
-The integration test and the server ran with `NEURON_LOGICAL_NC_CONFIG=1` in
-the environment and `"logical_nc_config": 1` in `additional_config`. The
-workers log `Neuron HBM: 1.70 GiB used, 10.30 GiB free (trn2, LNC 1)` after the
-weights load, and every engine ran on the V2 Neuron model runner. Neither log
-has an `[lnc1-fallback]` line. TP 8 uses 8 of the 128 logical NeuronCores of
-the instance at LNC 1. The CPU unit tests ran in the same image with
-`VLLM_NEURON_CPU_MODE=1` and `VLLM_NEURON_BACKEND` unset, which selects
-`neuron_native`.
+Checkpoint revision `4f086c08c1e0f07bdc50ca25125dbbf7475d21da` for the tests
+and the server; every engine ran on the V2 Neuron model runner.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, no checkpoint | 51 passed, 0 failed, 0 skipped (35 `test_loading.py`, 12 `test_components.py`, 4 `test_tiny_e2e.py`) |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 7 and 12 tokens × 16 greedy tokens | PASSED in 766.9 s, on the per-prompt two-way check (2/2 prompts within the bounds, no argmax divergence) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 3,972.7 s, on the per-prompt two-way check (2/2 prompts within the bounds in all 4 rows, no argmax divergence) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/mamba2`, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed (3/3 prompts), 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server: one 1,462-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,462 prompt tokens in one prefill step, 512 completion tokens (1,974 of the 2,048 positions), `finish_reason` `length`, 366.2 s |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 7 and 12 tokens × 16 greedy tokens | PASSED, 2/2 prompts within the bounds |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, 2/2 prompts within the bounds in all 4 rows |
+| `vllm serve` smoke | The serve command under Usage, with the folder installed, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server: one 1,462-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,462 prompt tokens in one prefill step, 512 completion tokens (1,974 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -315,24 +298,12 @@ the instance at LNC 1. The CPU unit tests ran in the same image with
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0070 at token 12 | 0.0087 at token 7 | 0.0087 at token 7 | 0.0087 at token 7 | None in any row (0.0000) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0068 at token 4 | 0.0068 at token 4 | 0.0081 at token 8 | 0.0081 at token 8 | None in any row (0.0000) |
 
-Neuron against the CPU BF16 reference over the 16 generated tokens of each
-prompt (token 0 is the first). For `[4-2048]` the token of each maximum is
-the one in row 0, and rows 1 to 3 have the same maxima. Both cases pass on
-the per-prompt two-way check: 2/2 prompts within every bound, and Neuron's
-argmax equals the reference's at every generated token of every row. The
-aggregate σ-ratio is also within 1.0, at 0.8863 (`[1-2048]`) and 0.9116
-(`[4-2048]`); `agg_bc` is FAIL in both, and `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` are 2/2 in both.
-
-Error against the FP32 reference, max over the 16 generated tokens (the
-`[4-2048]` rows are batch row 0):
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0085 | 0.0054 | 0.64x | 0.0081 | 0.0075 | 0.93x |
-| `[1-2048]` | 2/2 | 0.0062 | 0.0052 | 0.84x | 0.0113 | 0.0109 | 0.96x |
-| `[4-2048]` | 1/2 | 0.0085 | 0.0063 | 0.74x | 0.0081 | 0.0077 | 0.95x |
-| `[4-2048]` | 2/2 | 0.0062 | 0.0048 | 0.77x | 0.0113 | 0.0109 | 0.96x |
+Both cases pass on the per-prompt two-way check against the CPU BF16
+reference: 2/2 prompts within every bound over the 16 generated tokens (token
+0 is the first; the `[4-2048]` peak tokens are those of row 0, and rows 1 to 3
+have the same maxima), with no argmax divergence. The aggregate σ-ratio is
+0.8863 (`[1-2048]`) and 0.9116 (`[4-2048]`), within 1.0, `agg_bc` is FAIL, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases.
 
 #### Serve smoke
 
@@ -342,28 +313,20 @@ Error against the FP32 reference, max over the 16 generated tokens (the
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
 
-A batched request of the three prompts (`max_tokens` 16) returned a prefix of
-the same three texts. The long-prompt smoke checks the token counts and the
-finish reason only; its greedy completion starts
+The long-prompt smoke checks only the token counts and the finish reason; its
+greedy completion starts
 `'\n\nDepot: Quito\n- Day 126: Weighed 955 units of tea. The road'`.
 
 ### Exceptions
 
-- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only. Other TP degrees (built
-  on the meta device at TP 1, 2, 4 and 8, and run at TP 1 and 2 in the CPU unit
-  tests), LNC 2, more than one node, Trn3 and vLLM Neuron versions other than
-  0.32.0.1.3.0 are untested.
-- **Context:** logits are checked on two short prompts (7 and 12 tokens) × 16
-  generated tokens at model length 2,048, batch 1 and batch 4. Longer prompts
-  are untested for accuracy (the long-prompt smoke checks no logits), and so
-  are other model lengths and batch sizes.
+- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only (TP 1, 2 and 4 in CPU unit
+  tests only). LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Context:** two short prompts at model length 2,048, batch 1 and 4. Longer
+  prompts, other model lengths and batch sizes are untested for accuracy.
 - **Not supported:** prefix caching, speculative decoding, quantization, the
   FP8 KV cache, prompt embeddings (all refused), LoRA and data parallelism.
-- **Untested on Neuron:** chunked prefill (CPU unit tests on Model Runner V1
-  only; Model Runner V2 runs a chunked prefill only with segmented prefill),
-  block sizes other than 2,048, non-greedy on-device sampling and async
-  scheduling (off in every run).
-- **Also untested:** checkpoints other than
-  `mistralai/Mamba-Codestral-7B-v0.1` at the pinned revision, and the offline
-  `LLM(...)` example as written.
+- **Untested on Neuron:** chunked prefill (CPU unit tests only), segmented
+  prefill, block sizes other than 2,048, non-greedy sampling, async scheduling.
+- **Also untested:** checkpoints other than `mistralai/Mamba-Codestral-7B-v0.1`
+  at the pinned revision, and the offline `LLM(...)` example as written.
 - **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
