@@ -188,17 +188,16 @@ The integration test reads the checkpoint from `MINICPMV4_7_CHECKPOINT` (a
 local directory with the pinned revision), or downloads the JSON, tokenizer
 and safetensors files of the pinned revision from the HuggingFace Hub (about
 71 GB). It serves the model through vLLM on Neuron at TP 16 with EP 16 and
-LNC 1 on one `trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model
-length, and validates the raw logits of 16 decoded tokens for each of two
-short prompts (6 and 11 tokens) against a HuggingFace reference (`multi_prompt_logit_validation`,
-FP32 and BF16 HF against Neuron) with the template's BF16 tolerance map. The
-reference is the text stack of the checkpoint loaded as the
-`Qwen3_5MoeForCausalLM` of transformers (`load_text_stack_reference` in
-`test/minicpmv4_7_test_utils.py`); it needs about 140 GB of host memory for
-the FP32 pass. Batch 4 runs four copies of each prompt. Each prompt is
-prefilled in one step. The test asserts `result.passed`: every prompt passes
-the two-way check, or the aggregate three-way score passes. Longer prompts,
-up to the 2048-token model length, are untested for accuracy.
+LNC 1 on one `trn2.48xlarge`, batch 1 and batch 4 (four copies of each
+prompt) at a 2048-token model length, and validates the raw logits of 16
+decoded tokens for each of two short prompts (6 and 11 tokens) against FP32
+and BF16 HuggingFace references (`multi_prompt_logit_validation`) with the
+template's BF16 tolerance map. The reference is the text stack of the
+checkpoint loaded as the `Qwen3_5MoeForCausalLM` of transformers
+(`load_text_stack_reference` in `test/minicpmv4_7_test_utils.py`); it needs
+about 140 GB of host memory for the FP32 pass. The test asserts
+`result.passed`: every prompt passes the two-way check, or the aggregate
+three-way score passes.
 
 ```bash
 MINICPMV4_7_CHECKPOINT=/data/minicpm-v-4.7-35b-a3b \
@@ -207,10 +206,9 @@ VLLM_ENGINE_READY_TIMEOUT_S=18000 NEURON_LIBTORCH_COMPILATION_TIMEOUT=7200 \
     -v -s --timeout=10800
 ```
 
-The test registers the factory and the config class itself (it does not need
-the `pip install`). The registration reaches the engine processes through the
-`fork` start method, so the test fails if `VLLM_WORKER_MULTIPROC_METHOD`
-selects another one.
+The test registers the factory and the config class itself, so it needs no
+`pip install`; it fails if `VLLM_WORKER_MULTIPROC_METHOD` selects a start
+method other than `fork`.
 
 ### Unit tests (CPU mode)
 
@@ -241,9 +239,9 @@ Result on the 0.32.0.1.3.0 image (host CPU): 47 passed, 0 failed, 0 skipped.
   runs at TP 2 with EP 2 on a checkpoint with an expert intermediate dim of
   128, where the routed experts take the MoE kernel dispatch (`NF.moe_cte`
   in prefill, `NF.moe_block_tkg` for the two decode rows) through the torch
-  paths of those functions. In BF16 at TP 2,
-  the NKI kernels in the simulator (`NKI_SIMULATOR=1`) and the torch paths
-  stay within 5x the HF BF16 error against HF FP32.
+  paths of those functions. In BF16 at TP 2, the NKI kernels in the simulator
+  (`NKI_SIMULATOR=1`) and the torch paths stay within 5x the HF BF16 error
+  against HF FP32.
 - `test_tiny_e2e.py` (2 tests): a tiny checkpoint through `LLM(...)` on Model
   Runner V2 at TP 2, without and with expert parallelism: two prompts (37 and
   42 tokens) prefilled and decoded together, 4 greedy tokens each, the raw
@@ -287,10 +285,10 @@ The checkpoint is `openbmb/MiniCPM-V-4.7-35B-A3B` at revision
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 47 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 16 with EP 16, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED in 594 s, per-prompt two-way check 2/2 prompts |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 745 s, per-prompt two-way check 2/2 prompts |
+| `test_model_accuracy[1-2048]` | TP 16 with EP 16, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, per-prompt two-way check 2/2 prompts |
 | `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed, 3 of 3 prompts, 32 completion tokens each |
-| `vllm serve` long-prompt smoke | The same server, one 1,456-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,456 prompt and 512 completion tokens (1,968 of the 2,048 positions), `finish_reason` `length`, 18.4 s |
+| `vllm serve` long-prompt smoke | The same server, one 1,456-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,456 prompt and 512 completion tokens (1,968 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -298,30 +296,13 @@ The checkpoint is `openbmb/MiniCPM-V-4.7-35B-A3B` at revision
 |---|---|---|---|---|---|---|---|
 | `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0126 at token 15 | 0.0182 at token 4 | 0.0493 at token 12 | 0.0827 at token 5 | 0.0000 (none) |
 | `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0167 at token 12 | 0.0195 at token 0 | 0.0329 at token 0 | 0.0387 at token 0 | 0.0000 (none) |
-| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0215 at row 2, token 15 | 0.0332 at row 0, token 15 | 0.0502 at row 2, token 12 | 0.0878 at row 0, token 5 | 0.0000 (token 2 in rows 0, 1 and 3) |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0215 at row 2, token 15 | 0.0332 at row 0, token 15 | 0.0502 at row 2, token 12 | 0.0878 at row 0, token 5 | 0.0000 (a tie at token 2 in rows 0, 1 and 3) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0115 at row 2, token 12 | 0.0195 at row 0, token 0 | 0.0329 at row 0, token 0 | 0.0387 at row 0, token 0 | 0.0000 (none) |
 
 Neuron against the CPU BF16 reference; token 0 is the first generated token.
-Both cases pass on the per-prompt two-way check (2/2 prompts within
-`TOL_MAP`, no argmax divergence beyond 1 BF16 ULP). The aggregate σ-ratio is
-0.7804 in `[1-2048]` and 0.8159 in `[4-2048]` (≤ 1.0), and `agg_bc` is FAIL
-in both. In `[4-2048]`, rows 0, 1 and 3 of prompt 1 pick a different greedy
-token from the reference at generated token 2, where the Neuron logits of the
-two tokens are equal (Δ 0.0000); the check continues along the reference
-tokens. Row 2, and the same token in `[1-2048]`, pick the reference token.
-The 4 rows of prompt 1 reach Max All 0.0847 to 0.0878; the 4 rows of prompt 2
-have the same maxima, except K5 (0.0111 to 0.0115).
-
-Error against the FP32 reference, max over the 16 generated tokens (batch row
-0 for `[4-2048]`); `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both
-cases:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0912 | 0.0331 | 0.36x | 0.0536 | 0.0435 | 0.81x |
-| `[1-2048]` | 2/2 | 0.0377 | 0.0249 | 0.66x | 0.0588 | 0.0429 | 0.73x |
-| `[4-2048]` | 1/2 | 0.0912 | 0.0331 | 0.36x | 0.0536 | 0.0435 | 0.81x |
-| `[4-2048]` | 2/2 | 0.0377 | 0.0248 | 0.66x | 0.0588 | 0.0429 | 0.73x |
+Both cases pass on the per-prompt two-way check (2/2 prompts), with the
+aggregate σ-ratio at 0.7804 in `[1-2048]` and 0.8159 in `[4-2048]` (≤ 1.0),
+`agg_bc` FAIL, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 2/2 in both.
 
 #### Serve smoke
 
@@ -331,11 +312,9 @@ cases:
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `'\n    if n == 0:\n        return 0\n    elif n == 1:\n        re'` |
 
-One batched request with the three prompts (`max_tokens` 16) returns a prefix
-of the same text for each. The long-prompt smoke (a synthetic ledger of 45
-trade records and a request for a report) checks the lengths and the finish
-reason only; its completion starts
-`'\n\n</think>\n\n# Depot Trade Ledger Summary Report\n\nThis report'`.
+The long-prompt smoke (a synthetic ledger of 45 trade records and a request
+for a report) checks the lengths and the finish reason only; its completion
+starts `'\n\n</think>\n\n# Depot Trade Ledger Summary Report\n\nThis report'`.
 
 ### Model configuration
 
@@ -343,38 +322,29 @@ The architecture class is `MiniCPMV4_7ForConditionalGeneration`
 (`src/factory.py` validates the config and builds `src/model.py`). At TP 16
 each rank holds 1 query head of the attention layers (each of the 2 KV heads
 is on 8 ranks), 1 GDN key head and 2 GDN value heads, 16 of the 256 experts
-(EP 16), 32 of the 512 shared-expert channels and 15,509 vocabulary rows.
-vLLM Neuron reports 4.14 GiB of model weights on each rank, of the 12 GiB of
-HBM per rank at LNC 1. The recurrent state of a GDN layer takes one
-134,144-byte page per request on each rank (a BF16 conv state and an fp32
-delta-rule state). At LNC 1 the routed experts run the torch paths of
-`NF.moe_cte` and `NF.moe_block_tkg`: the BF16 kernels behind them need 2
-cores, and the run logs `[lnc1-fallback]` for `moe_cte.shard_on_block` and
-`moe_block_tkg`. The tested configuration is a 2,048-token model length and
-batched-token limit (single-step prefill), one 2,048-token prefill bucket,
-decode buckets of 1 and 4 sequences, greedy on-device sampling, and prefix
-caching and asynchronous scheduling off.
+(EP 16), 32 of the 512 shared-expert channels and 15,509 vocabulary rows. The
+recurrent state of a GDN layer takes one 134,144-byte page per request on
+each rank. At LNC 1 the routed experts run the torch paths of `NF.moe_cte` and
+`NF.moe_block_tkg`, because the BF16 kernels behind them need 2 cores. The
+tested configuration is a 2,048-token model length and batched-token limit
+(single-step prefill), one 2,048-token prefill bucket, decode buckets of 1 and
+4 sequences, greedy on-device sampling, and prefix caching and asynchronous
+scheduling off.
 
 ### Exceptions
 
-- **Other parallel layouts:** TP degrees other than 16, TP 16 without EP,
-  LNC 2 (where the BF16 MoE kernels can run) and more than one node are
-  untested on device; TP 1 and 2 run only in the CPU unit tests, on tiny
-  random-weight checkpoints.
-- **Trn3 and other plugin versions:** untested.
-- **Context:** logits are checked on two short prompts (6 and 11 tokens)
-  with 16 generated tokens at a 2,048-token model length. The 1,456-token
-  serve smoke checks only the lengths and the finish reason. Logit accuracy at
-  longer prompts, and model lengths above 2,048 (the config allows 262,144
-  positions), are untested.
-- **Not supported:** images and video, quantization and the FP8 KV cache,
-  prefix caching and speculative decoding (each refused by the factory),
-  LoRA and data parallelism.
-- **Untested on Neuron:** chunked prefill with segmented prefill, prompt
-  embeddings, non-greedy sampling, batch sizes other than 1 and 4. The state
-  hand-off between two prefill chunks runs only in the CPU unit tests.
-- **Also untested:** checkpoints other than `openbmb/MiniCPM-V-4.7-35B-A3B` at
-  the pinned revision, and the offline `LLM(...)` example as written; the
-  integration test builds `LLM(...)` with the same parallelism, length and
-  LNC arguments.
-- **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
+- **Parallelism:** only TP 16 with EP 16 at LNC 1 on one node ran on device;
+  other TP degrees, TP 16 without EP, LNC 2 and more than one node are untested.
+- **Context:** logits are validated for two short prompts at a 2,048-token
+  model length; longer prompts and model lengths above 2,048 (the config allows
+  262,144 positions) are untested.
+- **Not supported:** quantization, the FP8 KV cache, prefix caching and
+  speculative decoding (each refused by the factory); images and video, LoRA,
+  data parallelism.
+- **Untested on Neuron:** chunked prefill with segmented prefill (the CPU unit
+  tests run a two-chunk prefill), prompt embeddings, non-greedy sampling, batch
+  sizes other than 1 and 4.
+- **The offline `LLM(...)` example** was not run as written; the integration
+  test builds `LLM(...)` with the same parallelism, length and LNC arguments.
+- **Not covered:** Trn3, other plugin versions, checkpoints other than the
+  pinned revision, dataset evaluation, performance.
