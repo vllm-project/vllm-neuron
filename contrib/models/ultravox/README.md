@@ -226,18 +226,17 @@ assembled decoder on the CPU fallback paths.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `fixie-ai/ultravox-v0_4` at the pinned revision
-`335521c44228935b20fd87e43b4453ae93f30658`. After the weights load, each of
-the 8 ranks uses 1.87 GiB of its 12 GiB of HBM.
+`335521c44228935b20fd87e43b4453ae93f30658`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU, `ULTRAVOX_CHECKPOINT_DIR` set to the pinned snapshot | 25 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (7 and 12 tokens) × 16 greedy tokens | PASSED in 129.0 s, on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED in 183.5 s, on the per-prompt two-way check (2/2 prompts) |
-| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,454-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,454 prompt tokens, 512 completion tokens (1,966 of the 2,048 positions), `finish_reason` `length`, 4.5 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 25 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (7 and 12 tokens) × 16 greedy tokens | PASSED, 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts |
+| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed, 3 of 3 prompts, 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,454-token prompt (a synthetic ledger of 54 trade records), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,454 prompt tokens, 512 completion tokens (1,966 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -248,80 +247,45 @@ the 8 ranks uses 1.87 GiB of its 12 GiB of HBM.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0080 at token 9 | 0.0088 at token 12 | 0.0105 at token 15 | 0.0105 at token 15 | 0.0000 (no divergence) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0072 at token 15 | 0.0075 at token 11 | 0.0120 at token 12 | 0.0146 at token 12 | 0.0000 (no divergence) |
 
-Tokens are generated tokens (0 is the first). `[4-2048]` validates 64
-tokens per prompt (4 rows × 16), and all 4 rows give the values of
-`[1-2048]`. Both cases passed on the per-prompt two-way check, with both
-prompts within every bound; the test asserts `result.passed` and no
-additional per-prompt check. The aggregate figures do not decide the pass.
-In both cases `agg_sigma_ratio` is 1.0393 (above 1.0); `agg_bc`,
-`agg_l2_1.2x`, `agg_l2_1.5x` and `agg_linf_1.2x` failed and `agg_linf_1.5x`
-passed; `pp_max_linf_1.5x` is 2/2 and `pp_max_l2_1.5x` is 1/2.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0081 (tokens 12 and 14) | 0.0096 (token 14) | 1.19x | 0.0143 (token 9) | 0.0143 (token 9) | 1.00x |
-| `[1-2048]` | 2/2 | 0.0074 (token 5) | 0.0103 (token 12) | 1.39x | 0.0132 (token 12) | 0.0258 (token 12) | 1.95x |
-| `[4-2048]` | 1/2 | 0.0081 (tokens 12 and 14) | 0.0096 (token 14) | 1.19x | 0.0143 (token 9) | 0.0143 (token 9) | 1.00x |
-| `[4-2048]` | 2/2 | 0.0074 (token 5) | 0.0103 (token 12) | 1.39x | 0.0132 (token 12) | 0.0258 (token 12) | 1.95x |
-
-Prompt 2's L2 ratio comes from generated token 12, where the Bhattacharyya
-coefficient of the two error distributions is 0.9062 (0.9855 to 0.9998 at
-its other tokens); the top-K errors at that token (K1000 0.0120, All 0.0146)
-are within the bounds and the argmax matches the reference.
+Against the CPU BF16 reference (token N is the N-th generated token, 0 the
+first; the maxima are the same in all 4 rows of `[4-2048]`), both cases pass
+on the per-prompt two-way check (2/2 prompts), while the aggregate σ-ratio is
+1.0393 (> 1.0) and `agg_bc` is FAIL. `pp_max_linf_1.5x` is 2/2 and
+`pp_max_l2_1.5x` is 1/2 in both cases.
 
 #### Serve smoke
 
 | Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' a city of romance, art, fashion, and cuisine. Paris is a mu'` |
-| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output, 39 characters) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
 | `def fibonacci(n):` | `' \n    """Return the nth Fibonacci number."""\n    if n <= 0: '` |
 
-The long-prompt completion starts
-`' \nDepot in Quito:\n- On day 126, the depot in Quito weighed 9'` and lists
-records under depot headings. Its content is not checked against a
-reference: of the five record lines in the recorded first 400 characters,
-three copy prompt records (1, 13 and 49) and two alter the day or the depot
-of a record, and the recorded last 200 characters repeat one line.
+The long-prompt smoke checks the lengths and the finish reason only; its
+completion starts `' \nDepot in Quito:\n- On day 126, the depot in Quito weighed 9'`
+and lists records under depot headings, some copied from the prompt and some
+with an altered day or depot.
 
 ### Model configuration
 
 The architecture class is `UltravoxModel` (`src/factory.py` validates the
 config and builds the BF16 text decoder of `src/model.py`). It is a dense
-model, run with tensor parallelism only: TP 8 at LNC 1 on one
-`trn2.48xlarge`, a model length of 2048 with a matching 2048-token
-batched-token limit (one prefill step per prompt), `--max-num-seqs` 1 or 4
-with one decode bucket of that size, and prefix caching off. The BF16 text
-weights are about 16 GB; at TP 8 each rank uses 1.87 GiB of HBM after they
-load.
+model, run with tensor parallelism only: TP 8 at LNC 1, a 2048-token model
+length and batched-token limit, `--max-num-seqs` 1 or 4, and prefix caching
+off. The BF16 text weights are about 16 GB.
 
 ### Exceptions
 
-- **Not implemented:** audio input. vLLM's Ultravox processor writes the audio
-  token id 128256, which equals the text vocabulary size, into every audio
-  prompt, and the vLLM Neuron 0.32.0.1.3.0 model runner rejects token ids
-  outside `[0, vocab_size)`; the plugin also sizes the encoder cache from its
-  own model registry.
-- **Not supported (the config, the factory or the model raises an error):**
-  quantization other than BF16, the FP8 KV cache, speculative decoding, a text
-  LoRA of rank above 0, prompt embeddings, and chunked prefill without
-  segmented prefill (`--max-num-batched-tokens` below `--max-model-len`). The
-  vLLM Neuron model runner also rejects prefix caching without segmented
-  prefill.
-- **Context length:** logit accuracy is validated up to 28 positions (12 + 16)
-  only. The long-prompt smoke reaches 1,966 positions with no reference check;
-  logit accuracy at longer contexts and model lengths other than 2,048 (up to
-  131,072) are untested.
-- **Untested setups:** TP other than 8 on Neuron (TP 2 runs only in the CPU
-  unit tests), LNC 2, Trn3, more than one node, data parallelism, vLLM Neuron
-  versions other than 0.32.0.1.3.0, and checkpoints whose text decoder loads
-  from `text_model_id`.
-- **Untested features:** segmented prefill and prefix caching on a device,
-  vLLM LoRA adapters, logit-test batch sizes other than 1 and 4, and
-  non-greedy sampling.
-- **Not run:** `/v1/chat/completions` and the chat template, the `LLM(...)`
-  example as written, a dataset accuracy evaluation, latency and throughput.
-  The serve outputs are not checked against a reference.
+- **Audio input is not implemented.** vLLM's Ultravox processor puts token id
+  128256 (the vocabulary size) in audio prompts, which the model runner rejects.
+- **Not supported (raises an error):** quantization other than BF16, the FP8 KV
+  cache, speculative decoding, a text LoRA, prompt embeddings, and chunked
+  prefill without segmented prefill.
+- **Untested on a device:** segmented (chunked) prefill, prefix caching (which
+  needs segmented prefill), vLLM LoRA adapters, and non-greedy sampling.
+- **Context:** logits are validated up to 28 positions and the long-prompt smoke
+  reached 1,966; longer contexts and other model lengths are untested.
+- **Parallelism and versions:** TP other than 8 on a device, LNC 2, Trn3, more
+  than one node, data parallelism, and other vLLM Neuron versions.
+- **Not run:** `/v1/chat/completions`, the `LLM(...)` example as written, a
+  dataset evaluation, performance, and `text_model_id` checkpoints on a device.
