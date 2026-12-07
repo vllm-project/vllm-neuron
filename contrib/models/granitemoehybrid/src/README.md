@@ -155,12 +155,13 @@ validation report has the results on vLLM Neuron 0.32.0.1.3.0.
 ## Configurations the factory rejects
 
 `_validate_config` raises `ValueError` for a checkpoint dtype other than BF16
-(a config without a dtype, as the pinned one, is accepted), layer types other than `mamba` and
-`attention`, a model without both layer types, a `position_embedding_type`
-other than `nope`, `mamba_n_groups` other than 1, `mamba_proj_bias=True`,
-`mamba_conv_bias=False`, a `time_step_limit` other than `(0.0, inf)`,
-`attention_bias=True`, a `hidden_act` other than `silu`, no experts, a
-`quantization_config`, and a `neuron_config` quantization other than `bf16`.
+(a config without a dtype, like the pinned one, is accepted), layer types
+other than `mamba` and `attention`, a model without both layer types, a
+`position_embedding_type` other than `nope`, `mamba_n_groups` other than 1,
+`mamba_proj_bias=True`, `mamba_conv_bias=False`, a `time_step_limit` other
+than `(0.0, inf)`, `attention_bias=True`, a `hidden_act` other than `silu`, no
+experts, a `quantization_config`, and a `neuron_config` quantization other
+than `bf16`.
 `_validate_engine_config` raises `ValueError` for a KV cache dtype other than
 `auto` and `bfloat16`, a serving dtype other than bfloat16, prefix caching, a
 speculative config, `kv_segment_size_buckets`, and a `max_num_batched_tokens`

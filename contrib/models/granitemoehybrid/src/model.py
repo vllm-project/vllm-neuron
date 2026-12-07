@@ -35,9 +35,9 @@ NUMERICS:
   The weights and the activations are bfloat16, as in the HF reference loaded
   in bfloat16. float32 is used where the HF reference uses it: the RMS norm
   statistics, the router softmax, the SSD scan and its state, and the gated
-  RMSNorm after the scan. The conv sums its taps in float32 and rounds to
-  bfloat16 with the bias, then the SiLU runs in bfloat16, as the bfloat16 HF
-  conv does. ``dt + dt_bias`` and its softplus are bfloat16, as in HF.
+  RMSNorm after the scan. The conv sums its taps and the bias in float32 and
+  rounds to bfloat16, then the SiLU runs in bfloat16, as the bfloat16 HF conv
+  does. ``dt + dt_bias`` and its softplus are bfloat16, as in HF.
 """
 
 import math
