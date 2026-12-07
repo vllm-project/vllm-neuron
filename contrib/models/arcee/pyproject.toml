@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``arcee_neuron`` package and registers
+# ArceeForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/arcee
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-arcee"
+version = "0.1.0"
+description = "Arcee (ArceeForCausalLM, AFM-4.5B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+arcee_neuron = "arcee_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"arcee_neuron" = "src"}
+packages = ["arcee_neuron"]

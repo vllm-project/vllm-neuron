@@ -1,0 +1,23 @@
+# Installs this folder's src/ as the ``lfm2_neuron`` package and registers
+# Lfm2ForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/lfm2
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-lfm2"
+version = "0.1.0"
+description = "LFM2 (Lfm2ForCausalLM, LFM2-1.2B) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+lfm2_neuron = "lfm2_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"lfm2_neuron" = "src"}
+# src/kernels holds the short-convolution NKI kernel.
+packages = ["lfm2_neuron", "lfm2_neuron.kernels"]
