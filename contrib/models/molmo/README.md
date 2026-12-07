@@ -235,25 +235,19 @@ This folder has no module tests.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `allenai/Molmo-7B-D-0924` at the pinned revision
-`cab33fb7f1a40091911f81165f8481920621948f`. The tests read a local snapshot
-of that revision (`MOLMO_CHECKPOINT_PATH`), and the server loaded the Hub id
-with `--revision`. TP 4 uses 4 of the 128 logical NeuronCores of the
-instance. The integration test and the server also ran with
-`NEURON_LOGICAL_NC_CONFIG=1` and `VLLM_NEURON_BACKEND=neuron_native` in the
-environment. After the weights load, each of the 4 ranks uses 3.55 GiB of its
-12 GiB of HBM. neuronx-cc runs at the default `-O2`, with the per-graph policy
-of the model on, which compiles the decode graph at `-O3`.
+Checkpoint `allenai/Molmo-7B-D-0924` at revision
+`cab33fb7f1a40091911f81165f8481920621948f`: a local snapshot for the tests
+(`MOLMO_CHECKPOINT_PATH`), and the Hub id with `--revision` for the server.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU (default `neuron_native` route), `MOLMO_CHECKPOINT_PATH` set to the pinned snapshot | 42 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling | PASSED in 178.3 s (73.9 s of graph compilation), on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 278.4 s (79.4 s of graph compilation), on the per-prompt two-way check (2/2 prompts) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/molmo`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 21.3 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `neuron_native` backend, `MOLMO_CHECKPOINT_PATH` set to the pinned snapshot | 42 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens | PASSED: 2/2 prompts within the two-way bounds, aggregate σ-ratio 1.0090 > 1.0, `pp_max_linf_1.5x` 2/2, `pp_max_l2_1.5x` 2/2 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED: 2/2 prompts within the two-way bounds, aggregate σ-ratio 1.0203 > 1.0, `pp_max_linf_1.5x` 2/2, `pp_max_l2_1.5x` 2/2 |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed, 3 of 3 prompts, 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -264,85 +258,36 @@ of the model on, which compiles the decode graph at `-O3`.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0131 at token 10 | 0.0213 at token 13 | 0.0325 at token 3 | 0.0130 at token 3 | 0.0000 (no divergence) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0221 at token 14 | 0.0201 at token 8 | 0.0245 at token 15 | 0.0114 at token 0 | 0.0000 (no divergence) |
 
-Tokens are generated tokens (0 is the first). All 4 batch rows of `[4-2048]`
-give the same values (64 tokens per prompt, 4 × 16). Both cases passed on the
-per-prompt two-way check, with both prompts within every bound, not on the
-aggregate score: `agg_sigma_ratio` is 1.0090 (`[1-2048]`) and 1.0203
-(`[4-2048]`), above 1.0, and `agg_bc` failed in both. `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` are 2/2 in both cases; the test asserts only
-`result.passed`. At generated token 14 of prompt 2, the Neuron greedy token is
-not the FP32 greedy token (`'.'`) in either case; the argmax divergence
-against the CPU BF16 reference there is 0.0000, and the validation continues
-along the FP32 sequence for token 15.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0212 (token 12) | 0.0186 (token 12) | 0.88x | 0.0200 (token 1) | 0.0225 (token 1) | 1.13x |
-| `[1-2048]` | 2/2 | 0.0138 (token 6) | 0.0144 (token 0) | 1.04x | 0.0135 (token 6) | 0.0133 (token 6) | 0.98x |
-| `[4-2048]` | 1/2 | 0.0212 (token 12) | 0.0178 (tokens 12 and 15) | 0.84x | 0.0200 (token 1) | 0.0206 (token 1) | 1.03x |
-| `[4-2048]` | 2/2 | 0.0138 (token 6) | 0.0144 (token 0) | 1.04x | 0.0135 (token 6) | 0.0133 (token 6) | 0.98x |
-
-Per token, the largest ratio is the L2 error at generated token 2 of prompt 2
-(1.85x in `[1-2048]`, 2.78x in `[4-2048]`), where the CPU BF16 L2 error is
-0.0020, the smallest of that prompt.
+Neuron against the CPU BF16 reference (FP32 baseline); token 0 is the first
+generated token, and the values of `[4-2048]` are the same in all 4 rows.
+Both cases pass on the per-prompt two-way check (2/2 prompts within every
+bound), not on the aggregate σ-ratio, 1.0090 (`[1-2048]`) and 1.0203
+(`[4-2048]`) > 1.0; `agg_bc` fails in both cases, and `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` are 2/2 in both cases.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt; the first 60 characters of each output:
-
-| Prompt | Output (first 60 characters) |
+| Prompt | Start of the completion (first 60 characters) |
 |---|---|
 | `The capital of France is` | `" Paris. It's a major European city known for its iconic land"` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output, 32 characters) |
 | `def fibonacci(n):` | `' \n    if n < 0: \n        return "Invalid input" \n    elif n '` |
 
-The long-prompt completion starts
-`' To write a detailed report summarizing the ledger by depot,'` and goes on
-with a Markdown table of the records (depot, day, units and notable events).
-That smoke checks only the token counts and the finish reason, and the serve
-outputs are not checked against a reference.
+The long-prompt smoke (a synthetic ledger of 46 trade records and a request
+for a report) checks only the token counts and the finish reason; its
+completion starts `' To write a detailed report summarizing the ledger by depot,'`.
 
 ### Exceptions
 
-- **Image input.** The vision backbone (ViT, attention pooling, projector) is
-  not implemented, and the 128 extra embedding rows of the image tokens are
-  not loaded. A request with an image is not supported. A prompt that holds
-  an image token (ids 152064 to 152068, for example the text `<im_patch>`) is
-  not supported either: the vLLM Neuron model runner raises a `ValueError`
-  for a token id at or above `vocab_size` (152064).
-- **Other tensor-parallel sizes.** TP 4 is the only TP degree that the model
-  accepts for this checkpoint: the TP degree must divide the 28 Q heads and
-  give one KV head to each rank.
-- **LNC 2, Trn3, more than one node, and other plugin versions** are
-  untested.
-- **Contexts longer than the tested prompts.** The logit test validates
-  prompts of 6 and 11 tokens with 16 generated tokens (26 positions at most)
-  under a 2,048-token `max_model_len`. The long-prompt serve smoke reaches
-  1,959 positions and checks only the prompt and completion lengths, not the
-  output. Logit accuracy past 26 positions, up to the 2,048 positions, is
-  untested.
-- **Context beyond 2,048 tokens.** `max_position_embeddings` is 4,096, and
-  every length above 2,048 is untested.
-- **Chunked and segmented prefill.** Every device test sets
-  `max_num_batched_tokens` to `max_model_len`, so each prompt prefills in one
-  step. The segmented prefill path runs only in the CPU test. Without
-  segmented prefill, the factory rejects `max_num_batched_tokens` below
-  `max_model_len`.
-- **Prefix caching** is untested; every test turns it off.
-- **Quantization.** BF16 compute only. The factory rejects quantization and
-  an FP8 KV cache.
-- **Sampling.** The logit test uses greedy on-device sampling (`"all_greedy":
-  true`), and the serve smoke uses `temperature` 0; non-greedy sampling and
-  async scheduling are untested.
-- **Chat template.** The tests send raw prompts. A chat request through the
-  checkpoint's chat template is untested.
-- **Batch sizes other than 1 and 4**, and the offline `LLM(...)` example as
-  written (`[4-2048]` builds an equivalent engine from the local snapshot),
-  are untested.
-- **Prompt embeddings, LoRA, speculative decoding, dataset evaluation and
-  performance figures.** The factory rejects prompt embeddings, the model
-  rejects speculative decoding, and the rest are untested.
+- **Image input:** not implemented; the model runner raises a `ValueError` for
+  a prompt with an image token (ids 152064 to 152068, such as `<im_patch>`).
+- **Parallelism, hardware, versions:** the model accepts only TP 4 for this
+  checkpoint; LNC 2, Trn3, multi-node and other plugin versions are untested.
+- **Context and batch:** logits are checked up to 26 positions at batch 1 and
+  4; longer contexts, other batch sizes and lengths above 2,048 are untested.
+- **Not supported:** quantization, an FP8 KV cache and prompt embeddings (the
+  factory rejects them) and speculative decoding (the model rejects it).
+- **Untested:** prefix caching, chunked or segmented prefill (CPU unit test
+  only), LoRA, non-greedy sampling, async scheduling and chat-template prompts.
+- **No dataset evaluation and no performance figures.** The `LLM(...)` example
+  as written is not run; `[4-2048]` builds an equivalent engine.
