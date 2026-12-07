@@ -41,12 +41,10 @@ text positions, which give the same rotation as M-RoPE for text input.
 `pip uninstall vllm-neuron-contrib-cohere-compass` removes the registration.
 
 The tested configuration is tensor parallelism 8 at LNC 1 on one
-`trn2.48xlarge`: 8 physical NeuronCores with 12 GiB of HBM each, and 2 Q
-heads, 1 KV head and about 0.62 GB of BF16 weights on each rank (the LM head
-is a separate vocabulary-sharded copy of the tied embedding). LNC 1 is the
-default of vLLM Neuron 0.32.0.1.3.0; the commands set it with the top-level
-`"logical_nc_config": 1` key of `--additional-config` so that an inherited
-`NEURON_LOGICAL_NC_CONFIG` does not change it.
+`trn2.48xlarge` (8 of the 128 logical NeuronCores; 2 Q heads and 1 KV head on
+each rank). LNC 1 is the default of vLLM Neuron 0.32.0.1.3.0; the commands set
+it with the top-level `"logical_nc_config": 1` key of `--additional-config` so
+that an inherited `NEURON_LOGICAL_NC_CONFIG` does not change it.
 
 ### Serve with the OpenAI-compatible server
 
@@ -218,12 +216,10 @@ its `fusion_config`, because a second load of the fused vision patch
 embedding in one process raises; the fusion does not change the text logits
 (`test/unit/test_tiny_e2e.py`).
 
-The test registers the factory itself, so it needs no `pip install`. vLLM's
-engine-core and worker processes inherit that registration only through the
-default `fork` start method, so the test stops early when
-`VLLM_WORKER_MULTIPROC_METHOD` names another method. Collect one contrib model
-folder per pytest invocation, or pass `--import-mode=importlib`. `--timeout`
-comes from the `pytest-timeout` plugin.
+The test registers the factory itself, so it needs no `pip install`; it stops
+early when `VLLM_WORKER_MULTIPROC_METHOD` names a start method other than
+`fork`. Collect one contrib model folder per pytest invocation, or pass
+`--import-mode=importlib`. `--timeout` comes from the `pytest-timeout` plugin.
 
 ### Unit tests (CPU mode)
 
@@ -276,20 +272,18 @@ are in `test/unit/test_components.py`.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `CohereLabs/North-Micro-Vision-Instruct` at the pinned revision
-`fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40`. TP 8 at LNC 1 uses 8 of the 128
-logical NeuronCores; each rank holds 0.58 GiB of weights of its 12 GiB of
-HBM.
+Checkpoint revision `fa548d9aa62c1220bfd21fc6cfc465f1bd2a1a40`, for the tests
+and the server.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` on the host CPU | 38 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-8192]` | TP 8, LNC 1, BF16, batch 1, model length 8,192; prompts of 6, 11 and 4,602 tokens, 16 greedy tokens each, each prompt prefilled in one step | PASSED (237.0 s), two-way validation 3/3 prompts |
-| `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (504.4 s), two-way validation 3/3 prompts |
-| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 7,082-token prompt, `max_tokens` 1024, `temperature` 0, `ignore_eos` | passed: 1,024 completion tokens (8,106 of the 8,192 positions) in 17.1 s, `finish_reason` `length` |
+| `test_model_accuracy[1-8192]` | TP 8, LNC 1, BF16, batch 1, model length 8,192; prompts of 6, 11 and 4,602 tokens, 16 greedy tokens each, each prompt prefilled in one step | PASSED, two-way validation 3/3 prompts |
+| `test_model_accuracy[4-8192]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, two-way validation 3/3 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed, 3 of 3 prompts, 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 7,082-token prompt, `max_tokens` 1024, `temperature` 0, `ignore_eos` | Passed: 1,024 completion tokens (8,106 of the 8,192 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -302,83 +296,50 @@ HBM.
 | `[4-8192]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0109 at token 4 (every row) | 0.0187 at token 1 (every row) | 0.0273 at token 1 (every row) | 0.0296 at token 1 (every row) | 0.0625 (one divergence in each row, at token 1) |
 | `[4-8192]` | 3/3, the 4,602-token weather station log | PASSED | 0.0080 at token 5 (every row) | 0.0080 at token 5 (every row) | 0.0333 at token 5 (every row) | 0.0333 at token 5 (every row) | none |
 
-Both cases passed on the per-prompt two-way check against the CPU BF16
-reference: 3/3 prompts within `TOL_MAP` and the 1 ULP divergence bound (token
-0 is the first generated token). The divergence value is the gap between
-Neuron's logits for its own token and for the reference token; after a
-divergence the validation continues along the reference tokens. The aggregate
-σ-ratio, 0.9838 (`[1-8192]`) and 0.9821 (`[4-8192]`), is also at most 1.0;
-`agg_bc` is FAIL in both cases. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are
-2/3 in both cases; the test does not assert them. The prompt outside them is
-the long prompt, at generated token 5: there Neuron's error against FP32 is
-2.35x that of the CPU BF16 reference in L∞, and 2.37x (`[1-8192]`) or 2.40x
-(`[4-8192]`) in L2. The CPU BF16 error at that token is also the largest of
-the prompt. On the other 15 tokens of the long prompt the ratio is at most
-1.46x.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens of batch row 0):
-
-| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-8192]` | 1/3 | 0.0229 | 0.0147 | 0.64x | 0.0245 | 0.0157 | 0.64x |
-| `[1-8192]` | 2/3 | 0.0270 | 0.0337 | 1.25x | 0.0302 | 0.0317 | 1.05x |
-| `[1-8192]` | 3/3 | 0.0218 | 0.0512 | 2.35x | 0.0172 | 0.0407 | 2.37x |
-| `[4-8192]` | 1/3 | 0.0229 | 0.0147 | 0.64x | 0.0245 | 0.0157 | 0.64x |
-| `[4-8192]` | 2/3 | 0.0270 | 0.0336 | 1.24x | 0.0302 | 0.0319 | 1.06x |
-| `[4-8192]` | 3/3 | 0.0218 | 0.0513 | 2.35x | 0.0172 | 0.0412 | 2.40x |
+Neuron against the CPU BF16 reference (FP32 baseline), 16 generated tokens
+per prompt and batch row (token 0 is the first): both cases pass on the
+per-prompt two-way check, 3/3 prompts within `TOL_MAP` and the 1 ULP
+divergence bound. The aggregate σ-ratio, 0.9838 (`[1-8192]`) and 0.9821
+(`[4-8192]`), is also ≤ 1.0; `agg_bc` fails, and `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` are 2/3 in both cases (the long prompt misses both at
+generated token 5, where Neuron's L∞ error against FP32 is 2.35x that of CPU
+BF16). The prompt 2 divergence at generated token 1 (every row of `[4-8192]`)
+is a logit gap of 0.0625 between Neuron's token and the reference token,
+within 1 BF16 ULP.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt; the first 60 characters of each output:
-
-| Prompt | Output (first 60 characters) |
+| Prompt | Start of the completion (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' located in the capital of France,er France is located in th'` |
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` (the whole output) |
 | `def fibonacci(n):` | `' return n\n\nergebnis = 0\nergebnis = 0\n = 0\n = 0\n = 0\n = 0\nwhi'` |
 
-The long-prompt completion starts
-`' On day 273, the depot in Lima returned 1, the depot in Trom'`.
-
-The requests send the raw prompt without the chat template, and the
-tokenizer adds no `<BOS_TOKEN>` (`add_bos_token` is false in
-`tokenizer_config.json`). The FP32 HF reference of the integration test
-continues its prompts in the same way, for example
-`' blue.er, the sky is blue.er, the sky is blue.'` for `The color of the sky
-is`.
+The long-prompt smoke checks only the token counts and the finish reason; its
+completion starts `' On day 273, the depot in Lima returned 1, the depot in Trom'`.
 
 ### Model configuration
 
-| Item | Value |
-|---|---|
-| Implementation | Text decoder and tied LM head of `CohereCompassForConditionalGeneration`, BF16 |
-| Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (8 of the 128 logical NeuronCores; 2 Q heads and 1 KV head per rank) |
-| Context length | `--max-model-len 8192`; in the integration test, prompts of 6, 11 and 4,602 tokens, plus 16 generated tokens each |
-| Prefill | One step per prompt (segmented prefill off) |
-| Sampling | Greedy on-device sampling (`all_greedy`) |
-| Registration | `pip install -e contrib/models/cohere_compass` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
+The text decoder and tied LM head of `CohereCompassForConditionalGeneration`
+in BF16, at TP 8 and LNC 1 on one `trn2.48xlarge` (8 of the 128 logical
+NeuronCores), with `--max-model-len 8192`, one prefill step per prompt
+(segmented prefill off) and greedy on-device sampling (`all_greedy`). The
+`vllm.general_plugins` entry point registers the model; it is not in
+`vllm_neuron/model/registry.py`.
 
 ### Exceptions
 
-- **Text only.** No image or video input: the vision tower is not loaded, and
-  the factory does not implement vLLM's multimodal interface.
-- **Parallelism and hardware.** Only TP 8 at LNC 1 on Trn2 runs on device.
-  Other TP sizes (TP 2 only in the CPU tests), LNC 2, more than one node, Trn3
-  and other vLLM Neuron versions are untested.
-- **Context length.** Logits are validated up to 4,618 positions (the
-  4,602-token prompt and 16 generated tokens) at an 8,192-token
-  `max_model_len`. The long-prompt smoke reaches 8,106 positions but checks
-  only the token counts. Longer contexts and other model lengths (the config
-  allows 500,000) are untested.
-- **Prefill and caching.** The device test prefills each prompt in one step;
-  chunked and segmented prefill run only in the CPU tests. Prefix caching is
-  untested.
-- **Features.** BF16 weights and KV cache only (no quantization, no FP8 KV
-  cache); no LoRA. Speculative decoding, non-greedy sampling and asynchronous
-  scheduling are untested.
-- **No dataset evaluation and no performance figures.** Batch sizes other than
-  1 and 4, the chat template and `/v1/chat/completions`, and the offline
-  `LLM(...)` example as written (the test builds it with its own registration
-  and a local snapshot) are untested.
+- **Not supported:** image and video input (the vision tower is not loaded),
+  quantization and the FP8 KV cache (both refused), LoRA, pipeline parallelism.
+- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only (TP 2 in CPU tests only).
+  Other TP sizes, LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Context and batches:** logits validated to 4,618 positions at an 8,192-token
+  `max_model_len`, batch 1 and 4. Other lengths (the config allows 500,000) and
+  batch sizes are untested.
+- **Untested on Neuron:** prefix caching, chunked and segmented prefill (CPU
+  tests only), speculative decoding, non-greedy sampling, async scheduling.
+- **Chat template:** untested, as is `/v1/chat/completions`. The smoke sends raw
+  prompts with no `<BOS_TOKEN>`, which the FP32 HF reference continues the same
+  way (`' blue.er, the sky is blue.er, the sky is blue.'` for the sky prompt).
+- **Also untested:** dataset evaluation, performance, and the offline `LLM(...)`
+  example as written (the test builds its own, with its own registration).
