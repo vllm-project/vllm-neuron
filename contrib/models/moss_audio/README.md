@@ -222,18 +222,17 @@ decoder on the CPU paths.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `OpenMOSS-Team/MOSS-Audio-4B-Instruct` at the pinned revision
-`3d06de33e750be89cf13630274d90fcee81d128f`. After the weights load, each of
-the 8 ranks uses 1.03 GiB of its 12 GiB of HBM.
+`3d06de33e750be89cf13630274d90fcee81d128f`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` and `VLLM_NEURON_BACKEND=neuron_native` on the host CPU, with `MOSS_AUDIO_CHECKPOINT_PATH` set to the pinned snapshot | 24 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED in 154.3 s, on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED in 260.1 s, on the per-prompt two-way check (2/2 prompts) |
-| `vllm serve` smoke | After `pip install --no-deps -e contrib/models/moss_audio`, the serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 3.3 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 24 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED, 2/2 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32 | passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server, a 1,447-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -244,30 +243,15 @@ the 8 ranks uses 1.03 GiB of its 12 GiB of HBM.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0065 at token 1 | 0.0066 at token 11 | 0.0073 at token 12 | 0.0089 at token 10 | none |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0072 at token 3 | 0.0098 at token 9 | 0.0131 at token 9 | 0.0128 at token 9 | at token 0 in all 4 rows, gap 0.2500 (within 1 ULP) |
 
-Neuron against the CPU BF16 reference over the 16 generated tokens of each
-prompt (token 0 is the first). All 4 batch rows of `[4-2048]` give the same
-values. Both cases passed on the per-prompt two-way check, with both prompts
-within every bound; the test asserts only `result.passed`. The aggregate
-checks did not pass: `agg_sigma_ratio` is 1.2085 (`[1-2048]`) and 1.2084
-(`[4-2048]`) against 1.0, `agg_bc` failed in both, and `pp_max_linf_1.5x` and
-`pp_max_l2_1.5x` are 1/2 in both. At generated token 0 of prompt 2, Neuron's
-argmax differs from the reference's. The two competing Neuron logits are
-0.2500 apart, within 1 BF16 ULP at their magnitude, and the validation
-continues along the reference tokens.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0077 (token 15) | 0.0118 (token 15) | 1.53x | 0.0075 (token 11) | 0.0121 (token 15) | 1.61x |
-| `[1-2048]` | 2/2 | 0.0271 (token 9) | 0.0323 (token 9) | 1.19x | 0.0275 (token 14) | 0.0320 (token 9) | 1.16x |
-| `[4-2048]` | 1/2 | 0.0077 (token 15) | 0.0118 (token 15) | 1.53x | 0.0075 (token 11) | 0.0121 (token 15) | 1.61x |
-| `[4-2048]` | 2/2 | 0.0271 (token 9) | 0.0323 (token 9) | 1.19x | 0.0275 (token 14) | 0.0320 (token 9) | 1.16x |
-
-Prompt 1 is over the 1.5x ratio of `pp_max_linf_1.5x` and `pp_max_l2_1.5x`,
-with both Neuron maxima at its last generated token (15); prompt 2 is within
-it.
+Both cases passed on the per-prompt two-way check against the CPU BF16
+reference (2/2 prompts within every bound over the 16 generated tokens, token
+0 being the first; all 4 rows of `[4-2048]` give the same values). The
+aggregate criterion did not pass: `agg_sigma_ratio` is 1.2085 (`[1-2048]`)
+and 1.2084 (`[4-2048]`) against 1.0, `agg_bc` failed in both, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 1/2 in both. At generated token 0
+of prompt 2, Neuron's argmax differs from the reference's; the two competing
+Neuron logits are 0.2500 apart, within 1 BF16 ULP at their magnitude, and the
+validation continues along the reference tokens.
 
 #### Serve smoke
 
@@ -277,52 +261,37 @@ it.
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
 | `def fibonacci(n):` | `' \n    if n<0: \n        print("Incorrect input") \n    # First'` |
 
-The long-prompt smoke checks lengths and the finish reason only. Its
-completion starts `' The ledger above contains trade records from a network of d'`
-and then restates the records one by one: the recorded first 400 and last 200
-characters of the completion give record 1, the start of record 2 and
-records 15 to 17, with the values of the prompt.
+The long-prompt smoke checks only the token counts and the finish reason; its
+completion starts `' The ledger above contains trade records from a network of d'`.
 
 ### Model configuration
 
 The architecture class is `MossAudioModel` (`src/factory.py` validates the
-config and builds `src/model.py`), a dense model with tensor parallelism
-only: TP 8 at LNC 1 gives each rank 4 Q heads and 1 KV head, on 8 of the 128
-logical NeuronCores of the instance. The BF16 text decoder and `lm_head` are
-4.41 billion parameters (8.8 GB); after the weights load, each rank uses
-1.03 GiB of the 12 GiB of HBM that a rank has at LNC 1. The tested serving
-configuration is a 2,048-token model length with
-`--max-num-batched-tokens 2048` (one prefill step per prompt), one prefill
-bucket and one decode bucket, prefix caching off and
-`"logical_nc_config": 1`.
+config and builds `src/model.py`), a dense model with tensor parallelism only:
+TP 8 at LNC 1 gives each rank 4 Q heads and 1 KV head, on 8 of the 128 logical
+NeuronCores of the instance. The BF16 text decoder and `lm_head` are 4.41
+billion parameters (8.8 GB). The tested serving configuration is a 2,048-token
+model length with `--max-num-batched-tokens 2048`, one prefill bucket, one
+decode bucket and prefix caching off.
 
 ### Exceptions
 
-- **One tested setup.** TP 8, LNC 1, one `trn2.48xlarge`, vLLM Neuron
-  0.32.0.1.3.0. Other TP degrees, LNC 2, Trn3 and other plugin versions are
-  untested.
-- **Context length.** Logit accuracy is validated up to 27 positions (11 +
-  16) only. The long-prompt smoke reaches 1,959 positions with no reference
-  check; logit accuracy at longer contexts under the 2,048-token
-  `max_model_len` is untested, and so are model lengths above 2,048 (the
-  config allows 40,960).
-- **Per-prompt FP32 checks not asserted.** The test asserts `result.passed`,
-  which passes on the per-prompt two-way check. Prompt 1 is over the 1.5x
-  ratio of `pp_max_linf_1.5x` and `pp_max_l2_1.5x` (see Logit validation).
-- **No audio.** Audio input is not implemented: vLLM Neuron 0.32.0.1.3.0
-  sizes each row of its on-device encoder cache as the text hidden size for a
-  model without a `vision_config`, while a MOSS-Audio row holds the adapter
-  output and 3 DeepStack levels, and it reads a multimodal model's encoder
-  budget from `vllm_neuron.model.registry.get_models()`. A contrib folder
-  changes neither.
-- **Not tested:** quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill on a device, decode context-length buckets, LoRA,
-  speculative decoding, non-greedy on-device sampling, logit-test batch
-  sizes other than 1 and 4, and a dataset accuracy evaluation. The serve
-  outputs are not checked against a reference, and there are no performance
-  figures.
-- **Completions only.** The chat template and `/v1/chat/completions` are
-  untested, as are other MOSS-Audio checkpoints.
-- **Offline example not run as written.** The integration test builds
-  `LLM(...)` with the same TP, LNC, model length and prefill bucket, but from a
-  local snapshot.
+- **Other setups untested:** TP degrees other than 8, LNC 2, Trn3, plugin
+  versions other than 0.32.0.1.3.0, and logit-test batch sizes other than 1
+  and 4.
+- **Context length.** Logit accuracy is validated up to 27 positions (11 + 16);
+  the long-prompt smoke reaches 1,959 with no reference check, and model
+  lengths above 2,048 (the config allows 40,960) are untested.
+- **Not supported:** quantization other than BF16 and the FP8 KV cache (the
+  factory rejects both). **Untested:** prefix caching, segmented (chunked)
+  prefill on a device, decode context-length buckets, LoRA, speculative
+  decoding and non-greedy on-device sampling.
+- **No dataset evaluation and no performance figures.** The serve outputs are
+  not checked against a reference.
+- **No audio input.** The audio encoder, adapter and DeepStack mergers are not
+  implemented: vLLM Neuron 0.32.0.1.3.0 sizes an encoder cache row without a
+  `vision_config` as the text hidden size, while a MOSS-Audio row holds 4 ×
+  2560 values (`src/README.md`, Limits).
+- **Completions only.** The chat template, `/v1/chat/completions`, other
+  MOSS-Audio checkpoints and the offline example as written (the integration
+  test builds `LLM(...)` from a local snapshot) are untested.
