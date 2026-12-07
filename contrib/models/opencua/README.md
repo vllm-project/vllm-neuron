@@ -229,25 +229,19 @@ decoder on the CPU fallback paths.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint: `xlangai/OpenCUA-7B` at the pinned revision
-`a2efb7d2b104d477a4a2666a357e79550a28aafc`. The tests read a local snapshot
-of that revision through `OPENCUA_CHECKPOINT_DIR`. The server ran the command
-under Usage, with the Hub id and `--revision`; the default branch of the Hub
-repository was at the same revision on the run date. TP 4 uses 4 of the 128
-logical NeuronCores of the instance. The integration test and the server
-also ran with `NEURON_LOGICAL_NC_CONFIG=1` and the three timeouts under Usage
-in the environment, at the default compiler level `-O2`. After the weights
-load, each of the 4 ranks uses 3.55 GiB of its 12 GiB of HBM.
+Checkpoint revision `a2efb7d2b104d477a4a2666a357e79550a28aafc`, for the tests
+(a local snapshot) and the server (the Hub id with `--revision`; the default
+branch was at the same revision on the run date).
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` and `VLLM_NEURON_BACKEND=neuron_native` on the host CPU, `OPENCUA_CHECKPOINT_DIR` set to the pinned snapshot | 33 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling, tokenizer mode `opencua` | PASSED in 172.8 s (102.3 s of graph compilation), on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 293.8 s (107.1 s of graph compilation), on the per-prompt two-way check (2/2 prompts) |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/opencua`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,447-token prompt (a synthetic ledger of 46 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length`, 8.3 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 33 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 4, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts of 6 and 11 tokens × 16 greedy tokens, on-device greedy sampling, tokenizer mode `opencua` | PASSED, 2/2 prompts within the bounds |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, 2/2 prompts within the bounds |
+| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Passed, 3 of 3 prompts, 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, one 1,447-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,447 prompt tokens, 512 completion tokens (1,959 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -258,30 +252,13 @@ load, each of the 4 ranks uses 3.55 GiB of its 12 GiB of HBM.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0067 at token 15 | 0.0106 at token 8 | 0.0107 at token 3 | 0.0138 at token 14 | none in any of the 4 rows |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0128 at token 7 | 0.0128 at token 7 | 0.0128 at token 7 | 0.0169 at token 7 | at tokens 5 and 9 in each of the 4 rows, Δ 0.0000 |
 
-Tokens are generated tokens (0 is the first). All 4 batch rows of `[4-2048]`
-give the same values (64 tokens per prompt, 4 × 16). At each divergent token,
-Neuron gives its greedy token and the CPU BF16 argmax the same logit
-(Δ 0.0000, within 1 ULP), so the validation accepts the token and continues
-along the reference sequence. Both cases passed on the per-prompt two-way
-check, with both prompts within every bound. The aggregate `agg_sigma_ratio`
-is 0.9870 (`[1-2048]`) and 0.9814 (`[4-2048]`) against 1.0, `agg_bc` failed
-in both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both; the
-test asserts only `result.passed`.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0142 (token 6) | 0.0136 (token 1) | 0.96x | 0.0315 (token 6) | 0.0296 (token 6) | 0.94x |
-| `[1-2048]` | 2/2 | 0.0615 (token 15) | 0.0592 (token 15) | 0.96x | 0.0991 (token 15) | 0.0975 (token 15) | 0.98x |
-| `[4-2048]` | 1/2 | 0.0142 (token 6) | 0.0144 (token 1) | 1.01x | 0.0315 (token 6) | 0.0278 (token 2) | 0.88x |
-| `[4-2048]` | 2/2 | 0.0615 (token 15) | 0.0599 (token 15) | 0.97x | 0.0991 (token 15) | 0.0980 (token 15) | 0.99x |
+Over 16 generated tokens per prompt (token 0 is the first; the 4 rows of
+`[4-2048]` give the same values), both cases pass on the per-prompt two-way
+check, 2/2 prompts within every bound. The aggregate σ-ratio is 0.9870
+(`[1-2048]`) and 0.9814 (`[4-2048]`) against 1.0, `agg_bc` fails in both
+cases, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both.
 
 #### Serve smoke
-
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt; the first 60 characters of each output:
 
 | Prompt | Output (first 60 characters) |
 |---|---|
@@ -289,10 +266,9 @@ prompt; the first 60 characters of each output:
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output, 32 characters) |
 | `def fibonacci(n):` | `' \n    a = 0\n    b = 1\n    if n < 0: \n        print("Incorrec'` |
 
-The long-prompt completion starts
-`' The ledger above contains a total of 46 records, each detai'`; that smoke
-checks only the token counts and the finish reason. The serve outputs are not
-checked against a reference.
+The long-prompt smoke (a synthetic ledger of 46 trade records and a request
+for a report) checks only the token counts and the finish reason; its
+completion starts `' The ledger above contains a total of 46 records, each detai'`.
 
 ### Model configuration
 
@@ -300,27 +276,21 @@ The architecture class is `OpenCUAForConditionalGeneration`, the
 `architectures` field of the checkpoint (`src/factory.py` validates the config
 and builds the BF16 text decoder of `src/model.py`). The serving
 configuration is TP 4 at LNC 1 on one `trn2.48xlarge` (7 Q heads and 1 KV
-head per rank; each rank holds 3.55 GiB of BF16 weights in its 12 GiB of
-HBM), a 2,048-token model length with a matching batched-token limit
-(one-step prefill), `--max-num-seqs` 1 or 4, prefix caching off, and one
-prefill and one decode bucket.
+head per rank), a 2,048-token model length with a matching batched-token
+limit (one-step prefill), `--max-num-seqs` 1 or 4, prefix caching off, and
+one prefill and one decode bucket.
 
 ### Exceptions
 
-Not tested or not supported:
-
-- Image input (the vision tower is not implemented), and
-  `/v1/chat/completions` with the checkpoint's chat template (only
-  `/v1/completions` runs).
-- TP 1, 2 and 28 (the model accepts them), LNC 2, more than one node, Trn3,
-  and vLLM Neuron versions other than 0.32.0.1.3.0.
-- Logit checks past 16 tokens of the two short prompts (6 and 11 tokens),
-  batch sizes other than 1 and 4, and other model lengths (the checkpoint
-  allows 128,000 positions). The long-prompt serve smoke reaches 1,959 of the
-  2,048 positions and checks only the token counts.
-- Quantization, the FP8 KV cache, prefix caching, segmented (chunked) prefill
-  on a device, LoRA and speculative decoding.
-- Non-greedy on-device sampling, dataset evaluation (for example GSM8K or
-  MMLU) and performance figures.
-- Other OpenCUA checkpoints, and the offline `LLM(...)` example as written
-  (the integration test builds its engine with its own registration).
+- **Image input:** not supported (the vision tower is not implemented). Only
+  `/v1/completions` ran; `/v1/chat/completions` with the chat template is untested.
+- **Device:** TP 4, LNC 1, one `trn2.48xlarge` only. TP 1, 2 and 28 (the model
+  accepts them), LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Context and batches:** logits checked for 16 tokens of two short prompts at batch
+  1 and 4 and model length 2,048; other batch sizes and lengths (up to 128,000) untested.
+- **Features:** quantization and the FP8 KV cache are not implemented; prefix caching,
+  segmented (chunked) prefill (CPU unit tests only), LoRA and speculative decoding are untested.
+- **Not run:** dataset evaluation (for example GSM8K or MMLU), performance
+  figures, non-greedy sampling, and a reference check of the serve outputs.
+- **Also untested:** other OpenCUA checkpoints, and the offline `LLM(...)`
+  example as written (the integration test registers the model itself).

@@ -108,8 +108,6 @@ mode `opencua` with vLLM's `TokenizerRegistry`, and vLLM's HF renderer
 - LM head: a column-parallel linear layer sharded on the vocabulary, then the
   on-device sampler.
 
-The folder imports nothing from another model package.
-
 ## Parallelism
 
 - Tensor parallelism over the Q and KV heads, the MLP intermediate dimension
