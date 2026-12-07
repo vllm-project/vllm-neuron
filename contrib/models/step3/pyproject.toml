@@ -1,0 +1,24 @@
+# Installs this folder's src/ as the ``step3_neuron`` package and registers
+# Step3VLForConditionalGeneration with vLLM in every process (front end, engine
+# core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/step3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-step3"
+version = "0.1.0"
+description = "Step3 (Step3VLForConditionalGeneration) text model contrib for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name and drops one of two plugins with the same name.
+[project.entry-points."vllm.general_plugins"]
+step3_neuron = "step3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"step3_neuron" = "src"}
+packages = ["step3_neuron"]
