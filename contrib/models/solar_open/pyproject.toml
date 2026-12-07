@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``solar_open_neuron`` package and registers
+# SolarOpenForCausalLM with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/solar_open
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-solar-open"
+version = "0.1.0"
+description = "SolarOpenForCausalLM contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+solar_open_neuron = "solar_open_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"solar_open_neuron" = "src"}
+packages = ["solar_open_neuron"]
