@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``pangu_embedded_neuron`` package and
+# registers PanguEmbeddedForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/pangu_embedded
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-pangu-embedded"
+version = "0.1.0"
+description = "openPangu-Embedded (PanguEmbeddedForCausalLM, openPangu-Embedded-7B-V1.1) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+pangu_embedded_neuron = "pangu_embedded_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"pangu_embedded_neuron" = "src"}
+packages = ["pangu_embedded_neuron"]
