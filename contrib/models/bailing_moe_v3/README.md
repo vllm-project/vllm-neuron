@@ -151,7 +151,7 @@ To iterate without Neuron hardware, set `VLLM_NEURON_CPU_MODE=1` (see
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 | Not tested | Not tested |
-| Trn2 | Device results pending (TP 8, LNC 1) | Not tested |
+| Trn2 | Working (TP 8, LNC 1) | Not tested |
 
 The code in this folder has run on 0.32.0.1.3.0 only, in the Neuron Deep
 Learning Container named under Usage: vLLM 0.32.0, transformers 5.17.0,
@@ -166,38 +166,26 @@ known-broken.
 
 No other checkpoint of this architecture was run. `inclusionAI/Ling-3.0-flash`
 is refused: its config has no low-rank query projection (`q_lora_rank`), a
-SwiGLU clamp and an MTP layer. The factory refuses a `quantization_config`, a
-`neuron_config` quantization other than `bf16`, a checkpoint dtype other than
-BF16, tied embeddings, a projection bias, an activation other than SiLU, a
-RoPE type other than `default`, the non-interleaved RoPE layout, an attention
-gate other than `head_wise`, low-rank KDA gates, a KDA decay without a lower
-bound, a router other than `sigmoid`, a non-zero SwiGLU clamp, MTP layers, a
-serving dtype other than BF16, a KV cache dtype or a KDA state cache dtype
-other than the default, prefix caching, segmented prefill, a batched-token
-limit below the model length and speculative decoding. The model refuses a
-tensor-parallel degree that does not divide the 16 heads, the MLP sizes and
-the vocabulary.
+SwiGLU clamp and an MTP layer. [src/README.md](src/README.md) lists every
+configuration that the factory refuses.
 
 ## Testing
 
 ### Integration test
 
 The integration test reads the checkpoint from `BAILING_MOE_V3_CHECKPOINT` (a
-local directory with the pinned revision), or downloads the JSON, Python and
-safetensors files of the pinned revision from the HuggingFace Hub (about
-16 GB). It serves the model through vLLM on Neuron at TP 8 and LNC 1 on one
-`trn2.48xlarge`, batch 1 and batch 4 at a 2048-token model length, and
-validates the raw logits of 16 decoded tokens for each of three prompts (two
-short prompts and one prompt of 1,980 tokens, which crosses 30 boundaries
-between the 64-token KDA prefill chunks) against an independent torch reference of
-the HF model (`multi_prompt_logit_validation`, FP32 and BF16 reference against
-Neuron) with the template's BF16 tolerance map. Batch 4 runs four copies of
-each prompt. Each prompt is prefilled in one step. The test asserts
-`result.passed`: every prompt passes the two-way check, or the aggregate
-three-way score passes. It also asserts, for every prompt, the per-prompt
-checks `pp_max_linf_1.5x` and `pp_max_l2_1.5x`: the largest L∞ and L2 errors
-of the Neuron logits against FP32 are below 1.5x those of the CPU BF16
-reference.
+local directory with the pinned revision), or downloads the pinned revision
+from the HuggingFace Hub (about 16 GB). It serves the model at TP 8 and LNC 1
+on one `trn2.48xlarge`, batch 1 and batch 4 (four copies of each prompt) at a
+2048-token model length, each prompt prefilled in one step, and compares the
+raw logits of 16 decoded tokens for each of three prompts (two short prompts
+and one of 1,980 tokens, which crosses 30 boundaries between the 64-token KDA
+prefill chunks) with the FP32 and BF16 logits of an independent torch
+reference of the HF model, under the template's BF16 tolerance map. It asserts
+`result.passed` (every prompt passes the two-way check, or the aggregate
+three-way score passes) and, for every prompt, `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x`: the largest L∞ and L2 errors of the Neuron logits against
+FP32 are below 1.5x those of the CPU BF16 reference.
 
 ```bash
 BAILING_MOE_V3_CHECKPOINT=/data/Ling-3.0-tiny \
@@ -262,45 +250,84 @@ those files the same module name.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0
-
-Device results pending.
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-05)
 
 #### Environment
 
 | Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
 |---|---|---|---|---|---|---|---|---|
-| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | pending | pending | pending |
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+Checkpoint: `inclusionAI/Ling-3.0-tiny` at revision `9a98e35fe1c9ee255f78dd64771c7ae15a799481`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | Pending |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 3 prompts (6, 11 and 1,980 tokens) × 16 greedy tokens | Pending |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | Pending |
-| `vllm serve` smoke | The serve command under Usage, `/v1/completions`, `temperature` 0, `max_tokens` 32 | Pending |
-| `vllm serve` long-prompt smoke | The same server, one prompt of about 1,470 tokens, `max_tokens` 512, `temperature` 0, `ignore_eos` | Pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU | 59 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 3 prompts (6, 11 and 1,980 tokens) × 16 greedy tokens | PASSED on the aggregate σ-ratio 0.8345 ≤ 1.0, with the asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 3/3; per-prompt two-way check 0/3 |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED on the aggregate σ-ratio 0.8511 ≤ 1.0, with the asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 3/3; per-prompt two-way check 0/3 |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/bailing_moe_v3`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed (3/3 prompts), 32 completion tokens each |
+| `vllm serve` long-prompt smoke | The same server; a 1,465-token prompt (a synthetic ledger of 45 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,465 prompt tokens, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-Pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The color of the sky is` | FAILED | 0.0397 (> 0.03) at token 9 | 0.0784 (> 0.05) at token 4 | 0.0814 (> 0.08) at token 4 | 0.0935 (> 0.09) at token 4 | 0.0000 (none) |
+| `[1-2048]` | 2/3, printing press | FAILED | 0.0432 (> 0.03) at token 4 | 0.0852 (> 0.05) at token 2 | 0.1117 (> 0.08) at token 2 | 0.1336 (> 0.09) at token 2 | 0.0000 (none) |
+| `[1-2048]` | 3/3, weather log (1,980 tokens) | FAILED | 0.0661 (> 0.03) at token 7 | 0.0776 (> 0.05) at token 7 | 0.0796 at token 8 | 0.1168 (> 0.09) at token 1 | 0.0000 (none) |
+| `[4-2048]` | 1/3, `The color of the sky is` | FAILED | 0.0350 (> 0.03) at token 4 | 0.0634 (> 0.05) at token 4 | 0.0821 (> 0.08) at token 4 | 0.0821 at token 4 | 0.0000 (none) |
+| `[4-2048]` | 2/3, printing press | FAILED | 0.0472 (> 0.03) at token 4 | 0.0780 (> 0.05) at token 2 | 0.1126 (> 0.08) at token 2 | 0.1283 (> 0.09) at token 2 | 0.0000 (none) |
+| `[4-2048]` | 3/3, weather log (1,980 tokens) | FAILED | 0.0683 (> 0.03) at token 1 | 0.0759 (> 0.05) at token 7 | 0.0759 at token 7 | 0.1195 (> 0.09) at token 1 | 0.0000 (none) |
+
+Neuron against the CPU BF16 reference, token 0 being the first generated
+token; the 4 rows of `[4-2048]` have the same maxima. Every prompt is over at
+least one top-K bound, so the per-prompt two-way check is 0/3 in both cases,
+and both cases pass on the aggregate σ-ratio (0.8345 and 0.8511, ≤ 1.0) with
+the asserted `pp_max_linf_1.5x` and `pp_max_l2_1.5x` at 3/3; `agg_bc` is FAIL
+in both.
+
+Error against the FP32 reference, per prompt (max over the 16 generated
+tokens, batch row 0):
+
+| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3 | 0.0927 | 0.0740 | 0.80x | 0.0847 | 0.0512 | 0.60x |
+| `[1-2048]` | 2/3 | 0.1118 | 0.1157 | 1.03x | 0.0656 | 0.0723 | 1.10x |
+| `[1-2048]` | 3/3 | 0.1129 | 0.0846 | 0.75x | 0.1000 | 0.0948 | 0.95x |
+| `[4-2048]` | 1/3 | 0.0927 | 0.0851 | 0.92x | 0.0847 | 0.0549 | 0.65x |
+| `[4-2048]` | 2/3 | 0.1118 | 0.1173 | 1.05x | 0.0656 | 0.0725 | 1.11x |
+| `[4-2048]` | 3/3 | 0.1129 | 0.0760 | 0.67x | 0.1000 | 0.1011 | 1.01x |
 
 #### Serve smoke
 
-Pending: `The capital of France is`, `1, 2, 3, 4, 5,` and `def fibonacci(n):`.
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris.\n\nOkay, the user has provided a straightforward state'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output) |
+| `def fibonacci(n):` | `'\n    """\n    Calculate the nth Fibonacci number using an ite'` |
+
+After `Paris.` the checkpoint answers the raw prompt as a user message, as the
+FP32 CPU reference does after `The color of the sky is`
+(`' blue because of Rayleigh scattering.\n\nOkay, the user is stating a'`).
+The long-prompt completion starts `'\n\nHmm, the user wants a detailed report summarizing the ledg'`.
 
 ### Exceptions
 
-- **Device:** TP 8, LNC 1, one `trn2.48xlarge` only. Other TP degrees (CPU unit
-  tests only), LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Device:** TP 8 at LNC 1 on one `trn2.48xlarge` only. Other TP degrees
+  (CPU unit tests only), LNC 2, multi-node, Trn3 and other plugin versions are
+  untested.
+- **Two-way bounds:** all three prompts are over the template's top-K bounds
+  in both cases (see Logit validation).
 - **Context:** logits checked on two short prompts and one prompt of 1,980
-  tokens, × 16 tokens, at model length 2,048. Other model lengths and
-  the 131,072 positions of the config are untested.
+  tokens, × 16 tokens, at model length 2,048; the long-prompt serve smoke has
+  no reference check. Other model lengths, up to the 131,072 positions of the
+  config, are untested.
 - **Not supported:** prefix caching, chunked and segmented prefill,
-  speculative decoding, quantization, the FP8 KV cache, prompt embeddings (all
-  refused), LoRA, data, expert and pipeline parallelism.
-- **Untested on Neuron:** non-greedy sampling.
-- **Also untested:** checkpoints other than `inclusionAI/Ling-3.0-tiny` at the
-  pinned revision, and the offline `LLM(...)` example as written.
+  speculative decoding, quantization, the FP8 KV cache and prompt embeddings
+  (all refused); LoRA, data, expert and pipeline parallelism.
+- **Untested:** non-greedy sampling, checkpoints other than
+  `inclusionAI/Ling-3.0-tiny` at the pinned revision, and the offline
+  `LLM(...)` example as written.
 - **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
