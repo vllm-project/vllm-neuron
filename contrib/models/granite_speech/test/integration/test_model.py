@@ -34,7 +34,7 @@ engine serves the local snapshot.
 
 Running
 -------
-TP 8 on one trn2.48xlarge node at LNC 1 (8 NeuronCores):
+TP 8 on one trn2.48xlarge node at LNC 1 (8 of its 128 logical NeuronCores):
 
     pytest contrib/models/granite_speech/test/integration/test_model.py \\
         -v -s --timeout=7200 > /tmp/test_output.txt 2>&1
