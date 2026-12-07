@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``gpt_neox_neuron`` package and registers
+# GPTNeoXForCausalLM with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/gpt_neox
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-gpt-neox"
+version = "0.1.0"
+description = "GPTNeoXForCausalLM contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+gpt_neox_neuron = "gpt_neox_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"gpt_neox_neuron" = "src"}
+packages = ["gpt_neox_neuron"]
