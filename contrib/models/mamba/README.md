@@ -249,18 +249,17 @@ those files the same module name.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 2 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `state-spaces/mamba-130m-hf` at the pinned revision
-`1e76775f628fbf1350fbe4dbb3d971ba64af25a1`. After the weights load, each of
-the 2 ranks uses 0.16 GiB of its 12 GiB of HBM.
+`1e76775f628fbf1350fbe4dbb3d971ba64af25a1`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU, native backend (the default) | 49 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 2, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED in 165.5 s, on the per-prompt two-way check (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED in 180.9 s, on the per-prompt two-way check (2/2 prompts) |
-| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,465-token prompt (a synthetic ledger of 54 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,465 prompt tokens, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length`, 11.7 s |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, on the host CPU | 49 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 2, LNC 1, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED, 2/2 prompts on the per-prompt two-way check |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 2/2 prompts on the per-prompt two-way check |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server, a 1,465-token prompt, `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -271,55 +270,34 @@ the 2 ranks uses 0.16 GiB of its 12 GiB of HBM.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0188 at token 4 | 0.0211 at token 10 | 0.0254 at token 10 | 0.0219 at token 10 | 0.0000 at token 1 (within 1 ULP) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0214 at token 15 | 0.0219 at token 11 | 0.0238 at token 10 | 0.0238 at token 10 | 0.0000 at token 6 (within 1 ULP) |
 
-Tokens are generated tokens (0 is the first). All 4 batch rows of `[4-2048]`
-give the same values. Both cases passed on the per-prompt two-way check, with
-both prompts within every bound. Neither aggregate rule passes on its own:
-`agg_sigma_ratio` is 1.0903 (`[1-2048]`) and 1.0913 (`[4-2048]`) against 1.0,
-and `agg_bc` failed in both. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2
-in both cases; the test asserts only `result.passed`. At each listed
-divergence, Neuron's greedy token differs from the top token of the CPU BF16
-reference, the gap between the two competing Neuron logits is 0.0000 (within
-1 BF16 ULP), and the validation continues along the reference tokens.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0:
-
-| Case | Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0990 (token 2) | 0.0993 (token 2) | 1.00x | 0.4388 (token 2) | 0.4375 (token 2) | 1.00x |
-| `[1-2048]` | 2/2 | 0.0694 (token 4) | 0.0709 (token 4) | 1.02x | 0.1541 (token 4) | 0.1521 (token 4) | 0.99x |
-| `[4-2048]` | 1/2 | 0.0990 (token 2) | 0.0993 (token 2) | 1.00x | 0.4388 (token 2) | 0.4375 (token 2) | 1.00x |
-| `[4-2048]` | 2/2 | 0.0694 (token 4) | 0.0709 (token 4) | 1.02x | 0.1541 (token 4) | 0.1521 (token 4) | 0.99x |
+Neuron against the CPU BF16 reference; token 0 is the first generated token,
+and all 4 rows of `[4-2048]` give the same values. Both cases pass on the
+per-prompt two-way check (2/2 prompts); `agg_bc` fails, the aggregate σ-ratio
+is 1.0903 (`[1-2048]`) and 1.0913 (`[4-2048]`) against 1.0, and
+`pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both cases.
 
 #### Serve smoke
 
 | Prompt | Output (first 60 characters) |
 |---|---|
 | `The capital of France is` | `' in the city of Paris, and the capital of the French Republi'` |
-| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` |
 | `def fibonacci(n):` | `'\n    """\n    Compute the Fibonacci number.\n\n    :param n: Th'` |
 
-The long-prompt completion starts
-`' The depot in Tbilisi was inspected on day 126. The depot in'`, and its
-recorded first 400 and last 200 characters repeat the sentence form
-`The depot in <city> was inspected on day <n>.`
+The long-prompt smoke sends a synthetic ledger of 54 trade records and a
+request for a report; its completion starts
+`' The depot in Tbilisi was inspected on day 126. The depot in'`.
 
 ### Exceptions
 
-- **Not tested on device:** TP degrees other than 2 (TP 1, 4 and 8 run only
-  in the CPU unit tests), LNC 2 (or a preset `NEURON_LOGICAL_NC_CONFIG=2`; the
-  run also set the variable to 1), multi-node, Trn3, and vLLM Neuron versions
-  other than 0.32.0.1.3.0.
-- **Context length:** logit accuracy is validated up to 27 positions (11 + 16)
-  only. The long-prompt smoke reaches 1,977 positions with no reference check;
-  logit accuracy at longer prompts under the 2,048-token model length, and
-  other model lengths, are untested.
-- **Not tested:** logit-test batch sizes other than 1 and 4, chunked prefill
-  on device (CPU unit tests only) and non-greedy sampling.
-- **Not supported:** prefix caching, speculative decoding, quantization, the
-  FP8 KV cache, a block size other than 32 (all refused by the factory),
-  prompt embeddings (refused by `forward`), LoRA and data parallelism.
-- **Also untested:** checkpoints other than `state-spaces/mamba-130m-hf` at the
-  pinned revision, and the offline `LLM(...)` example as written.
+- **Other setups:** TP degrees other than 2 (TP 1, 4 and 8 run only in the CPU
+  unit tests), LNC 2, multi-node, Trn3 and other plugin versions are untested.
+- **Context:** logits are checked up to 27 positions (11 + 16), generation up to
+  1,977 with no reference. Longer prompts and other model lengths are untested.
+- **Refused:** prefix caching, speculative decoding, quantization, the FP8 KV
+  cache and block sizes other than 32 (factory); prompt embeddings (`forward`).
+- **Not implemented:** LoRA and data parallelism.
+- **Not tested:** chunked prefill on device (CPU unit tests only), batch sizes
+  other than 1 and 4, non-greedy sampling, other checkpoints and the offline example.
 - **No dataset evaluation and no performance figures.** The serve outputs are
   not checked against a reference.
