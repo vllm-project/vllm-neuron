@@ -47,9 +47,8 @@ The tested configuration is tensor parallelism 16 at LNC 2 on one
 `trn2.48xlarge`: 16 logical NeuronCores, which are 32 physical NeuronCores,
 with 24 GiB of HBM each. Each rank holds 1 query head, 1 KV head, 1 key head
 and 2 value heads of the linear attention, 16 of the 256 experts and the
-shared expert: about 4.7 GB of BF16 weights after the FP8 dequantization, and
-about 1.9 GiB of linear-attention state for 512 KV blocks. LNC 1 is the
-default of vLLM Neuron 0.32.0.1.3.0; the commands set LNC 2 with
+shared expert: about 4.7 GB of BF16 weights after the FP8 dequantization.
+LNC 1 is the default of vLLM Neuron 0.32.0.1.3.0; the commands set LNC 2 with
 `NEURON_LOGICAL_NC_CONFIG=2` and with the top-level `"logical_nc_config": 2`
 key of `--additional-config`, because the plugin runs the MoE prefill kernel
 (`moe_cte`) at LNC 2 only.
@@ -57,10 +56,9 @@ key of `--additional-config`, because the plugin runs the MoE prefill kernel
 ### Serve with the OpenAI-compatible server
 
 The first start compiles the model graphs, which can take longer than the
-default timeouts of vLLM and the Neuron compiler. The integration test uses
-the three timeouts below unless they are already set. The tested setup also
-set `NEURON_LOGICAL_NC_CONFIG=2` and `VLLM_NEURON_BACKEND=neuron_native` in
-the environment:
+default timeouts of vLLM and the Neuron compiler. The tested setup used this
+environment (the integration test sets the three timeouts unless they are
+already set):
 
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
@@ -99,8 +97,8 @@ vllm serve Qwen/Qwen3.6-35B-A3B-FP8 \
   itself.
 - `--num-gpu-blocks-override 512` sets the KV block count. The model keeps
   one linear-attention state row (about 3.8 MiB on each rank at TP 16) for
-  each KV block, and vLLM sizes the KV cache without that state. The model
-  refuses a state larger than 8 GiB on a rank.
+  each KV block, about 1.9 GiB for 512 blocks, and vLLM sizes the KV cache
+  without that state. The model refuses a state larger than 8 GiB on a rank.
 - `--max-model-len 2048` is the tested model length; the config allows
   262,144 positions, and longer lengths are untested.
 - `--max-num-batched-tokens 2048` equals the model length, so every prompt
@@ -180,9 +178,7 @@ environment variables are listed in
 | Trn2                   | Working (TP 16, LNC 2)          | Not tested       |
 
 The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only. Everything
-outside the tested cell is untested, not known-broken. The Trn2 cell is the
-configuration of the integration test and the serve smoke in the validation
-report below.
+outside the tested cell is untested, not known-broken.
 
 ## Example Checkpoints
 
@@ -296,29 +292,17 @@ are in `test/unit/test_layers.py`.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`NEURON_LOGICAL_NC_CONFIG=2` and `"logical_nc_config": 2`) | 16 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `Qwen/Qwen3.6-35B-A3B-FP8` at the pinned revision
-`c653bba46dfa06e9658dcc0b0dc87fe4685f14a2`. The integration test and the
-server ran with the environment under Usage and compiled every graph at LNC 2.
-The server ran the serve command under Usage after
-`pip install --no-deps -e contrib/models/qwen3_6_35b_a3b_fp8`.
-
-vLLM ran with no quantization config (`--hf-overrides`). Each rank read the
-FP8 weights of its shard with their block scales and dequantized them to BF16
-as it loaded them. After the weights load, each of the 16 ranks uses
-4.37 GiB of its 24 GiB of HBM, and the linear-attention state adds
-2,064,476,160 bytes (1.92 GiB) on each rank for 512 KV blocks of 32 tokens.
-The CPU references load the same checkpoint files and apply the same block
-scales to all 30,970 FP8 weights of the text model, once in FP32 and once in
-BF16.
+`c653bba46dfa06e9658dcc0b0dc87fe4685f14a2`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
 | CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native`, on the host CPU | 50 passed, 0 failed, 0 skipped (4 registration, 21 config, 9 weights, 9 layers, 7 tiny end-to-end) |
-| `test_model_accuracy[1-2048]` | TP 16, LNC 2, BF16, batch 1, model length 2,048, 512 KV blocks, one 2,048-token prefill bucket, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED in 360.6 s, which includes the CPU reference passes and the graph compile. The per-prompt two-way check passed (2/2 prompts) |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED in 426.2 s, which includes the graph compile (the CPU references come from the cache). The per-prompt two-way check passed (2/2 prompts) |
-| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each. One request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
-| `vllm serve` long-prompt smoke | The same server, a 1,456-token prompt (a synthetic ledger of 45 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,456 prompt tokens, 512 completion tokens (1,968 of the 2,048 positions), `finish_reason` `length`, 16.1 s |
+| `test_model_accuracy[1-2048]` | TP 16, LNC 2, BF16, batch 1, model length 2,048, 512 KV blocks, one 2,048-token prefill bucket, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED, per-prompt two-way check 2/2 |
+| `test_model_accuracy[4-2048]` | The same at batch 4 (each prompt in all 4 rows, one decode bucket of 4) | PASSED, per-prompt two-way check 2/2 |
+| `vllm serve` smoke | The serve command under Usage; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | passed (3/3 prompts), 32 completion tokens each; one request with all 3 prompts at `max_tokens` 16 returned a prefix of each output |
+| `vllm serve` long-prompt smoke | The same server; a 1,456-token prompt (a synthetic ledger of 45 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: 1,456 prompt tokens, 512 completion tokens (1,968 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
@@ -329,20 +313,12 @@ BF16.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0165 at token 14 | 0.0352 at token 10 | 0.0441 at token 10 | 0.0573 at token 10 | 0.0000 (no divergence) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0199 at token 3 | 0.0246 at token 3 | 0.0326 at token 9 | 0.0339 at token 9 | 0.0000 (no divergence) |
 
-Tokens are generated tokens (0 is the first). All 4 batch rows of `[4-2048]`
-give the same values as `[1-2048]` (64 tokens per prompt, 4 × 16). Both cases
-passed on the per-prompt two-way check, with both prompts within every bound
-and no argmax divergence. The aggregate `agg_sigma_ratio` is 0.7063 in both
-cases (≤ 1.0, also a pass), `agg_bc` failed in both, and `pp_max_linf_1.5x`
-and `pp_max_l2_1.5x` are 2/2 in both. The test asserts only `result.passed`.
-
-Error against the FP32 reference, max over the 16 generated tokens of batch
-row 0 (the same values in both cases):
-
-| Prompt | CPU BF16 L-inf | Neuron L-inf | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|
-| 1/2 | 0.0717 (token 10) | 0.0431 (token 11) | 0.60x | 0.1155 (token 10) | 0.0708 (token 10) | 0.61x |
-| 2/2 | 0.0318 (token 9) | 0.0318 (token 2) | 1.00x | 0.0637 (token 3) | 0.0550 (token 3) | 0.86x |
+Neuron against the CPU BF16 reference over the 16 generated tokens of each
+prompt (token 0 is the first); all 4 batch rows of `[4-2048]` (64 tokens per
+prompt, 4 × 16) give the same values as `[1-2048]`. Both cases pass on the
+per-prompt two-way check (2/2 prompts); the aggregate σ-ratio is 0.7063
+(≤ 1.0) in both, `agg_bc` is FAIL in both, and `pp_max_linf_1.5x` and
+`pp_max_l2_1.5x` are 2/2 in both cases.
 
 #### Serve smoke
 
@@ -352,54 +328,32 @@ row 0 (the same values in both cases):
 | `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14,'` (the whole output, 32 characters) |
 | `def fibonacci(n):` | `'\n    if n <= 0:\n        return []\n    elif n == 1:\n        r'` |
 
-The long-prompt completion starts
-`"\n\n<think>\nHere's a thinking process:\n\n1.  **Understand User "` and goes
-on to group the 45 records by depot. The checkpoint writes the `<think>` block
-itself: its chat template opens the assistant turn with `<think>` unless
-`enable_thinking` is false, and on a raw prompt the model opens the block
-without the template. The FP32 transformers reference of the logit test does
-the same after prompt 2, whose 16 reference tokens are
-`'\n\n<think>\n\n</think>\n\nThe history of the printing press is a pivotal chapter in'`,
-and Neuron gives the same tokens. The serve outputs are not checked against a
-reference.
+The long-prompt smoke checks the token counts only; its completion starts
+`"\n\n<think>\nHere's a thinking process:\n\n1.  **Understand User "`, a
+`<think>` block that the checkpoint opens itself on a raw prompt.
 
 ### Model configuration
 
-| Item | Value |
-|---|---|
-| Implementation | Text decoder and LM head of `Qwen3_5MoeForConditionalGeneration`; FP8 weights dequantized to BF16 at load time |
-| Parallelism | TP 16 at LNC 2 on one `trn2.48xlarge` (1 Q head, 1 KV head, 1 key and 2 value heads of the linear attention, and 16 experts per rank) |
-| Context length | `--max-model-len 2048`; logits validated up to 27 positions (11 prompt tokens and 16 generated tokens); the long-prompt smoke reaches 1,968 positions |
-| Prefill | One step per prompt |
-| KV cache | 512 blocks of 32 tokens (`--num-gpu-blocks-override`), one linear-attention state row per block |
-| Sampling | Greedy on-device sampling (`all_greedy`) |
-| Registration | `pip install -e contrib/models/qwen3_6_35b_a3b_fp8` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
+The text decoder and LM head of `Qwen3_5MoeForConditionalGeneration` with the
+FP8 weights dequantized to BF16 at load time, at TP 16 and LNC 2 (1 Q head,
+1 KV head, 1 key and 2 value heads of the linear attention, and 16 experts per
+rank); a model length and batched-token limit of 2,048 (one prefill step per
+prompt); 512 KV blocks of 32 tokens with one linear-attention state row per
+block; greedy on-device sampling (`all_greedy`).
 
 ### Exceptions
 
-- **Text only.** No image or video input: the vision tower is not loaded, and
-  the factory does not implement vLLM's multimodal interface. The MTP head is
-  not loaded.
-- **Device:** TP 16, LNC 2, one `trn2.48xlarge` only, with
-  `NEURON_LOGICAL_NC_CONFIG=2` in the environment. Not tested on device: other
-  TP sizes (TP 2 runs in the CPU unit tests only), LNC 1, LNC 2 set through
-  `"logical_nc_config"` alone, multi-node, Trn3 and vLLM Neuron versions other
-  than 0.32.0.1.3.0.
-- **Context:** logit accuracy is validated up to 27 positions only. The
-  long-prompt smoke reaches 1,968 positions with no reference check; logit
-  accuracy at longer contexts under the 2,048-token model length is untested.
-  Model lengths above 2,048 are untested; the config allows 262,144 positions.
-- **Prefill and caching:** on device each prompt prefills in one step;
-  chunked prefill runs only in the CPU tests, and segmented prefill is
-  untested. Prefix caching is not supported (the factory refuses it).
-- **Quantization:** the FP8 checkpoint is dequantized to BF16 at load time,
-  so there is no FP8 compute. Other quantization methods and the FP8 KV cache
-  are refused.
-- **Not supported:** LoRA, speculative decoding and pipeline parallelism (all
-  refused).
-- **Untested:** logit-test batch sizes other than 1 and 4, non-greedy
-  sampling, asynchronous scheduling, the chat template and
-  `/v1/chat/completions`, checkpoints other than `Qwen/Qwen3.6-35B-A3B-FP8` at
-  the pinned revision, and the offline `LLM(...)` example as written (the test
-  builds the engine with its own registration and a local snapshot).
-- **No dataset evaluation (accuracy-benchmark score) and no performance figures.**
+Not tested or not supported:
+
+- TP other than 16 on Neuron (TP 2 runs in the CPU tests only), LNC 1, LNC 2
+  without `NEURON_LOGICAL_NC_CONFIG=2`, multi-node, Trn3, other plugin versions.
+- Image and video input and the MTP head: not implemented (`model.visual.*`
+  and `mtp.*` are not loaded; vLLM serves the checkpoint as a text model).
+- Logits past 27 positions, serving past 1,968 positions, and model lengths
+  above 2,048 (the config allows 262,144).
+- FP8 compute (the FP8 weights are dequantized to BF16 at load time); other
+  quantization methods and the FP8 KV cache are refused.
+- Prefix caching, LoRA, speculative decoding and pipeline parallelism (all
+  refused), chunked prefill on Neuron (CPU tests only) and segmented prefill.
+- Non-greedy sampling, async scheduling, chat completions, dataset evaluation,
+  performance figures, and the offline `LLM(...)` example as written.
