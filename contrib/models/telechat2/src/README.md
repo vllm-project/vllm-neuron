@@ -60,8 +60,8 @@ key.
   RoPE, attention over the cache and output projection) with its fused norm
   and its cache update off. It passes the positions (`pos_ids`) and no
   attention mask, and the kernel path builds the causal mask from the
-  positions. The model writes the new K and V to the cache itself. A rank with more than one KV head
-  (3 at TP 16) passes a per-head block table
+  positions. The model writes the new K and V to the cache itself. A rank
+  with more than one KV head (3 at TP 16) passes a per-head block table
   (`build_per_head_block_table` of `vllm_neuron.model.kv_cache`) and the 4D
   cache; a rank with one KV head passes the 2D table and the 3D cache.
 
