@@ -21,14 +21,13 @@ Deployment, compatibility, tests and the validation report: see
 | `factory.py` | Registry entry; validates the config and the engine settings and builds the model with `from_configs`. Carries the vLLM model interface stubs (`forward`, `embed_input_ids`, `compute_logits`) that vLLM's front end inspects |
 | `model.py` | The decoder: `NemotronVLRMSNorm`, `NemotronVLRotaryEmbedding`, `NemotronVLAttention`, `NemotronVLMLP`, `NemotronVLDecoderLayer`, `NemotronVLModel`, `NemotronVLForCausalLM` (`forward`, `get_kv_spec`, `bind_kv_cache`, `load_weights`) |
 
-`model.py` and `config.py` are adapted from the plugin's BF16 Llama model,
-`vllm_neuron/model/llama3/model.py` and `vllm_neuron/model/llama3/config.py`.
-The language model of the checkpoint is a Llama-3.1-8B decoder, and a contrib
-folder does not import another model's package, so the folder carries its own
-copy of the BF16 path with TP and SP. The copy leaves out the FP8 and MX FP8
-variants, the FP8 KV cache, LoRA, Eagle3, decode context parallelism and the
-attention, MLP, embedding and LM-head data parallelism; the factory rejects
-the settings that would need them. The model uses the plugin's operators
+The language model of the checkpoint is a Llama-3.1-8B decoder, so `model.py`
+and `config.py` are adapted from the BF16 path of the plugin's Llama model
+(`vllm_neuron/model/llama3/model.py` and `vllm_neuron/model/llama3/config.py`),
+with TP and SP. They leave out the FP8 and MX FP8 variants, the FP8 KV cache,
+LoRA, Eagle3, decode context parallelism and the attention, MLP, embedding and
+LM-head data parallelism; the factory rejects the settings that would need
+them. The model uses the plugin's operators
 (`vllm_neuron.functional`), layers (`vllm_neuron.nn`), KV cache helpers
 (`vllm_neuron.model.kv_cache`), checkpoint loader
 (`vllm_neuron.utils.checkpoints`) and weight loaders
@@ -117,5 +116,5 @@ and larger than it. Only TP 8 runs on device.
 | FP8 KV cache | Not supported; the factory rejects it |
 | Quantized weights | Not supported; the factory rejects them |
 | `inputs_embeds` | Not supported, the model raises a `ValueError` |
-| LNC | LNC 1 is the device setup (the integration test and the server log LNC 1); LNC 2 is untested |
+| LNC | LNC 1 is the device setup (the integration test and the serve smoke); LNC 2 is untested |
 | Trn3 | Untested |
