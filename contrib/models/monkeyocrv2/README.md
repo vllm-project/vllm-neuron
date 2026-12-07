@@ -30,22 +30,18 @@ Neuron worker. `vllm serve` and `LLM(...)` then find the architecture with no
 other setup. vLLM has no class for this architecture. The factory supplies the
 multimodal processor (vLLM's Qwen2-VL processor, which runs the checkpoint's
 own processor) and declares vLLM's multimodal interface, so the front end
-accepts images. The config and the processor of the checkpoint are its own
-code, so the engine needs `--trust-remote-code`.
+accepts images.
 
 The configuration of the tests and of the commands below is tensor
 parallelism 8 at LNC 1 on one `trn2.48xlarge`: 8 logical NeuronCores (8
 physical NeuronCores) of the 128 logical NeuronCores that the instance has at
 LNC 1. The text decoder's 16 Q heads and 8 KV heads give each rank 2 Q heads
 and 1 KV head. The vision encoder runs at encoder data parallelism 8: each
-rank encodes one 1024-row attention block with all 12 heads. Of the 12 GiB of
-HBM of each rank, the BF16 weights take about 0.45 GB: one eighth of the text
-decoder (about 1.5 GB in all, with the embedding and the LM head) and the full
-vision encoder and merger (about 0.25 GB), which each encoder DP rank holds.
-The model length is 2048 tokens (the checkpoint's `max_position_embeddings`
-is 40960), and each prompt prefills in one step. The integration test reaches
-a context of 291 tokens (a 275-token OCR prompt and 16 generated tokens).
-Longer contexts are untested.
+rank encodes one 1024-row attention block with all 12 heads. The model length
+is 2048 tokens (the checkpoint's `max_position_embeddings` is 40960), and each
+prompt prefills in one step. The integration test reaches a context of 291
+tokens (a 275-token OCR prompt and 16 generated tokens). Longer contexts are
+untested.
 
 ### Serve with the OpenAI-compatible server
 
@@ -234,10 +230,8 @@ its basename, so collect one model per invocation, or pass
 The tests read the pinned checkpoint from `MONKEYOCRV2_CHECKPOINT_DIR` (a
 local snapshot of the pinned revision) when it is set, and from the
 HuggingFace Hub otherwise. The HF reference is the checkpoint's own
-`MonkeyOCRv2ForCausalLM` (`trust_remote_code`), with the eager vision
-attention (the config selects flash attention, which needs a GPU) and the
-vision RoPE frequencies set again after the load (they are a buffer that the
-checkpoint does not store).
+`MonkeyOCRv2ForCausalLM` (`trust_remote_code`) with the eager vision attention
+(the config selects flash attention, which needs a GPU).
 
 `test/integration/test_model.py` builds a vLLM engine with `LLM(...)` at TP 8
 and LNC 1 and validates its logits against the HF reference, with three
@@ -290,8 +284,6 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/monkeyocrv2/test/unit -v
 ```
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 42 passed, 0 failed, 0 skipped.
-
 ### Module tests
 
 This folder has no module tests. `test/unit/test_tiny_model_cpu.py` checks the
@@ -309,17 +301,15 @@ paths of the kernels.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 (vision encoder DP 8) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 The checkpoint is `zenosai/MonkeyOCRv2-B-Parsing` at revision
-`e8871a0057c98378219b369f924a25ba10f392bf`. The tests read a local snapshot
-of that revision; the server ran the serve command under Usage (the Hub id
-with `--revision`).
+`e8871a0057c98378219b369f924a25ba10f392bf`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native`, on the host CPU of the instance | 42 passed, 0 failed, 0 skipped |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, one prefill step per prompt, 3 prompts × 16 greedy tokens | PASSED (197.0 s); per-prompt two-way check 3/3 prompts |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (251.1 s); per-prompt two-way check 3/3 prompts |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `VLLM_NEURON_BACKEND=neuron_native` | 42 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, one prefill step per prompt, 3 prompts × 16 greedy tokens | PASSED, 3/3 prompts |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED, 3/3 prompts |
 | `vllm serve` smoke | The serve command under Usage; `/v1/completions`, 3 text prompts, `temperature` 0, `max_tokens` 32 | passed (3/3 prompts, 32 completion tokens each) |
 | `vllm serve` long-prompt smoke | The same server; a 248-token text prompt, `max_tokens` 16, `ignore_eos` | passed: one prefill step, 16 completion tokens (264 of the 2,048 positions), `finish_reason` `length` |
 
@@ -334,33 +324,19 @@ with `--revision`).
 | `[4-2048]` | 2/3, `A short summary of the history of the printing press:` (raw) | PASSED | 0.0241 at token 3 | 0.0352 at token 0 | 0.0352 at token 0 | 0.0480 at token 0 | 0.0000 (none) |
 | `[4-2048]` | 3/3, the OCR request | PASSED | 0.0198 at token 11 | 0.0315 at token 1 | 0.0359 at token 1 | 0.0319 at token 1 | 0.0000 (none) |
 
-Both cases pass on the per-prompt two-way check against the CPU BF16
-reference (3/3 prompts; token 0 is the first generated token, and all 4 rows
-of `[4-2048]` give the same maxima). The aggregate `agg_sigma_ratio` is
-1.0337 (`[1-2048]`) and 1.0251 (`[4-2048]`), both > 1.0, and `agg_bc` is
-FAIL; `pp_max_linf_1.5x` is 2/3 and `pp_max_l2_1.5x` 3/3 in both cases.
-
-#### Error against FP32
-
-The largest error over the 16 generated tokens of each prompt, against the
-HF FP32 logits: L∞ is max|error| / max|FP32|, L2 is norm(error) / norm(FP32).
-
-| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Ratio | CPU BF16 L2 | Neuron L2 | Ratio |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/3, sky (chat format) | 0.0259 | 0.0245 | 0.95x | 0.0308 | 0.0435 | 1.41x |
-| `[1-2048]` | 2/3, printing press (raw) | 0.0322 | 0.0619 | 1.92x | 0.0418 | 0.0422 | 1.01x |
-| `[1-2048]` | 3/3, OCR | 0.0262 | 0.0126 | 0.48x | 0.0374 | 0.0338 | 0.90x |
-| `[4-2048]` | 1/3, sky (chat format) | 0.0259 | 0.0245 | 0.95x | 0.0308 | 0.0435 | 1.41x |
-| `[4-2048]` | 2/3, printing press (raw) | 0.0322 | 0.0619 | 1.92x | 0.0418 | 0.0422 | 1.01x |
-| `[4-2048]` | 3/3, OCR | 0.0262 | 0.0115 | 0.44x | 0.0374 | 0.0338 | 0.90x |
-
-On the printing-press prompt, Neuron's L∞ error is 1.92x that of CPU BF16 at
-generated token 0 (0.0619 against 0.0322), which is the `pp_max_linf_1.5x`
-miss; the same prompt is within every `TOL_MAP` bound.
+The table compares Neuron with the CPU BF16 reference over the 16 generated
+tokens of each prompt (token 0 is the first), and all 4 rows of `[4-2048]`
+give the same maxima. Both cases pass on the per-prompt two-way check (3/3
+prompts); the aggregate `agg_sigma_ratio` is 1.0337 (`[1-2048]`) and 1.0251
+(`[4-2048]`), both > 1.0, `agg_bc` is FAIL, and `pp_max_linf_1.5x` is 2/3 (the
+printing-press prompt misses it) and `pp_max_l2_1.5x` 3/3 in both cases.
 
 #### Serve smoke
 
-`/v1/completions`, `temperature` 0, `max_tokens` 32, raw text prompts:
+`/v1/completions`, `temperature` 0, `max_tokens` 32, raw text prompts; a
+batched request of the three (`max_tokens` 16) gives a prefix of each text.
+The checkpoint gives no meaningful continuation of a raw prompt, and its HF
+model in FP32 gives the same greedy text (see Usage).
 
 | Prompt | Output (first 60 characters) |
 |---|---|
@@ -368,54 +344,32 @@ miss; the same prompt is within every `TOL_MAP` bound.
 | `1, 2, 3, 4, 5,` | `'�<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<'` (the whole output) |
 | `def fibonacci(n):` | `'IAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIAIA'` |
 
-A batched request of the three prompts (`max_tokens` 16) gives a prefix of
-each text. The checkpoint's HF model in FP32 gives the same greedy text for
-these raw prompts (see Usage). The long-prompt smoke (a synthetic ledger of 7
-trade records and a request for a report) gives
+The long-prompt smoke (a synthetic ledger of 7 trade records and a request for
+a report) checks only that all 16 tokens come back; it gives
 `'下\\\\\\\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\_\\'` (the whole output).
 
 ### Model configuration
 
-| Item | Value |
-|---|---|
-| Architecture class | `MonkeyOCRv2ForCausalLM` (the `architectures` field of the checkpoint) |
-| Implementation | Vision encoder, merger and Qwen3 text decoder with 1D RoPE, BF16 |
-| Parallelism | TP 8 at LNC 1 on one `trn2.48xlarge` (2 Q heads and 1 KV head per rank); vision encoder DP 8 |
-| Context length | `--max-model-len 2048`; the integration test prompts have 14 (chat), 11 and 275 (OCR) tokens, plus 16 generated tokens; contexts above 291 tokens are untested |
-| Prefill | One step per prompt (segmented prefill off) |
-| Vision encoder | One 1024-row attention block per image; images up to 448 x 448 pixels (`max_pixels` 200704) |
-| Registration | `pip install -e contrib/models/monkeyocrv2` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
-| Model-specific serving args | `--trust-remote-code`, `--max-num-batched-tokens 2048`, `--no-enable-prefix-caching`, `--no-async-scheduling`, `--limit-mm-per-prompt '{"image": 1}'`, `--mm-processor-kwargs '{"max_pixels": 200704}'`, and `logical_nc_config`, `on_device_sampling_config`, `num_batched_tokens_buckets`, `num_seqs_buckets` and `encoder_neuron_config` in `--additional-config` |
+The architecture class is `MonkeyOCRv2ForCausalLM`, registered by the
+`vllm.general_plugins` entry point, not in `vllm_neuron/model/registry.py`.
+The tested configuration is the vision encoder, the merger and the Qwen3 text
+decoder in BF16 at TP 8 and LNC 1 (2 Q heads and 1 KV head per rank), vision
+encoder DP 8 with one 1024-row attention block per image (images up to
+448 x 448 pixels), and `--max-model-len 2048` with one prefill step per prompt.
 
 ### Exceptions
 
-- `pp_max_linf_1.5x` is 2/3 in both cases: on the printing-press prompt,
-  Neuron's L∞ error against FP32 is 1.92x that of CPU BF16 (0.0619 against
-  0.0322, at generated token 0). The test passes on the per-prompt two-way
-  check and does not assert the `pp_max_*` checks; the aggregate
-  `agg_sigma_ratio` (1.0337 and 1.0251) is above 1.0 and `agg_bc` is FAIL.
-- The serve smokes check only that each completion is non-empty and that the
-  long prompt returns all 16 tokens. They send raw prompts, which give no
-  meaningful text with this checkpoint (see Usage).
-- Only TP 8 at LNC 1 on one `trn2.48xlarge` is the tested setup. Other TP
-  degrees, encoder TP (`tp_size` in `encoder_neuron_config`), other encoder DP
-  degrees and LNC 2 are untested. The CPU unit tests run TP 1 and TP 2 with the
-  tiny checkpoint.
-- No Trn3 run, and no run on a vLLM Neuron version other than 0.32.0.1.3.0.
-- Contexts above 291 tokens are untested: the longest test prompt is the
-  275-token OCR prompt, with 16 generated tokens. A `--max-model-len` above
-  2048, up to the checkpoint's 40960, is untested.
-- Encoder buckets and attention blocks other than 8192 and 1024, and images
-  larger than 448 x 448, are untested. The integration test runs one image
-  size (448 x 448); the CPU tests also run 448 x 308.
-- More than one image in one prompt is untested on device. Video input and
-  the disaggregated encoder roles are not supported.
-- The OCR request through `/v1/chat/completions` and the offline `LLM(...)`
-  example in Usage were not run as written. The integration test builds its
-  engine with the same TP, LNC, lengths, buckets, `max_pixels` and encoder
-  config, plus the logit-validation arguments and its own registration, and
-  sends the image through `LLM.generate`.
-- Not tested: quantization, the FP8 KV cache, prefix caching, segmented
-  (chunked) prefill, LoRA, speculative decoding, non-greedy on-device
-  sampling, and a dataset accuracy evaluation.
-- Other MonkeyOCRv2 checkpoints are untested.
+- **Shapes and versions:** TP other than 8 (TP 1 and 2 run only in the CPU
+  unit tests), LNC 2, encoder TP or other encoder DP degrees, Trn3 and other
+  vLLM Neuron versions are untested.
+- **Context and images:** contexts above 291 tokens or a `--max-model-len`
+  above 2048, images above 448 x 448, encoder buckets and blocks other than
+  8192 and 1024, and more than one image per prompt on device are untested.
+- **Not supported:** video input (the model rejects it), and quantization,
+  the FP8 KV cache and the disaggregated encoder roles (the factory rejects
+  them).
+- **Features:** prefix caching, segmented (chunked) prefill, LoRA, speculative
+  decoding and non-greedy on-device sampling are untested.
+- **Not run:** a dataset accuracy evaluation, and the `/v1/chat/completions`
+  OCR request and the offline `LLM(...)` example as written (the integration
+  test sends the image through `LLM.generate`).
