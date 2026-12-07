@@ -79,6 +79,19 @@ _DECODE_FA_TILE = 8192
 # saved at a multiple of it is the state a cold prefill holds there.
 GDN_CHECKPOINT_ALIGNMENT = 128
 
+
+def _num_prefill_checkpoints() -> int:
+    """Interior prefill checkpoints per DeltaNet layer (``QWEN3_5_PREFILL_CHECKPOINT``, default 0).
+
+    With one, vLLM saves the state at the prompt's last aligned boundary inside
+    the final chunk (main's ``gdn_prefill(checkpoint_offsets=...)``). On SDK
+    2.34 that gives wrong outputs even without a cache hit (397B-A17B, prefix
+    caching on vs off: greedy tokens leave the top 5 within a few decode steps),
+    so the default is 0: vLLM then ends a chunk at that boundary instead, and
+    only chunk-end states are cached.
+    """
+    return int(os.environ.get("QWEN3_5_PREFILL_CHECKPOINT", "0"))
+
 _FP8_KV = torch.float8_e4m3fn
 
 
@@ -1304,10 +1317,12 @@ class Qwen3_5ForCausalLM(nn.Module, SupportsMRoPE):
                         state_dtypes=dtypes,
                         state_names=("recurrent", "conv"),
                         state_backend_type=MambaAttentionBackendEnum.GDN_ATTN,
-                        # Prefix caching (align mode): one prefill checkpoint,
-                        # on the chunk grid of the GDN prefill kernel.
-                        state_num_prefill_checkpoint_blocks=1,
-                        state_prefill_checkpoint_alignment=GDN_CHECKPOINT_ALIGNMENT,
+                        # Prefix caching (align mode): chunk-end states; the
+                        # interior prefill checkpoint is opt-in (see above).
+                        state_num_prefill_checkpoint_blocks=_num_prefill_checkpoints(),
+                        state_prefill_checkpoint_alignment=(
+                            GDN_CHECKPOINT_ALIGNMENT if _num_prefill_checkpoints() else None
+                        ),
                     )
                 )
             else:

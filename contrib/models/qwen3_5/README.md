@@ -231,14 +231,18 @@ failed allocations once 16 requests ran).
 
 **Prefix caching** (`--enable-prefix-caching` in place of
 `--no-enable-prefix-caching`; vLLM runs hybrid models in its "align" mode). The
-DeltaNet state is saved at block ends and at the prompt's last block boundary
-(a second state write in the prefill's last chunk; the model declares a
-128-token checkpoint grid, the GDN prefill kernel's chunk), and a hit resumes
-both the attention prefix and the DeltaNet state from there. Use a
-`--block-size` that is a multiple of 128 (256 above). On 397B-A17B-FP8 with the
-long-context command above, greedy outputs after a hit equal a cold prefill
-(prompts of 1K to 100K tokens, 32 tokens each; the only splits seen were bf16
-ties), and the time to first token falls to the uncached part:
+DeltaNet state is saved at chunk ends on block boundaries: vLLM ends a chunk at
+the prompt's last block boundary (one extra short prefill pass per prompt), and
+a hit resumes both the attention prefix and the DeltaNet state from there. The
+alternative, an interior checkpoint written inside the prompt's last chunk
+(main's `gdn_prefill(checkpoint_offsets=...)`, `QWEN3_5_PREFILL_CHECKPOINT=1`),
+gives wrong outputs on SDK 2.34 even without a hit, so it is off by default.
+Compared with prefix caching off on 397B-A17B-FP8 (TP 64 EP 8, 3K-12K prompts,
+32 greedy tokens), outputs with it on now match up to bf16 ties; with the
+interior checkpoint they left the top 5 within 2-14 tokens. After a hit, greedy
+outputs equal a cold prefill (1K-100K-token prompts and multi-turn prompts; only
+bf16 ties split), and the time to first token falls to the uncached part
+(measured with the interior checkpoint; without it a 20K cold prefill takes 3.8 s):
 
 | prompt | cached tokens | TTFT cold | TTFT hit |
 |---|---|---|---|
@@ -248,8 +252,7 @@ ties), and the time to first token falls to the uncached part:
 | 128K passkey (chat), new question | 127,744 | 18.1 s | 0.73 s |
 
 Decode speed does not change (1024 / 256: 14.5 ms at concurrency 1, 28.4 ms ITL
-at 16); a prefill step computes the DeltaNet checkpoint with a second GDN kernel
-pass. Two behaviours of vLLM to plan for: by default
+at 16). Two behaviours of vLLM to plan for: by default
 (`--prefix-cache-retention-interval 0`) a later turn hits at the earlier turn's
 prompt boundary, not at the blocks its decode filled; and requests that share a
 prefix but are admitted together all miss (the lookup is at admission).
