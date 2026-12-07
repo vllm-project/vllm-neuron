@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``nemotron_nas_neuron`` package and
+# registers DeciLMForCausalLM with vLLM in every process (front end, engine
+# core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/nemotron_nas
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-nemotron-nas"
+version = "0.1.0"
+description = "Nemotron-NAS (DeciLMForCausalLM, Llama-3.3-Nemotron-Super-49B-v1) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+nemotron_nas_neuron = "nemotron_nas_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"nemotron_nas_neuron" = "src"}
+packages = ["nemotron_nas_neuron"]
