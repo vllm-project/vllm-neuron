@@ -244,8 +244,7 @@ This folder has no module tests.
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 (`"logical_nc_config": 2`) | 4 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
 Checkpoint: `ibm-granite/granite-3.0-1b-a400m-base` at the pinned revision
-`d91cbed802d85eb1b32374623331f6ab2b37403a`. Each rank holds 0.65 GiB of
-weights of the 24 GiB of HBM of a logical NeuronCore at LNC 2.
+`d91cbed802d85eb1b32374623331f6ab2b37403a`.
 
 #### Results
 
@@ -266,28 +265,14 @@ weights of the 24 GiB of HBM of a logical NeuronCore at LNC 2.
 | `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0139 at token 10 | 0.0304 at token 6 | 0.0388 at token 6 | 0.0388 at token 6 | 0.0000 (none) |
 | `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0123 at token 14 | 0.0195 at token 13 | 0.0268 at token 6 | 0.0268 at token 6 | 0.0000 (none) |
 
-Neuron against the CPU BF16 reference; token 0 is the first generated token,
-and the 4 rows of `[4-2048]` have the same maxima. Both cases passed on the
-per-prompt two-way check: 2/2 prompts within `TOL_MAP`, with no argmax
-divergence. The aggregate σ-ratio, 1.1028 (`[1-2048]`) and 1.1322
-(`[4-2048]`), is above 1.0, and `agg_bc` is FAIL in both cases, so neither
-aggregate criterion passed. `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in
-both cases; the test does not assert them.
-
-Error against the FP32 reference, per prompt (max over the 16 generated
-tokens of batch row 0):
-
-| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Neuron / CPU BF16 | CPU BF16 L2 | Neuron L2 | Neuron / CPU BF16 |
-|---|---|---|---|---|---|---|---|
-| `[1-2048]` | 1/2 | 0.0313 | 0.0356 | 1.14x | 0.0476 | 0.0498 | 1.05x |
-| `[1-2048]` | 2/2 | 0.0189 | 0.0216 | 1.14x | 0.0241 | 0.0253 | 1.05x |
-| `[4-2048]` | 1/2 | 0.0313 | 0.0320 | 1.02x | 0.0476 | 0.0493 | 1.04x |
-| `[4-2048]` | 2/2 | 0.0189 | 0.0265 | 1.40x | 0.0241 | 0.0256 | 1.06x |
+Both cases passed on the per-prompt two-way check against the CPU BF16
+reference: 2/2 prompts within `TOL_MAP`, with no argmax divergence (token 0 is
+the first generated token; the 4 rows of `[4-2048]` have the same maxima). The
+aggregate σ-ratio is 1.1028 (`[1-2048]`) and 1.1322 (`[4-2048]`), above 1.0,
+`agg_bc` is FAIL, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both
+cases.
 
 #### Serve smoke
-
-`/v1/completions`, `temperature` 0, `max_tokens` 32, one request per raw
-prompt; the first 60 characters of each output:
 
 | Prompt | Output (first 60 characters) |
 |---|---|
@@ -308,20 +293,14 @@ caching and async scheduling off.
 
 ### Exceptions
 
-- **Parallelism:** only TP 4 at LNC 2 on one node ran on device (TP 1 and 2 in
-  the CPU unit tests, TP 8 for the shard shapes only); other TP degrees, LNC 1
-  and multi-node are untested.
-- **Context:** logits are validated for two short prompts (6 and 11 tokens) at
-  a 2,048-token model length. The 1,448-token serve smoke checks only the
-  lengths and the finish reason. Logit accuracy of longer prompts, and model
-  lengths above 2048 (up to the checkpoint's 4096 positions), are untested.
-- **Untested:** prefix caching, segmented prefill, LoRA, non-greedy sampling,
-  asynchronous scheduling, structured outputs, speculative decoding, pipeline
-  parallelism, and logit validation at batch sizes other than 1 and 4.
-- **Rejected by the factory:** quantized checkpoints, the FP8 KV cache, a model
-  dtype other than BF16, attention or MLP data parallelism, expert and data
-  parallelism, chunked prefill without segmented prefill.
+- **Parallelism:** only TP 4 at LNC 2 on one node ran on device; other TP
+  degrees, LNC 1, pipeline parallelism and multi-node are untested.
+- **Context:** logits are validated at batch 1 and 4, 6- and 11-token prompts
+  and a 2,048-token model length; other batch sizes and contexts are untested.
+- **Untested features:** prefix caching, segmented prefill, LoRA, speculative
+  decoding, structured outputs, non-greedy sampling and async scheduling.
+- **Rejected by the factory:** quantization, the FP8 KV cache, non-BF16 model
+  dtypes, expert or data parallelism, chunked prefill without segmented prefill.
 - **Not supported:** prompt embeddings (the model raises for `inputs_embeds`).
-- **Not covered:** Trn3, other Neuron SDK and plugin versions, other checkpoints,
-  dataset evaluation, performance, and the offline `LLM(...)` and `curl`
-  examples as written.
+- **Not covered:** Trn3, other SDK and plugin versions, other checkpoints,
+  dataset evaluation, performance, and the `LLM(...)` and `curl` examples as written.
