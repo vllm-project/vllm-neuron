@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``granite4_vision_neuron`` package and
+# registers Granite4VisionForConditionalGeneration with vLLM in every process
+# (front end, engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/granite4_vision
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-granite4-vision"
+version = "0.1.0"
+description = "Granite 4 Vision text decoder (Granite4VisionForConditionalGeneration) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+granite4_vision_neuron = "granite4_vision_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"granite4_vision_neuron" = "src"}
+packages = ["granite4_vision_neuron"]
