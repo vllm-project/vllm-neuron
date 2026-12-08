@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Head_dim-256 decode attention through the vendored nkilib kernel (``nkilib_d256``).
 
-Status: sketch; not called by ``model.py`` yet (Task 034 wires it in after the Task 032 hardware baseline).
+Status: sketch; not called by ``model.py``. The fused kernel has no V-norm, so the model uses ``swa_decode.py``
+(attention only, on precomputed Q/K/V) instead.
 The kernel itself is checked against a NumPy reference on the NKI simulator in
 ``test/unit/test_d256_kernels_sim.py``. Nothing here has run on hardware.
 

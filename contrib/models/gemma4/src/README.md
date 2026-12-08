@@ -12,6 +12,7 @@ porting other models that mix layer shapes. All numbers are from a `trn2.3xlarge
 | `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
+| `kernels/` | Optional NKI decode attention for the sliding-window layers (`GEMMA4_D256_DECODE=1`, off by default) and vendored nkilib copies; see `kernels/README.md` |
 
 ## Architecture notes
 

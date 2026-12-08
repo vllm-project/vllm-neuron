@@ -25,6 +25,7 @@ reduce-scatter after each block).
 
 import logging
 import math
+import os
 
 import torch
 from torch import nn
@@ -35,6 +36,9 @@ import vllm_neuron.functional as NF
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron import envs
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
@@ -51,9 +55,15 @@ import vllm_neuron.nn as nxdi_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 
 from .config import Gemma4Config
+from .kernels.decode_torch import grouped_decode_attention_torch
 from .kv_write import gather_kv, write_kv
 
 logger = logging.getLogger(__name__)
+
+# Sliding-window (head_dim 256) decode attention through an NKI kernel (src/kernels/swa_decode.py) instead of
+# the PyTorch path. Off by default. GEMMA4_D256_KERNEL picks the kernel ("gemma4": nkilib.models.gemma4
+# attention_tkg, the default; "vendored": src/kernels/nkilib_d256), GEMMA4_D256_PKV its partitioned K load.
+_D256_DECODE = os.environ.get("GEMMA4_D256_DECODE", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 
@@ -273,6 +283,18 @@ class Gemma4Attention(nn.Module):
 
         # Sliding window: only for SWA layers, global layers use full context
         self.sliding_window = config.sliding_window if not self.is_global else None
+
+        # Optional NKI decode attention on the sliding-window layers (attention only; Q/K/V, norms, RoPE and the
+        # cache write stay as below).
+        self.use_swa_decode_kernel = (
+            _D256_DECODE and self.sliding_window is not None and self.head_dim == 256
+        )
+        if self.use_swa_decode_kernel and layer_idx == 0:
+            from .kernels.swa_decode import env_kernel_choice
+
+            logger.info(
+                "Gemma 4: sliding-window decode attention uses the NKI kernel (%s)", env_kernel_choice()
+            )
 
         # Per-layer RoPE
         rope_theta = config.get_layer_rope_theta(layer_idx)
@@ -551,39 +573,38 @@ class Gemma4Attention(nn.Module):
     def _grouped_decode_attention(
         self, q, k, v, positions, swa_kv_pos_offset, B, S_decode, S_ctx
     ):
-        """Decode attention without materializing GQA-expanded K/V.
+        """PyTorch decode attention (fp32, no GQA expansion); see ``kernels/decode_torch.py``.
 
-        q: [Nh, B*S_decode, Dh]; k, v: [B, Nkv, S_ctx, Dh] (cache dtype, bf16).
-        Math stays in fp32 like the expanded path (Gemma 4 uses scaling=1.0 with
-        QK-norm, so scores are large and bf16 scores would change the softmax),
-        but K/V are converted once per KV head instead of once per query head.
-        Returns [B*S_decode, Nh*Dh].
+        q: [Nh, B*S_decode, Dh]; k, v: [B, Nkv, S_ctx, Dh]. Returns [B*S_decode, Nh*Dh].
         """
-        nkh, groups, dh = self.num_key_value_heads_per_rank, self.num_key_value_groups, self.head_dim
-        # [Nh, B*S, Dh] -> [B, Nkv, G*S, Dh]; heads are ordered kv-major (h = kv*G + g).
-        qg = (
-            q.view(nkh, groups, B, S_decode, dh)
-            .permute(2, 0, 1, 3, 4)
-            .reshape(B, nkh, groups * S_decode, dh)
+        return grouped_decode_attention_torch(
+            q, k, v, positions, swa_kv_pos_offset, B, S_decode, S_ctx,
+            self.num_key_value_heads_per_rank, self.num_key_value_groups, self.scaling,
+            self.sliding_window,
         )
-        scores = torch.matmul(qg.float(), k.float().transpose(-2, -1)) * self.scaling
 
-        pos = positions.view(B, 1, S_decode)
-        ctx_pos = torch.arange(S_ctx, device=positions.device).view(1, S_ctx, 1)
-        if swa_kv_pos_offset is not None:
-            ctx_pos = ctx_pos + swa_kv_pos_offset.view(B, 1, 1)
-        keep = ctx_pos.transpose(1, 2) <= pos.transpose(1, 2)  # [B, S_decode, S_ctx]
-        if self.sliding_window is not None:
-            keep = keep & (ctx_pos.transpose(1, 2) > pos.transpose(1, 2) - self.sliding_window)
-        keep = keep.unsqueeze(1).repeat(1, 1, groups, 1).view(B, 1, groups * S_decode, S_ctx)
-        scores = scores.masked_fill(~keep, float("-inf"))
+    def _swa_decode_kernel_ok(self, q, tokens, S_decode):
+        if not self.use_swa_decode_kernel or not can_run_kernel(q):
+            return False
+        from .kernels.swa_decode import swa_decode_eligible
 
-        probs = torch.softmax(scores, dim=-1)
-        out = torch.matmul(probs, v.float()).to(q.dtype)  # [B, Nkv, G*S, Dh]
-        return (
-            out.view(B, nkh, groups, S_decode, dh)
-            .permute(0, 3, 1, 2, 4)
-            .reshape(B * S_decode, nkh * groups * dh)
+        return swa_decode_eligible(
+            tokens, S_decode, self.cache_dtype, self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank, self.head_dim,
+        )
+
+    def _swa_decode_kernel(self, q, k, v, block_table, positions, swa_kv_pos_offset, token):
+        """Attention through ``kernels/swa_decode.py`` on the flat cache (read only, after ``token``)."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.swa_decode import swa_decode_attention, swa_decode_attention_kernel
+
+        lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+        return swa_decode_attention(
+            wrap_nki(swa_decode_attention_kernel)[lnc],
+            q.to(self.cache_dtype), k.to(self.cache_dtype), v.to(self.cache_dtype),
+            self.kv_flat, self.kv_dims, block_table, positions, swa_kv_pos_offset,
+            self.sliding_window, token, lnc,
         )
 
     def forward_decode(
@@ -664,6 +685,16 @@ class Gemma4Attention(nn.Module):
         token = write_kv(
             self.kv_flat, k_flat, v_flat, block_indices, position_indices, nkh, self.kv_dims
         )
+        if self._swa_decode_kernel_ok(q, tokens, S_decode):
+            # NKI attention over the trimmed SWA frame; the mask is built in the kernel from frame positions.
+            attn_output = self._swa_decode_kernel(
+                q, k, v, block_table, positions, swa_kv_pos_offset, token
+            )
+            output = torch.matmul(attn_output, self.o_proj_weight)
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
+
         S_ctx = max_blocks_per_seq * block_size
         # Clamp -1 (sentinel for unallocated blocks) to 0; masked positions are ignored by the attention mask.
         block_ids = torch.clamp(block_table.reshape(-1), min=0)

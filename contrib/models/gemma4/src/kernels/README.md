@@ -6,11 +6,35 @@
 |---|---|
 | `nkilib_d256/attention_block_tkg.py` | Patched copy of nkilib `experimental/transformer/attention_block_tkg.py` |
 | `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
-| `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored `attention_block_tkg`. **A sketch: the model does not call it yet.** |
+| `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` when `GEMMA4_D256_DECODE=1`. |
+| `decode_torch.py` | The model's PyTorch decode attention (the default path, and the reference of the kernel tests). |
+| `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
 
 The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
 must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry point. Every helper the two files do not change
 (QKV, RoPE, output projection, masks, allocator) comes from the installed `nkilib`.
+
+## Sliding-window decode (`GEMMA4_D256_DECODE=1`)
+
+| Env | Default | Effect |
+|---|---|---|
+| `GEMMA4_D256_DECODE` | `0` | `1`: the sliding-window layers (head_dim 256) run decode attention through `swa_decode.py`. Global layers (512) stay PyTorch. |
+| `GEMMA4_D256_KERNEL` | `gemma4` | `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nkilib 2.34. `vendored`: `nkilib_d256/attention_tkg.py`. |
+| `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the gemma4 kernel: `auto` follows `partitioned_kv_load_recommended` (on at >= 4 folded batches per core), `0`/`1` force it. |
+
+- Only attention moves to the kernel. QKV projection, QK-norm, the scale-free V-norm and RoPE stay in torch, and the cache
+  write stays `kv_write.write_kv` (the attention kernel does not write the cache). The fused `attention_block_tkg` is not
+  used because it has no V-norm.
+- Cache reads: the kernel takes the flat KV tensor of the shared buffer (the same object `write_kv` writes) and views it as
+  the K and V block pools inside the kernel. The block table goes through the kernel OR-ed with `token & 0`, so the reads
+  are ordered after the write. No torch op reads the cache.
+- Mask: once, in the kernel, from frame coordinates (`pos - swa_kv_pos_offset`, window start `max(0, pos - W + 1)`).
+- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4). The gemma4 kernel gets
+  `batch_shard_sprior_max`, so the folded batch (B x KV heads, always even) batch-shards on LNC2 and the frame is used as is.
+  The vendored kernel splits the prior across the LNC2 cores for small batches, and needs a multiple of 256 tokens there:
+  the table is padded with null blocks to 1280 (`plan_frame`). Both kernels put the active K/V in the last frame slot;
+  the runner keeps that slot free of prior tokens.
+- Eligibility: bf16 cache, B x S <= 128, S <= 7. Anything else (FP8 cache, larger buckets) takes the PyTorch path.
 
 ## Provenance
 
@@ -44,6 +68,8 @@ is Apache-2.0 (`SPDX-License-Identifier` in each new file).
 
 ## Tests
 
+`test/unit/test_swa_decode_sim.py` checks `swa_decode.py` against `decode_torch.py` (the model's own decode math) on the
+flat buffer, at LNC1/LNC2, batch 1/3/4, both kernels, trimmed frame with nonzero `swa_kv_pos_offset`.
 `test/unit/test_d256_kernels_sim.py` runs on the NKI CPU simulator (`NKI_SIMULATOR=1`, target trn2) and skips otherwise. It needs
 `nki` and `nkilib` but not vLLM (`pytest --noconftest`). Simulator results are development evidence only; correctness and
 performance still have to be shown on trn2 hardware.
