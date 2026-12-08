@@ -30,7 +30,9 @@ and the frame is not a multiple of 256 tokens, the table is padded with null blo
 to the next legal width (``plan_frame``). With the gemma4 kernel and an even folded batch this never happens.
 """
 
+import contextlib
 import functools
+import io
 import math
 import os
 from typing import Callable, NamedTuple, Optional
@@ -109,7 +111,41 @@ def _env_pkv() -> str:
 
 
 @functools.lru_cache(maxsize=None)
+def _plan_frame_cached(
+    blocks: int,
+    block_len: int,
+    folded_bs: int,
+    q_per_kv: int,
+    s_active: int,
+    lnc: int,
+    kernel: str,
+    pkv: str,
+) -> "FramePlan":
+    # The nkilib helpers print, which Dynamo cannot trace; run them eagerly.
+    with contextlib.redirect_stdout(io.StringIO()):
+        return _plan_frame_impl(
+            blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv
+        )
+
+
+@torch._dynamo.assume_constant_result
 def plan_frame(
+    blocks: int,
+    block_len: int,
+    folded_bs: int,
+    q_per_kv: int,
+    s_active: int,
+    lnc: int,
+    kernel: str,
+    pkv: str,
+) -> "FramePlan":
+    """Trace-time constant: plain-int shape planning, evaluated outside the graph."""
+    return _plan_frame_cached(
+        blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv
+    )
+
+
+def _plan_frame_impl(
     blocks: int,
     block_len: int,
     folded_bs: int,
