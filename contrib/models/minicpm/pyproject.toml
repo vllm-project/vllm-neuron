@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``minicpm_neuron`` package and registers
+# MiniCPMForCausalLM with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/minicpm
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-minicpm"
+version = "0.1.0"
+description = "MiniCPM (MiniCPMForCausalLM, MiniCPM-2B-sft-bf16) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+minicpm_neuron = "minicpm_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"minicpm_neuron" = "src"}
+packages = ["minicpm_neuron"]
