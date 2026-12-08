@@ -45,6 +45,19 @@ def compute_slot_mapping(positions: torch.Tensor, block_table_tensor: torch.Tens
     return torch.where((block_ids < 0) | ~in_table.view(-1), torch.full_like(slot, -1), slot)
 
 
+def _select_rows(x: torch.Tensor, idx: torch.Tensor, one_token_rows: bool) -> torch.Tensor:
+    """``torch.index_select(x, 0, idx)`` of ``x`` [t, W].
+
+    In a draft graph with one token per row and W / 128 a power of two, neuronx-cc does not compile this gather
+    (NCC_IBCG901). The same rows gathered from the [t, W / 128, 128] view compile and give the same values.
+    """
+    t, w = x.shape
+    k = w // 128
+    if one_token_rows and w % 128 == 0 and k > 0 and k & (k - 1) == 0:
+        return torch.index_select(x.reshape(t, k, 128), 0, idx).reshape(idx.shape[0], w)
+    return torch.index_select(x, 0, idx)
+
+
 # The MTP draft argmax over the vocab shards. An all-gather of the [rows, vocab / W] logits and an argmax over
 # [rows, vocab] is slow on GpSimd. Thus each rank takes the argmax over its own shard, and the ranks all-gather one
 # (max value, local index) pair per row, packed as fp32 (bf16 / fp16 / fp32 values and indices < 2**24 are exact in
@@ -181,7 +194,7 @@ class Qwen4ExpMTP(nn.Module):
         out, _ = layer(self.fuse(streams, ids), pos, None, {"paged": meta, **_qsa_draft_idx(self, attn_metadata)}, None,
                        not is_prefill)
         sp = sampling_positions.long()
-        h = torch.index_select(out.reshape(t, -1), 0, sp)  # [R, hc * H]
+        h = _select_rows(out.reshape(t, -1), sp, t == b)  # [R, hc * H]: the row of each draft row's last token
         cur = torch.index_select(positions.long(), 0, sp)
         n = sp.shape[0]
         if self.kv_fill_only:

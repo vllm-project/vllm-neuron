@@ -26,6 +26,8 @@ Changes (``install()`` unless noted):
 6. ``NeuronModelRunnerV2._load_draft_model``: the MTP draft hidden-state count from the model.
 7. ``vllm_neuron.functional.topk._topk_nki``: split the rows of the sampler's NKI top-k into chunks.
 8. ``install_prefill_ctx()``: prefill context buckets in the V2 runner and worker (long context, opt-in).
+9. ``SpeculativeConfig.hf_config_override``: the MTP draft config for ``qwen4_moe`` (Qwen4-35B-A3B).
+10. ``MODELS_CONFIG_MAP`` and ``engram._NGRAM_LAYER_FIELDS``: the Qwen4-Exp entries for the ``Qwen4Moe*`` names.
 """
 
 from __future__ import annotations
@@ -606,6 +608,66 @@ def install_prefill_ctx(buckets: list[int]) -> None:
     R2.NeuronModelRunnerV2._q4x_prefill_ctx = None
 
 
+# ── 9. MTP draft config of qwen4_moe ───────────────────────────────────────────────────────────────────────────────
+def _check_qwen4_moe_draft_config() -> None:
+    target = "vllm.config.speculative.SpeculativeConfig.hf_config_override"
+    cls = _resolve("vllm.config.speculative", "SpeculativeConfig")
+    cur = vars(cls).get("hf_config_override", _MISSING)
+    if cur is _MISSING:
+        _fail(target, "it does not exist")
+    _require_params(target, cur.__func__ if isinstance(cur, staticmethod) else cur, ("hf_config",))
+
+
+def _qwen4_moe_hf_config_override(hf_config):
+    """``SpeculativeConfig.hf_config_override`` that also converts a ``qwen4_moe`` target to the MTP draft config."""
+    from .qwen4_moe import MODEL_TYPES
+
+    if getattr(hf_config, "model_type", None) in MODEL_TYPES:
+        hf_config.model_type = "qwen4_exp"  # the next call makes it qwen4_exp_mtp / Qwen4ExpMTP
+    return _qwen4_moe_hf_config_override._orig(hf_config)
+
+
+def _patch_qwen4_moe_draft_config() -> None:
+    """vLLM converts only ``qwen4_exp`` / ``qwen4_exp_text`` to the MTP draft config (``qwen4_exp_mtp``, architecture
+    ``Qwen4ExpMTP``). Give ``qwen4_moe`` / ``qwen4_moe_text`` (Qwen4-35B-A3B) the same conversion, so that the draft
+    is ``Qwen4ExpMTP`` with all of vLLM's handling for it."""
+    from vllm.config.speculative import SpeculativeConfig
+
+    cur = SpeculativeConfig.__dict__["hf_config_override"]
+    fn = cur.__func__ if isinstance(cur, staticmethod) else cur
+    if fn is _qwen4_moe_hf_config_override:
+        return
+    _qwen4_moe_hf_config_override._orig = fn
+    SpeculativeConfig.hf_config_override = staticmethod(_qwen4_moe_hf_config_override)
+
+
+# ── 10. Per-architecture vLLM tables for the Qwen4Moe names ────────────────────────────────────────────────────────
+def _check_qwen4_moe_arch_tables() -> None:
+    from .qwen4_moe import ARCH_ALIASES
+
+    for module, name in (("vllm.model_executor.models.config", "MODELS_CONFIG_MAP"),
+                         ("vllm.config.engram", "_NGRAM_LAYER_FIELDS")):
+        table = _resolve(module, name)
+        _require_type(f"{module}.{name}", table, dict)
+        _require_keys(f"{module}.{name}", table, ARCH_ALIASES.values())
+
+
+def _patch_qwen4_moe_arch_tables() -> None:
+    """Give the ``Qwen4Moe*`` architecture names the Qwen4-Exp entries of vLLM's per-architecture tables:
+    ``MODELS_CONFIG_MAP`` (the mamba state dtype, the M-RoPE removal for a text-only run) and
+    ``engram._NGRAM_LAYER_FIELDS`` (the n-gram layer field)."""
+    from vllm.config import engram
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from .qwen4_moe import ARCH_ALIASES
+
+    for new, old in ARCH_ALIASES.items():
+        if old in MODELS_CONFIG_MAP:
+            MODELS_CONFIG_MAP.setdefault(new, MODELS_CONFIG_MAP[old])
+        if old in engram._NGRAM_LAYER_FIELDS:
+            engram._NGRAM_LAYER_FIELDS.setdefault(new, engram._NGRAM_LAYER_FIELDS[old])
+
+
 # ── install ────────────────────────────────────────────────────────────────────────────────────────────────────────
 def check() -> None:
     """Run the checks of every change of ``install()`` (and of ``install_prefill_ctx()`` when the long-context opt-in
@@ -621,6 +683,8 @@ def check() -> None:
     _check_sampler_topk()
     if prefill_ctx.requested():
         _check_prefill_ctx()
+    _check_qwen4_moe_draft_config()
+    _check_qwen4_moe_arch_tables()
 
 
 def install(models: list[tuple[str, type]]) -> None:
@@ -636,4 +700,6 @@ def install(models: list[tuple[str, type]]) -> None:
     _patch_page_copy_rows()
     _patch_mtp_hidden_state_count()
     _patch_sampler_topk()
+    _patch_qwen4_moe_draft_config()
+    _patch_qwen4_moe_arch_tables()
     _INSTALLED.append(True)

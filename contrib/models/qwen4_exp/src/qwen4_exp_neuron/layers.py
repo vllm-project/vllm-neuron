@@ -40,6 +40,9 @@ _ATTN_TKG_FUSED_MAX_N = 32
 _WEIGHTS_IN_OUT_MAX_T = 32
 # Rows (B * T) of one gdn_tkg_multi call in the MTP verify step (see _gdn_verify_multi).
 _GDN_VERIFY_MULTI_MAX_ROWS = 24
+# (row, token, value head) columns of one gdn_tkg_multi call. Above this count the kernel gives wrong outputs and
+# states on the device (192 columns, for example B = 8, T = 3, Hv = 8).
+_GDN_VERIFY_MULTI_MAX_COLS = 144
 # Rows per GDN decode step up to which _decode_kernel uses gdn_tkg_act; larger batches use gdn_tkg.
 _GDN_ACT_MAX_B = 16
 # Row chunk of the decode-shaped steps (see _drc_rows).
@@ -1249,6 +1252,22 @@ def _moe_decode_gather(x, gate_up, down, weights, experts, base):
     return (y * w.unsqueeze(-1)).sum(dim=1).to(x.dtype)
 
 
+# moe_block_tkg loads one expert's gate/up weights in gu_chunks DMAs; gu_chunks must divide the 128-row tiles of H per
+# program (H / 128 / LNC). Its default 5 fits H = 2,560 (10 tiles per program). For another hidden size, pass the
+# largest divisor that is at most 5 (H = 2,048: 8 tiles, 4 chunks).
+_MOE_GU_CHUNKS_DEFAULT = 5
+
+
+def _moe_gu_chunks(h: int) -> dict:
+    """``gu_chunks`` keyword for moe_block_tkg: empty when the kernel default divides the tiles per program."""
+    from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+    tiles = h // 128 // max(1, get_logical_nc_config())
+    if tiles <= 0 or tiles % _MOE_GU_CHUNKS_DEFAULT == 0:
+        return {}
+    return {"gu_chunks": max(c for c in range(1, _MOE_GU_CHUNKS_DEFAULT + 1) if tiles % c == 0)}
+
+
 def _moe_block_fill(moe: "Qwen4ExpSparseMoe", *_args) -> None:
     """load_state_dict post-hook: the kernel-layout copies of the router and shared-expert weights."""
     w = moe.gate.weight
@@ -1369,7 +1388,7 @@ class Qwen4ExpSparseMoe(nn.Module):
             out = _nki(moe_block_tkg)(
                 x=x2, router_wt=self._mbf_router_wt, gate_up=ex.gate_up_proj.view(e, h, 2, two_i // 2),
                 down=ex.down_proj, shared_gu=self._mbf_shared_gu, shared_down=self._mbf_shared_down,
-                rank_id=rank, top_k=self.top_k, with_shared=bool(self.shard_shared))
+                rank_id=rank, top_k=self.top_k, with_shared=bool(self.shard_shared), **_moe_gu_chunks(h))
         out = all_reduce(out, self.tp)
         if not self.shard_shared:
             out = out + torch.sigmoid(self.shared_expert_gate(x2)) * self.shared_expert(x2)
@@ -2515,15 +2534,16 @@ def _gdn_verify_multi_unchunked(la: Qwen4ExpGatedDeltaNet, x: torch.Tensor, stat
 
 def _gdn_verify_multi(la, x, state, cand):
     """:func:`_gdn_verify_multi_unchunked` over batch chunks of a power-of-two size with chunk * T <=
-    _GDN_VERIFY_MULTI_MAX_ROWS.
+    _GDN_VERIFY_MULTI_MAX_ROWS and chunk * T * Hv <= _GDN_VERIFY_MULTI_MAX_COLS (Hv: the value heads of this rank).
 
     gdn_tkg_multi keeps every (token, head) block of V / K on SBUF partition 0. At 32 rows that is a whole partition,
     and with the static FP8 MoE kernels of the same verify graph the compiler aborts in its spill code.
     """
     b, t = x.shape[0], x.shape[1]
-    if b * t <= _GDN_VERIFY_MULTI_MAX_ROWS:
+    cols = t * la.num_v_heads  # columns of one batch row
+    if b * t <= _GDN_VERIFY_MULTI_MAX_ROWS and b * cols <= _GDN_VERIFY_MULTI_MAX_COLS:
         return _gdn_verify_multi_unchunked(la, x, state, cand)
-    bc = 1 << (max(1, _GDN_VERIFY_MULTI_MAX_ROWS // t).bit_length() - 1)
+    bc = 1 << (max(1, min(_GDN_VERIFY_MULTI_MAX_ROWS // t, _GDN_VERIFY_MULTI_MAX_COLS // cols)).bit_length() - 1)
     outs, convs, recs = [], [], []
     for b0 in range(0, b, bc):
         sub = {"conv": state["conv"][b0 : b0 + bc], "rec": state["rec"][b0 : b0 + bc]}

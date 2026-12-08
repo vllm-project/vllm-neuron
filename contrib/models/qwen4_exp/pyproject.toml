@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qwen4-exp-neuron"
 version = "0.1.0"
-description = "Qwen3.8-Flash-Next (qwen4_exp) for vLLM Neuron, Model Runner V2."
+description = "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B (qwen4_moe) for vLLM Neuron, Model Runner V2."
 requires-python = ">=3.11"
 dependencies = ["vllm-neuron"]
 
