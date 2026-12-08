@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by Neuron Agentic Development (NAD)
+"""Tiny end-to-end tests of the Aion Instruct model in CPU mode.
+
+The tests run the full vLLM pipeline on CPU at TP 2 with a random-weight tiny
+checkpoint (``test/aion_instruct_tiny.py``: two sliding layers with a
+256-token window and two full layers, 3 Q heads and 1 KV head per rank, a
+tied LM head and an odd vocabulary that pads at TP 2): config parsing with the
+config class of this folder (config.json keeps the checkpoint's ``auto_map``,
+without its code files), model build by the vLLM Neuron runner, weight
+loading, prefill, decode through the paged KV cache, and on-device greedy
+sampling. The reference is ``test/aion_instruct_reference.py`` (the
+transformers Qwen3 classes with one RoPE for each layer type). The cases:
+
+- ``single_step``: a 600-token prompt, prefilled in one step
+  (``NF.flash_attention`` with the window on the sliding layers). The decode
+  steps then run on the block table that the runner trims to the window.
+- ``segmented``: a 900-token prompt with ``max_num_batched_tokens`` 512, a
+  segment size for which the runner turns segmented prefill on. The scheduler
+  splits the prompt into two prefill steps, and segmented prefill
+  (``NF.segmented_attention`` with the window) reads the first step from the
+  KV cache. The second step is padded to the bucket, so its ``slot_mapping``
+  has padding slots.
+- ``batch2``: a 300-token and a 600-token prompt in one batch of two.
+
+The engine runs at LNC 1, the tested setup, through the top-level
+``logical_nc_config`` key of ``additional_config``, so that the
+``NEURON_LOGICAL_NC_CONFIG`` of a trn2 host (2 on a trn2.48xlarge) does not
+change it.
+
+Accuracy rule: the test feeds the vLLM tokens back into the reference in FP32
+and in BF16 (teacher forcing). The error of vLLM against FP32 must be at most
+5x the BF16 reference error, the default ``max_linf_ratio`` of
+``assert_close_three_way``. The BF16 reference error has a floor of 1% of the
+largest FP32 logit, about one BF16 ULP at the logit scale.
+
+Each test registers the config class with ``AutoConfig`` and the contrib
+architecture with vLLM's ``ModelRegistry`` before it builds the engine. The
+engine core runs in this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``) and
+the TP workers are forked from it, so the registration is in effect
+everywhere the model is built.
+
+Run with:
+    VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \\
+        pytest contrib/models/aion_instruct/test/unit/test_tiny_e2e.py -v
+"""
+
+import contextlib
+import importlib.util
+import os
+import pathlib
+import sys
+
+import pytest
+import torch
+
+
+def _load_local_src():
+    """Load this model folder's ``test/_local_src.py`` by file location."""
+    name = "contrib_aion_instruct_local_src"
+    if name not in sys.modules:
+        path = pathlib.Path(__file__).resolve().parents[1] / "_local_src.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+_local_src = _load_local_src()
+utils = _local_src.helper("aion_instruct_test_utils")
+tiny = _local_src.helper("aion_instruct_tiny")
+reference = _local_src.helper("aion_instruct_reference")
+
+# - VLLM_ENABLE_V1_MULTIPROCESSING=0: run the engine core in this process.
+# - VLLM_NEURON_MIN_KV_BUDGET_GIB=0: CPU mode has no real HBM.
+# - NEURON_PLATFORM_TARGET_OVERRIDE=trn2: the CPU worker needs a concrete
+#   platform target.
+_ENV_OVERRIDES = {
+    "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    "VLLM_NEURON_MIN_KV_BUDGET_GIB": "0",
+    "NEURON_PLATFORM_TARGET_OVERRIDE": "trn2",
+}
+
+# The LNC degree of the engine: LNC 1, the tested setup (see the module
+# docstring). The platform writes it into NEURON_LOGICAL_NC_CONFIG of this
+# process, so the env fixture restores that variable at teardown.
+LOGICAL_NC_CONFIG = 1
+_LNC_ENV = "NEURON_LOGICAL_NC_CONFIG"
+
+TP_SIZE = 2
+BLOCK_SIZE = 32
+MAX_MODEL_LEN = 1024
+MAX_TOKENS = 4
+TOP_LOGPROBS = 5
+LINF_RATIO = 5.0
+BASE_FLOOR_FRACTION = 0.01
+
+
+def _prompt(length: int, seed: int) -> list[int]:
+    gen = torch.Generator().manual_seed(seed)
+    # Ordinary ids, away from the special ids 0 and 1 of the tiny config.
+    return torch.randint(2, tiny.VOCAB_SIZE, (length,), generator=gen).tolist()
+
+
+# name: (prompts, max_num_batched_tokens, prefill buckets)
+CASES = {
+    "single_step": ([_prompt(600, 1)], MAX_MODEL_LEN, [MAX_MODEL_LEN]),
+    "segmented": ([_prompt(900, 2)], 512, [512]),
+    "batch2": ([_prompt(300, 3), _prompt(600, 4)], MAX_MODEL_LEN, [MAX_MODEL_LEN]),
+}
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _tiny_e2e_env():
+    """Set the env vars for the tiny E2E test. Restore them at teardown."""
+    old = {k: os.environ.get(k) for k in (*_ENV_OVERRIDES, _LNC_ENV)}
+    os.environ.update(_ENV_OVERRIDES)
+    yield
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+@pytest.fixture(scope="module")
+def tiny_dir(tmp_path_factory):
+    """Write the random-weight tiny checkpoint one time."""
+    return tiny.write_tiny_checkpoint(
+        str(tmp_path_factory.mktemp("tiny_aion_instruct")), reference
+    )
+
+
+@contextlib.contextmanager
+def _llm(model_dir: str, batch_size: int, max_num_batched_tokens: int, buckets):
+    """Yield an LLM. Shut down its engine core at exit, also after a failure."""
+    from vllm import LLM, ModelRegistry
+
+    # The config class parses config.json without the checkpoint's code, and
+    # the registry entry gives the architecture to the factory of src/.
+    _local_src.load("hf_config").register_hf_config()
+    ModelRegistry.register_model(
+        utils.ARCHITECTURE, _local_src.load().AionInstructForCausalLM
+    )
+    llm = LLM(
+        model=model_dir,
+        dtype="bfloat16",
+        max_num_seqs=batch_size,
+        max_model_len=MAX_MODEL_LEN,
+        max_num_batched_tokens=max_num_batched_tokens,
+        block_size=BLOCK_SIZE,
+        tensor_parallel_size=TP_SIZE,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        skip_tokenizer_init=True,
+        num_gpu_blocks_override=512,
+        max_logprobs=TOP_LOGPROBS,
+        logprobs_mode="raw_logits",
+        # The async sampler output has no logprobs. Use sync scheduling.
+        async_scheduling=False,
+        additional_config={
+            "logical_nc_config": LOGICAL_NC_CONFIG,
+            "neuron_config": {
+                "num_batched_tokens_buckets": buckets,
+                "num_seqs_buckets": [batch_size],
+                "on_device_sampling_config": {"all_greedy": True},
+            },
+        },
+    )
+    try:
+        yield llm
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+def _hf_teacher_forced_logits(model_dir: str, prompt, tokens, dtype):
+    model = reference.load_reference(model_dir, dtype)
+    with torch.no_grad():
+        ids = torch.tensor([prompt + tokens], dtype=torch.long)
+        logits = model(input_ids=ids).logits[0].float()
+    # Row i gives the logits that select generated token i.
+    start = len(prompt) - 1
+    return logits[start : start + len(tokens)]
+
+
+def _check_against_hf(model_dir: str, prompt: list[int], completion) -> None:
+    tokens = list(completion.token_ids)
+    assert len(tokens) == MAX_TOKENS
+    assert completion.logprobs is not None and len(completion.logprobs) == len(
+        tokens
+    ), "vLLM did not return logprobs for each generated token"
+    ref_fp32 = _hf_teacher_forced_logits(model_dir, prompt, tokens, torch.float32)
+    ref_bf16 = _hf_teacher_forced_logits(model_dir, prompt, tokens, torch.bfloat16)
+
+    base_floor = BASE_FLOOR_FRACTION * ref_fp32.abs().max().item()
+    for step, (token, step_logprobs) in enumerate(zip(tokens, completion.logprobs)):
+        ids = sorted(step_logprobs)
+        assert token in ids
+        got = torch.tensor([step_logprobs[i].logprob for i in ids])
+        fp32 = ref_fp32[step, ids]
+        bf16 = ref_bf16[step, ids]
+        tgt_err = (got - fp32).abs().max().item()
+        base_err = max((bf16 - fp32).abs().max().item(), base_floor)
+        print(
+            f"step {step}: token={token} tgt_linf={tgt_err:.5f} "
+            f"base_linf={base_err:.5f} ratio={tgt_err / base_err:.2f}"
+        )
+        assert tgt_err <= LINF_RATIO * base_err, (
+            f"Step {step}: the vLLM logit error {tgt_err:.5f} is more than "
+            f"{LINF_RATIO}x the BF16 reference error {base_err:.5f}."
+        )
+        # Greedy token: compare with the FP32 argmax when the margin is
+        # larger than the error bound. A smaller margin is a valid tie.
+        top2 = torch.topk(ref_fp32[step], 2)
+        margin = (top2.values[0] - top2.values[1]).item()
+        if margin > 2 * LINF_RATIO * base_err:
+            assert token == top2.indices[0].item(), (
+                f"Step {step}: vLLM selected token {token}, but the FP32 "
+                f"argmax is {top2.indices[0].item()} (margin {margin:.4f})."
+            )
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_tp2_logits_match_hf(tiny_dir, case):
+    """TP 2: the vLLM raw logits match the HF reference (three-way)."""
+    from vllm import SamplingParams
+
+    prompts, max_num_batched_tokens, buckets = CASES[case]
+    assert all(len(p) > tiny.SLIDING_WINDOW for p in prompts)
+    with _llm(tiny_dir, len(prompts), max_num_batched_tokens, buckets) as llm:
+        outputs = llm.generate(
+            [{"prompt_token_ids": p} for p in prompts],
+            SamplingParams(
+                temperature=0.0,
+                max_tokens=MAX_TOKENS,
+                ignore_eos=True,
+                logprobs=TOP_LOGPROBS,
+            ),
+        )
+    assert len(outputs) == len(prompts)
+    for prompt, output in zip(prompts, outputs):
+        assert list(output.prompt_token_ids) == prompt
+        _check_against_hf(tiny_dir, prompt, output.outputs[0])
