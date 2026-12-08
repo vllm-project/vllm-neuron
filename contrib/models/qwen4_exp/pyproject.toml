@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-exp-neuron"
+version = "0.1.0"
+description = "Qwen3.8-Flash-Next (qwen4_exp) for vLLM Neuron, Model Runner V2."
+requires-python = ">=3.11"
+dependencies = ["vllm-neuron"]
+
+[project.entry-points."vllm.general_plugins"]
+qwen4_exp = "qwen4_exp_neuron:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
