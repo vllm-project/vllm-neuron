@@ -13,7 +13,7 @@ porting other models that mix layer shapes. All numbers are from a `trn2.3xlarge
 | `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
-| `kernels/` | Optional NKI decode attention for the sliding-window layers (`GEMMA4_D256_DECODE=1`, off by default) and vendored nkilib copies; see `kernels/README.md` |
+| `kernels/` | Optional NKI decode attention for the sliding-window layers (`GEMMA4_D256_DECODE=1`) and the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), both off by default, and vendored nkilib copies; see `kernels/README.md` |
 
 ## Architecture notes
 

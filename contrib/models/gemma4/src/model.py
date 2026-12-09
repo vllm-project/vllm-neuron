@@ -84,6 +84,13 @@ _D256_DECODE = os.environ.get("GEMMA4_D256_DECODE", "0").strip().lower() in ("1"
 _NO_WINDOW = 1 << 24
 # Gemma 3 only: with GEMMA4_D256_DECODE=1, also run the full-attention (head_dim 256) layers through the kernel.
 _D256_GLOBAL = os.environ.get("GEMMA4_D256_GLOBAL", "1").strip().lower() in ("1", "true", "yes", "on")
+# Gemma 4 head_dim 512 full-attention (global) layers: decode attention through the same kernel module, with no window,
+# the partitioned K load off and the LNC2 sharding from GEMMA4_D512_SHARD ("sprior", the default: the kernel's stock
+# rule; "batch": batch-shard even folded batches). Off by default; independent of GEMMA4_D256_DECODE.
+_D512_DECODE = os.environ.get("GEMMA4_D512_DECODE", "0").strip().lower() in ("1", "true", "yes", "on")
+# Decode tokens (B * S) per step above which the global layers stay on PyTorch: the kernel allocator's SBUF estimate at a
+# 12288-token table is ~204 KB of 213 KB per partition at 16 (LNC1, simulator), so larger batches are not assumed to fit.
+_D512_MAX_TOKENS = int(os.environ.get("GEMMA4_D512_MAX_TOKENS", "16"))
 
 
 
@@ -199,6 +206,22 @@ class Gemma4Attention(nn.Module):
                 or (self.is_gemma3 and _D256_GLOBAL)
             )
         )
+        self.use_global_decode_kernel = (
+            _D512_DECODE and self.is_global and self.head_dim == 512 and self.sliding_window is None
+        )
+        if self.use_global_decode_kernel:
+            from .kernels.swa_decode import HAS_GEMMA4_KERNEL, env_global_shard
+
+            self._global_shard = env_global_shard()  # validate the env value at build time
+            if not HAS_GEMMA4_KERNEL:  # needs nkilib.models.gemma4 (nkilib >= 2.34)
+                self.use_global_decode_kernel = False
+                logger.warning("GEMMA4_D512_DECODE=1 ignored: nkilib.models.gemma4 attention_tkg not installed")
+            elif not getattr(Gemma4Attention, "_logged_d512", False):
+                Gemma4Attention._logged_d512 = True
+                logger.info(
+                    "Gemma 4: head_dim 512 global decode attention uses the NKI kernel (shard=%s)",
+                    self._global_shard,
+                )
         if self.use_swa_decode_kernel and layer_idx == 0:
             from .kernels.swa_decode import env_kernel_choice
 
@@ -463,7 +486,9 @@ class Gemma4Attention(nn.Module):
         )
 
     def _swa_decode_kernel_ok(self, q, tokens, S_decode):
-        if not self.use_swa_decode_kernel or not can_run_kernel(q):
+        if not (self.use_swa_decode_kernel or self.use_global_decode_kernel) or not can_run_kernel(q):
+            return False
+        if self.use_global_decode_kernel and tokens > _D512_MAX_TOKENS:
             return False
         from .kernels.swa_decode import swa_decode_eligible
 
@@ -482,6 +507,15 @@ class Gemma4Attention(nn.Module):
         if self.scaling != 1.0:
             # The kernel applies no softmax scale; scale Q instead (Gemma 3: 1/16, exact in bf16).
             q = q * self.scaling
+        if self.use_global_decode_kernel:
+            # Gemma 4 head_dim 512 global layers: no window (no start_pos_ids), stock gemma4 kernel, no partitioned
+            # K load (nothing to gain at 1 KV head per rank), sharding from GEMMA4_D512_SHARD.
+            return swa_decode_attention(
+                wrap_nki(swa_decode_attention_kernel)[lnc],
+                q.to(self.cache_dtype), k.to(self.cache_dtype), v.to(self.cache_dtype),
+                self.kv_flat, self.kv_dims, block_table, positions, swa_kv_pos_offset,
+                None, token, lnc, kernel="gemma4", pkv="0", shard=self._global_shard,
+            )
         # Full-attention layers (Gemma 3): no window, the whole table is visible.
         window = self.sliding_window if self.sliding_window is not None else _NO_WINDOW
         return swa_decode_attention(
@@ -571,7 +605,7 @@ class Gemma4Attention(nn.Module):
             self.kv_flat, k_flat, v_flat, block_indices, position_indices, nkh, self.kv_dims
         )
         if self._swa_decode_kernel_ok(q, tokens, S_decode):
-            # NKI attention over the trimmed SWA frame; the mask is built in the kernel from frame positions.
+            # NKI attention over the trimmed SWA frame or the full global table; mask built in the kernel.
             attn_output = self._swa_decode_kernel(
                 q, k, v, block_table, positions, swa_kv_pos_offset, token
             )

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sliding-window (head_dim 256) decode attention on precomputed Q/K/V, with an NKI kernel.
+"""Paged decode attention on precomputed Q/K/V, with an NKI kernel: the head_dim 256 sliding-window layers and
+(``GEMMA4_D512_DECODE=1``) the head_dim 512 full-attention layers of Gemma 4.
 
 The model keeps the QKV projection, the Q/K/V norms (Gemma 4 has a scale-free V-norm that no nkilib kernel
 applies) and RoPE in torch, and writes the new K/V rows with ``kv_write.write_kv``. This module then runs
@@ -21,6 +22,10 @@ every cache read is ordered after the write (as in ``kv_write.gather_kv``). No t
 Mask: built once, in the kernel, from frame coordinates: ``pos_ids = position - swa_kv_pos_offset`` (the
 number of prior frame slots) and ``start_pos_ids = max(0, pos_ids - window + 1)``. Prior slot ``j`` is visible
 when ``start <= j < pos``; the active token is attended through the active mask.
+
+Full attention (``window=None``): no ``start_pos_ids`` is passed, so prior slot ``j`` is visible when ``j < pos``
+(``pos`` = the absolute position; no offset). The table is the whole (or context-bucketed) table from block 0. The
+active K/V again overwrites the last slot, which never holds a prior token because ``pos < frame``.
 
 Frame: the runner's trimmed decode table (``window // block + 1`` blocks rounded up to a 128-token multiple:
 36 x 32 = 1152 for Gemma 4). Both kernels put the active K/V in the last frame slot(s). The runner rounds the
@@ -65,6 +70,7 @@ except ImportError:  # pragma: no cover - older nkilib
 __all__ = [
     "HAS_GEMMA4_KERNEL",
     "FramePlan",
+    "env_global_shard",
     "env_kernel_choice",
     "grouped_decode_attention_torch",
     "plan_frame",
@@ -103,6 +109,20 @@ def env_kernel_choice() -> str:
     return choice
 
 
+def env_global_shard() -> str:
+    """LNC2 sharding of the head_dim 512 full-attention layers (``GEMMA4_D512_SHARD``).
+
+    ``sprior`` (default): the kernel's stock rule (``batch_shard_sprior_max = 0``). Small folded batches split the prior
+    across the two cores and combine the softmax across cores; folded batches with ``B * G * S >= 128`` batch-shard.
+    ``batch``: ``batch_shard_sprior_max`` = 2x the table, as the sliding layers use; even folded batches batch-shard
+    (each core flash-tiles the whole table), odd ones still fall back to the s_prior split.
+    """
+    v = os.environ.get("GEMMA4_D512_SHARD", "sprior").strip().lower()
+    if v not in ("sprior", "batch"):
+        raise ValueError(f"GEMMA4_D512_SHARD must be sprior or batch, got {v!r}")
+    return v
+
+
 def _env_pkv() -> str:
     v = os.environ.get("GEMMA4_D256_PKV", "auto").strip().lower()
     if v not in ("auto", "0", "1"):
@@ -120,11 +140,12 @@ def _plan_frame_cached(
     lnc: int,
     kernel: str,
     pkv: str,
+    shard: str = "batch",
 ) -> "FramePlan":
     # The nkilib helpers print, which Dynamo cannot trace; run them eagerly.
     with contextlib.redirect_stdout(io.StringIO()):
         return _plan_frame_impl(
-            blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv
+            blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard
         )
 
 
@@ -138,10 +159,11 @@ def plan_frame(
     lnc: int,
     kernel: str,
     pkv: str,
+    shard: str = "batch",
 ) -> "FramePlan":
     """Trace-time constant: plain-int shape planning, evaluated outside the graph."""
     return _plan_frame_cached(
-        blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv
+        blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard
     )
 
 
@@ -154,17 +176,26 @@ def _plan_frame_impl(
     lnc: int,
     kernel: str,
     pkv: str,
+    shard: str = "batch",
 ) -> FramePlan:
     """Table width and sharding for one decode bucket (cached; called at trace time).
 
     The prior must be a multiple of P_MAX, and of 2 * P_MAX when LNC2 splits it across the cores. The table is
     padded with null blocks up to the first width that satisfies the kernel's own sharding rule.
+
+    ``shard`` (gemma4 kernel only): ``batch`` passes ``batch_shard_sprior_max`` = 2x the table, so every even folded
+    batch batch-shards on LNC2; ``sprior`` passes 0 (the kernel's stock rule).
     """
+    assert shard in ("batch", "sprior"), shard
     assert P_MAX % block_len == 0 or block_len % P_MAX == 0, block_len
     if kernel == "gemma4":
         utils = _g4_utils
-        # Any frame up to 2x the runner's batch-shards on LNC2 when the folded batch is even.
-        bssm = int(math.ceil(blocks * block_len / P_MAX)) * P_MAX * 2
+        # batch: any frame up to 2x the runner's batch-shards on LNC2 when the folded batch is even.
+        bssm = (
+            int(math.ceil(blocks * block_len / P_MAX)) * P_MAX * 2
+            if shard == "batch"
+            else 0
+        )
 
         def sharded(sp):
             return utils.is_s_prior_sharded(
@@ -273,7 +304,6 @@ def swa_decode_attention_kernel(
     block_table,
     after,
     pos_ids,
-    start_pos_ids,
     active_mask,
     n_blocks: int,
     kv_heads: int,
@@ -281,6 +311,7 @@ def swa_decode_attention_kernel(
     use_gemma4_kernel: bool,
     batch_shard_sprior_max: int,
     partitioned_kv_load: bool,
+    start_pos_ids=None,
 ):
     """Decode attention over the paged cache for precomputed (normed, RoPE-applied) Q/K/V. No cache write.
 
@@ -295,11 +326,11 @@ def swa_decode_attention_kernel(
         block_table: [F, M] int32 per-head pool indices (block * Hkv + kv); -1 = null block.
         after: [128, 1] int32 token from the cache write; ORs 0 into every block index so reads follow the write.
         pos_ids: [F, S] float32 frame position of each active token (= number of prior frame slots).
-        start_pos_ids: [F, S] float32 first visible frame slot (window start).
         active_mask: [S, F, G, S] uint8 causal mask of the active tokens.
         n_blocks, kv_heads, block_len: layer geometry of the flat buffer.
         use_gemma4_kernel: True -> nkilib.models.gemma4 attention_tkg; False -> vendored nkilib_d256 copy.
         batch_shard_sprior_max, partitioned_kv_load: gemma4 kernel config (ignored for the vendored kernel).
+        start_pos_ids: [F, S] float32 first visible frame slot (window start); None (omitted) = no window.
 
     Returns:
         [F, G, d, S] attention output in the dtype of q_rows.
@@ -454,11 +485,12 @@ def swa_decode_inputs(
     block_table: torch.Tensor,
     positions: torch.Tensor,
     swa_kv_pos_offset: Optional[torch.Tensor],
-    window: int,
+    window: Optional[int],
     kv_dims: tuple,
     lnc: int,
     kernel: str = "gemma4",
     pkv: Optional[str] = None,
+    shard: str = "batch",
 ) -> dict:
     """Kernel keyword arguments (without ``kv_flat`` and ``after``) for one decode step.
 
@@ -466,7 +498,9 @@ def swa_decode_inputs(
         q: [Hq, T, d] after QK-norm and RoPE. k, v: [Hkv, T, d] (v after V-norm), all in the cache dtype.
         block_table: [B, M] runner's trimmed SWA decode table (-1 = null block).
         positions: [T] absolute positions. swa_kv_pos_offset: [B] absolute position of frame slot 0, or None.
-        window: sliding window. kv_dims: (n_blocks, Hkv, BL, d) of the layer. lnc: launch grid.
+        window: sliding window, or None for a full-attention layer (no ``start_pos_ids``).
+        kv_dims: (n_blocks, Hkv, BL, d) of the layer. lnc: launch grid.
+        pkv: partitioned K load (``auto``/``0``/``1``; None reads ``GEMMA4_D256_PKV``). shard: see ``plan_frame``.
     """
     n_blocks, kv_heads, block_len, d = kv_dims
     q_heads, tokens, _ = q.shape
@@ -483,6 +517,7 @@ def swa_decode_inputs(
         lnc,
         kernel,
         pkv if pkv is not None else _env_pkv(),
+        shard,
     )
 
     table = block_table.to(torch.int32)
@@ -502,7 +537,6 @@ def swa_decode_inputs(
     if swa_kv_pos_offset is not None:
         pos = pos - swa_kv_pos_offset.reshape(B, 1).to(pos.dtype)
     pos = torch.clamp(pos, min=0).to(torch.float32)
-    start = torch.clamp(pos - (window - 1), min=0)
 
     def fold(t):
         return t.unsqueeze(1).expand(B, kv_heads, S).reshape(folded, S).contiguous()
@@ -510,13 +544,12 @@ def swa_decode_inputs(
     triu = torch.triu(torch.ones(S, S, dtype=torch.uint8, device=q.device))
     active_mask = triu[:, None, None, :].expand(S, folded, q_per_kv, S).contiguous()
 
-    return dict(
+    kw = dict(
         q_rows=q_rows,
         k_rows=k_rows,
         v_active=v_active,
         block_table=_per_head_table(table, kv_heads),
         pos_ids=fold(pos),
-        start_pos_ids=fold(start),
         active_mask=active_mask,
         n_blocks=int(n_blocks),
         kv_heads=int(kv_heads),
@@ -525,6 +558,9 @@ def swa_decode_inputs(
         batch_shard_sprior_max=int(plan.batch_shard_sprior_max),
         partitioned_kv_load=bool(plan.partitioned_kv_load),
     )
+    if window is not None:
+        kw["start_pos_ids"] = fold(torch.clamp(pos - (window - 1), min=0))
+    return kw
 
 
 def swa_decode_finish(out: torch.Tensor, B: int, S: int, kv_heads: int) -> torch.Tensor:
@@ -547,15 +583,22 @@ def swa_decode_attention(
     block_table: torch.Tensor,
     positions: torch.Tensor,
     swa_kv_pos_offset: Optional[torch.Tensor],
-    window: int,
+    window: Optional[int],
     after: torch.Tensor,
     lnc: int,
     kernel: Optional[str] = None,
+    pkv: Optional[str] = None,
+    shard: str = "batch",
 ) -> torch.Tensor:
-    """Run the kernel through ``launch`` (``wrap_nki(swa_decode_attention_kernel)[lnc]``); returns [T, Hq * d]."""
+    """Run the kernel through ``launch`` (``wrap_nki(swa_decode_attention_kernel)[lnc]``); returns [T, Hq * d].
+
+    ``window=None``: full attention (no window start passed to the kernel). ``pkv``/``shard``: see
+    ``swa_decode_inputs`` / ``plan_frame``.
+    """
     kernel = kernel or env_kernel_choice()
     kw = swa_decode_inputs(
-        q, k, v, block_table, positions, swa_kv_pos_offset, window, kv_dims, lnc, kernel
+        q, k, v, block_table, positions, swa_kv_pos_offset, window, kv_dims, lnc,
+        kernel, pkv, shard,
     )
     out = launch(kv_flat=kv_flat, after=after, **kw)
     B = block_table.shape[0]
