@@ -76,7 +76,7 @@ vllm serve IFM/K2-Horizon-7B \
   segmented prefill (`kv_segment_size_buckets`) the factory refuses a smaller
   value.
 - The checkpoint config allows 524,288 positions. Only a 2048-token model
-  length is in the test plan; longer model lengths are untested.
+  length is tested; longer model lengths are untested.
 - With `all_greedy` the server samples greedily for every request.
 
 Then send a request:
@@ -140,11 +140,11 @@ environment variables are listed in
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 | Not tested | Not tested |
-| Trn2 | Device results pending (TP 8, LNC 1) | Not tested |
+| Trn2 (`trn2.48xlarge`) | Working (TP 8, LNC 1) | Not tested |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 on one
-`trn2.48xlarge`. Everything outside that cell is untested, not known to be
-broken.
+The code in this folder has run on vLLM Neuron 0.32.0.1.3.0 only, on one
+`trn2.48xlarge`. Everything outside the tested cell is untested, not known to
+be broken.
 
 ## Example Checkpoints
 
@@ -238,7 +238,7 @@ worker pool at the end of the session.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-08)
 
 #### Environment
 
@@ -246,41 +246,60 @@ worker pool at the end of the session.
 |---|---|---|---|---|---|---|---|---|
 | `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 8 | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
 
-Checkpoint `IFM/K2-Horizon-7B` at revision
-`4e551ff236eed827690a6804b6d360135347a835`.
+Checkpoint: `IFM/K2-Horizon-7B` at revision `4e551ff236eed827690a6804b6d360135347a835`.
 
 #### Results
 
 | Test | Configuration | Result |
 |---|---|---|
-| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `neuron_native` | 65 passed, 0 failed, 0 skipped: 51 in `test_loading.py`, 12 in `test_components.py`, 2 in `test_tiny_e2e.py` |
-| `test_model_accuracy[1-2048]` | TP 8, LNC 1, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 prompts × 16 greedy tokens | Device results pending |
-| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | Device results pending |
-| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/k2_horizon` | Device results pending |
-| `vllm serve` long-prompt smoke | The same server, a prompt of about 1,470 tokens, `max_tokens` 512, `temperature` 0, `ignore_eos` | Device results pending |
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU | 65 passed, 0 failed, 0 skipped: 51 in `test_loading.py`, 12 in `test_components.py`, 2 in `test_tiny_e2e.py` |
+| `test_model_accuracy[1-2048]` | TP 8, LNC 1, BF16, batch 1, model length 2,048, one 2,048-token prefill bucket, 2 short prompts × 16 greedy tokens | PASSED (133.8 s), on the per-prompt two-way check (2/2 prompts) |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (177.8 s), on the per-prompt two-way check (2/2 prompts) |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/k2_horizon`; `/v1/completions`, `temperature` 0, `max_tokens` 32, one request per prompt | Passed (3/3 prompts), 32 completion tokens each; one batched request of the three prompts (`max_tokens` 16) returned a prefix of each completion |
+| `vllm serve` long-prompt smoke | The same server; a 1,465-token prompt (a synthetic ledger of 56 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | Passed: 1,465 prompt tokens, 512 completion tokens (1,977 of the 2,048 positions), `finish_reason` `length` |
 
 #### Logit validation
 
-Device results pending.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0087 at token 12 | 0.0111 at token 12 | 0.0144 at token 6 | 0.0148 at token 6 | 0.0000 (none) |
+| `[1-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0065 at token 9 | 0.0130 at token 8 | 0.0168 at token 8 | 0.0176 at token 8 | 0.0000 at token 6 (a tie) |
+| `[4-2048]` | 1/2, `The color of the sky is` | PASSED | 0.0085 at token 12 | 0.0103 at token 14 | 0.0103 at token 14 | 0.0115 at token 6 | 0.0000 (none) |
+| `[4-2048]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0057 at token 1 | 0.0104 at token 10 | 0.0128 at token 0 | 0.0151 at token 8 | 0.0000 at token 9 (a tie, in each row) |
+
+Both cases pass on the per-prompt two-way check, 2/2 prompts within every
+bound (Neuron against the CPU BF16 reference, token 0 the first generated
+token, the same maxima in all 4 rows of `[4-2048]`). The aggregate σ-ratio is
+0.9914 in `[1-2048]` and 0.9689 in `[4-2048]` (both ≤ 1.0), `agg_bc` is FAIL
+in both, and `pp_max_linf_1.5x` and `pp_max_l2_1.5x` are 2/2 in both.
 
 #### Serve smoke
 
-Device results pending. The smoke sends `The capital of France is`,
-`1, 2, 3, 4, 5,` and `def fibonacci(n):` to `/v1/completions` with
-`temperature` 0 and `max_tokens` 32.
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris. The capital of Germany is Berlin. The capital of Ita'` |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16'` |
+| `def fibonacci(n):` | `' \n    if n <= 1: \n        return n\n    else: \n        return'` |
+
+The long-prompt completion starts
+`' The following is a detailed report summarizing the ledger b'` and lists
+records depot by depot with the ledger's quantities, items and notes, but
+gives some of them their record number as the day.
 
 ### Exceptions
 
-- TP sizes other than 8 on Neuron (TP 2 and TP 8 run on CPU), LNC 2, more than
-  one node, Trn3, and other vLLM Neuron versions.
-- Logit accuracy past the two short prompts and 16 generated tokens, at batch
-  sizes other than 1 and 4, and for batches of different prompts.
-- Model lengths other than 2048 on Neuron (the config allows 524,288), prefix
-  caching, and chunked prefill with segmented prefill (CPU unit tests only).
-- Not supported: quantization, the FP8 KV cache, the MoE, MoVA, attention-gate,
-  Q/K-norm and partial-RoPE options of the K2 Horizon config, LoRA, prompt
-  embeddings and pipeline parallelism.
-- Untested: speculative decoding, non-greedy on-device sampling and asynchronous
-  scheduling.
+- TP sizes other than 8 on Neuron (TP 2 and TP 8 run in the CPU unit tests),
+  LNC 2, more than one node, Trn3, and other vLLM Neuron versions.
+- Logit accuracy past two short prompts and 16 generated tokens, at batch sizes
+  other than 1 and 4, and for batches of different prompts or long prompts.
+- Model lengths other than 2048 on Neuron (the config allows 524,288), prompts
+  longer than 1,465 tokens, prefix caching, and chunked prefill with segmented
+  prefill (CPU unit tests only).
+- Not supported: quantization and the FP8 KV cache, the MoE, MoVA,
+  attention-gate, Q/K-norm and partial-RoPE options of the K2 Horizon config
+  (all refused by the factory), LoRA, prompt embeddings and pipeline
+  parallelism.
+- Untested: speculative decoding, non-greedy on-device sampling and
+  asynchronous scheduling.
 - Other checkpoints, the offline `LLM(...)` example as written, chat-template
   prompts, dataset evaluation, latency and throughput.

@@ -89,13 +89,13 @@ the tokens. The CPU unit tests check it bit for bit against the remote
 
 | Feature | Status |
 |---|---|
-| Tensor parallelism | TP sizes that divide the 32 Q heads, the 12288 MLP columns and the 250624-entry vocabulary and are a divisor or a multiple of the 8 KV heads (TP 1, 2, 4, 8, 16 and 32). TP 8 at LNC 1 is the device configuration (results pending); TP 2 and TP 8 run in the CPU unit tests. |
-| Sequence parallelism (prefill) | Attention and MLP all-gather before and reduce-scatter after. Covered by the CPU unit tests at TP 2 and TP 8; device results pending. |
-| Context length | Up to `max_position_embeddings` in the code. The test plan uses a 2048-token model length with logit validation for short prompts only; longer contexts are untested. |
-| Single-step prefill (segmented prefill off) | Each prompt prefills in one step, padded to the prefill bucket. CPU unit tests; device results pending. |
+| Tensor parallelism | TP sizes that divide the 32 Q heads, the 12288 MLP columns and the 250624-entry vocabulary and are a divisor or a multiple of the 8 KV heads (TP 1, 2, 4, 8, 16 and 32). TP 8 at LNC 1 runs on Neuron (integration test and serve smokes); TP 2 and TP 8 run in the CPU unit tests. Other sizes are untested. |
+| Sequence parallelism (prefill) | Attention and MLP all-gather before and reduce-scatter after. Covered by the integration test at TP 8 on Neuron and by the CPU unit tests at TP 2 and TP 8. |
+| Context length | Up to `max_position_embeddings` in the code. Tested at a 2048-token model length: logit validation for two short prompts, and a serve smoke with a 1,465-token prompt and 512 generated tokens. Longer prompts and model lengths are untested. |
+| Single-step prefill (segmented prefill off) | Each prompt prefills in one step, padded to the prefill bucket. Covered by the integration test and the serve smokes on Neuron and by the CPU unit tests. |
 | Chunked prefill with segmented prefill | CPU unit tests only (NKI kernels in the simulator and torch fallbacks). |
 | On-device sampling | Greedy (`all_greedy`) in the tests. Other sampling settings are untested. |
-| Batch size | Batch 1 and 4 in the logit test, with the same prompt in every row. |
+| Batch size | Batch 1 and 4 in the logit test, with the same prompt in every row; the serve smoke also sends one batched request of three different prompts. |
 | Quantization, FP8 KV cache | Not supported; the factory refuses them. |
 | MoE layers, MoVA attention, attention output gate, Q/K norms, partial RoPE | Not supported; the factory refuses them. |
 | Bias, sliding window, tied embeddings | Not supported; the factory refuses `attention_bias`, `use_sliding_window` and `tie_word_embeddings`. |
