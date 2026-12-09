@@ -192,11 +192,12 @@ CPU BF16 and CPU FP32) with the template tolerance map, and asserts
 vocabulary of 73,440, so the test requests the logits of all 73,448 ids
 itself.
 
-The template's `The color of the sky is` is not used: with this checkpoint, at
-generated token 2 of that prompt the FP32 reference's top two logits, `The`
-(26.1606) and the newline (26.1375), are 0.0231 apart, less than the BF16 step
-of 0.125 at that magnitude, and the CPU BF16 reference gives both 26.2500, so
-its argmax (the newline) leaves the FP32 sequence at that token.
+The template's `The color of the sky is` is not used: with this checkpoint and
+the HF reference of the tests on an AMD EPYC 9R14 CPU, at generated token 2 of
+that prompt the FP32 reference's top two logits, `The` (26.1606) and the
+newline (26.1375), are 0.0231 apart, less than the BF16 step of 0.125 at that
+magnitude, and the BF16 reference gives both 26.2500, so its argmax (the
+newline) leaves the FP32 sequence at that token.
 
 The test needs 4 logical NeuronCores of one `trn2.48xlarge` at LNC 1:
 
