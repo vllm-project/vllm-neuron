@@ -1,0 +1,16 @@
+{#- Chat template for Salesforce/blip2-opt-2.7b, which ships none. A user turn
+    becomes "Question: <text> Answer:", the BLIP-2 question-answer prompt. The
+    template starts with the BOS token, because a chat request does not add
+    special tokens to the rendered prompt by default. vLLM puts the 32 image
+    tokens before the BOS token. Other roles are not rendered. -#}
+{{- bos_token -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- 'Question: ' + message['content'] + ' ' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- 'Answer: ' + message['content'] + ' ' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- 'Answer:' -}}
+{%- endif -%}
