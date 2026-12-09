@@ -61,7 +61,7 @@ remote tokenizer class.
 | Feature | Status | Covered by |
 |---------|--------|------------|
 | Text generation, TP 4, LNC 1 | Implemented; passes on Trn2 | `test/integration/test_model.py` on Trn2 with vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4, model length 2048) and the `vllm serve` smoke; `test/unit/test_tiny_model_cpu.py` on CPU (TP 4) |
-| Prefill in one step (model length 2048) | Implemented; accuracy checked on short prompts only | `test/integration/test_model.py`, two prompts of 7 and 12 tokens in the 2048-token prefill bucket. The long-prompt serve smoke (a 1,454-token prompt and 512 generated tokens) checks only the token counts |
+| Prefill in one step (model length 2048) | Implemented; logit accuracy checked on short prompts only (28 positions at most), untested on longer sequences | `test/integration/test_model.py`, two prompts of 7 and 12 tokens with 16 generated tokens in the 2048-token prefill bucket. The long-prompt serve smoke (a 1,454-token prompt and 512 generated tokens) checks only the token counts |
 | Vocabulary padding (128259 to a multiple of the TP size) | Implemented | `test/integration/test_model.py` on Trn2 (128260 at TP 4), `test/unit/test_tiny_model_cpu.py` (2051 tokens at TP 4), `test/unit/test_weight_mapping.py` (head loader and pad mask) |
 | Segmented (chunked) prefill | Implemented, untested on a device | `test/unit/test_tiny_model_cpu.py` on CPU (two 512-token chunks) |
 | Model lengths above 2048 | Untested | None |

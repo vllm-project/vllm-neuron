@@ -219,6 +219,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
     pytest contrib/models/kanana_v/test/unit -v --timeout=1800
 ```
 
+### Module tests
+
 This folder has no module tests.
 
 ## Validation report
@@ -293,14 +295,21 @@ reference continues the prompts with
 `' blue. The sky is blue because of Rayleigh scattering. Rayleigh scattering is'`
 and `' The printing press was invented in the 0th century by a Chinese man named'`.
 
-At generated token 8 of prompt 2, the Neuron greedy token differs from the
-argmax of the CPU BF16 reference, and the Neuron logits of the two tokens are
-0.1250 apart. At this token the FP32 reference picks the digit `0`
-(`the 0th century`), and the CPU BF16 reference has its largest error against
-FP32 in the run (L-inf 0.1853, L2 0.9170); the Neuron error there is lower
-(0.1080 and 0.8445). The log does not name the two tokens or print their FP32
-and CPU BF16 logits. After the divergence the validator continues on the
-reference tokens.
+Generated token 8 of prompt 2 is the argmax divergence. There the FP32
+reference and Neuron pick the same token, the digit `0` (`the 0th century`),
+and the CPU BF16 reference, teacher-forced along the FP32 tokens, has a
+different argmax: the CPU BF16 reference flips, not Neuron. The Neuron greedy
+tokens of prompt 2 are the FP32 greedy tokens in every batch row: the
+validator re-prompts from the first token where the Neuron sequence leaves
+the FP32 sequence, and the log has one 16-token generation per prompt and
+case. The Neuron logit of `0`
+is 0.1250 above the Neuron logit of the CPU BF16 argmax. The divergence bound
+is 1 BF16 ULP of the larger of the two Neuron logits; 0.1250 is over it, so
+that ULP is at most 0.0625 (logits below 16 in magnitude) and the gap is at
+least 2 ULPs. At this token the CPU BF16 reference has its largest error
+against FP32 in the run (L-inf 0.1853, L2 0.9170), and the Neuron error is
+lower (0.1080 and 0.8445). The log prints the Neuron gap, not the logits of
+the two tokens.
 
 Both cases passed `result.passed` on the aggregate σ-ratio, 0.9214 ≤ 1.0 in
 both: the per-prompt two-way check passes 1/2 prompts, and `agg_bc` is FAIL.
@@ -349,7 +358,8 @@ The comment in the third output is Korean for "recursive function".
 
 - **Prompt 2 is over the two-way bounds** at generated token 8, where the
   argmax diverges (gap 0.1250, over 1 ULP) and every top-K error is over its
-  bound. The test passes on the aggregate σ-ratio and on the per-prompt FP32
+  bound. Neuron picks the FP32 token there, and the CPU BF16 reference does
+  not. The test passes on the aggregate σ-ratio and on the per-prompt FP32
   checks, which it asserts.
 - **Image input.** The Qwen2-VL vision encoder and the C-Abstractor projector
   are not implemented. A request with an image is not supported.
