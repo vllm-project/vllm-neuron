@@ -93,15 +93,14 @@ and sin to the dtype of the hidden states.
 ## Feature Status
 
 Device coverage is the vLLM Neuron 0.32.0.1.3.0 run in the validation report
-of `../README.md` (TP 8 and LNC 1 on one `trn2.48xlarge`); device results are
-pending.
+of `../README.md` (TP 8 and LNC 1 on one `trn2.48xlarge`).
 
 | Feature | Status |
 |---|---|
-| Text generation | Supported. The integration test validates the logits at TP 8 and LNC 1 (device results pending). The CPU unit tests run the full vLLM pipeline at TP 2 with a tiny model. |
+| Text generation | Supported. Covered by `test/integration/test_model.py` at TP 8 and LNC 1 on vLLM Neuron 0.32.0.1.3.0 (batch 1 and batch 4 passed) and by the `vllm serve` smoke in `../README.md`. The CPU unit tests run the full vLLM pipeline at TP 2 with a tiny model. |
 | Tensor parallelism | The code supports TP sizes that divide the 24 Q heads and the 8192 MLP columns, are a divisor or a multiple of the 8 KV heads, and keep whole groups of Q heads on a rank (TP 1, 2, 4 and 8). The integration test runs TP 8. TP 2 runs in the CPU unit tests with a tiny model; TP 8 is only built there (on the meta device). |
-| Sliding-window attention | The integration test runs a prompt of 2,688 to 2,944 tokens across the 2048-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4 (device results pending). The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
-| Context length | The integration test validates the logits up to 2,960 positions at a 4096-token model length (device results pending). Model lengths above 4096, up to the 32,768 of the config, are untested. |
+| Sliding-window attention | Covered by the long prompt of `test/integration/test_model.py` (2,688 to 2,944 tokens; 2,814 with the pinned tokenizer) across the 2048-token window, in single-step prefill and in decode with the trimmed block tables, at batch 1 and batch 4 on vLLM Neuron 0.32.0.1.3.0. The long-prompt `vllm serve` smoke (2,802 prompt tokens, 1,024 generated) also runs past the window, with no reference check. The CPU unit tests run a tiny model with a 256-token window: a decoder layer against HF, and the full vLLM pipeline at TP 2 with prompts of 300 to 900 tokens. |
+| Context length | The integration test validates the logits up to 2,830 positions (the 2,814-token prompt) at a 4096-token model length. The long-prompt `vllm serve` smoke reaches 3,826 positions, with no reference check. Model lengths above 4096, up to the 32,768 of the config, are untested. |
 | Single-step prefill (segmented prefill off) | The integration test and the serve command use it: each prompt prefills in one step, padded to the 4096-token prefill bucket. |
 | Chunked prefill with segmented prefill | Runs in the CPU unit tests only (a 900-token prompt in two 512-token steps at TP 2), not on Neuron. |
 | Batch size | The integration test runs batch 1 and batch 4, with the same prompt in every row. The CPU unit tests also run a batch of two different prompts. Other batch sizes are untested. |
