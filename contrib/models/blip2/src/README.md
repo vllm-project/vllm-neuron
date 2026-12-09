@@ -81,6 +81,7 @@ into the text hidden size.
 | TP (head sharding) | TP 16 at LNC 1: device results pending | TP must divide 32 (text heads), 10240 (text MLP) and 50304 (vocabulary); the encoder TP must divide 16 (vision heads) and 6144 (vision MLP). TP 2 runs in the CPU unit tests |
 | Image input | Device results pending (one image, the integration test) | One image per prompt; vLLM's BLIP-2 processor puts the 32 image tokens first |
 | Text-only input | Device results pending (two prompts, the integration test) | The OPT decoder alone |
+| Chat requests (`vllm serve`) | `../chat_template.jinja`: device results pending (serve chat smoke, three text requests and one image request) | `Question: <text> Answer:` after the BOS token; user and assistant turns only. `test/unit/test_chat_template.py` checks the prompt tokens on CPU |
 | Batch | Batch 1 and 4: device results pending | |
 | Context | Prompts of up to 44 tokens with 16 generated tokens: device results pending | Longer prompts, up to the 2048-token model length, are untested |
 | SP (sequence-parallel prefill) | Yes | The prefill bucket must be larger than the TP degree and a multiple of it |

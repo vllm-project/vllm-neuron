@@ -94,8 +94,12 @@ vllm serve Salesforce/blip2-opt-2.7b \
     --no-enable-prefix-caching \
     --no-async-scheduling \
     --limit-mm-per-prompt '{"image": 1}' \
+    --chat-template contrib/models/blip2/chat_template.jinja \
     --additional-config '{"logical_nc_config": 1, "neuron_config": {"on_device_sampling_config": {"all_greedy": true}, "num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}, "encoder_neuron_config": {"tp_size": 16, "num_encoder_input_buckets": [32], "encoder_attention_block_size": 32}}'
 ```
+
+Run the command from the repository root, or give the full path of
+`chat_template.jinja`.
 
 The model-specific arguments:
 
@@ -111,6 +115,15 @@ The model-specific arguments:
   caching. `--no-async-scheduling` is the setting of the integration test.
 - `--limit-mm-per-prompt '{"image": 1}'`: BLIP-2 takes one image per prompt
   (vLLM's BLIP-2 processor supports at most one).
+- `--chat-template contrib/models/blip2/chat_template.jinja`: the checkpoint
+  ships no chat template. This one renders a user turn as the BLIP-2
+  question-answer prompt `Question: <text> Answer:` after the BOS token `</s>`,
+  which is the prompt that the transformers `Blip2Processor` builds from that
+  text. A chat request adds no special tokens to the rendered prompt by
+  default (`add_special_tokens` is false), so the template writes the BOS
+  token. Without `--chat-template`, vLLM uses its own BLIP-2 fallback template,
+  which renders the same text without the BOS token. The template renders user
+  and assistant turns only.
 - `encoder_neuron_config` compiles the image encoder for one 32-token block
   (one image) at encoder TP 16. `"tp_size": 16` is required: without it the
   plugin runs the encoder at TP 1 with encoder data parallelism, which the
@@ -135,9 +148,27 @@ curl http://127.0.0.1:8000/v1/completions \
     }'
 ```
 
-A text prompt runs the OPT text decoder alone. The tokenizer has no chat
-template. The tested image path is the offline API below, with the image passed
-as `multi_modal_data`; image requests through the server are untested.
+A text prompt runs the OPT text decoder alone. A chat request takes a question
+and at most one image, here a local PNG file:
+
+```bash
+IMAGE=$(base64 -w 0 photo.png)
+curl http://127.0.0.1:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "Salesforce/blip2-opt-2.7b",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,'"$IMAGE"'"}},
+            {"type": "text", "text": "What colors are in this image?"}
+        ]}],
+        "max_tokens": 32,
+        "temperature": 0
+    }'
+```
+
+With the template, the server gives this request the prompt tokens of the
+offline example below: the 32 image tokens, the BOS token, then
+`Question: What colors are in this image? Answer:`.
 
 ### Offline inference with the Python API
 
@@ -323,6 +354,13 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   checkpoint tensors back together; and the encoder runs of
   `embed_multimodal`, which split the images of one step into runs of the
   largest bucket and write the pad images to the scratch block.
+- `test_chat_template.py` (2 tests): the text that `chat_template.jinja`
+  renders for one and for several turns, and the prompt tokens that vLLM's
+  server chat path (the preprocessing of `/v1/chat/completions`) gives a text
+  request and an image request with the tiny random checkpoint of
+  `test_tiny_e2e.py`: the tokens of the same text prompt in the offline API
+  (the image tokens, one BOS, then the text). The test also checks that vLLM's
+  fallback template renders the same text without the BOS token.
 - `test_tiny_e2e.py` (1 test): the full vLLM pipeline on CPU at TP 2 and
   encoder TP 2 with a tiny random checkpoint that keeps the head dimensions of
   the real model (text head_dim 80 with 2 heads on each rank, vision head_dim 88
@@ -333,7 +371,7 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   prompt and a text prompt. The raw logits of the whole vocabulary match the
   transformers model three-way (FP32 reference, BF16 reference, the model).
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 42 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 44 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -354,7 +392,7 @@ on one `trn2.48xlarge` at LNC 1 and TP 16 (encoder TP 16).
 
 Device results pending. This section will record the results of the unit
 tests, of `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]`, and
-of two serve smokes with the command under Usage.
+of three serve smokes with the command under Usage.
 
 #### Logit validation
 
@@ -365,12 +403,16 @@ criterion that passed each case.
 
 #### Serve smoke
 
-Device results pending. The smoke sends `/v1/completions` requests with
+Device results pending. The first smoke sends `/v1/completions` requests with
 `temperature` 0 and `max_tokens` 32 for the prompts `The capital of France is`,
-`1, 2, 3, 4, 5,` and `def fibonacci(n):` to the server under Usage, and one
-text prompt of up to 1,472 tokens with 512 generated tokens, which prefills in
-one step. The long-prompt smoke checks that the request completes; its output
-is not compared with a reference.
+`1, 2, 3, 4, 5,` and `def fibonacci(n):` to the server under Usage. The chat
+smoke sends the same three prompts as user turns to `/v1/chat/completions`
+(`temperature` 0, `max_tokens` 32, rendered by `chat_template.jinja`), and one
+chat request with a 640 x 320 PNG of the text `INVOICE 2041` and
+`Total: 37.50` and the question `What text is written in this image?`. The
+long-prompt smoke sends one text prompt of up to 1,472 tokens with 512
+generated tokens, which prefills in one step, and checks that the request
+completes; its output is not compared with a reference.
 
 ### Exceptions
 
@@ -382,8 +424,10 @@ These are untested or not supported:
 - Prompts longer than 44 tokens: logit accuracy at longer contexts, up to the
   2048-token model length, is untested. The long-prompt serve smoke checks
   only that a request completes.
-- Image requests through the OpenAI-compatible server, and more than one image
-  in a prompt (vLLM's BLIP-2 processor takes one).
+- Image requests through the OpenAI-compatible server other than the one
+  request of the chat smoke, and more than one image in a prompt (vLLM's
+  BLIP-2 processor takes one).
+- System messages in a chat request: the chat template does not render them.
 - Quantization and the FP8 KV cache (refused).
 - Prefix caching, chunked prefill and segmented prefill (refused).
 - LoRA, speculative decoding and non-greedy on-device sampling.
