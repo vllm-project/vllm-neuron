@@ -8,8 +8,9 @@ porting other models that mix layer shapes. All numbers are from a `trn2.3xlarge
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration` and `Gemma4ForCausalLM`; rejects non-BF16 quantization |
-| `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops) |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization and Gemma 3 options that are not implemented |
+| `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
+| `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
 | `kernels/` | Optional NKI decode attention for the sliding-window layers (`GEMMA4_D256_DECODE=1`, off by default) and vendored nkilib copies; see `kernels/README.md` |
@@ -26,6 +27,24 @@ porting other models that mix layer shapes. All numbers are from a `trn2.3xlarge
   from `config.json`.
 - `model.py` also contains a per-layer input embedding path (PLE) that the 31B checkpoint does not use (`hidden_size_per_layer_input` is 0).
   It is not tested.
+
+## Gemma 3 on the same definition
+
+`config.py` dispatches on `model_type`. For `gemma3` / `gemma3_text` it sets `model_family="gemma3"` and the switches below; every switch
+defaults to the Gemma 4 value, so the Gemma 4 graph does not change.
+
+| Gemma 3 difference | Where |
+|---|---|
+| RMSNorm `(1 + w) * norm(x)` | `norm_offset`: norm weights are kept in float32 and `1 + w` is folded in at load (`torch_ops.fold_norm_offset`); the norm multiplies in float32 before the cast, as HF does. The pre-FFN norm runs in torch instead of inside the MLP kernel, which would apply the weight in bf16. |
+| softmax scale `query_pre_attn_scalar ** -0.5` | `LayerGeometry.scaling` (Gemma 4: 1.0). The d256 decode kernel applies no scale, so Q is scaled first (1/16, exact in bf16). |
+| one head_dim / KV-head count for both layer types | `global_head_dim = head_dim`, `num_global_key_value_heads = num_key_value_heads` |
+| full-attention RoPE theta 1e6 with linear x8 | `LayerGeometry.rope_linear_factor` divides `inv_freq` (HF `_compute_linear_scaling_rope_parameters`) |
+| no V-norm, K=V, layer_scalar or final softcap | `use_v_norm`, `attention_k_eq_v`, `use_layer_scalar`, `final_logit_softcapping=None` |
+| checkpoint prefix `language_model.model.` (1b: `model.`) | `torch_ops.detect_text_prefix`; vision tower and projector tensors are never mapped |
+
+With `GEMMA4_D256_DECODE=1`, Gemma 3 runs every head_dim 256 layer through `kernels/swa_decode.py`: the sliding layers on the runner's
+trimmed window frame, and the full-attention layers on the full (or `decode_context_length_buckets`) table, starting at block 0 with no
+window. `GEMMA4_D256_GLOBAL=0` keeps the full-attention layers on PyTorch. gemma-3-27b (head_dim 128) takes the PyTorch path.
 
 ## The KV cache: one flat tensor per shared buffer
 

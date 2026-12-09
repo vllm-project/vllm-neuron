@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: Apache-2.0
+"""PyTorch building blocks of the Gemma 3 / Gemma 4 decoder that need neither vLLM nor NKI.
+
+``model.py`` imports these, so the CPU tests (``test/unit/test_gemma3_cpu.py``) compare exactly the code the model
+runs against the Hugging Face reference: RMSNorm, V-norm, RoPE (default, partial/proportional and linear-scaled),
+full prefill attention with the causal / sliding-window mask, the weight-name mapping and the RMSNorm ``1 + w`` fold.
+
+Every Gemma 3 option is off by default, so the Gemma 4 ops are unchanged.
+"""
+
+import torch
+from torch import nn
+
+
+# =============================================================================
+# RMS normalization
+# =============================================================================
+
+
+class Gemma4RMSNorm(nn.Module):
+    """RMSNorm with a weight.
+
+    Gemma 4 computes ``w * norm(x)`` with the normalized value cast to the input dtype first. With
+    ``fp32_scale=True`` (Gemma 3) the weight multiplies in float32 before the cast, as HF ``Gemma3RMSNorm`` does.
+    Gemma 3's ``1 + w`` is folded into the weight at load (``fold_norm_offset``), so the weight here is the
+    multiplier itself for both families.
+    """
+
+    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype, fp32_scale: bool = False):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        self.variance_epsilon = eps
+        self.fp32_scale = fp32_scale
+
+    def normalize(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``w * norm(x)`` in the input dtype (the forward pass)."""
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.float()
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        if self.fp32_scale:
+            return (self.weight.float() * hidden_states).to(input_dtype)
+        return self.weight * hidden_states.to(input_dtype)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.normalize(hidden_states)
+
+
+class Gemma4VNorm(nn.Module):
+    """RMSNorm WITHOUT learnable scale (applied to V states in Gemma 4 attention; Gemma 3 has none)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return x.to(input_dtype)
+
+
+# =============================================================================
+# Rotary position embedding
+# =============================================================================
+
+
+def _apply_rotary_emb(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Interleaved RoPE (rotate_half style)."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    rotated = torch.cat((-x2, x1), dim=-1)
+    return x * cos + rotated * sin
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary position embeddings to query and key tensors.
+
+    For proportional RoPE (Gemma 4 global layers), cos/sin span the full head_dim.
+    Non-rotary positions have cos=1, sin=0, so they pass through unchanged.
+
+    Args:
+        q: [Nh, T, Dh], k: [Nkv, T, Dh]
+        cos: [T, head_dim], sin: [T, head_dim]
+
+    Returns:
+        Rotated (q, k) tensors
+    """
+    cos = cos.unsqueeze(0)  # [1, T, head_dim]
+    sin = sin.unsqueeze(0)  # [1, T, head_dim]
+    return _apply_rotary_emb(q, cos, sin), _apply_rotary_emb(k, cos, sin)
+
+
+class Gemma4RotaryEmbedding(nn.Module):
+    """Per-layer Rotary Position Embedding.
+
+    Each layer has its own rope_theta and head_dim. For Gemma 4 global layers with
+    partial_rotary_factor=0.25, only 25% of the head dimensions are rotated,
+    but the cos/sin tensors span the full head_dim (with cos=1, sin=0 for
+    non-rotary positions).
+
+    This matches the HuggingFace "proportional" RoPE implementation:
+      - inv_freq denominator is always head_dim (not rotary_dim)
+      - Non-rotary dimensions get zero-frequency entries (cos=1, sin=0)
+      - rotate_half is applied to the full head_dim vector
+
+    ``linear_factor`` (Gemma 3 global layers: 8) divides the inverse frequencies, as HF
+    ``_compute_linear_scaling_rope_parameters`` does. 1.0 (the default) leaves them unchanged.
+    """
+
+    def __init__(
+        self,
+        head_dim: int,
+        rope_theta: float,
+        partial_rotary_factor: float,
+        linear_factor: float = 1.0,
+    ):
+        super().__init__()
+        self.rope_theta = rope_theta
+        self.head_dim = head_dim
+        self.partial_rotary_factor = partial_rotary_factor
+        self.linear_factor = float(linear_factor)
+        self.rope_angles = int(partial_rotary_factor * head_dim // 2)
+        self.nope_angles = head_dim // 2 - self.rope_angles
+
+    def _compute_inv_freq(self, device: torch.device) -> torch.Tensor:
+        inv_freq_rotated = 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(0, 2 * self.rope_angles, 2, dtype=torch.float, device=device)
+                / self.head_dim
+            )
+        )
+        if self.linear_factor != 1.0:
+            inv_freq_rotated = inv_freq_rotated / self.linear_factor
+        if self.nope_angles > 0:
+            inv_freq = torch.cat([
+                inv_freq_rotated,
+                torch.zeros(self.nope_angles, dtype=torch.float, device=device),
+            ])
+        else:
+            inv_freq = inv_freq_rotated
+        return inv_freq
+
+    def forward(
+        self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute cos/sin embeddings for given positions.
+
+        Returns:
+            cos, sin: both of shape [T, head_dim]
+            Non-rotary positions have cos=1, sin=0 (pass-through).
+        """
+        inv_freq = self._compute_inv_freq(device)  # [head_dim//2]
+        inv_freq_expanded = inv_freq[:, None]  # [head_dim//2, 1]
+        positions_expanded = position_ids[None, :].float()  # [1, T]
+        freqs = (inv_freq_expanded @ positions_expanded).transpose(0, 1)  # [T, head_dim//2]
+        emb = torch.cat((freqs, freqs), dim=-1)  # [T, head_dim]
+        return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
+
+
+# =============================================================================
+# Prefill attention (full prompt, no prior KV)
+# =============================================================================
+
+
+def manual_sdpa(q, k, v, attn_mask, scaling):
+    """Attention in float32 with PyTorch matmuls.
+
+    q, k, v: [Nh, T, Dh] (k and v already expanded for GQA)
+    attn_mask: [T, T] with -inf for masked positions, 0 for valid
+    Returns: [Nh, T, Dh]
+    """
+    scores = torch.bmm(q.float(), k.float().transpose(1, 2))
+    scores = scores * scaling
+    scores = scores + attn_mask.float()
+    attn_weights = torch.nn.functional.softmax(scores, dim=-1)
+    out = torch.bmm(attn_weights, v.float())
+    return out.to(q.dtype)
+
+
+def prefill_attention_torch(q, k, v, groups, scaling, sliding_window, dtype):
+    """Causal (optionally sliding-window) attention over one prompt.
+
+    q: [Nh, T, Dh]; k, v: [Nkv, T, Dh] with Nh = Nkv * groups (heads kv-major). Returns [Nh, T, Dh].
+    """
+    nh, tokens, head_dim = q.shape
+    nkv_heads = k.shape[0]
+    k = (
+        k.unsqueeze(1)
+        .expand(nkv_heads, groups, tokens, head_dim)
+        .reshape(nh, tokens, head_dim)
+    )
+    v = (
+        v.unsqueeze(1)
+        .expand(nkv_heads, groups, tokens, head_dim)
+        .reshape(nh, tokens, head_dim)
+    )
+    device = q.device
+    row_idx = torch.arange(tokens, device=device).unsqueeze(1)
+    col_idx = torch.arange(tokens, device=device).unsqueeze(0)
+    if sliding_window is not None:
+        # Sliding window causal mask: attend only within the window.
+        causal = col_idx <= row_idx
+        in_window = (row_idx - col_idx) < sliding_window
+        mask = causal & in_window  # [T, T]
+    else:
+        mask = col_idx <= row_idx
+    attn_mask = torch.where(
+        mask,
+        torch.zeros(1, dtype=dtype, device=device),
+        torch.full((1,), float("-inf"), dtype=dtype, device=device),
+    )
+    return manual_sdpa(q, k, v, attn_mask, scaling)
+
+
+# =============================================================================
+# Checkpoint mapping
+# =============================================================================
+
+# Text-decoder key prefixes, probed in order. Gemma 4: ``model.language_model.``. Gemma 3 multimodal checkpoints on
+# the Hub: ``language_model.model.`` (transformers 5 re-exports write ``model.language_model.``); text-only Gemma 3
+# (gemma-3-1b-it): ``model.``.
+TEXT_PREFIX_CANDIDATES = ("model.language_model.", "language_model.model.", "model.")
+
+# Parameters of the multimodal checkpoints that are never loaded (text decoder only).
+VISION_PREFIXES = ("vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector.")
+
+# Our parameter names of every RMSNorm weight that carries Gemma 3's ``1 + w`` (folded at load).
+NORM_OFFSET_SUFFIXES = (
+    "input_layernorm.weight",
+    "post_attention_layernorm.weight",
+    "pre_feedforward_layernorm.weight",
+    "post_feedforward_layernorm.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+)
+FINAL_NORM = "model.norm.weight"
+
+
+def detect_text_prefix(names) -> str:
+    """Return the text-decoder prefix used by a checkpoint's tensor names."""
+    names = set(names)
+    for cand in TEXT_PREFIX_CANDIDATES:
+        if f"{cand}embed_tokens.weight" in names or any(
+            n.startswith(f"{cand}layers.0.") for n in names
+        ):
+            return cand
+    raise RuntimeError(
+        f"No text decoder found in the checkpoint (tried prefixes {TEXT_PREFIX_CANDIDATES})"
+    )
+
+
+def text_weight_mappings(
+    num_layers: int,
+    prefix: str,
+    k_eq_v_layers=(),
+    layer_scalar: bool = True,
+    per_layer_input: bool = False,
+) -> dict:
+    """``{our parameter name: checkpoint key(s)}`` for the text decoder.
+
+    Q/K/V map to a 3-element list (fused by the QKV weight loader). Layers in ``k_eq_v_layers`` have no
+    v_proj (Gemma 4 global layers) and reuse k_proj. The LM head is tied to the embedding.
+    """
+    mappings = dict()
+    k_eq_v_layers = set(k_eq_v_layers)
+    for layer_id in range(num_layers):
+        src = f"{prefix}layers.{layer_id}"
+        target_prefix = f"model.layers.{layer_id}"
+
+        qkv_sources = [
+            f"{src}.self_attn.q_proj.weight",
+            f"{src}.self_attn.k_proj.weight",
+        ]
+        if layer_id in k_eq_v_layers:
+            qkv_sources.append(f"{src}.self_attn.k_proj.weight")
+        else:
+            qkv_sources.append(f"{src}.self_attn.v_proj.weight")
+        mappings[f"{target_prefix}.self_attn.qkv_proj_weight"] = qkv_sources
+        mappings[f"{target_prefix}.self_attn.o_proj_weight"] = f"{src}.self_attn.o_proj.weight"
+
+        mappings[f"{target_prefix}.self_attn.q_norm.weight"] = f"{src}.self_attn.q_norm.weight"
+        mappings[f"{target_prefix}.self_attn.k_norm.weight"] = f"{src}.self_attn.k_norm.weight"
+
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
+            mappings[f"{target_prefix}.{norm}.weight"] = f"{src}.{norm}.weight"
+
+        mappings[f"{target_prefix}.mlp.gate_proj_weight"] = f"{src}.mlp.gate_proj.weight"
+        mappings[f"{target_prefix}.mlp.up_proj_weight"] = f"{src}.mlp.up_proj.weight"
+        mappings[f"{target_prefix}.mlp.down_proj_weight"] = f"{src}.mlp.down_proj.weight"
+
+        if layer_scalar:
+            mappings[f"{target_prefix}.layer_scalar"] = f"{src}.layer_scalar"
+
+        if per_layer_input:
+            for name in ("per_layer_input_gate", "per_layer_projection", "post_per_layer_input_norm"):
+                mappings[f"{target_prefix}.{name}.weight"] = f"{src}.{name}.weight"
+
+    mappings["model.embed_tokens.weight"] = f"{prefix}embed_tokens.weight"
+    if per_layer_input:
+        for name in ("embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm"):
+            mappings[f"model.{name}.weight"] = f"{prefix}{name}.weight"
+    mappings[FINAL_NORM] = f"{prefix}norm.weight"
+    mappings["lm_head.weight"] = f"{prefix}embed_tokens.weight"
+    return mappings
+
+
+def is_offset_norm(name: str) -> bool:
+    return name == FINAL_NORM or name.endswith(NORM_OFFSET_SUFFIXES)
+
+
+def fold_norm_offset(state_dict: dict) -> int:
+    """Gemma 3 RMSNorm is ``(1 + w) * norm(x)``: replace every norm weight ``w`` by ``1 + w`` (float32 add, one
+    rounding to the stored dtype). Returns the number of folded tensors."""
+    folded = 0
+    for name in list(state_dict):
+        if is_offset_norm(name):
+            t = state_dict[name]
+            state_dict[name] = (t.float() + 1.0).to(t.dtype)
+            folded += 1
+    return folded
+
+
+def bf16_rounded_embed_scale(hidden_size: int, dtype: torch.dtype) -> float:
+    """``sqrt(hidden_size)`` rounded to the model dtype, as HF stores and applies it."""
+    return torch.tensor(hidden_size**0.5, dtype=dtype, device="cpu").float().item()
+
+
+def gelu_tanh(x: torch.Tensor) -> torch.Tensor:
+    """``gelu_pytorch_tanh`` written out (reference for the MLP; the model uses the NKI MLP kernel)."""
+    return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))

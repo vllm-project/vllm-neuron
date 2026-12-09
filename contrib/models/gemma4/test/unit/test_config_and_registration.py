@@ -55,6 +55,31 @@ def test_neuron_model_list():
     assert sorted(entries) == sorted(ARCHS)
 
 
+def test_gemma3_causal_lm_left_to_gemma3_contrib():
+    """Gemma3ForCausalLM belongs to contrib/models/gemma3; this package must not take it over."""
+    from vllm_neuron.model import registry
+
+    assert "Gemma3ForCausalLM" not in ARCHS
+    assert "Gemma3ForConditionalGeneration" in ARCHS
+    ours = {name for name, cls in registry.get_models() if cls.__module__.startswith("gemma4_neuron")}
+    assert "Gemma3ForCausalLM" not in ours
+
+
+def test_gemma3_config_through_factory():
+    from gemma4_neuron.factory import Gemma4ForConditionalGeneration
+
+    hf = {"architectures": ["Gemma3ForConditionalGeneration"], "model_type": "gemma3", "torch_dtype": "bfloat16",
+          "text_config": {"model_type": "gemma3_text", "hidden_size": 3840, "intermediate_size": 15360,
+                          "num_attention_heads": 16, "num_hidden_layers": 48, "num_key_value_heads": 8,
+                          "rope_scaling": {"factor": 8.0, "rope_type": "linear"}, "sliding_window": 1024}}
+    Gemma4ForConditionalGeneration._validate_config(hf, None)
+    cfg = Gemma4Config.from_configs(hf)
+    assert cfg.is_gemma3 and cfg.layer_geometry(5).rope_linear_factor == 8.0 and cfg.vocab_size == 262208
+    bad = {**hf, "text_config": {**hf["text_config"], "attn_logit_softcapping": 50.0}}
+    with pytest.raises(ValueError, match="attn_logit_softcapping"):
+        Gemma4ForConditionalGeneration._validate_config(bad, None)
+
+
 def test_config_flattens_text_config():
     cfg = Gemma4Config.from_configs(HF_CONFIG)
     assert cfg.hidden_size == 5376

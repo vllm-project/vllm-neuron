@@ -79,16 +79,25 @@ def _rms(x):
     return x * (x.float().pow(2).mean(-1, keepdim=True) + 1e-6).rsqrt()
 
 
-def _make_case(abs_pos, seed):
-    """One decode step. abs_pos[b] = absolute position of request b's new token."""
+def _make_case(abs_pos, seed, frame_blocks=FRAME_BLOCKS, window=WINDOW, trim=True):
+    """One decode step. abs_pos[b] = absolute position of request b's new token.
+
+    ``trim=False`` is a full-attention layer (Gemma 3): the whole table from block 0, no offset; with
+    ``window=None`` nothing is outside the window.
+    """
     import torch
 
+    FRAME_BLOCKS = frame_blocks  # noqa: N806
+    WINDOW = window if window is not None else 1 << 24  # noqa: N806
     g = torch.Generator().manual_seed(seed)
     B = len(abs_pos)
     T = B  # S_decode = 1
     abs_pos = torch.tensor(abs_pos, dtype=torch.int64)
     # Runner (S_decode = 1): start_block = max(0, ctx // bs - frame + 1), ctx = abs_pos.
     start_block = torch.clamp(abs_pos // BLOCK - FRAME_BLOCKS + 1, min=0)
+    if not trim:
+        assert int(abs_pos.max()) < FRAME_BLOCKS * BLOCK
+        start_block = torch.zeros_like(start_block)
     offset = (start_block * BLOCK).to(torch.int32)
     frame_pos = abs_pos - offset
 
@@ -150,11 +159,11 @@ def _make_case(abs_pos, seed):
         dims=(n_blocks, KV_HEADS, BLOCK, D),
         table=table,
         positions=abs_pos,
-        offset=offset,
+        offset=offset if trim else None,
     )
 
 
-def _reference(c, window=WINDOW, offset=True):
+def _reference(c, window=WINDOW, offset=True, scaling=1.0):
     """The model's torch decode path: gather the trimmed table (clamp -1 to 0), grouped fp32 attention."""
     import torch
 
@@ -184,7 +193,7 @@ def _reference(c, window=WINDOW, offset=True):
         M * BLOCK,
         KV_HEADS,
         G,
-        1.0,
+        scaling,
         window,
     )
 
@@ -204,7 +213,7 @@ def _launcher(lnc):
     return launch
 
 
-def _run(c, lnc, kernel, pkv=None):
+def _run(c, lnc, kernel, pkv=None, window=WINDOW, q_scale=1.0):
     import torch
 
     m = _mod()
@@ -213,7 +222,7 @@ def _run(c, lnc, kernel, pkv=None):
     try:
         return m.swa_decode_attention(
             _launcher(lnc),
-            c["q"],
+            c["q"] if q_scale == 1.0 else c["q"] * q_scale,
             c["k"],
             c["v"],
             c["flat"],
@@ -221,7 +230,7 @@ def _run(c, lnc, kernel, pkv=None):
             c["table"],
             c["positions"],
             c["offset"],
-            WINDOW,
+            window,
             torch.zeros(128, 1, dtype=torch.int32),
             lnc,
             kernel=kernel,
@@ -348,3 +357,26 @@ def test_self_slot_not_read_from_cache(lnc, kernel):
             poisoned[1, blk, h, fp % BLOCK] = 8.0
     c["flat"] = poisoned.reshape(-1).clone()
     _check(_run(c, lnc, kernel), ref)
+
+
+# Gemma 3 full-attention layers (head_dim 256): the kernel reads the whole (or context-bucketed) table from block 0,
+# no swa_kv_pos_offset, and model.py passes a window larger than any context (_NO_WINDOW). Gemma 3 also scales Q by
+# query_pre_attn_scalar ** -0.5 = 1/16 before the kernel (exact in bf16); the reference applies it as the softmax
+# scale on the unscaled Q.
+_NO_WINDOW = 1 << 24
+_FULL_CASES = {1: [2000], 3: [2047, 40, 1500]}
+
+
+@pytest.mark.parametrize("kernel", ["gemma4", "vendored"])
+@pytest.mark.parametrize("lnc", [1, 2])
+@pytest.mark.parametrize("B", [1, 3])
+def test_full_attention_layer_no_window(B, lnc, kernel):
+    c = _make_case(_FULL_CASES[B], seed=500 + 10 * B + lnc, frame_blocks=64, window=None, trim=False)
+    got = _run(c, lnc, kernel, window=_NO_WINDOW, q_scale=1.0 / 16)
+    ref = _reference(c, window=None, scaling=1.0 / 16)
+    _check(got, ref)
+    # Negative controls: a 1024 window (would drop early context) and the unscaled softmax must not match.
+    with pytest.raises(AssertionError):
+        _check(got, _reference(c, window=WINDOW, scaling=1.0 / 16))
+    with pytest.raises(AssertionError):
+        _check(got, _reference(c, window=None, scaling=1.0))

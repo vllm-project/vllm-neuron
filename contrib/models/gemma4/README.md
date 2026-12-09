@@ -182,9 +182,41 @@ In the two invalid ones the output continued with newlines and spaces after the 
 them, a Hugging Face forward pass over the Neuron-generated tokens preferred the same token at every position that the grammar did not
 force; at the point where the output stopped, its logit for a newline was 28.4 and for a comma 1.1. Mitigations were not tested.
 
+## Gemma 3 (text)
+
+The same package also serves Google Gemma 3 checkpoints (`Gemma3ForConditionalGeneration`: gemma-3-4b-it, gemma-3-12b-it,
+gemma-3-27b-it), text decoder only; vision tower weights are not loaded. The Gemma 3 differences (RMSNorm `1 + w`, softmax scale
+`query_pre_attn_scalar ** -0.5`, linear RoPE scaling on the full-attention layers, no V-norm or per-layer scalar) are switched on by the
+config's `model_type`, see [src/README.md](src/README.md). `Gemma3ForCausalLM` is not registered here (it belongs to
+[contrib/models/gemma3](../gemma3/README.md)); a text-only checkpoint such as gemma-3-1b-it can run on this definition with
+`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`.
+
+Status: CPU tests only (parity with the Hugging Face model in float32, config parsing of the four Hub configs). Not yet run on Trainium.
+
+```bash
+GEMMA4_D256_DECODE=1 vllm serve google/gemma-3-12b-it \
+    --served-model-name gemma3 \
+    --tensor-parallel-size 4 \
+    --max-model-len 8192 \
+    --max-num-seqs 8 \
+    --max-num-batched-tokens 512 \
+    --gpu-memory-utilization 0.85 \
+    --enable-prefix-caching \
+    --no-async-scheduling \
+    --additional-config '{
+        "neuron_config": {
+            "num_batched_tokens_buckets": [512],
+            "num_seqs_buckets": [1, 4, 8],
+            "enable_structured_outputs": true,
+            "on_device_sampling_config": {"all_greedy": true}
+        }
+    }'
+```
+
 ## Example Checkpoints
 
 - <https://huggingface.co/google/gemma-4-31B-it> (Apache-2.0; not gated)
+- <https://huggingface.co/google/gemma-3-12b-it> (Gemma terms of use; gated)
 
 ## Testing
 
@@ -198,6 +230,12 @@ CPU tests (no Neuron hardware; the NKI simulator covers the KV-cache kernels):
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -v
+```
+
+The Gemma 3 parity and config tests need only torch and transformers (no vLLM):
+
+```bash
+pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py -v
 ```
 
 The integration test serves the checkpoint on a `trn2.3xlarge` and checks a factual answer, greedy determinism, a long prompt, and strict

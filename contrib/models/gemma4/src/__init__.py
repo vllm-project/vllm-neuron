@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gemma 4 31B (text) for vLLM Neuron (contrib model).
+"""Gemma 4 31B and Google Gemma 3 (text) for vLLM Neuron (contrib model).
 
 Contrib models are not in ``vllm_neuron/model/registry.py``. ``register()`` makes
 this one available without changing the plugin:
 
   1. vLLM's ``ModelRegistry``: overrides vLLM's own (GPU) classes for the
-     ``Gemma4ForConditionalGeneration`` and ``Gemma4ForCausalLM`` architectures,
-     as vLLM Neuron does for its own models.
+     ``Gemma4ForConditionalGeneration``, ``Gemma4ForCausalLM`` and
+     ``Gemma3ForConditionalGeneration`` architectures, as vLLM Neuron does for its
+     own models. ``Gemma3ForCausalLM`` is left to ``contrib/models/gemma3``.
   2. vLLM Neuron's model list (``vllm_neuron.model.registry.get_models``), so the
      platform and runner treat it like a built-in model.
 
@@ -17,7 +18,11 @@ point, so vLLM calls ``register()`` in every process (``vllm serve`` and
 
 import logging
 
-ARCHS = ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM")
+ARCHS = (
+    "Gemma4ForConditionalGeneration",
+    "Gemma4ForCausalLM",
+    "Gemma3ForConditionalGeneration",
+)
 IMPL = "gemma4_neuron.factory:Gemma4ForConditionalGeneration"
 
 
@@ -45,7 +50,7 @@ def _extend_neuron_model_list() -> None:
 
 
 def register() -> None:
-    """Make Gemma 4 available to vLLM Neuron. Safe to call more than once."""
+    """Make Gemma 4 and Gemma 3 (multimodal checkpoints, text only) available to vLLM Neuron. Safe to call more than once."""
     from vllm import ModelRegistry
 
     log = logging.getLogger("vllm.model_executor.models.registry")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM ModelRegistry entry for Gemma 4 (text decoder only)."""
+"""vLLM ModelRegistry entry for Gemma 4 and Google Gemma 3 (text decoder only)."""
 
 import torch
 import torch.nn as nn
@@ -11,9 +11,14 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 class Gemma4ForConditionalGeneration(nn.Module):
     """Factory: validates config, returns the text-decoder implementation.
 
-    Registered for both ``Gemma4ForConditionalGeneration`` (the HF checkpoint
-    architecture) and ``Gemma4ForCausalLM`` (a text-only config). Only the text
-    decoder is implemented; vision/audio tower weights are skipped at load time.
+    Registered for ``Gemma4ForConditionalGeneration`` (the HF checkpoint
+    architecture), ``Gemma4ForCausalLM`` (a text-only config) and
+    ``Gemma3ForConditionalGeneration`` (gemma-3-4b/12b/27b-it). ``Gemma3ForCausalLM``
+    is NOT registered here (``contrib/models/gemma3`` owns it); a text-only Gemma 3
+    checkpoint (gemma-3-1b-it) runs on this definition with
+    ``--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'``.
+    Only the text decoder is implemented; vision/audio tower weights are skipped at
+    load time.
 
     vLLM inspects the registered class when it builds ModelConfig (in the API
     process, before any Neuron worker exists). Its VllmModelForTextGeneration
@@ -75,3 +80,27 @@ class Gemma4ForConditionalGeneration(nn.Module):
             raise ValueError(
                 f"Gemma 4 contrib model supports BF16 only, got quantization={quantization!r}"
             )
+        if hf_config is None:
+            return
+        from .config import GEMMA3_MODEL_TYPES, Gemma4Config, _model_type
+
+        if _model_type(hf_config) in GEMMA3_MODEL_TYPES:
+            cls._validate_gemma3(Gemma4Config.from_configs(hf_config))
+
+    @staticmethod
+    def _validate_gemma3(config) -> None:
+        """Reject Gemma 3 configurations the shared definition does not implement."""
+        if config.attn_logit_softcapping is not None:
+            raise ValueError(
+                f"Gemma 3: attn_logit_softcapping={config.attn_logit_softcapping!r} is not implemented"
+            )
+        if config.use_bidirectional_attention:
+            raise ValueError("Gemma 3: use_bidirectional_attention (encoder use) is not implemented")
+        if config.torch_dtype not in (torch.bfloat16, None):
+            raise ValueError(f"Gemma 3: BF16 only, got torch_dtype={config.torch_dtype}")
+        if config.head_dim > 512 or config.head_dim % 2:
+            raise ValueError(f"Gemma 3: head_dim {config.head_dim} is not supported")
+        if config.num_attention_heads % config.num_key_value_heads:
+            raise ValueError("Gemma 3: num_attention_heads must be a multiple of num_key_value_heads")
+        if set(config.layer_types) - {"sliding_attention", "full_attention"}:
+            raise ValueError(f"Gemma 3: unknown layer_types {sorted(set(config.layer_types))}")
