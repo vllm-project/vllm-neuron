@@ -238,10 +238,10 @@ the `VLLM_NEURON_*` environment variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0)       | 2.33 and earlier |
-| ---------------------- | ------------------------------------- | ---------------- |
-| Trn3                   | Not tested                            | Not tested       |
-| Trn2                   | Device results pending (TP 16, LNC 1) | Not tested       |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
+| ---------------------- | ------------------------------- | ---------------- |
+| Trn3                   | Not tested                      | Not tested       |
+| Trn2                   | Working (TP 16, LNC 1)          | Not tested       |
 
 The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
 outside the tested cell is untested, not known-broken.
@@ -289,14 +289,16 @@ that the test draws in code (44 tokens: 32 image tokens, BOS and 11 text
 tokens). Each prompt generates 16 greedy tokens, and each prompt prefills in
 one step. The genome sentence replaces the template prompt
 `"The color of the sky is"`, and the question replaces
-`"Question: What is shown in this image? Answer:"`: on each of those the CPU
-BF16 reference of this checkpoint is itself off FP32 (at the fifth generated
-token FP32 scores `"It"` 16.4246 and `"I"` 16.4216, and BF16 gives both
-16.375; at the second, FP32 scores `" square"` 14.6734 and `" red"` 14.6343,
-and BF16 gives both 14.625). The reference is the transformers
-`Blip2ForConditionalGeneration` (eager attention) at the pinned revision: its
-OPT language model for a text prompt and the whole model with the picture for
-the image prompt, in FP32 and in BF16 (`test/blip2_reference.py`). The test asserts `result.passed` of
+`"Question: What is shown in this image? Answer:"`: on each of those the
+transformers BF16 model of this checkpoint on a host CPU (AMD EPYC 9R14) is
+itself off FP32. At the fifth generated token FP32 scores `"It"` 16.4246 and
+`"I"` 16.4216, and BF16 (ULP 0.125 there) gives both 16.375 and picks `"I"`;
+at the second, FP32 scores `" square"` 14.6734 and `" red"` 14.6343, and BF16
+(ULP 0.0625) gives both 14.625 and picks `" red"`. The reference is the
+transformers `Blip2ForConditionalGeneration` (eager attention) at the pinned
+revision: its OPT language model for a text prompt and the whole model with
+the picture for the image prompt, in FP32 and in BF16
+(`test/blip2_reference.py`). The test asserts `result.passed` of
 `multi_prompt_logit_validation` with the template's tolerance map (top-K
 bounds 0.03, 0.05, 0.08 and 0.09 with an atol of 1e-5). `result.passed` is
 true when every prompt passes the two-way check against those bounds, or when
@@ -371,7 +373,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   prompt and a text prompt. The raw logits of the whole vocabulary match the
   transformers model three-way (FP32 reference, BF16 reference, the model).
 
-On vLLM Neuron 0.32.0.1.3.0 on a host CPU: 44 passed, 0 failed, 0 skipped.
+On vLLM Neuron 0.32.0.1.3.0, on the host CPU of the `trn2.48xlarge` of the
+validation report: 44 passed, 0 failed, 0 skipped.
 
 ### Module tests
 
@@ -380,39 +383,119 @@ encoder, the image merge and the decoder on the CPU paths of the kernels.
 
 ## Validation report
 
-### vLLM Neuron 0.32.0.1.3.0 (device results pending)
+### vLLM Neuron 0.32.0.1.3.0 (2026-12-09)
 
 #### Environment
 
-Device results pending. The run uses the vLLM Neuron 0.32.0.1.3.0 DLC
-(`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`)
-on one `trn2.48xlarge` at LNC 1 and TP 16 (encoder TP 16).
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04` (Neuron SDK 2.34, Python 3.14.6) | 1 × `trn2.48xlarge` | 1 (`"logical_nc_config": 1`) | 16 (encoder TP 16) | 0.32.0 | 0.32.0.1.3.0 | 2.13.0+cpu | 5.17.0 | 2.29.16866.0+afdc7c06 |
+
+The checkpoint is `Salesforce/blip2-opt-2.7b` at revision
+`59a1ef6c1e5117b3f65523d1c6066825bcf315e3`. TP 16 at LNC 1 uses 16 of the 128
+logical NeuronCores, and each worker reports 12 GiB of HBM at LNC 1.
 
 #### Results
 
-Device results pending. This section will record the results of the unit
-tests, of `test_model_accuracy[1-2048]` and `test_model_accuracy[4-2048]`, and
-of three serve smokes with the command under Usage.
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` on the host CPU of the instance (`VLLM_NEURON_BACKEND` unset, which selects `neuron_native`) | 44 passed, 0 failed, 0 skipped (42.80 s) |
+| `test_model_accuracy[1-2048]` | TP 16, LNC 1, encoder TP 16, BF16, batch 1, model length 2,048, one prefill step per prompt, 3 prompts (25, 12 and 44 tokens) × 16 greedy tokens, on-device greedy sampling | PASSED (173.28 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, one argmax divergence (prompt 1, generated token 7) with a gap of 0.0000, within the 1-ULP bound. The aggregate σ-ratio, 1.0295, is above 1.0, and `agg_bc` is FAIL |
+| `test_model_accuracy[4-2048]` | The same, batch 4 (each prompt in all 4 rows) | PASSED (296.36 s) on the per-prompt two-way check: 3/3 prompts within every `TOL_MAP` bound, argmax divergences at generated token 7 of prompt 1 in all 4 rows, with gaps of 0.0000, within the 1-ULP bound. The aggregate σ-ratio, 1.0280, is above 1.0, and `agg_bc` is FAIL |
+| `vllm serve` smoke | The serve command under Usage, with the timeout variables, after `pip install --no-deps -e contrib/models/blip2`; `/v1/completions`, the 3 raw text prompts, `temperature` 0, `max_tokens` 32 | 3/3 requests completed (3, 32 and 32 completion tokens): `' Paris.'`, the count from 6 to 21, and 32 spaces for `def fibonacci(n):`, which is also the greedy output of the transformers model (below) |
+| `vllm serve` chat smoke | The same server; `/v1/chat/completions` through `chat_template.jinja`, `temperature` 0, `max_tokens` 32: the 3 prompts as user turns, and 1 request with a 640 x 320 PNG of text | 4/4 non-empty answers (3, 32, 2 and 10 completion tokens for prompts of 10, 15, 12 and 45 tokens), the same 4 answers as the transformers FP32 model (below) |
+| `vllm serve` long-prompt smoke | The same server; `/v1/completions` with a 1,471-token text prompt (a synthetic ledger of 57 trade records and a request for a report), `max_tokens` 512, `temperature` 0, `ignore_eos` | passed: one prefill step, 512 completion tokens (1,983 of the 2,048 positions), `finish_reason` `length`, 24.3 s |
+
+Both integration cases read the CPU references from the golden cache of
+`get_cached_reference_goldens` (the same prompts, picture and revision), so
+the case times do not include the reference runs.
 
 #### Logit validation
 
-Device results pending. This section will give one row per prompt and case
-(the overall status, the largest K5, K50, K1000 and All errors with their
-bounds and the token where each peaks, and the argmax divergence) and the
-criterion that passed each case.
+| Case | Prompt | Overall Status | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, `The human genome contains approximately three billion base pairs …` | PASSED | 0.0070 at token 3 | 0.0116 at token 11 | 0.0116 at token 11 | 0.0129 at token 3 | at token 7, gap 0.0000 |
+| `[1-2048]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0097 at token 0 | 0.0097 at token 0 | 0.0147 at token 0 | 0.0168 at token 0 | none |
+| `[1-2048]` | 3/3, the test picture and `Question: What colors are in this image? Answer:` | PASSED | 0.0149 at token 5 | 0.0235 at token 0 | 0.0235 at token 0 | 0.0239 at token 5 | none |
+| `[4-2048]` | 1/3, `The human genome contains approximately three billion base pairs …` | PASSED | 0.0073 at token 3 | 0.0116 at token 11 | 0.0116 at token 11 | 0.0142 at token 3 | at token 7 in all 4 rows, gap 0.0000 |
+| `[4-2048]` | 2/3, `A short summary of the history of the printing press:` | PASSED | 0.0097 at token 0 | 0.0097 at token 0 | 0.0147 at token 0 | 0.0168 at token 0 | none |
+| `[4-2048]` | 3/3, the test picture and `Question: What colors are in this image? Answer:` | PASSED | 0.0149 at token 5 | 0.0235 at token 0 | 0.0235 at token 0 | 0.0249 at token 5 | none |
+
+Neuron against the CPU BF16 reference; token = generated token (0 is the
+first). Every generated token of every prompt is within every bound, and the 4
+rows of `[4-2048]` give the same maxima.
+
+The argmax divergence is the gap between the Neuron logits of the Neuron
+greedy token and of the CPU BF16 argmax, where the two tokens differ. At
+generated token 7 of the genome sentence the two Neuron logits are equal
+(0.0000), within the 1-ULP bound, in both cases and in all 4 rows of
+`[4-2048]`; the validator then continues along the reference tokens. That
+token is the closest call of the prompt for the reference too: the
+transformers FP32 model scores `" major"` 13.1980 and `" main"` 13.1832, and
+its BF16 model on a host CPU (AMD EPYC 9R14) gives both 13.1875 (ULP 0.0625
+there). The log does not name the Neuron token.
+
+Both cases passed `result.passed` on the per-prompt two-way check (two-way
+validation 3/3 prompts). Neither aggregate rule passes them: the aggregate
+`agg_sigma_ratio` is 1.0295 (`[1-2048]`) and 1.0280 (`[4-2048]`), both above
+1.0, and `agg_bc` is FAIL. The per-prompt checks against the FP32 reference,
+which the test does not assert, give `pp_max_l2_1.5x` 3/3 and
+`pp_max_linf_1.5x` 2/3 in both cases:
+
+| Case | Prompt | CPU BF16 L∞ | Neuron L∞ | Ratio | CPU BF16 L2 | Neuron L2 | Ratio |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/3, genome sentence | 0.0105 (token 3) | 0.0075 (token 0) | 0.71x | 0.0152 (token 9) | 0.0104 (token 13) | 0.68x |
+| `[1-2048]` | 2/3, printing press | 0.0104 (token 0) | 0.0106 (token 0) | 1.02x | 0.0147 (token 13) | 0.0137 (token 0) | 0.93x |
+| `[1-2048]` | 3/3, image prompt | 0.0142 (token 7) | 0.0237 (token 8) | 1.67x | 0.0265 (token 8) | 0.0302 (token 8) | 1.14x |
+| `[4-2048]` | 1/3, genome sentence | 0.0105 (token 3) | 0.0075 (token 0) | 0.71x | 0.0152 (token 9) | 0.0104 (token 13) | 0.68x |
+| `[4-2048]` | 2/3, printing press | 0.0104 (token 0) | 0.0106 (token 0) | 1.02x | 0.0147 (token 13) | 0.0137 (token 0) | 0.93x |
+| `[4-2048]` | 3/3, image prompt | 0.0142 (token 7) | 0.0215 (token 8) | 1.51x | 0.0265 (token 8) | 0.0303 (token 8) | 1.14x |
+
+L∞ is max|error| / max|FP32| and L2 is ‖error‖ / ‖FP32‖ of one generated
+token against the transformers FP32 reference; each cell is the largest value
+over the 16 generated tokens. The image prompt misses `pp_max_linf_1.5x`
+(1.67x and 1.51x).
 
 #### Serve smoke
 
-Device results pending. The first smoke sends `/v1/completions` requests with
-`temperature` 0 and `max_tokens` 32 for the prompts `The capital of France is`,
-`1, 2, 3, 4, 5,` and `def fibonacci(n):` to the server under Usage. The chat
-smoke sends the same three prompts as user turns to `/v1/chat/completions`
-(`temperature` 0, `max_tokens` 32, rendered by `chat_template.jinja`), and one
-chat request with a 640 x 320 PNG of the text `INVOICE 2041` and
-`Total: 37.50` and the question `What text is written in this image?`. The
-long-prompt smoke sends one text prompt of up to 1,472 tokens with 512
-generated tokens, which prefills in one step, and checks that the request
-completes; its output is not compared with a reference.
+`/v1/completions` to the server under Usage, `temperature` 0, `max_tokens`
+32, the raw text prompts:
+
+| Prompt | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris.'` (the whole output) |
+| `1, 2, 3, 4, 5,` | `' 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,'` (the whole output) |
+| `def fibonacci(n):` | `'                                '` (32 spaces, the whole output) |
+
+The transformers model of the pinned revision on a host CPU gives the same
+three greedy outputs in FP32 and in BF16; for `def fibonacci(n):` its FP32
+model scores `' '` 14.2088 and `'\n'` 14.1825 at the first step and then
+continues with spaces. A batched request of the three prompts (`max_tokens`
+16) returned a prefix of each output.
+
+The chat smoke sends the same prompts as user turns to
+`/v1/chat/completions` (`temperature` 0, `max_tokens` 32), which
+`chat_template.jinja` renders as `Question: <text> Answer:` after the BOS
+token, and one request with a 640 x 320 PNG of black text on white,
+`INVOICE 2041` above `Total: 37.50`, and the question
+`What text is written in this image?`:
+
+| Request | Output (first 60 characters) |
+|---|---|
+| `The capital of France is` | `' Paris.'` |
+| `1, 2, 3, 4, 5,` | `' 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,'` |
+| `def fibonacci(n):` | `' n'` |
+| the PNG and `What text is written in this image?` | `' invoice 2441 total, $37,500'` |
+
+Each cell is the whole output; all but the count end at the newline, the
+checkpoint's EOS. With the same prompt tokens and pixels, the transformers
+FP32 model on a host CPU gives the same four outputs, including the misread
+`2441` and `$37,500`; its BF16 model gives the same three text outputs and
+`' invoice 2441 total, $3750'`.
+
+The long-prompt smoke checks only that all 512 tokens come back. Its output
+starts with `' The depot in Quito sold 955 units of tea. The road was mudd'`
+and repeats that sentence.
 
 ### Exceptions
 
@@ -422,12 +505,16 @@ These are untested or not supported:
   tests.
 - Trn3, other instance types and other vLLM Neuron versions.
 - Prompts longer than 44 tokens: logit accuracy at longer contexts, up to the
-  2048-token model length, is untested. The long-prompt serve smoke checks
-  only that a request completes.
+  2048-token model length, is untested. The long-prompt serve smoke (1,471
+  prompt tokens, 512 generated) checks only that the tokens come back.
 - Image requests through the OpenAI-compatible server other than the one
-  request of the chat smoke, and more than one image in a prompt (vLLM's
-  BLIP-2 processor takes one).
+  request of the chat smoke, whose answer is not compared with reference
+  logits, and more than one image in a prompt (vLLM's BLIP-2 processor takes
+  one).
 - System messages in a chat request: the chat template does not render them.
+- The offline `LLM(...)` example as written: the integration test builds the
+  same engine from a local snapshot, with `max_logprobs=-1` and
+  `logprobs_mode="raw_logits"`, and sends the picture through `LLM.generate`.
 - Quantization and the FP8 KV cache (refused).
 - Prefix caching, chunked prefill and segmented prefill (refused).
 - LoRA, speculative decoding and non-greedy on-device sampling.

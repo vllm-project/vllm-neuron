@@ -78,16 +78,16 @@ into the text hidden size.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| TP (head sharding) | TP 16 at LNC 1: device results pending | TP must divide 32 (text heads), 10240 (text MLP) and 50304 (vocabulary); the encoder TP must divide 16 (vision heads) and 6144 (vision MLP). TP 2 runs in the CPU unit tests |
-| Image input | Device results pending (one image, the integration test) | One image per prompt; vLLM's BLIP-2 processor puts the 32 image tokens first |
-| Text-only input | Device results pending (two prompts, the integration test) | The OPT decoder alone |
-| Chat requests (`vllm serve`) | `../chat_template.jinja`: device results pending (serve chat smoke, three text requests and one image request) | `Question: <text> Answer:` after the BOS token; user and assistant turns only. `test/unit/test_chat_template.py` checks the prompt tokens on CPU |
-| Batch | Batch 1 and 4: device results pending | |
-| Context | Prompts of up to 44 tokens with 16 generated tokens: device results pending | Longer prompts, up to the 2048-token model length, are untested |
-| SP (sequence-parallel prefill) | Yes | The prefill bucket must be larger than the TP degree and a multiple of it |
-| Encoder TP | Yes | Vision heads and the vision MLP shard across the encoder TP group; the Q-Former and the projection are replicated |
+| TP (head sharding) | TP 16 at LNC 1 (integration test and `vllm serve`, `trn2.48xlarge`) | TP must divide 32 (text heads), 10240 (text MLP) and 50304 (vocabulary); the encoder TP must divide 16 (vision heads) and 6144 (vision MLP). TP 2 runs in the CPU unit tests |
+| Image input | Yes: the 224 x 224 image prompt of the integration test (logits), and one 640 x 320 PNG request of the serve chat smoke (answer only) | One image per prompt; vLLM's BLIP-2 processor puts the 32 image tokens first |
+| Text-only input | Yes: two text prompts of the integration test (logits), and the serve smokes (answers only) | The OPT decoder alone |
+| Chat requests (`vllm serve`) | `../chat_template.jinja`: the serve chat smoke, three text requests and one image request (answers only, no logit check) | `Question: <text> Answer:` after the BOS token; user and assistant turns only. `test/unit/test_chat_template.py` checks the prompt tokens on CPU |
+| Batch | Batch 1 and 4 (integration test) | Batch 4 runs each prompt in 4 sequences |
+| Context | Logits checked for prompts of up to 44 tokens with 16 generated tokens (integration test) | The long-prompt serve smoke ran a 1,471-token prompt with 512 generated tokens and checks only that they come back; logit accuracy of longer prompts, up to the 2048-token model length, is untested |
+| SP (sequence-parallel prefill) | Yes: every prefill at TP 16 (2,048-token bucket) | The prefill bucket must be larger than the TP degree and a multiple of it |
+| Encoder TP | Yes: encoder TP 16 (integration test and `vllm serve`) | Vision heads and the vision MLP shard across the encoder TP group; the Q-Former and the projection are replicated |
 | Encoder DP, disaggregated encoder | No | Refused by the factory |
 | Prefix caching, chunked or segmented prefill | No | Refused by the factory |
 | Quantization, FP8 KV cache | No | BF16 only |
 | LoRA, speculative decoding | No | |
-| Sampling | Greedy on-device sampling tested | Non-greedy sampling is untested |
+| Sampling | Greedy on-device sampling (integration test and `vllm serve`) | Non-greedy sampling is untested |
