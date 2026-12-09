@@ -200,8 +200,10 @@ each, and the raw logits are compared with a HuggingFace reference
 (`multi_prompt_logit_validation`, three-way: FP32 HF, BF16 HF, Neuron) with
 the template's BF16 tolerance map. The HF reference is the
 `DeepseekV3ForCausalLM` class of transformers with the checkpoint's weights,
-because the checkpoint's remote modeling code does not import with
-transformers 5.17.0. The test asserts `result.passed`.
+because the checkpoint's remote modeling code (`modeling_deepseek.py`) does
+not import with transformers 5.17.0: `ImportError: cannot import name
+'is_torch_fx_available' from 'transformers.utils.import_utils'`. The test
+asserts `result.passed`.
 
 The prompts are the genome sentence and the printing-press prompt. The
 template's `The color of the sky is` is not used: with this checkpoint, at
@@ -330,11 +332,12 @@ kv_segment_size=1024`, and one decode graph: batch 1 and batch 4 in the two
 integration cases, batch 4 in the server. The server reports a KV cache of
 192,928 tokens.
 
-The long-prompt smoke checks the prompt length, the completion length and the
-finish reason only; the logit test is the accuracy check, and the content of
-the completion is not checked. The first 60 characters of the completion are
-`' The ledger above shows the trade records of a network of de'`; the
-completion goes on to restate records of the ledger.
+The long-prompt smoke checks the prompt length and the completion length only;
+the logit test is the accuracy check, and the content of the completion is not
+checked. The first 60 characters of the completion are
+`' The ledger above shows the trade records of a network of de'`; the rest of
+the completion describes depots of the ledger, with details that do not all
+match its records.
 
 #### Logit validation
 
