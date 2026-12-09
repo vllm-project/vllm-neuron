@@ -1,0 +1,25 @@
+# Installs this folder's src/ as the ``aion_instruct_neuron`` package and
+# registers AionInstructForCausalLM and its config class with vLLM in every
+# process (front end, engine core, Neuron workers) through a general-plugin
+# entry point:
+#     pip install -e contrib/models/aion_instruct
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-aion-instruct"
+version = "0.1.0"
+description = "AionInstructForCausalLM contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name and drops one of two plugins with the same name.
+[project.entry-points."vllm.general_plugins"]
+aion_instruct_neuron = "aion_instruct_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"aion_instruct_neuron" = "src"}
+packages = ["aion_instruct_neuron"]
