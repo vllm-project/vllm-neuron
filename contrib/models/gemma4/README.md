@@ -1,13 +1,25 @@
-# Contrib Model: Gemma 4 31B (text)
+# Contrib Model: Gemma 4 31B and Gemma 3 (text)
 
-[Gemma 4 31B](https://huggingface.co/google/gemma-4-31B-it) is a dense decoder that repeats five sliding-window layers and one
+This folder serves two Google model families from **one model definition**:
+
+- [Gemma 4 31B](https://huggingface.co/google/gemma-4-31B-it) (`Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM`).
+- Google Gemma 3 text checkpoints (`Gemma3ForConditionalGeneration`): gemma-3-12b-it is tested on Trainium; gemma-3-4b-it
+  and gemma-3-27b-it load through the same code but were not run on Trainium. gemma-3-1b-it is published as
+  `Gemma3ForCausalLM`; it can run here with `--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`
+  (not tested, see [Gemma 3 (text)](#gemma-3-text)).
+
+`Gemma3ForCausalLM` is **not** registered by this package. That architecture (for example rnj-1) stays with
+[contrib/models/gemma3](../gemma3/README.md), and both packages can be installed together.
+
+Gemma 4 31B is a dense decoder that repeats five sliding-window layers and one
 global layer (60 layers, hidden size 5376, 32 query heads, vocabulary 262144). Sliding layers use head_dim 256 with 16 KV heads
 and a 1024-token window. Global layers use head_dim 512 with 4 KV heads, no V projection (V = K), and partial RoPE. The model also
 uses Q/K/V RMS norms, a per-layer scalar, four norms per layer, GeGLU, scaled embeddings, tied embeddings, and final logit
-softcapping.
+softcapping. Gemma 3 has the same layer skeleton (5:1 sliding/full, four norms, GeGLU, QK norms) with different per-layer
+parameters; the differences are listed in [src/README.md](src/README.md#gemma-3-on-the-same-definition).
 
 This folder serves the text decoder in BF16 with vLLM on AWS Trainium2 through the `vllm-neuron` plugin, on one `trn2.3xlarge`
-(one Trainium2 chip, TP=4). Vision and audio towers are not implemented.
+(one Trainium2 chip, TP=4). Vision and audio towers are not implemented; their checkpoint tensors are not loaded.
 
 > **Note:** Contrib models are community contributions and may have limited testing or performance optimization compared to the
 > officially-supported models under `vllm_neuron/model/`. The compatibility matrix below records exactly what was tested.
@@ -18,24 +30,48 @@ The model code is adapted from Gemma 4 work by Armin Agha-Ebrahim (GitHub: `armi
 single-chip TP=4 configuration, the vLLM Neuron 0.29 model interface, the paged KV-cache handling described in
 [src/README.md](src/README.md), and the tests.
 
+Later additions, on top of that work and without changing its structure:
+
+- vLLM Neuron 0.32.0.1.3.0 (Neuron SDK 2.34) validation and serving recipes (KV sizing, decode context buckets, up to 8
+  sequences per step).
+- NKI decode attention for the head_dim 256 layers (on by default) and, optionally, the head_dim 512 global layers
+  (`src/kernels/`, with vendored, patched nki-library copies; provenance in [src/kernels/README.md](src/kernels/README.md)).
+- Google Gemma 3 text checkpoints on the same definition (`src/config.py` per-layer geometry, `src/torch_ops.py`).
+- A decode profile at 1 and 8 sequences, and the CPU, simulator and integration tests listed under [Testing](#testing).
+
 ## Usage
 
-Use a Neuron environment with `vllm-neuron` 0.29.0.1.2.0, for example the Neuron Deep Learning Container
-`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`, then install this model.
-The install adds a `vllm.general_plugins` entry point that registers Gemma 4 in every vLLM process:
+Use a Neuron environment with `vllm-neuron` 0.32.0.1.3.0, for example the vLLM virtual environment of the Neuron Deep Learning AMI
+for SDK 2.34:
+
+```bash
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_0_32_0_1_3_0/bin/activate
+```
+
+The original configuration was tested with `vllm-neuron` 0.29.0.1.2.0 on the Neuron Deep Learning Container
+`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` (see the compatibility
+matrix). Then install this model.
+The install adds a `vllm.general_plugins` entry point that registers Gemma 4 and Gemma 3 in every vLLM process:
 
 ```bash
 pip install -e contrib/models/gemma4
 ```
 
-The tested configuration runs at logical NeuronCore config 2 on an instance without EFA:
+The tested configurations run at logical NeuronCore config 2 on an instance without EFA. vLLM Neuron 0.32 defaults to logical
+NeuronCore config 1, so set it explicitly:
 
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2
 export NEURON_SKIP_EFA_AFFINITY=1
 ```
 
-### Serve with the OpenAI-compatible server
+> Do not upgrade `huggingface_hub` in the DLAMI environment: version 2.x breaks the installed transformers 5.17 (which needs
+> `huggingface_hub < 2.0`).
+
+### Serve with the OpenAI-compatible server (minimal configuration)
+
+The original configuration. It runs unchanged on vLLM Neuron 0.29 and 0.32 and needs no environment variables beyond the two
+above:
 
 ```bash
 vllm serve google/gemma-4-31B-it \
@@ -57,16 +93,18 @@ vllm serve google/gemma-4-31B-it \
     }'
 ```
 
-Engine start, including compilation, took 323 s with `--max-num-seqs 1` and `"num_seqs_buckets": [1]`, and 460 to 467 s with the
-configuration above (engine initialization time in the vLLM log, on a `trn2.3xlarge`). The settings:
+Engine start, including compilation, on a `trn2.3xlarge` (engine initialization time in the vLLM log): on vLLM Neuron 0.32, 530 s
+with a cold cache (610 s with `GEMMA4_D256_DECODE=0`), 181 to 191 s on a warm restart (see [Faster restarts](#faster-restarts)).
+On vLLM Neuron 0.29 it took 323 s with `--max-num-seqs 1` and `"num_seqs_buckets": [1]`, and 460 to 467 s with the configuration
+above. The settings:
 
 - **`--tensor-parallel-size 4`**: the BF16 weights are about 62 GB. At TP=2 that is 31 GB per rank, which is more than the 24 GB
   of HBM of one logical core (96 GB over 4 cores at LNC=2). Other TP degrees were not tried.
 - **`--max-num-batched-tokens 512` and `num_batched_tokens_buckets: [512]`**: prompts are prefilled in 512-token segments.
 - **`--max-num-seqs 4` and `num_seqs_buckets: [1, 4]`**: up to four sequences per decode step, with one decode graph for a single
-  sequence and one for four.
+  sequence and one for four. For more throughput, see [Throughput configuration](#throughput-configuration-gemma-4-31b).
 - **`--no-async-scheduling` and `enable_structured_outputs`**: with asynchronous scheduling on, a JSON-schema request returned
-  HTTP 500 in our tests.
+  HTTP 500 on vLLM Neuron 0.29. Asynchronous scheduling was not re-tested on 0.32.
 - **`all_greedy`**: on-device greedy sampling.
 
 Then send a request:
@@ -110,33 +148,175 @@ out = llm.chat(
 print(out[0].outputs[0].text)
 ```
 
+### Throughput configuration (Gemma 4 31B)
+
+The recommended configuration for aggregate throughput: up to 8 sequences per decode step, a larger KV cache, and decode
+context buckets. Measured results are under [Performance](#performance).
+
+```bash
+export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.10
+vllm serve google/gemma-4-31B-it \
+    --served-model-name gemma4 \
+    --tensor-parallel-size 4 \
+    --max-model-len 12288 \
+    --max-num-seqs 8 \
+    --max-num-batched-tokens 512 \
+    --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching \
+    --no-async-scheduling \
+    --additional-config '{
+        "neuron_config": {
+            "num_batched_tokens_buckets": [512],
+            "num_seqs_buckets": [1, 4, 8],
+            "decode_context_length_buckets": [2048, 4096, 8192],
+            "enable_structured_outputs": true,
+            "on_device_sampling_config": {"all_greedy": true}
+        }
+    }'
+```
+
+- **`decode_context_length_buckets`** (a stock `neuron_config` option): without it, the global layers read the full
+  `--max-model-len` block table on every decode step (192 blocks of 64 tokens at 12,288), whatever the live context. The option
+  compiles extra decode graphs for shorter tables and picks the smallest one that holds the context. At 8 sequences and 1k-token
+  prompts it cut TPOT from 103 ms to 65 ms. The extra graphs raise the cold compile from about 9 minutes to **1,502 s**; a warm
+  restart took 190 s.
+- **KV cache size.** vLLM Neuron 0.32 sizes the KV cache from `--gpu-memory-utilization` (gmu) and
+  `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`, an upper bound on the share of HBM given to the KV cache. With cap 0.10 and gmu 0.90
+  the cache holds 49,742 tokens (log line "Maximum concurrency 4.05x" at 12,288 tokens). See
+  [KV-cache limits](#kv-cache-limits-hbm-ceiling) for why larger caps fail.
+- **Admission.** The plugin admits at most floor(KV tokens / `--max-model-len`) requests at a time, whatever `--max-num-seqs`
+  says. Here that is floor(49,742 / 12,288) = **4**: with 8 clients, 4 run and 4 wait (the server log shows
+  `Running: 4 reqs, Waiting: 4`), which is why TTFT at 8 clients is long in the tables below. To run 8 sequences at once with this
+  KV size, lower `--max-model-len` (for example 6144 gives floor(49,742 / 6,144) = 8; computed from the formula, not measured).
+
+### KV-cache limits (HBM ceiling)
+
+The startup memory probe does **not** reserve the scratch space and DMA rings that each compiled graph needs at run time. A KV cache
+that fits at startup can therefore fail on a later decode step with `Failed to schedule neff execution. status=4 Allocation
+Failure`. More compiled graphs (more `num_seqs_buckets` or `decode_context_length_buckets`) need more of this headroom. Measured on
+a `trn2.3xlarge` (TP=4, LNC=2, `--max-model-len 12288`, head_dim 256 NKI decode on):
+
+| `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` | gmu | Context buckets | KV per core | KV tokens (max concurrency) | Result |
+|---|---|---|---|---|---|
+| 0.30 (default) | 0.70 | no | 1.80 GiB | 41,363 (3.37x) | works, `--max-num-seqs 4` |
+| **0.10** | **0.90** | **[2048, 4096, 8192]** | not recorded | **49,742 (4.05x)** | **works, `--max-num-seqs 8`** (recommended) |
+| 0.15 | 0.90 | [2048, 4096, 8192] | 3.24 GiB | 74,627 (6.07x) | 1 sequence works; `Allocation Failure` during batch-4 decode |
+| 0.15 | 0.90 | no | 3.24 GiB | 74,627 (6.07x) | works, `--max-num-seqs 8` (also with 16 queued clients) |
+| 0.23 | 0.90 | no | 4.97 GiB | 114,416 (9.31x) | 1 and 4 sequences work; `Allocation Failure` during batch-8 decode |
+| 0.90 | 0.90 | no | 6.60 GiB | 151,926 (12.36x) | `Allocation Failure` on the first decode with real requests |
+
+At the failures, the device memory log showed 22.5 to 23.4 GiB of the 24 GiB per logical core in use (tensors, shared scratchpad,
+DMA rings).
+
+### NKI decode attention (environment flags)
+
+Decode attention of the head_dim 256 layers runs through an NKI kernel by default; the head_dim 512 global layers of Gemma 4 stay
+on PyTorch by default. Prefill attention is PyTorch in every case. These environment variables are read once when the model is
+built, so set them before `vllm serve` or `LLM(...)`. Each flag accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; the
+**Default** column matches the `os.environ.get(...)` default in `src/model.py`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GEMMA4_D256_DECODE` | `1` | `1`: head_dim 256 layers run decode attention through `src/kernels/swa_decode.py`. Gemma 4: the 50 sliding-window layers. Gemma 3: every head_dim 256 layer (sliding and full attention; see `GEMMA4_D256_GLOBAL`). `0`: the PyTorch path of the original contrib. |
+| `GEMMA4_D256_KERNEL` | `gemma4` | Kernel behind `GEMMA4_D256_DECODE`. `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nki-library 2.34. `vendored`: the patched copy in `src/kernels/nkilib_d256/`. If the installed nki-library has no `nkilib.models.gemma4`, `vendored` is used. |
+| `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the `gemma4` kernel. `auto`: on when the kernel's own rule recommends it (4 or more folded batches per core); `0` / `1`: force off / on. |
+| `GEMMA4_D256_GLOBAL` | `1` | Gemma 3 only, with `GEMMA4_D256_DECODE=1`. `1`: the full-attention (head_dim 256) layers also use the kernel, on the full or context-bucketed table. `0`: they stay on PyTorch. No effect on Gemma 4 (its global layers are head_dim 512). |
+| `GEMMA4_D512_DECODE` | `0` | Gemma 4 only, opt-in. `1`: the 10 head_dim 512 global layers run decode attention through the same kernel module (no window, partitioned K load off). It lowered TPOT at 4k-token prompts and raised it at 1k-token prompts (see [Performance](#performance)), so it is a long-context option. Independent of `GEMMA4_D256_DECODE`. Needs `nkilib.models.gemma4`; without it the flag logs a warning and stays off. |
+| `GEMMA4_D512_SHARD` | `sprior` | LNC=2 sharding of the global-layer kernel. `sprior`: the kernel's stock rule; small batches split the context across the two physical cores and combine the softmax. `batch`: even folded batches are split by batch instead (odd batches still split the context). Only `sprior` was run on hardware. |
+| `GEMMA4_D512_MAX_TOKENS` | `16` | Decode steps with more than this many tokens (sequences x tokens per step) keep the global layers on PyTorch, to stay inside the kernel's on-chip memory estimate. |
+
+The engine logs one line per process for the active path, for example
+`Gemma 4: sliding-window decode attention uses the NKI kernel (gemma4); GEMMA4_D256_DECODE=0 selects the PyTorch path`,
+`Gemma 4: head_dim 512 global decode attention uses the NKI kernel (shard=sprior)`, or
+`GEMMA4_D256_DECODE=0: head_dim 256 decode attention runs on the PyTorch path`.
+
+Steps that the kernels do not cover fall back to PyTorch automatically: an FP8 KV cache, more than 128 decode tokens per step,
+more than 7 tokens per sequence per step (speculative decoding), CPU mode without the NKI simulator, and any bucket whose DMA
+descriptors would exceed the 64 KiB hardware limit (logged once as `decode attention kernel refused, PyTorch fallback`).
+
+> **The compile cache does not key on these flags or on kernel source.** When you change a flag, point `VLLM_CACHE_ROOT` at a new
+> directory (or clear the old one), otherwise the engine may load graphs compiled for the other setting.
+
+### Faster restarts
+
+Compiled graphs are cached under `VLLM_CACHE_ROOT`. To also reuse the traced and compiled PyTorch artifacts on restart, set:
+
+```bash
+export TORCH_CACHING_PRECOMPILE=1
+export TORCHINDUCTOR_AUTOGRAD_CACHE=1
+```
+
+Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
+
+| Configuration | Cold cache | Warm restart (both variables set) |
+|---|---|---|
+| Minimal configuration | 530 s (610 s with `GEMMA4_D256_DECODE=0`) | 181 to 191 s |
+| Throughput configuration (3 decode context buckets) | 1,502 s | 190 s |
+
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested |
-| Trn3 | Not tested | Not tested |
+| Model / instance | SDK 2.34 (vLLM Neuron 0.32.0.1.3.0) | SDK 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------- | ----------------------------------- | ------------------------------- | ---------------- |
+| Gemma 4 31B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Working (original contrib; not re-tested with the changes listed under Attribution) | Not tested |
+| Gemma 3 12B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 3 4B, Trn2 | Not tested | Not tested | Not tested |
+| Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 | Not tested | Not tested | Not tested |
+| Gemma 3 1B (`--hf-overrides`), Trn2 | Not tested | Not tested | Not tested |
+| Any model, Trn3 | Not tested | Not tested | Not tested |
 
-Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped (vLLM 0.29.0,
-vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0), with only this folder installed.
+SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
+0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0, nki 0.8.0 with nki-library 2.34), with only this folder installed. The original
+Gemma 4 configuration ran unchanged on 0.32; no code change was needed to move from 0.29.
+
+SDK 2.33: tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped
+(vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0), with only this folder installed, before the NKI decode kernels and
+Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested on 0.29; on that release, set
+`GEMMA4_D256_DECODE=0` to run the configuration that was tested.
 
 | Feature | Status |
 |---|---|
 | Text generation, chunked (segmented) prefill | ✅ |
-| Strict JSON output (structured outputs) | ✅ with synchronous scheduling (HTTP 500 with asynchronous scheduling) |
+| Strict JSON output (structured outputs) | ✅ with synchronous scheduling (HTTP 500 with asynchronous scheduling on 0.29; not re-tested on 0.32) |
 | Prefix caching | ✅ |
 | BF16 | ✅ |
 | Tensor parallelism | ✅ TP=4 (other values not tested) |
-| Several sequences per server (`--max-num-seqs` 4) | ✅ outputs identical to single-request decoding; 1.56x aggregate throughput at 4 clients (see Performance) |
+| Several sequences per server (`--max-num-seqs` 4) | ✅ outputs identical to single-request decoding (0.29) |
+| `--max-num-seqs` 8 | ✅ on 0.32 with the [throughput configuration](#throughput-configuration-gemma-4-31b) |
+| NKI decode attention, head_dim 256 layers (`GEMMA4_D256_DECODE`, default on) | ✅ Gemma 4 31B and Gemma 3 12B on 0.32; Hugging Face argmax agreement equal to the PyTorch path (see Accuracy) |
+| NKI decode attention, head_dim 512 global layers (`GEMMA4_D512_DECODE=1`, default off) | ✅ Gemma 4 on 0.32 (compiles and serves; faster only at long contexts) |
+| Decode context buckets (`decode_context_length_buckets`) | ✅ Gemma 4 on 0.32 |
+| Gemma 3 text checkpoints | ✅ gemma-3-12b-it on 0.32 |
 | FP8 KV cache | ❌ the plugin rejects `--kv-cache-dtype fp8` with prefix caching because segmented prefill cannot read a non-packed FP8 cache, and the packed layout is not implemented for this model |
 | FP8 weights (compressed-tensors checkpoints) | ❌ not implemented; see the TODO below |
 | Vision and audio inputs | ❌ |
 
 ## Accuracy
 
-Greedy tokens from the full model on Neuron were compared with the Hugging Face reference (transformers 5.17, CPU, BF16), teacher-forced
-on the Neuron-generated sequence: the margin is the reference's best logit minus its logit for the Neuron token. Across 72 generated
-tokens on three prompts, every Neuron token was the reference's argmax (margin 0.000).
+**Method.** Greedy tokens from the full model on Neuron are compared with the Hugging Face reference (transformers 5.17, CPU, BF16
+weights, FP32 logits), teacher-forced on the Neuron-generated sequence. At each position the margin is the reference's best logit
+minus its logit for the Neuron token; margin 0 means the Neuron token is the reference's argmax.
+
+**vLLM Neuron 0.32 (SDK 2.34).** 9 prompts of 17 to 7,060 tokens (most of them longer than the 1024-token sliding window), sent 3
+at a time so that decode runs at an odd batch; the first 48 (Gemma 4) or 64 (Gemma 3) generated tokens of each are checked.
+
+| Model | Configuration | Argmax agreement | Max margin (logits) |
+|---|---|---|---|
+| Gemma 4 31B | minimal configuration, PyTorch attention (`GEMMA4_D256_DECODE=0`) | 427/432 | 0.875 |
+| Gemma 4 31B | head_dim 256 NKI decode + `decode_context_length_buckets` [2048, 4096, 8192] | 426/432 | 0.875 |
+| Gemma 3 12B | Gemma 3 configuration, PyTorch attention (`GEMMA4_D256_DECODE=0`) | 576/576 | 0.000 |
+| Gemma 3 12B | Gemma 3 configuration, head_dim 256 NKI decode (default) | 576/576 | 0.000 |
+
+For Gemma 4 the disagreements are near-ties of the BF16 model, not an effect of the kernel: both arms disagree at the same places
+(prompt 0 position 2, margin 0.875; prompt 1 position 8, 0.375; prompt 5, 0.5; prompt 6, 0.125 to 0.25). The kernel arm has one
+extra near-tie (prompt 2 position 44, margin 0.125). The kernel computes softmax probabilities in BF16 where the PyTorch path uses
+FP32.
+
+A longer token comparison of the two Gemma 4 paths (256 greedy tokens per prompt, same 9 prompts) gave 4 of 9 identical sequences.
+In the other 5, the first different token (positions 18 to 167) was a near-tie: teacher-forced on the shared prefix, the
+log-probability gap between the two candidates was 0.013 to 0.293 nats, and 2 of the 5 favoured the kernel's token.
+
+**vLLM Neuron 0.29 (SDK 2.33), original contrib, PyTorch attention.** Across 72 generated tokens on three prompts, every Neuron
+token was the reference's argmax (margin 0.000). This smaller set (24 tokens each) is easier than the 0.32 set above.
 
 | Prompt tokens | Covers | Argmax agreement |
 |---|---|---|
@@ -146,9 +326,78 @@ tokens on three prompts, every Neuron token was the reference's argmax (margin 0
 
 ## Performance
 
-Measured on one `trn2.3xlarge` (TP=4, LNC=2, BF16), SDK 2.33, vLLM Neuron 0.29.0.1.2.0, greedy decoding, synchronous scheduling, with the
-server configuration shown under Usage. Prompts are random tokens (no prefix reuse); `c` is the number of concurrent clients. TPOT is the
-time per output token after the first one.
+All numbers in this section are from one `trn2.3xlarge` (one Trainium2 chip, TP=4, LNC=2, BF16), greedy decoding, synchronous
+scheduling, `vllm bench serve` with random prompts (no prefix reuse) and one run per cell. `c` is the number of concurrent clients,
+tokens/s is the aggregate output throughput, and TPOT is the time per output token after the first one.
+
+### Gemma 4 31B, vLLM Neuron 0.32 (SDK 2.34)
+
+**Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode:
+
+| Input / output | c | PyTorch tok/s | PyTorch TTFT p50 | PyTorch TPOT p50 | NKI d256 tok/s | NKI d256 TPOT p50 | TPOT change |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1024 / 128 | 1 | 19.2 | 1.17 s | 43.3 ms | 20.1 | 40.9 ms | -5.5 % |
+| 1024 / 128 | 2 | 25.6 | 0.98 s | 68.1 ms | | | |
+| 1024 / 128 | 4 | 31.9 | 3.10 s | 71.9 ms | 34.0 | 70.0 ms | -2.6 % |
+| 4096 / 128 | 1 | 14.0 | 3.50 s | 44.3 ms | 14.8 | 40.5 ms | -8.6 % |
+| 4096 / 128 | 2 | 20.2 | 2.15 s | 70.9 ms | | | |
+| 4096 / 128 | 4 | 19.6 | 10.44 s | 94.6 ms | 23.0 | 79.2 ms | -16 % |
+| 8192 / 256 | 1 | 14.1 | 6.62 s | 45.1 ms | 15.1 | 40.5 ms | -10 % |
+| 8192 / 256 | 2 | 21.0 | 3.72 s | 68.7 ms | | | |
+| 8192 / 256 | 4 | 20.1 | 19.75 s | 94.2 ms | 23.8 | 76.2 ms | -19 % |
+
+(c=2 was not run with the kernel.)
+
+**Throughput configuration** (head_dim 256 NKI decode, `decode_context_length_buckets` [2048, 4096, 8192], KV cap 0.10, gmu 0.90,
+`--max-num-seqs 8`). The last two columns add `GEMMA4_D512_DECODE=1`:
+
+| Input / output | c | tok/s | TTFT p50 | TPOT p50 | + d512: tok/s | + d512: TPOT p50 |
+|---|---|---:|---:|---:|---:|---:|
+| 1024 / 128 | 1 | 21.3 | 1.19 s | 37.8 ms | 20.0 | 40.9 ms |
+| 1024 / 128 | 4 | 49.0 | 2.00 s | 62.4 ms | 48.2 | 63.4 ms |
+| 1024 / 128 | 8 | 45.7 | 13.6 s | 64.7 ms | 44.6 | 67.0 ms |
+| 4096 / 128 | 1 | 14.9 | 3.55 s | 39.6 ms | 15.0 | 39.0 ms |
+| 4096 / 128 | 4 | 28.8 | 5.36 s | 79.5 ms | 30.8 | 70.7 ms |
+| 4096 / 128 | 8 | 23.6 | 28.7 s | 101.3 ms | | |
+
+- At 8 clients only 4 requests run at a time (see [Admission](#throughput-configuration-gemma-4-31b)), so c=8 throughput is
+  admission-bound and TTFT includes queueing.
+- `GEMMA4_D512_DECODE=1` loses at 1k-token prompts (+8 % TPOT at c=1): with context buckets the PyTorch global path reads only a
+  2048-token table there, and the kernel's fixed cost (head_dim 512 K transposes, cross-core softmax combine) is larger. It wins
+  once the bucket is 8192 (4k-token prompts, -11 % TPOT at c=4).
+
+**8 sequences without context buckets** (head_dim 256 NKI decode, KV cap 0.15, gmu 0.90, `--max-num-seqs 8`), 1024 / 128:
+
+| `num_seqs_buckets` | c | tok/s | TPOT p50 |
+|---|---|---:|---:|
+| [1, 4, 8] | 8 | 40.4 | 103 ms |
+| [8] | 8 | 39.6 | 103.4 ms |
+| [8] | 16 (8 running, 8 queued) | 42.0 | 102.5 ms |
+
+Without context buckets the decode step grows almost linearly with the batch: about 41 ms at 1 sequence, 70 to 79 ms at 4 and
+103 ms at 8. A device profile (rank 0, [src/README.md](src/README.md#decode-profile-1-vs-8-sequences)) puts 96 % of the growth from
+1 to 8 sequences in three parts that scale with the batch times the **padded** context: the global-layer attention in PyTorch, the
+global-layer KV gather, and the sliding-window attention kernel. Context buckets address the first two (103 ms to 65 ms at 8
+sequences above).
+
+### Gemma 3 12B, vLLM Neuron 0.32 (SDK 2.34)
+
+[Gemma 3 configuration](#gemma-3-text) (`--max-model-len 8192`, `--max-num-seqs 8`, gmu 0.85, default KV cap: 204,930 tokens,
+max concurrency 25.0x). PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode (sliding and
+full-attention layers):
+
+| Input / output | c | PyTorch tok/s | PyTorch TPOT p50 | NKI d256 tok/s | NKI d256 TPOT p50 | tok/s change |
+|---|---|---:|---:|---:|---:|---:|
+| 1024 / 128 | 1 | 34.4 | 24.0 ms | 38.5 | 20.8 ms | +12 % |
+| 1024 / 128 | 8 | 97.9 | 63.5 ms | 122.9 | 46.6 ms | +26 % |
+| 4096 / 128 | 1 | 28.1 | 23.4 ms | 29.6 | 21.2 ms | +5 % |
+| 4096 / 128 | 8 | 62.8 | 87.2 ms | 70.0 | 73.9 ms | +11 % |
+
+Cold engine start: 351 to 371 s.
+
+### Gemma 4 31B, vLLM Neuron 0.29 (SDK 2.33), original contrib
+
+Minimal configuration, PyTorch attention.
 
 **One client (`c=1`)**
 
@@ -170,12 +419,12 @@ decode throughput with 128 new tokens per client:
 | 2 | 26.3 | 13.2 |
 | 4 | 31.1 | 7.8 |
 
-Throughput grows less than linearly: the decode step took about 50 ms with one sequence and about 129 ms with four. The cause was not
-investigated. The plugin prefills one sequence at a time (its log says Neuron only supports chunking prefills with batch size 1), and with
-four clients the TTFT p50 was 2.1 s, 8.2 s and 16.4 s for 1k, 4k and 8k input tokens.
+The plugin prefills one sequence at a time (its log says Neuron only supports chunking prefills with batch size 1), and with four
+clients the TTFT p50 was 2.1 s, 8.2 s and 16.4 s for 1k, 4k and 8k input tokens.
 
 **Asynchronous scheduling.** With `--async-scheduling` and no structured output, TPOT for a single client was 38.9 ms (25.7 tokens/s)
-against 48.8 ms with synchronous scheduling. With asynchronous scheduling on, a JSON-schema request returned HTTP 500.
+against 48.8 ms with synchronous scheduling. With asynchronous scheduling on, a JSON-schema request returned HTTP 500. Not
+re-tested on 0.32.
 
 **Strict JSON with a long prompt.** With a ~9.4k-token prompt, JSON-schema output and greedy decoding, 8 of 10 requests returned valid JSON.
 In the two invalid ones the output continued with newlines and spaces after the first field until `max_tokens` was reached. For one of
@@ -184,17 +433,26 @@ force; at the point where the output stopped, its logit for a newline was 28.4 a
 
 ## Gemma 3 (text)
 
-The same package also serves Google Gemma 3 checkpoints (`Gemma3ForConditionalGeneration`: gemma-3-4b-it, gemma-3-12b-it,
-gemma-3-27b-it), text decoder only; vision tower weights are not loaded. The Gemma 3 differences (RMSNorm `1 + w`, softmax scale
-`query_pre_attn_scalar ** -0.5`, linear RoPE scaling on the full-attention layers, no V-norm or per-layer scalar) are switched on by the
-config's `model_type`, see [src/README.md](src/README.md). `Gemma3ForCausalLM` is not registered here (it belongs to
+The same package also serves Google Gemma 3 checkpoints (`Gemma3ForConditionalGeneration`), text decoder only; vision tower
+weights are not loaded. The Gemma 3 differences (RMSNorm `1 + w`, softmax scale `query_pre_attn_scalar ** -0.5`, linear RoPE
+scaling on the full-attention layers, no V-norm or per-layer scalar) are switched on by the config's `model_type`, see
+[src/README.md](src/README.md). `Gemma3ForCausalLM` is not registered here (it belongs to
 [contrib/models/gemma3](../gemma3/README.md)); a text-only checkpoint such as gemma-3-1b-it can run on this definition with
-`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`.
+`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'` (not tested).
 
-Status: CPU tests only (parity with the Hugging Face model in float32, config parsing of the four Hub configs). Not yet run on Trainium.
+gemma-3-12b-it is tested on Trainium (see Accuracy and Performance). By default (`GEMMA4_D256_DECODE=1`) Gemma 3 runs the NKI
+decode kernel on every head_dim 256 layer: the sliding-window layers on the window-trimmed table, the full-attention layers on the
+full (or context-bucketed) table. `GEMMA4_D256_GLOBAL=0` keeps the full-attention layers on PyTorch. gemma-3-27b has head_dim 128
+and takes the PyTorch attention path; gemma-3-4b, 27b and 1b were not run on Trainium.
+
+At load, the log reports the checkpoint prefix, the number of norm weights folded (`1 + w`) and the number of vision tensors skipped;
+for gemma-3-12b-it: `prefix='language_model.model.', 289 norm weights folded (1 + w), 439 vision/projector tensors not loaded,
+0 other unused tensors`. Any other fold count stops the load with an error.
+
+The tested gemma-3-12b-it configuration (default KV cap, 204,930 tokens of KV cache):
 
 ```bash
-GEMMA4_D256_DECODE=1 vllm serve google/gemma-3-12b-it \
+vllm serve google/gemma-3-12b-it \
     --served-model-name gemma3 \
     --tensor-parallel-size 4 \
     --max-model-len 8192 \
@@ -217,6 +475,8 @@ GEMMA4_D256_DECODE=1 vllm serve google/gemma-3-12b-it \
 
 - <https://huggingface.co/google/gemma-4-31B-it> (Apache-2.0; not gated)
 - <https://huggingface.co/google/gemma-3-12b-it> (Gemma terms of use; gated)
+- <https://huggingface.co/google/gemma-3-4b-it>, <https://huggingface.co/google/gemma-3-27b-it>,
+  <https://huggingface.co/google/gemma-3-1b-it> (Gemma terms of use; gated; not tested on Trainium)
 
 ## Testing
 
@@ -226,29 +486,76 @@ Install the package first, so that TP worker processes register the model:
 pip install -e contrib/models/gemma4
 ```
 
-CPU tests (no Neuron hardware; the NKI simulator covers the KV-cache kernels):
+### CPU tests (no Neuron hardware)
+
+Unit tests in vLLM Neuron CPU mode (the NKI simulator covers the KV-cache kernels; needs vLLM and vLLM Neuron installed):
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -v
 ```
 
-The Gemma 3 parity and config tests need only torch and transformers (no vLLM):
+The Gemma 3 parity and config tests and the DMA-descriptor guard tests need only torch and transformers (no vLLM). The Gemma 3
+tests compare a small random Gemma 3 against the Hugging Face model in float32 (prefill logits and one decode step on a
+window-trimmed paged table), parse the four Hub configs, and check that the Gemma 4 path is unchanged:
 
 ```bash
-pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py -v
+pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py \
+    contrib/models/gemma4/test/unit/test_dma_descriptor_guard.py -v
 ```
 
-The integration test serves the checkpoint on a `trn2.3xlarge` and checks a factual answer, greedy determinism, a long prompt, and strict
-JSON output:
+The NKI decode-attention tests run the kernels on the NKI CPU simulator (target trn2) against the model's own PyTorch decode math.
+They need `nki` and `nkilib` 2.34 but not vLLM, and skip without `NKI_SIMULATOR=1`:
+
+```bash
+NKI_SIMULATOR=1 pytest --noconftest \
+    contrib/models/gemma4/test/unit/test_swa_decode_sim.py \
+    contrib/models/gemma4/test/unit/test_global_d512_sim.py \
+    contrib/models/gemma4/test/unit/test_d256_kernels_sim.py -v
+```
+
+| File | Covers |
+|---|---|
+| `test_swa_decode_sim.py` | head_dim 256 decode kernel: both kernels, LNC 1/2, batch 1/3/4, trimmed window frame with a nonzero frame offset, full-attention (Gemma 3) cases, poisoned out-of-window slots, negative controls |
+| `test_global_d512_sim.py` | head_dim 512 decode kernel: tables of 1024 to 12,288 tokens, batch 1/3/4/8, LNC 1/2, both shard modes, full-table requests, padded tables |
+| `test_d256_kernels_sim.py` | the vendored nki-library copies: attention output, KV update and output projection against a NumPy reference; identical to the stock kernel where the stock kernel applies |
+| `test_dma_descriptor_guard.py` | the trace-time check that keeps kernel DMA descriptors under 64 KiB (verdicts checked against neuronx-cc 2.29 compiles) |
+
+Simulator results are development evidence only. Correctness and performance are shown on Trainium hardware (Accuracy,
+Performance and the integration tests below).
+
+### Integration tests (Trn2)
+
+The integration tests serve the checkpoint on a `trn2.3xlarge` with the default flags and skip on machines without Neuron devices.
+Gemma 4 (minimal configuration): a factual answer, arithmetic, greedy determinism, a long prompt, and strict JSON output:
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 pytest contrib/models/gemma4/test/integration/test_model.py \
     -v -s --timeout=7200
 ```
 
+Gemma 3 12B (the Gemma 3 configuration above; set `GEMMA3_MODEL_PATH` to a local copy or log in to the Hub first, the
+checkpoint is gated): a factual answer, arithmetic, greedy determinism, a ~3.5k-token prompt whose answer lies before the 1024-token
+window, and an odd batch of 3 requests that must equal each request decoded alone:
+
+```bash
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
+    pytest contrib/models/gemma4/test/integration/test_model_gemma3.py -v -s --timeout=7200
+```
+
+Set `GEMMA4_D256_DECODE=0` (and a fresh `VLLM_CACHE_ROOT`) to run either file on the PyTorch attention path.
+
 ## TODO
 
 - Serve pre-quantized FP8 checkpoints (compressed-tensors format). Today only BF16 weights are loaded.
 - FP8 KV cache: implement the packed FP8 layout (write, gather and prefill) so that segmented prefill and prefix caching keep working.
-- Find out why the decode step grows from about 50 ms with one sequence to about 129 ms with four.
+- Decode step growth with the batch (profiled on 0.32, see Performance): context buckets address the global layers at short
+  contexts. Remaining work:
+  - split the global-layer KV gather across the two physical cores (today both repeat it);
+  - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
+  - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
+- NKI prefill attention for head_dim 256 and 512 (prefill uses the plugin's PyTorch fallback above head_dim 128, which reads the full
+  padded table on every 512-token segment).
+- Reserve per-graph scratch in the KV sizing, so that larger KV caches do not fail with `Allocation Failure`.
+- Re-test asynchronous scheduling with structured outputs on 0.32.
+- Gemma 3 4B / 27B / 1B on Trainium, and the plugin's head_dim 128 kernels for gemma-3-27b.
 - Test other TP degrees and Trn3.
