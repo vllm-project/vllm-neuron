@@ -271,12 +271,16 @@ def _plan_frame_impl(
 # Static DMA-descriptor guard (python ints only)
 # ---------------------------------------------------------------------------------------------------------------
 
-DGE_ELEM_MAX_BYTES = 64 * 1024  # vector DGE innermost element limit of neuronx-cc 2.29 (NCC_IBVF083)
+DGE_ELEM_MAX_BYTES = (
+    64 * 1024
+)  # vector DGE innermost element limit of neuronx-cc 2.29 (NCC_IBVF083)
 _V_CAP_ROWS = 128  # attention_tkg unswapped V-gather cap, in block rows (stock 2.34)
 _V_CAP_ROWS_SWAPPED = 160  # QK-swap V-gather cap (d_head <= 128 only)
 
 
-def _dma_batch(num_folds: int, bs: int, granularity: int, cap: int, batching_cap: int = 64):
+def _dma_batch(
+    num_folds: int, bs: int, granularity: int, cap: int, batching_cap: int = 64
+):
     """Mirror of attention_tkg ``_compute_dma_batch_params`` (auto-alloc): (folds, batches) per gather."""
     n = 1
     for k in range(num_folds, 0, -1):
@@ -303,18 +307,40 @@ class DmaElemPlan(NamedTuple):
 
 
 def _dma_elem_plan_impl(
-    blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head, elem_bytes,
+    blocks,
+    block_len,
+    folded_bs,
+    q_per_kv,
+    s_active,
+    lnc,
+    kernel,
+    pkv,
+    shard,
+    d_head,
+    elem_bytes,
     stock_v_cap=False,
 ) -> DmaElemPlan:
     """``stock_v_cap``: model the unpatched installed kernel (V_CAP 128 rows at any d_head), for tests."""
-    plan = _plan_frame_impl(blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard)
+    plan = _plan_frame_impl(
+        blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard
+    )
     gemma4 = kernel == "gemma4"
     utils = _g4_utils if gemma4 else _core_utils
     m, bssm = plan.blocks, plan.batch_shard_sprior_max
     s_prior_full = m * block_len
     extra = (bssm,) if gemma4 else ()
     resized, _ = utils.resize_cache_block_len_for_attention_tkg_kernel(
-        m, block_len, lnc, P_MAX, folded_bs, q_per_kv, s_active, s_prior_full, True, False, *extra
+        m,
+        block_len,
+        lnc,
+        P_MAX,
+        folded_bs,
+        q_per_kv,
+        s_active,
+        s_prior_full,
+        True,
+        False,
+        *extra,
     )
     bs_per_nc = folded_bs // (lnc if plan.batch_sharded else 1)
     s_prior = s_prior_full // (lnc if plan.sprior_sharded else 1)
@@ -324,29 +350,52 @@ def _dma_elem_plan_impl(
     else:
         tiles = {s_prior}
     swapped = utils.is_qk_swapped(
-        folded_bs, q_per_kv, d_head, s_active, s_prior_full, lnc, P_MAX, True, elem_bytes == 2, False, False,
+        folded_bs,
+        q_per_kv,
+        d_head,
+        s_active,
+        s_prior_full,
+        lnc,
+        P_MAX,
+        True,
+        elem_bytes == 2,
+        False,
+        False,
         *((1, bssm) if gemma4 else ()),
     )
     n_prgs = lnc if (plan.batch_sharded or plan.sprior_sharded) else 1
     dma_t = (
         elem_bytes == 2
         and d_head <= P_MAX
-        and not (resized < 8 or (resized <= 16 and d_head <= 16 and bs_per_nc < 4 and n_prgs == 2))
+        and not (
+            resized < 8
+            or (resized <= 16 and d_head <= 16 and bs_per_nc < 4 and n_prgs == 2)
+        )
     )
     if dma_t:
-        k_bytes = d_head * (2 if d_head == 64 else 1) * elem_bytes  # dma_transpose gathers d-wide rows
+        k_bytes = (
+            d_head * (2 if d_head == 64 else 1) * elem_bytes
+        )  # dma_transpose gathers d-wide rows
     else:
-        k_bytes = (block_len if plan.partitioned_kv_load else resized) * d_head * elem_bytes
+        k_bytes = (
+            (block_len if plan.partitioned_kv_load else resized) * d_head * elem_bytes
+        )
     if swapped:
         v_cap, v_bs = _V_CAP_ROWS_SWAPPED, [P_MAX // 32]
     else:
         v_cap = _V_CAP_ROWS
-        if gemma4 and d_head > 256 and not stock_v_cap:  # the patched nkilib_g4_d512 copy
+        if (
+            gemma4 and d_head > 256 and not stock_v_cap
+        ):  # the patched nkilib_g4_d512 copy
             v_cap = min(v_cap, DGE_ELEM_MAX_BYTES // (d_head * elem_bytes))
         v_bs = set()
         for t in tiles:
-            _, tile_bs = utils.uses_batch_tiling(bs_per_nc, q_per_kv, s_active, t, True, elem_bytes, swapped)
-            v_bs |= {tile_bs} | ({bs_per_nc % tile_bs} if bs_per_nc % tile_bs else set())
+            _, tile_bs = utils.uses_batch_tiling(
+                bs_per_nc, q_per_kv, s_active, t, True, elem_bytes, swapped
+            )
+            v_bs |= {tile_bs} | (
+                {bs_per_nc % tile_bs} if bs_per_nc % tile_bs else set()
+            )
     v_rows = 0
     for t in tiles:
         folds = t // (resized * P_MAX)
@@ -379,7 +428,17 @@ def dma_elem_plan(
     """
     with contextlib.redirect_stdout(io.StringIO()):
         return _dma_elem_plan_impl(
-            blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head, elem_bytes
+            blocks,
+            block_len,
+            folded_bs,
+            q_per_kv,
+            s_active,
+            lnc,
+            kernel,
+            pkv,
+            shard,
+            d_head,
+            elem_bytes,
         )
 
 
@@ -400,16 +459,46 @@ def dma_descriptors_fit(
     d_head: int,
 ) -> bool:
     """Trace-time constant: True when every K/V gather stays within the DGE element limit; logs a refusal once."""
-    p = dma_elem_plan(blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head)
+    p = dma_elem_plan(
+        blocks,
+        block_len,
+        folded_bs,
+        q_per_kv,
+        s_active,
+        lnc,
+        kernel,
+        pkv,
+        shard,
+        d_head,
+    )
     if not p.fits:
-        key = (blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head)
+        key = (
+            blocks,
+            block_len,
+            folded_bs,
+            q_per_kv,
+            s_active,
+            lnc,
+            kernel,
+            pkv,
+            shard,
+            d_head,
+        )
         if key not in _dma_guard_logged:
             _dma_guard_logged.add(key)
             _log.warning(
                 "decode attention kernel refused, PyTorch fallback: table %dx%d, folded batch %d, d %d, lnc %d, "
                 "shard %s: resized block %d, K gather %d B, V gather %d B > %d B DGE element limit",
-                blocks, block_len, folded_bs, d_head, lnc, shard, p.resized_block_len, p.k_elem_bytes,
-                p.v_elem_bytes, DGE_ELEM_MAX_BYTES,
+                blocks,
+                block_len,
+                folded_bs,
+                d_head,
+                lnc,
+                shard,
+                p.resized_block_len,
+                p.k_elem_bytes,
+                p.v_elem_bytes,
+                DGE_ELEM_MAX_BYTES,
             )
     return p.fits
 
@@ -428,8 +517,16 @@ def swa_decode_kernel_fits(
     _, kv_heads, block_len, d = kv_dims
     B, M = block_table_shape
     return dma_descriptors_fit(
-        int(M), int(block_len), int(B) * int(kv_heads), int(q_heads) // int(kv_heads), int(tokens) // int(B),
-        int(lnc), kernel or env_kernel_choice(), pkv if pkv is not None else _env_pkv(), shard, int(d),
+        int(M),
+        int(block_len),
+        int(B) * int(kv_heads),
+        int(q_heads) // int(kv_heads),
+        int(tokens) // int(B),
+        int(lnc),
+        kernel or env_kernel_choice(),
+        pkv if pkv is not None else _env_pkv(),
+        shard,
+        int(d),
     )
 
 
@@ -690,7 +787,9 @@ def swa_decode_inputs(
     q_per_kv = q_heads // kv_heads
     folded = B * kv_heads
     pkv = pkv if pkv is not None else _env_pkv()
-    if not dma_descriptors_fit(M, block_len, folded, q_per_kv, S, lnc, kernel, pkv, shard, d):
+    if not dma_descriptors_fit(
+        M, block_len, folded, q_per_kv, S, lnc, kernel, pkv, shard, d
+    ):
         raise ValueError(
             f"decode kernel config exceeds the {DGE_ELEM_MAX_BYTES} B DGE element limit "
             f"(table {M}x{block_len}, folded batch {folded}, d {d}, lnc {lnc}); gate with swa_decode_kernel_fits"
@@ -784,8 +883,18 @@ def swa_decode_attention(
     """
     kernel = kernel or env_kernel_choice()
     kw = swa_decode_inputs(
-        q, k, v, block_table, positions, swa_kv_pos_offset, window, kv_dims, lnc,
-        kernel, pkv, shard,
+        q,
+        k,
+        v,
+        block_table,
+        positions,
+        swa_kv_pos_offset,
+        window,
+        kv_dims,
+        lnc,
+        kernel,
+        pkv,
+        shard,
     )
     out = launch(kv_flat=kv_flat, after=after, **kw)
     B = block_table.shape[0]

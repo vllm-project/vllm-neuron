@@ -247,11 +247,19 @@ _CASES = {
 }
 
 # Full matrix at 1024, 4096 and 12288 (= max_model_len; LNC1 has one shard mode only, the flag acts on LNC2).
-_PARAMS = [(16, B, lnc, sh) for B in (1, 3, 4) for lnc in (1, 2) for sh in ("sprior", "batch")]
+_PARAMS = [
+    (16, B, lnc, sh) for B in (1, 3, 4) for lnc in (1, 2) for sh in ("sprior", "batch")
+]
 _PARAMS += [(64, B, 2, sh) for B in (1, 3, 4) for sh in ("sprior", "batch")]
 _PARAMS += [(64, 4, 1, "sprior")]
 _PARAMS += [(64, B, 1, "sprior") for B in (1, 3)]
-_PARAMS += [(192, B, lnc, sh) for B in (1, 3, 4) for lnc in (1, 2) for sh in ("sprior", "batch") if lnc == 2 or sh == "sprior"]
+_PARAMS += [
+    (192, B, lnc, sh)
+    for B in (1, 3, 4)
+    for lnc in (1, 2)
+    for sh in ("sprior", "batch")
+    if lnc == 2 or sh == "sprior"
+]
 
 
 # Decode-context buckets of hardware run 1 (2048 / 4096 / 8192, plus the full 12288 table) at B 1 / 4 / 8, LNC2. The
@@ -271,13 +279,22 @@ _BUCKET_CASES = {
     (192, 4): [12000, 12287, 8192, 300],
     (192, 8): [12000, 12287, 8192, 300, 9000, 64, 4097, 11111],
 }
-_BUCKET_PARAMS = [(fb, B, 2, sh) for fb in (32, 64, 128, 192) for B in (1, 4, 8) for sh in ("sprior", "batch")]
+_BUCKET_PARAMS = [
+    (fb, B, 2, sh)
+    for fb in (32, 64, 128, 192)
+    for B in (1, 4, 8)
+    for sh in ("sprior", "batch")
+]
 
 
 @pytest.mark.parametrize("frame_blocks,B,lnc,shard", _BUCKET_PARAMS)
 def test_global_d512_buckets_match_torch_decode(frame_blocks, B, lnc, shard):
     m = _mod()
-    c = _make_case(_BUCKET_CASES[(frame_blocks, B)], frame_blocks, seed=7000 + 1000 * frame_blocks + 10 * B)
+    c = _make_case(
+        _BUCKET_CASES[(frame_blocks, B)],
+        frame_blocks,
+        seed=7000 + 1000 * frame_blocks + 10 * B,
+    )
     plan = m.dma_elem_plan(frame_blocks, BLOCK, B, G, 1, lnc, "gemma4", "0", shard, D)
     assert plan.fits, plan  # every K/V gather <= 64 KiB with the patched kernel
     got, launch = _run(c, lnc, shard)
@@ -296,7 +313,9 @@ def test_global_d512_matches_torch_decode(frame_blocks, B, lnc, shard):
     import torch
 
     m = _mod()
-    c = _make_case(_CASES[(frame_blocks, B)], frame_blocks, seed=1000 * frame_blocks + 10 * B + lnc)
+    c = _make_case(
+        _CASES[(frame_blocks, B)], frame_blocks, seed=1000 * frame_blocks + 10 * B + lnc
+    )
     got, launch = _run(c, lnc, shard)
     ref = _reference(c)
     err, cos = _check(got, ref)
@@ -326,10 +345,18 @@ def test_plan_global():
     m = _mod()
     for B in (1, 3, 4):
         p = m.plan_frame(192, BLOCK, B, G, 1, 2, "gemma4", "0", "sprior")
-        assert p.batch_shard_sprior_max == 0 and p.blocks == 192 and not p.partitioned_kv_load
+        assert (
+            p.batch_shard_sprior_max == 0
+            and p.blocks == 192
+            and not p.partitioned_kv_load
+        )
         assert p.sprior_sharded == (B * G < 128) and not p.batch_sharded
         q = m.plan_frame(192, BLOCK, B, G, 1, 2, "gemma4", "0", "batch")
-        assert q.blocks == 192 and q.batch_sharded == (B % 2 == 0) and q.sprior_sharded == (B % 2 == 1)
+        assert (
+            q.blocks == 192
+            and q.batch_sharded == (B % 2 == 0)
+            and q.sprior_sharded == (B % 2 == 1)
+        )
     # B*G >= 128 batch-shards under the stock rule as well.
     assert m.plan_frame(192, BLOCK, 16, G, 1, 2, "gemma4", "0", "sprior").batch_sharded
 
@@ -341,7 +368,18 @@ def test_inputs_no_window():
     m = _mod()
     c = _make_case(_CASES[(16, 3)], 16, seed=3)
     kw = m.swa_decode_inputs(
-        c["q"], c["k"], c["v"], c["table"], c["positions"], None, None, c["dims"], 2, "gemma4", "0", "sprior"
+        c["q"],
+        c["k"],
+        c["v"],
+        c["table"],
+        c["positions"],
+        None,
+        None,
+        c["dims"],
+        2,
+        "gemma4",
+        "0",
+        "sprior",
     )
     assert "start_pos_ids" not in kw
     assert torch.equal(kw["pos_ids"][:, 0], c["positions"].float())
@@ -349,8 +387,18 @@ def test_inputs_no_window():
     assert kw["partitioned_kv_load"] is False and kw["batch_shard_sprior_max"] == 0
     # zeros offset (context-bucketed tables) gives the same frame coordinates
     kw0 = m.swa_decode_inputs(
-        c["q"], c["k"], c["v"], c["table"], c["positions"], torch.zeros(3, dtype=torch.int32), None, c["dims"], 2,
-        "gemma4", "0", "sprior",
+        c["q"],
+        c["k"],
+        c["v"],
+        c["table"],
+        c["positions"],
+        torch.zeros(3, dtype=torch.int32),
+        None,
+        c["dims"],
+        2,
+        "gemma4",
+        "0",
+        "sprior",
     )
     assert torch.equal(kw0["pos_ids"], kw["pos_ids"])
 

@@ -66,20 +66,30 @@ def _kv_rows_write_kernel(pool, rows, row_index):
     buf_base = at_base + 256
 
     idx = nl.ndarray(
-        (_TILE, tiles), dtype=nl.int32, buffer=nl.sbuf, name="kvw_idx", address=(0, _SBUF_BASE)
+        (_TILE, tiles),
+        dtype=nl.int32,
+        buffer=nl.sbuf,
+        name="kvw_idx",
+        address=(0, _SBUF_BASE),
     )
     nisa.dma_copy(dst=idx, src=row_index)
     n_buf = min(2, tiles)
     ats = [
         nl.ndarray(
-            (_TILE, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"kvw_at{k}",
+            (_TILE, 1),
+            dtype=nl.int32,
+            buffer=nl.sbuf,
+            name=f"kvw_at{k}",
             address=(0, at_base + 64 * k),
         )
         for k in range(n_buf)
     ]
     bufs = [
         nl.ndarray(
-            (_TILE, width), dtype=rows.dtype, buffer=nl.sbuf, name=f"kvw_rows{k}",
+            (_TILE, width),
+            dtype=rows.dtype,
+            buffer=nl.sbuf,
+            name=f"kvw_rows{k}",
             address=(0, buf_base + _MAX_ROW_BYTES * k),
         )
         for k in range(n_buf)
@@ -102,7 +112,11 @@ def _kv_rows_write_kernel(pool, rows, row_index):
     # A zero token that exists only once the kernel has run: a later kernel that consumes it
     # starts after every row above is written (ordering without reading the cache alias).
     zero = nl.ndarray(
-        (_TILE, 1), dtype=nl.int32, buffer=nl.sbuf, name="kvw_zero", address=(0, at_base + 128)
+        (_TILE, 1),
+        dtype=nl.int32,
+        buffer=nl.sbuf,
+        name="kvw_zero",
+        address=(0, at_base + 128),
     )
     nisa.tensor_scalar(dst=zero, data=idx[0:_TILE, 0:1], op0=nl.multiply, operand0=0)
     nisa.dma_copy(dst=done, src=zero)
@@ -113,7 +127,8 @@ def cache_row_index(block_idx, pos_idx, num_kv_heads, heads, block_size):
     """Flat row number of each (head, token) in head-major order (``h * T + t``)."""
     h = torch.arange(num_kv_heads, dtype=block_idx.dtype, device=block_idx.device)
     return (
-        (block_idx.view(1, -1) * heads + h.view(-1, 1)) * block_size + pos_idx.view(1, -1)
+        (block_idx.view(1, -1) * heads + h.view(-1, 1)) * block_size
+        + pos_idx.view(1, -1)
     ).reshape(-1)
 
 
@@ -143,28 +158,46 @@ def _kv_rows_gather_kernel(pool, row_index, after, width: int):
     buf_base = at_base + 256
 
     idx = nl.ndarray(
-        (_TILE, tiles), dtype=nl.int32, buffer=nl.sbuf, name="kvg_idx", address=(0, _SBUF_BASE)
+        (_TILE, tiles),
+        dtype=nl.int32,
+        buffer=nl.sbuf,
+        name="kvg_idx",
+        address=(0, _SBUF_BASE),
     )
     nisa.dma_copy(dst=idx, src=row_index)
     edge = nl.ndarray(
-        (_TILE, 1), dtype=nl.int32, buffer=nl.sbuf, name="kvg_edge", address=(0, at_base + 128)
+        (_TILE, 1),
+        dtype=nl.int32,
+        buffer=nl.sbuf,
+        name="kvg_edge",
+        address=(0, at_base + 128),
     )
     nisa.dma_copy(dst=edge, src=after)
     zero = nl.ndarray(
-        (_TILE, 1), dtype=nl.int32, buffer=nl.sbuf, name="kvg_zero", address=(0, at_base + 192)
+        (_TILE, 1),
+        dtype=nl.int32,
+        buffer=nl.sbuf,
+        name="kvg_zero",
+        address=(0, at_base + 192),
     )
     nisa.tensor_scalar(dst=zero, data=edge, op0=nl.multiply, operand0=0)
     n_buf = min(2, tiles)
     ats = [
         nl.ndarray(
-            (_TILE, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"kvg_at{k}",
+            (_TILE, 1),
+            dtype=nl.int32,
+            buffer=nl.sbuf,
+            name=f"kvg_at{k}",
             address=(0, at_base + 64 * k),
         )
         for k in range(n_buf)
     ]
     bufs = [
         nl.ndarray(
-            (_TILE, width), dtype=pool.dtype, buffer=nl.sbuf, name=f"kvg_rows{k}",
+            (_TILE, width),
+            dtype=pool.dtype,
+            buffer=nl.sbuf,
+            name=f"kvg_rows{k}",
             address=(0, buf_base + _MAX_ROW_BYTES * k),
         )
         for k in range(n_buf)
@@ -191,7 +224,6 @@ def _row_width(block_elems: int, elem_bytes: int) -> int:
         width //= 2
     assert block_elems % width == 0
     return width
-
 
 
 def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims):
@@ -243,7 +275,9 @@ def gather_kv(flat, block_ids, dims, after=None):
     nb = block_ids.shape[0]
     if not can_run_kernel(flat):
         planes = flat.reshape(2, n_blocks, heads, block_size, head_dim)
-        return torch.index_select(planes[0], 0, block_ids), torch.index_select(planes[1], 0, block_ids)
+        return torch.index_select(planes[0], 0, block_ids), torch.index_select(
+            planes[1], 0, block_ids
+        )
 
     block_elems = heads * block_size * head_dim
     width = _row_width(block_elems, flat.element_size())

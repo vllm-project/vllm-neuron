@@ -48,7 +48,11 @@ dec = _load("kernels.decode_torch")
 # Hub configs (config.json of google/gemma-3-*-it, vision_config abbreviated)
 # ---------------------------------------------------------------------------------------------------------------
 
-_VISION = {"hidden_size": 1152, "model_type": "siglip_vision_model", "num_hidden_layers": 27}
+_VISION = {
+    "hidden_size": 1152,
+    "model_type": "siglip_vision_model",
+    "num_hidden_layers": 27,
+}
 
 
 def _mm(text):
@@ -65,22 +69,61 @@ def _mm(text):
 _LINEAR8 = {"factor": 8.0, "rope_type": "linear"}
 HUB = {
     "gemma-3-1b-it": {
-        "architectures": ["Gemma3ForCausalLM"], "model_type": "gemma3_text", "torch_dtype": "bfloat16",
-        "attn_logit_softcapping": None, "final_logit_softcapping": None, "head_dim": 256,
-        "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 1152, "intermediate_size": 6912,
-        "max_position_embeddings": 32768, "num_attention_heads": 4, "num_hidden_layers": 26,
-        "num_key_value_heads": 1, "query_pre_attn_scalar": 256, "rms_norm_eps": 1e-06,
-        "rope_local_base_freq": 10000, "rope_scaling": None, "rope_theta": 1000000, "sliding_window": 512,
-        "sliding_window_pattern": 6, "vocab_size": 262144,
+        "architectures": ["Gemma3ForCausalLM"],
+        "model_type": "gemma3_text",
+        "torch_dtype": "bfloat16",
+        "attn_logit_softcapping": None,
+        "final_logit_softcapping": None,
+        "head_dim": 256,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "hidden_size": 1152,
+        "intermediate_size": 6912,
+        "max_position_embeddings": 32768,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 26,
+        "num_key_value_heads": 1,
+        "query_pre_attn_scalar": 256,
+        "rms_norm_eps": 1e-06,
+        "rope_local_base_freq": 10000,
+        "rope_scaling": None,
+        "rope_theta": 1000000,
+        "sliding_window": 512,
+        "sliding_window_pattern": 6,
+        "vocab_size": 262144,
     },
-    "gemma-3-4b-it": _mm({"hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 34,
-                          "rope_scaling": _LINEAR8, "sliding_window": 1024}),
-    "gemma-3-12b-it": _mm({"hidden_size": 3840, "intermediate_size": 15360, "num_attention_heads": 16,
-                           "num_hidden_layers": 48, "num_key_value_heads": 8, "rope_scaling": _LINEAR8,
-                           "sliding_window": 1024}),
-    "gemma-3-27b-it": _mm({"head_dim": 128, "hidden_size": 5376, "intermediate_size": 21504,
-                           "num_attention_heads": 32, "num_hidden_layers": 62, "num_key_value_heads": 16,
-                           "query_pre_attn_scalar": 168, "rope_scaling": _LINEAR8, "sliding_window": 1024}),
+    "gemma-3-4b-it": _mm(
+        {
+            "hidden_size": 2560,
+            "intermediate_size": 10240,
+            "num_hidden_layers": 34,
+            "rope_scaling": _LINEAR8,
+            "sliding_window": 1024,
+        }
+    ),
+    "gemma-3-12b-it": _mm(
+        {
+            "hidden_size": 3840,
+            "intermediate_size": 15360,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 48,
+            "num_key_value_heads": 8,
+            "rope_scaling": _LINEAR8,
+            "sliding_window": 1024,
+        }
+    ),
+    "gemma-3-27b-it": _mm(
+        {
+            "head_dim": 128,
+            "hidden_size": 5376,
+            "intermediate_size": 21504,
+            "num_attention_heads": 32,
+            "num_hidden_layers": 62,
+            "num_key_value_heads": 16,
+            "query_pre_attn_scalar": 168,
+            "rope_scaling": _LINEAR8,
+            "sliding_window": 1024,
+        }
+    ),
 }
 # name: (layers, hidden, heads, kv_heads, head_dim, window, qpas, vocab, linear factor on full layers, max pos)
 EXPECTED = {
@@ -104,7 +147,11 @@ def test_hub_config_parsing(name, as_object):
     src = _as_hf(HUB[name]) if as_object else HUB[name]
     cfg = cfgmod.Gemma4Config.from_configs(src)
     assert cfg.is_gemma3 and cfg.model_family == "gemma3"
-    assert (cfg.num_hidden_layers, cfg.hidden_size, cfg.num_attention_heads) == (layers, hidden, heads)
+    assert (cfg.num_hidden_layers, cfg.hidden_size, cfg.num_attention_heads) == (
+        layers,
+        hidden,
+        heads,
+    )
     assert (cfg.vocab_size, cfg.max_position_embeddings) == (vocab, maxpos)
     assert cfg.torch_dtype is torch.bfloat16
     assert cfg.final_logit_softcapping is None and cfg.attn_logit_softcapping is None
@@ -113,7 +160,9 @@ def test_hub_config_parsing(name, as_object):
     assert cfg.hidden_size_per_layer_input == 0 and cfg.tie_word_embeddings
     # 5 sliding : 1 full, full at i % 6 == 5
     assert len(cfg.layer_types) == layers
-    assert [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"] == list(range(5, layers, 6))
+    assert [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"] == list(
+        range(5, layers, 6)
+    )
     for i in range(layers):
         g = cfg.layer_geometry(i)
         full = i % 6 == 5
@@ -133,7 +182,11 @@ def test_hub_config_from_json_file(tmp_path):
     p = tmp_path / "config.json"
     p.write_text(json.dumps(HUB["gemma-3-12b-it"]))
     cfg = cfgmod.Gemma4Config.from_configs(str(p))
-    assert cfg.is_gemma3 and cfg.num_hidden_layers == 48 and cfg.layer_geometry(5).rope_linear_factor == 8.0
+    assert (
+        cfg.is_gemma3
+        and cfg.num_hidden_layers == 48
+        and cfg.layer_geometry(5).rope_linear_factor == 8.0
+    )
 
 
 def test_layer_override_env(monkeypatch):
@@ -145,12 +198,23 @@ def test_layer_override_env(monkeypatch):
 @pytest.mark.parametrize(
     "names, prefix",
     [
-        (["language_model.model.embed_tokens.weight", "language_model.model.layers.0.mlp.up_proj.weight",
-          "vision_tower.vision_model.post_layernorm.weight", "multi_modal_projector.mm_soft_emb_norm.weight"],
-         "language_model.model."),  # Hub multimodal Gemma 3 (4b/12b/27b)
-        (["model.language_model.embed_tokens.weight", "model.vision_tower.x.weight"],
-         "model.language_model."),  # Gemma 4 / transformers 5 re-export
-        (["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"], "model."),  # gemma-3-1b-it
+        (
+            [
+                "language_model.model.embed_tokens.weight",
+                "language_model.model.layers.0.mlp.up_proj.weight",
+                "vision_tower.vision_model.post_layernorm.weight",
+                "multi_modal_projector.mm_soft_emb_norm.weight",
+            ],
+            "language_model.model.",
+        ),  # Hub multimodal Gemma 3 (4b/12b/27b)
+        (
+            ["model.language_model.embed_tokens.weight", "model.vision_tower.x.weight"],
+            "model.language_model.",
+        ),  # Gemma 4 / transformers 5 re-export
+        (
+            ["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"],
+            "model.",
+        ),  # gemma-3-1b-it
     ],
 )
 def test_checkpoint_prefix_detection(names, prefix):
@@ -163,7 +227,9 @@ def test_checkpoint_prefix_detection_fails_loudly():
 
 
 def test_registration_archs():
-    spec = importlib.util.spec_from_file_location("_gemma_shared_init", _SRC / "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        "_gemma_shared_init", _SRC / "__init__.py"
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # register() is not called: it needs vLLM
     assert "Gemma3ForConditionalGeneration" in mod.ARCHS
@@ -177,14 +243,30 @@ def test_registration_archs():
 # ---------------------------------------------------------------------------------------------------------------
 
 G4 = {
-    "architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4", "torch_dtype": "bfloat16",
+    "architectures": ["Gemma4ForConditionalGeneration"],
+    "model_type": "gemma4",
+    "torch_dtype": "bfloat16",
     "text_config": {
-        "vocab_size": 262144, "hidden_size": 5376, "intermediate_size": 21504, "num_hidden_layers": 6,
-        "num_attention_heads": 32, "num_key_value_heads": 16, "num_global_key_value_heads": 4, "head_dim": 256,
-        "global_head_dim": 512, "sliding_window": 1024, "final_logit_softcapping": 30.0, "attention_k_eq_v": True,
-        "use_bidirectional_attention": "vision", "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
+        "vocab_size": 262144,
+        "hidden_size": 5376,
+        "intermediate_size": 21504,
+        "num_hidden_layers": 6,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "num_global_key_value_heads": 4,
+        "head_dim": 256,
+        "global_head_dim": 512,
+        "sliding_window": 1024,
+        "final_logit_softcapping": 30.0,
+        "attention_k_eq_v": True,
+        "use_bidirectional_attention": "vision",
+        "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
         "rope_parameters": {
-            "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+            "full_attention": {
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 1000000.0,
+                "rope_type": "proportional",
+            },
             "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
         },
     },
@@ -193,15 +275,26 @@ G4 = {
 
 def test_gemma4_geometry_unchanged():
     cfg = cfgmod.Gemma4Config.from_configs(G4)
-    assert not cfg.is_gemma3 and not cfg.norm_offset and cfg.use_v_norm and cfg.use_layer_scalar
+    assert (
+        not cfg.is_gemma3
+        and not cfg.norm_offset
+        and cfg.use_v_norm
+        and cfg.use_layer_scalar
+    )
     assert cfg.query_pre_attn_scalar is None and cfg.final_logit_softcapping == 30.0
-    assert cfg.use_bidirectional_attention is False  # Gemma 4's "vision" string is not read
+    assert (
+        cfg.use_bidirectional_attention is False
+    )  # Gemma 4's "vision" string is not read
     for i in range(6):
         g = cfg.layer_geometry(i)
         assert g.head_dim == cfg.get_layer_head_dim(i) == (512 if i == 5 else 256)
         assert g.num_kv_heads == cfg.get_layer_num_kv_heads(i) == (4 if i == 5 else 16)
         assert g.rope_theta == cfg.get_layer_rope_theta(i)
-        assert g.partial_rotary_factor == cfg.get_layer_partial_rotary_factor(i) == (0.25 if i == 5 else 1.0)
+        assert (
+            g.partial_rotary_factor
+            == cfg.get_layer_partial_rotary_factor(i)
+            == (0.25 if i == 5 else 1.0)
+        )
         assert g.rope_linear_factor == 1.0 and g.scaling == 1.0 and g.v_norm
         assert g.k_eq_v == (i == 5)
         assert g.sliding_window == (None if i == 5 else 1024)
@@ -213,13 +306,20 @@ def _legacy_gemma4_mappings(n_layers, k_eq_v_layers):
     for layer_id in range(n_layers):
         p, t = f"model.language_model.layers.{layer_id}", f"model.layers.{layer_id}"
         v = "k_proj" if layer_id in k_eq_v_layers else "v_proj"
-        m[f"{t}.self_attn.qkv_proj_weight"] = [f"{p}.self_attn.q_proj.weight", f"{p}.self_attn.k_proj.weight",
-                                               f"{p}.self_attn.{v}.weight"]
+        m[f"{t}.self_attn.qkv_proj_weight"] = [
+            f"{p}.self_attn.q_proj.weight",
+            f"{p}.self_attn.k_proj.weight",
+            f"{p}.self_attn.{v}.weight",
+        ]
         m[f"{t}.self_attn.o_proj_weight"] = f"{p}.self_attn.o_proj.weight"
         for n in ("q_norm", "k_norm"):
             m[f"{t}.self_attn.{n}.weight"] = f"{p}.self_attn.{n}.weight"
-        for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
-                  "post_feedforward_layernorm"):
+        for n in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
             m[f"{t}.{n}.weight"] = f"{p}.{n}.weight"
         for n in ("gate_proj", "up_proj", "down_proj"):
             m[f"{t}.mlp.{n}_weight"] = f"{p}.mlp.{n}.weight"
@@ -231,7 +331,9 @@ def _legacy_gemma4_mappings(n_layers, k_eq_v_layers):
 
 
 def test_gemma4_weight_mappings_unchanged():
-    got = ops.text_weight_mappings(6, "model.language_model.", k_eq_v_layers=[5], layer_scalar=True)
+    got = ops.text_weight_mappings(
+        6, "model.language_model.", k_eq_v_layers=[5], layer_scalar=True
+    )
     assert got == _legacy_gemma4_mappings(6, {5})
 
 
@@ -242,7 +344,9 @@ def test_gemma4_norm_and_rope_bitwise_unchanged():
     n = ops.Gemma4RMSNorm(256, 1e-6, torch.bfloat16)
     n.weight.data = (torch.rand(256) + 0.5).bfloat16()
     xf = x.float()
-    legacy = n.weight * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    legacy = n.weight * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(
+        torch.bfloat16
+    )
     assert torch.equal(n(x), legacy)
 
     pos = torch.tensor([0, 5, 1023, 4000], dtype=torch.int32)
@@ -262,14 +366,31 @@ def test_gemma4_norm_and_rope_bitwise_unchanged():
 # Tiny Gemma 3 vs Hugging Face (float32)
 # ---------------------------------------------------------------------------------------------------------------
 
-LAYER_TYPES = ["sliding_attention", "sliding_attention", "full_attention",
-               "sliding_attention", "sliding_attention", "full_attention"]
+LAYER_TYPES = [
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention",
+]
 WINDOW, BLOCK, SEQ = 8, 4, 30
 TINY = dict(
-    vocab_size=96, hidden_size=64, intermediate_size=96, num_hidden_layers=6, num_attention_heads=4,
-    num_key_value_heads=2, head_dim=32, query_pre_attn_scalar=24, sliding_window=WINDOW, layer_types=LAYER_TYPES,
-    rope_scaling={"rope_type": "linear", "factor": 8.0}, rope_theta=10000.0, rope_local_base_freq=100.0,
-    max_position_embeddings=256, rms_norm_eps=1e-6,
+    vocab_size=96,
+    hidden_size=64,
+    intermediate_size=96,
+    num_hidden_layers=6,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=32,
+    query_pre_attn_scalar=24,
+    sliding_window=WINDOW,
+    layer_types=LAYER_TYPES,
+    rope_scaling={"rope_type": "linear", "factor": 8.0},
+    rope_theta=10000.0,
+    rope_local_base_freq=100.0,
+    max_position_embeddings=256,
+    rms_norm_eps=1e-6,
 )
 
 
@@ -282,13 +403,17 @@ def tiny():
     with torch.no_grad():
         for name, p in hf.named_parameters():
             if name.endswith("norm.weight"):
-                p.normal_(0.0, 0.5)  # HF inits to 0 (1 + 0); random weights make the fold matter
+                p.normal_(
+                    0.0, 0.5
+                )  # HF inits to 0 (1 + 0); random weights make the fold matter
             else:
                 p.normal_(0.0, 0.15)
     raw = {"model_type": "gemma3_text", "torch_dtype": "float32", **TINY}
     cfg = cfgmod.Gemma4Config.from_configs(raw)
     assert cfg.torch_dtype is torch.float32
-    ids = torch.randint(0, TINY["vocab_size"], (1, SEQ), generator=torch.Generator().manual_seed(1))
+    ids = torch.randint(
+        0, TINY["vocab_size"], (1, SEQ), generator=torch.Generator().manual_seed(1)
+    )
     with torch.no_grad():
         ref = hf(input_ids=ids).logits[0].float()
     return hf, cfg, ids[0], ref
@@ -299,7 +424,9 @@ def _our_state_dict(hf, cfg, fold=True):
     src = {k: v.detach().float() for k, v in hf.state_dict().items()}
     prefix = ops.detect_text_prefix(src)
     assert prefix == "model."
-    maps = ops.text_weight_mappings(cfg.num_hidden_layers, prefix, layer_scalar=cfg.use_layer_scalar)
+    maps = ops.text_weight_mappings(
+        cfg.num_hidden_layers, prefix, layer_scalar=cfg.use_layer_scalar
+    )
     sd = {}
     for ours, key in maps.items():
         if isinstance(key, list):
@@ -330,30 +457,47 @@ class _Net:
             self.geo.append(g)
 
     def norm(self, name, x):
-        n = ops.Gemma4RMSNorm(x.shape[-1], self.cfg.rms_norm_eps, torch.float32, fp32_scale=self.cfg.norm_offset)
+        n = ops.Gemma4RMSNorm(
+            x.shape[-1],
+            self.cfg.rms_norm_eps,
+            torch.float32,
+            fp32_scale=self.cfg.norm_offset,
+        )
         n.weight.data = self.sd[name]
         return n(x)
 
     def qkv(self, i, x, pos):
         g, cfg, p = self.geo[i], self.cfg, f"model.layers.{i}.self_attn"
         nh, nkv, d, T = cfg.num_attention_heads, g.num_kv_heads, g.head_dim, x.shape[0]
-        q, k, v = torch.tensor_split(x @ self.sd[f"{p}.qkv_proj_weight"], [nh * d, nh * d + nkv * d], -1)
+        q, k, v = torch.tensor_split(
+            x @ self.sd[f"{p}.qkv_proj_weight"], [nh * d, nh * d + nkv * d], -1
+        )
         q = self.norm(f"{p}.q_norm.weight", q.view(T, nh, d).transpose(0, 1))
         k = self.norm(f"{p}.k_norm.weight", k.view(T, nkv, d).transpose(0, 1))
         v = v.view(T, nkv, d).transpose(0, 1)
         if g.v_norm:
             v = ops.Gemma4VNorm(d, cfg.rms_norm_eps)(v)
-        rope = ops.Gemma4RotaryEmbedding(d, g.rope_theta, g.partial_rotary_factor, g.rope_linear_factor)
+        rope = ops.Gemma4RotaryEmbedding(
+            d, g.rope_theta, g.partial_rotary_factor, g.rope_linear_factor
+        )
         cos, sin = rope(pos, x.device, x.dtype)
         q, k = ops.apply_rotary_pos_emb(q, k, cos, sin)
         return q, k, v
 
     def block_tail(self, i, h, attn):
         p = f"model.layers.{i}"
-        h = h + self.norm(f"{p}.post_attention_layernorm.weight", attn @ self.sd[f"{p}.self_attn.o_proj_weight"])
+        h = h + self.norm(
+            f"{p}.post_attention_layernorm.weight",
+            attn @ self.sd[f"{p}.self_attn.o_proj_weight"],
+        )
         x = self.norm(f"{p}.pre_feedforward_layernorm.weight", h)
-        m = (ops.gelu_tanh(x @ self.sd[f"{p}.mlp.gate_proj_weight"]) * (x @ self.sd[f"{p}.mlp.up_proj_weight"]))
-        return h + self.norm(f"{p}.post_feedforward_layernorm.weight", m @ self.sd[f"{p}.mlp.down_proj_weight"])
+        m = ops.gelu_tanh(x @ self.sd[f"{p}.mlp.gate_proj_weight"]) * (
+            x @ self.sd[f"{p}.mlp.up_proj_weight"]
+        )
+        return h + self.norm(
+            f"{p}.post_feedforward_layernorm.weight",
+            m @ self.sd[f"{p}.mlp.down_proj_weight"],
+        )
 
     def embed(self, ids):
         return self.sd["model.embed_tokens.weight"][ids] * ops.bf16_rounded_embed_scale(
@@ -369,10 +513,14 @@ class _Net:
         pos = torch.arange(ids.shape[0], dtype=torch.int32)
         h, kv = self.embed(ids), []
         for i, g in enumerate(self.geo):
-            q, k, v = self.qkv(i, self.norm(f"model.layers.{i}.input_layernorm.weight", h), pos)
+            q, k, v = self.qkv(
+                i, self.norm(f"model.layers.{i}.input_layernorm.weight", h), pos
+            )
             kv.append((k, v))
             groups = self.cfg.num_attention_heads // g.num_kv_heads
-            a = ops.prefill_attention_torch(q, k, v, groups, g.scaling, g.sliding_window, torch.float32)
+            a = ops.prefill_attention_torch(
+                q, k, v, groups, g.scaling, g.sliding_window, torch.float32
+            )
             h = self.block_tail(i, h, a.transpose(0, 1).reshape(ids.shape[0], -1))
         return (self.head(h), kv) if return_kv else self.head(h)
 
@@ -389,9 +537,14 @@ class _Net:
         h = self.embed(ids[-1:])
         position = torch.tensor([pos_new], dtype=torch.int32)
         for i, g in enumerate(self.geo):
-            q, k, v = self.qkv(i, self.norm(f"model.layers.{i}.input_layernorm.weight", h), position)
+            q, k, v = self.qkv(
+                i, self.norm(f"model.layers.{i}.input_layernorm.weight", h), position
+            )
             kp, vp = kv[i]
-            k_all, v_all = torch.cat([kp, k], 1), torch.cat([vp, v], 1)  # cache after write_kv
+            k_all, v_all = (
+                torch.cat([kp, k], 1),
+                torch.cat([vp, v], 1),
+            )  # cache after write_kv
             if g.sliding_window is not None:
                 frame_blocks = g.sliding_window // BLOCK + 1
                 start = max(0, pos_new // BLOCK - frame_blocks + 1)
@@ -406,7 +559,17 @@ class _Net:
             kc[:, : hi - lo], vc[:, : hi - lo] = k_all[:, lo:hi], v_all[:, lo:hi]
             groups = self.cfg.num_attention_heads // g.num_kv_heads
             a = dec.grouped_decode_attention_torch(
-                q, kc[None], vc[None], position, offset, 1, 1, s_ctx, g.num_kv_heads, groups, g.scaling,
+                q,
+                kc[None],
+                vc[None],
+                position,
+                offset,
+                1,
+                1,
+                s_ctx,
+                g.num_kv_heads,
+                groups,
+                g.scaling,
                 g.sliding_window,
             )
             h = self.block_tail(i, h, a)
@@ -421,7 +584,9 @@ def test_tiny_config_matches_hf(tiny):
         assert g.sliding_window == hf.model.layers[i].self_attn.sliding_window
         assert g.scaling == hf.model.layers[i].self_attn.scaling
         inv = hf.model.rotary_emb.__getattr__(f"{t}_inv_freq")
-        ours = ops.Gemma4RotaryEmbedding(g.head_dim, g.rope_theta, 1.0, g.rope_linear_factor)._compute_inv_freq("cpu")
+        ours = ops.Gemma4RotaryEmbedding(
+            g.head_dim, g.rope_theta, 1.0, g.rope_linear_factor
+        )._compute_inv_freq("cpu")
         torch.testing.assert_close(ours, inv.float(), rtol=1e-6, atol=0)
 
 
@@ -434,7 +599,9 @@ def test_prefill_logits_match_hf(tiny):
 
 def test_decode_step_matches_hf(tiny):
     hf, cfg, ids, ref = tiny
-    assert SEQ - 1 > WINDOW + BLOCK  # the window is full and the frame is trimmed (offset > 0)
+    assert (
+        SEQ - 1 > WINDOW + BLOCK
+    )  # the window is full and the frame is trimmed (offset > 0)
     got = _Net(cfg, _our_state_dict(hf, cfg)).decode(ids)
     torch.testing.assert_close(got, ref[-1], rtol=1e-4, atol=1e-4)
 
@@ -477,4 +644,6 @@ def test_bf16_norm_fold_matches_hf():
 def test_bf16_embed_scale_rounding():
     # HF multiplies by sqrt(hidden) cast to the weight dtype: 3840 -> 61.9677 -> 62.0 in bf16.
     assert ops.bf16_rounded_embed_scale(3840, torch.bfloat16) == 62.0
-    assert ops.bf16_rounded_embed_scale(3840, torch.float32) == pytest.approx(3840**0.5, rel=1e-7)
+    assert ops.bf16_rounded_embed_scale(3840, torch.float32) == pytest.approx(
+        3840**0.5, rel=1e-7
+    )

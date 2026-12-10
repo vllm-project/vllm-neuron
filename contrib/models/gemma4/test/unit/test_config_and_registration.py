@@ -61,20 +61,39 @@ def test_gemma3_causal_lm_left_to_gemma3_contrib():
 
     assert "Gemma3ForCausalLM" not in ARCHS
     assert "Gemma3ForConditionalGeneration" in ARCHS
-    ours = {name for name, cls in registry.get_models() if cls.__module__.startswith("gemma4_neuron")}
+    ours = {
+        name
+        for name, cls in registry.get_models()
+        if cls.__module__.startswith("gemma4_neuron")
+    }
     assert "Gemma3ForCausalLM" not in ours
 
 
 def test_gemma3_config_through_factory():
     from gemma4_neuron.factory import Gemma4ForConditionalGeneration
 
-    hf = {"architectures": ["Gemma3ForConditionalGeneration"], "model_type": "gemma3", "torch_dtype": "bfloat16",
-          "text_config": {"model_type": "gemma3_text", "hidden_size": 3840, "intermediate_size": 15360,
-                          "num_attention_heads": 16, "num_hidden_layers": 48, "num_key_value_heads": 8,
-                          "rope_scaling": {"factor": 8.0, "rope_type": "linear"}, "sliding_window": 1024}}
+    hf = {
+        "architectures": ["Gemma3ForConditionalGeneration"],
+        "model_type": "gemma3",
+        "torch_dtype": "bfloat16",
+        "text_config": {
+            "model_type": "gemma3_text",
+            "hidden_size": 3840,
+            "intermediate_size": 15360,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 48,
+            "num_key_value_heads": 8,
+            "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
+            "sliding_window": 1024,
+        },
+    }
     Gemma4ForConditionalGeneration._validate_config(hf, None)
     cfg = Gemma4Config.from_configs(hf)
-    assert cfg.is_gemma3 and cfg.layer_geometry(5).rope_linear_factor == 8.0 and cfg.vocab_size == 262208
+    assert (
+        cfg.is_gemma3
+        and cfg.layer_geometry(5).rope_linear_factor == 8.0
+        and cfg.vocab_size == 262208
+    )
     bad = {**hf, "text_config": {**hf["text_config"], "attn_logit_softcapping": 50.0}}
     with pytest.raises(ValueError, match="attn_logit_softcapping"):
         Gemma4ForConditionalGeneration._validate_config(bad, None)
@@ -111,7 +130,9 @@ def test_rejects_non_bf16_quantization():
         Gemma4ForConditionalGeneration._validate_config(None, nc)
 
 
-@pytest.mark.parametrize("per_rank_i, chunks", [(5376, 2), (2688, 1), (10752, 3), (4096, 1)])
+@pytest.mark.parametrize(
+    "per_rank_i, chunks", [(5376, 2), (2688, 1), (10752, 3), (4096, 1)]
+)
 def test_prefill_mlp_chunk_count(per_rank_i, chunks):
     from gemma4_neuron.model import _num_intermediate_chunks
 
@@ -119,19 +140,24 @@ def test_prefill_mlp_chunk_count(per_rank_i, chunks):
 
 
 def test_chunked_geglu_matches_unchunked():
-    """Summing per-chunk MLPs over I equals one MLP over the full I (TP=4 shape)."""
+    """Summing per-chunk MLPs over the intermediate dim equals one MLP over all of it (TP=4 shape)."""
     import vllm_neuron.functional as NF
     from nkilib.core.utils.common_types import ActFnType, NormType
 
     torch.manual_seed(0)
-    H, I, T = 256, 5376, 8
+    H, inter, T = 256, 5376, 8
     x = torch.randn(T, H, dtype=torch.float32)
-    gate, up = torch.randn(H, I) * 0.05, torch.randn(H, I) * 0.05
-    down = torch.randn(I, H) * 0.05
+    gate, up = torch.randn(H, inter) * 0.05, torch.randn(H, inter) * 0.05
+    down = torch.randn(inter, H) * 0.05
     ln_w = torch.rand(1, H) + 0.5
-    kw = dict(act_fn=ActFnType.GELU_Tanh_Approx, eps=1e-6, ln_w=ln_w, norm_type=NormType.RMS_NORM)
+    kw = dict(
+        act_fn=ActFnType.GELU_Tanh_Approx,
+        eps=1e-6,
+        ln_w=ln_w,
+        norm_type=NormType.RMS_NORM,
+    )
     full = NF.mlp(x, gate, up, down, **kw)
-    s = I // 2
+    s = inter // 2
     chunked = NF.mlp(x, gate[:, :s], up[:, :s], down[:s], **kw) + NF.mlp(
         x, gate[:, s:], up[:, s:], down[s:], **kw
     )
@@ -145,15 +171,22 @@ def test_recovers_global_fields_dropped_by_transformers(tmp_path):
     from transformers import PretrainedConfig
 
     (tmp_path / "config.json").write_text(json.dumps(HF_CONFIG))
-    parsed = PretrainedConfig(**{k: v for k, v in HF_CONFIG["text_config"].items()
-                                 if k not in ("global_head_dim", "num_global_key_value_heads")})
+    parsed = PretrainedConfig(
+        **{
+            k: v
+            for k, v in HF_CONFIG["text_config"].items()
+            if k not in ("global_head_dim", "num_global_key_value_heads")
+        }
+    )
     parsed._name_or_path = str(tmp_path)
     cfg = Gemma4Config.from_configs(parsed)
     assert cfg.get_layer_num_kv_heads(5) == 4
     assert cfg.get_layer_head_dim(5) == 512
 
 
-@pytest.mark.parametrize("dh, nkh, groups, window, offset", [(256, 4, 2, 64, 32), (512, 1, 8, None, 0)])
+@pytest.mark.parametrize(
+    "dh, nkh, groups, window, offset", [(256, 4, 2, 64, 32), (512, 1, 8, None, 0)]
+)
 def test_grouped_decode_attention_matches_expanded(dh, nkh, groups, window, offset):
     """Grouped (no GQA expansion) decode attention == expanded fp32 reference."""
     from types import SimpleNamespace
@@ -163,27 +196,50 @@ def test_grouped_decode_attention_matches_expanded(dh, nkh, groups, window, offs
     torch.manual_seed(0)
     B, S_dec, S_ctx = 2, 1, 256
     nh = nkh * groups
-    fake = SimpleNamespace(num_key_value_heads_per_rank=nkh, num_key_value_groups=groups,
-                           head_dim=dh, scaling=1.0, sliding_window=window)
+    fake = SimpleNamespace(
+        num_key_value_heads_per_rank=nkh,
+        num_key_value_groups=groups,
+        head_dim=dh,
+        scaling=1.0,
+        sliding_window=window,
+    )
     q = torch.randn(nh, B * S_dec, dh).bfloat16()
     k = torch.randn(B, nkh, S_ctx, dh).bfloat16()
     v = torch.randn(B, nkh, S_ctx, dh).bfloat16()
     positions = torch.tensor([200 + offset, 150 + offset])
     off = torch.full((B,), offset, dtype=torch.int32) if offset else None
-    out = Gemma4Attention._grouped_decode_attention(fake, q, k, v, positions, off, B, S_dec, S_ctx)
+    out = Gemma4Attention._grouped_decode_attention(
+        fake, q, k, v, positions, off, B, S_dec, S_ctx
+    )
 
     # Reference: expand GQA, fp32, explicit mask (the original decode path).
-    ke = k.unsqueeze(2).expand(B, nkh, groups, S_ctx, dh).reshape(B, nh, S_ctx, dh).float()
-    ve = v.unsqueeze(2).expand(B, nkh, groups, S_ctx, dh).reshape(B, nh, S_ctx, dh).float()
+    ke = (
+        k.unsqueeze(2)
+        .expand(B, nkh, groups, S_ctx, dh)
+        .reshape(B, nh, S_ctx, dh)
+        .float()
+    )
+    ve = (
+        v.unsqueeze(2)
+        .expand(B, nkh, groups, S_ctx, dh)
+        .reshape(B, nh, S_ctx, dh)
+        .float()
+    )
     qr = q.view(nh, B, S_dec, dh).permute(1, 0, 2, 3).float()
-    ctx = torch.arange(S_ctx).view(1, S_ctx) + (off.view(B, 1) if off is not None else 0)
+    ctx = torch.arange(S_ctx).view(1, S_ctx) + (
+        off.view(B, 1) if off is not None else 0
+    )
     pos = positions.view(B, 1)
     keep = ctx <= pos
     if window is not None:
         keep &= ctx >= pos - window + 1
-    s = (qr @ ke.transpose(-2, -1)).masked_fill(~keep.view(B, 1, 1, S_ctx), float("-inf"))
+    s = (qr @ ke.transpose(-2, -1)).masked_fill(
+        ~keep.view(B, 1, 1, S_ctx), float("-inf")
+    )
     ref = (torch.softmax(s, -1) @ ve).permute(0, 2, 1, 3).reshape(B * S_dec, nh * dh)
-    torch.testing.assert_close(out.float(), ref.bfloat16().float(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        out.float(), ref.bfloat16().float(), rtol=1e-2, atol=1e-2
+    )
 
 
 def test_flat_kv_is_one_object_for_swa_and_global_views():
@@ -191,7 +247,7 @@ def test_flat_kv_is_one_object_for_swa_and_global_views():
     from gemma4_neuron.model import Gemma4ForCausalLM
 
     raw = torch.zeros(2 * 8 * 4 * 32 * 256, dtype=torch.bfloat16)
-    sw = raw.view(2, 8, 4, 32, 256)          # [2, N, heads, bs, D]
+    sw = raw.view(2, 8, 4, 32, 256)  # [2, N, heads, bs, D]
     gl = raw.view(2, 8, 1, 128, 256 * 4 // 4)  # same bytes, other shape
     cache = {}
     a = Gemma4ForCausalLM._flat_kv(sw[0], sw[1], cache)

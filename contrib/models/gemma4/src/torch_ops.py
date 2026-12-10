@@ -26,7 +26,9 @@ class Gemma4RMSNorm(nn.Module):
     multiplier itself for both families.
     """
 
-    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype, fp32_scale: bool = False):
+    def __init__(
+        self, hidden_size: int, eps: float, dtype: torch.dtype, fp32_scale: bool = False
+    ):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
         self.variance_epsilon = eps
@@ -134,17 +136,21 @@ class Gemma4RotaryEmbedding(nn.Module):
         inv_freq_rotated = 1.0 / (
             self.rope_theta
             ** (
-                torch.arange(0, 2 * self.rope_angles, 2, dtype=torch.float, device=device)
+                torch.arange(
+                    0, 2 * self.rope_angles, 2, dtype=torch.float, device=device
+                )
                 / self.head_dim
             )
         )
         if self.linear_factor != 1.0:
             inv_freq_rotated = inv_freq_rotated / self.linear_factor
         if self.nope_angles > 0:
-            inv_freq = torch.cat([
-                inv_freq_rotated,
-                torch.zeros(self.nope_angles, dtype=torch.float, device=device),
-            ])
+            inv_freq = torch.cat(
+                [
+                    inv_freq_rotated,
+                    torch.zeros(self.nope_angles, dtype=torch.float, device=device),
+                ]
+            )
         else:
             inv_freq = inv_freq_rotated
         return inv_freq
@@ -161,7 +167,9 @@ class Gemma4RotaryEmbedding(nn.Module):
         inv_freq = self._compute_inv_freq(device)  # [head_dim//2]
         inv_freq_expanded = inv_freq[:, None]  # [head_dim//2, 1]
         positions_expanded = position_ids[None, :].float()  # [1, T]
-        freqs = (inv_freq_expanded @ positions_expanded).transpose(0, 1)  # [T, head_dim//2]
+        freqs = (inv_freq_expanded @ positions_expanded).transpose(
+            0, 1
+        )  # [T, head_dim//2]
         emb = torch.cat((freqs, freqs), dim=-1)  # [T, head_dim]
         return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
 
@@ -231,7 +239,12 @@ def prefill_attention_torch(q, k, v, groups, scaling, sliding_window, dtype):
 TEXT_PREFIX_CANDIDATES = ("model.language_model.", "language_model.model.", "model.")
 
 # Parameters of the multimodal checkpoints that are never loaded (text decoder only).
-VISION_PREFIXES = ("vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector.")
+VISION_PREFIXES = (
+    "vision_tower.",
+    "multi_modal_projector.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
+)
 
 # Our parameter names of every RMSNorm weight that carries Gemma 3's ``1 + w`` (folded at load).
 NORM_OFFSET_SUFFIXES = (
@@ -285,10 +298,16 @@ def text_weight_mappings(
         else:
             qkv_sources.append(f"{src}.self_attn.v_proj.weight")
         mappings[f"{target_prefix}.self_attn.qkv_proj_weight"] = qkv_sources
-        mappings[f"{target_prefix}.self_attn.o_proj_weight"] = f"{src}.self_attn.o_proj.weight"
+        mappings[f"{target_prefix}.self_attn.o_proj_weight"] = (
+            f"{src}.self_attn.o_proj.weight"
+        )
 
-        mappings[f"{target_prefix}.self_attn.q_norm.weight"] = f"{src}.self_attn.q_norm.weight"
-        mappings[f"{target_prefix}.self_attn.k_norm.weight"] = f"{src}.self_attn.k_norm.weight"
+        mappings[f"{target_prefix}.self_attn.q_norm.weight"] = (
+            f"{src}.self_attn.q_norm.weight"
+        )
+        mappings[f"{target_prefix}.self_attn.k_norm.weight"] = (
+            f"{src}.self_attn.k_norm.weight"
+        )
 
         for norm in (
             "input_layernorm",
@@ -298,20 +317,32 @@ def text_weight_mappings(
         ):
             mappings[f"{target_prefix}.{norm}.weight"] = f"{src}.{norm}.weight"
 
-        mappings[f"{target_prefix}.mlp.gate_proj_weight"] = f"{src}.mlp.gate_proj.weight"
+        mappings[f"{target_prefix}.mlp.gate_proj_weight"] = (
+            f"{src}.mlp.gate_proj.weight"
+        )
         mappings[f"{target_prefix}.mlp.up_proj_weight"] = f"{src}.mlp.up_proj.weight"
-        mappings[f"{target_prefix}.mlp.down_proj_weight"] = f"{src}.mlp.down_proj.weight"
+        mappings[f"{target_prefix}.mlp.down_proj_weight"] = (
+            f"{src}.mlp.down_proj.weight"
+        )
 
         if layer_scalar:
             mappings[f"{target_prefix}.layer_scalar"] = f"{src}.layer_scalar"
 
         if per_layer_input:
-            for name in ("per_layer_input_gate", "per_layer_projection", "post_per_layer_input_norm"):
+            for name in (
+                "per_layer_input_gate",
+                "per_layer_projection",
+                "post_per_layer_input_norm",
+            ):
                 mappings[f"{target_prefix}.{name}.weight"] = f"{src}.{name}.weight"
 
     mappings["model.embed_tokens.weight"] = f"{prefix}embed_tokens.weight"
     if per_layer_input:
-        for name in ("embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm"):
+        for name in (
+            "embed_tokens_per_layer",
+            "per_layer_model_projection",
+            "per_layer_projection_norm",
+        ):
             mappings[f"model.{name}.weight"] = f"{prefix}{name}.weight"
     mappings[FINAL_NORM] = f"{prefix}norm.weight"
     mappings["lm_head.weight"] = f"{prefix}embed_tokens.weight"

@@ -43,7 +43,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 from transformers import PretrainedConfig
 
-if TYPE_CHECKING:  # annotation only: keeps this module importable without vLLM (CPU tests)
+if (
+    TYPE_CHECKING
+):  # annotation only: keeps this module importable without vLLM (CPU tests)
     from vllm_neuron.model.neuron_config import NeuronConfig
 
 GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_text")
@@ -56,15 +58,21 @@ GEMMA3_MODEL_TYPES = ("gemma3", "gemma3_text")
 _GLOBAL_LAYER_FIELDS = ("global_head_dim", "num_global_key_value_heads")
 
 
-def _raw_fields_dropped_by_transformers(hf_config: PretrainedConfig, parsed: dict) -> dict:
-    nested = parsed.get("text_config") if isinstance(parsed.get("text_config"), dict) else {}
+def _raw_fields_dropped_by_transformers(
+    hf_config: PretrainedConfig, parsed: dict
+) -> dict:
+    nested = (
+        parsed.get("text_config") if isinstance(parsed.get("text_config"), dict) else {}
+    )
     missing = [k for k in _GLOBAL_LAYER_FIELDS if k not in parsed and k not in nested]
     name_or_path = getattr(hf_config, "_name_or_path", None)
     if not missing or not name_or_path:
         return {}
     from transformers.utils import cached_file
 
-    path = cached_file(name_or_path, "config.json", _raise_exceptions_for_missing_entries=False)
+    path = cached_file(
+        name_or_path, "config.json", _raise_exceptions_for_missing_entries=False
+    )
     if path is None:
         return {}
     with open(path) as f:
@@ -110,7 +118,9 @@ class Gemma4Config:
     num_key_value_heads: int = 16  # SWA layers
     head_dim: int = 256  # SWA layers
     global_head_dim: int = 512  # Global layers
-    num_global_key_value_heads: int | None = None  # Global layers (None = use num_key_value_heads)
+    num_global_key_value_heads: int | None = (
+        None  # Global layers (None = use num_key_value_heads)
+    )
     max_position_embeddings: int = 262144
     rms_norm_eps: float = 1e-6
     sliding_window: int | None = 1024
@@ -129,21 +139,27 @@ class Gemma4Config:
     num_kv_shared_layers: int | None = 0
 
     # RoPE parameters per layer type
-    rope_parameters: dict = field(default_factory=lambda: {
-        "full_attention": {
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 1000000.0,
-        },
-        "sliding_attention": {
-            "rope_theta": 10000.0,
-        },
-    })
+    rope_parameters: dict = field(
+        default_factory=lambda: {
+            "full_attention": {
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 1000000.0,
+            },
+            "sliding_attention": {
+                "rope_theta": 10000.0,
+            },
+        }
+    )
 
     # Model family and the per-family switches. The defaults are Gemma 4; only _from_gemma3 changes them.
     model_family: str = "gemma4"
     query_pre_attn_scalar: float | None = None  # None: softmax scale 1.0 (Gemma 4)
-    attn_logit_softcapping: float | None = None  # not implemented; the factory rejects a value
-    norm_offset: bool = False  # RMSNorm is (1 + w) * norm(x); the 1 is folded into w at load
+    attn_logit_softcapping: float | None = (
+        None  # not implemented; the factory rejects a value
+    )
+    norm_offset: bool = (
+        False  # RMSNorm is (1 + w) * norm(x); the 1 is folded into w at load
+    )
     use_v_norm: bool = True
     use_layer_scalar: bool = True
     use_bidirectional_attention: bool = False  # Gemma 3 text: must stay False (causal)
@@ -169,7 +185,9 @@ class Gemma4Config:
             config_dict = hf_config.to_dict()
             if hasattr(hf_config, "torch_dtype") and hf_config.torch_dtype is not None:
                 config_dict["torch_dtype"] = hf_config.torch_dtype
-            config_dict.update(_raw_fields_dropped_by_transformers(hf_config, config_dict))
+            config_dict.update(
+                _raw_fields_dropped_by_transformers(hf_config, config_dict)
+            )
         else:
             config_dict = hf_config
 
@@ -180,7 +198,9 @@ class Gemma4Config:
                 if k not in config_dict:
                     config_dict[k] = v
 
-        field_names = {f.name for f in cls.__dataclass_fields__.values()} - set(_GEMMA3_ONLY_FIELDS)
+        field_names = {f.name for f in cls.__dataclass_fields__.values()} - set(
+            _GEMMA3_ONLY_FIELDS
+        )
         filtered_dict = {k: v for k, v in config_dict.items() if k in field_names}
 
         if "torch_dtype" in filtered_dict and isinstance(
@@ -219,9 +239,19 @@ class Gemma4Config:
         if isinstance(dtype, str):
             dtype = getattr(torch, dtype)
 
-        skip = {"model_type", "architectures", "_name_or_path", "transformers_version", "torch_dtype", "dtype",
-                "vision_config", "text_config"}
-        tc = Gemma3TextConfig(**{k: v for k, v in text.items() if k not in skip}).to_dict()
+        skip = {
+            "model_type",
+            "architectures",
+            "_name_or_path",
+            "transformers_version",
+            "torch_dtype",
+            "dtype",
+            "vision_config",
+            "text_config",
+        }
+        tc = Gemma3TextConfig(
+            **{k: v for k, v in text.items() if k not in skip}
+        ).to_dict()
 
         rope = tc["rope_parameters"]
         for layer_type, params in rope.items():
@@ -250,7 +280,9 @@ class Gemma4Config:
             final_logit_softcapping=tc.get("final_logit_softcapping"),
             attn_logit_softcapping=tc.get("attn_logit_softcapping"),
             attention_k_eq_v=False,
-            tie_word_embeddings=bool(top.get("tie_word_embeddings", tc.get("tie_word_embeddings", True))),
+            tie_word_embeddings=bool(
+                top.get("tie_word_embeddings", tc.get("tie_word_embeddings", True))
+            ),
             layer_types=list(tc["layer_types"]),
             hidden_size_per_layer_input=0,
             rope_parameters=rope,
@@ -258,7 +290,9 @@ class Gemma4Config:
             norm_offset=True,
             use_v_norm=False,
             use_layer_scalar=False,
-            use_bidirectional_attention=bool(tc.get("use_bidirectional_attention") or False),
+            use_bidirectional_attention=bool(
+                tc.get("use_bidirectional_attention") or False
+            ),
         )
         if dtype is not None:
             values["torch_dtype"] = dtype
@@ -280,7 +314,9 @@ class Gemma4Config:
             k_eq_v=is_global and self.attention_k_eq_v,
             v_norm=self.use_v_norm,
             scaling=(
-                1.0 if self.query_pre_attn_scalar is None else float(self.query_pre_attn_scalar) ** -0.5
+                1.0
+                if self.query_pre_attn_scalar is None
+                else float(self.query_pre_attn_scalar) ** -0.5
             ),
         )
 
@@ -351,6 +387,6 @@ def _apply_layer_override(values: dict) -> None:
         values["num_hidden_layers"] = int(override_layers)
         # Truncate layer_types to match.
         if "layer_types" in values:
-            values["layer_types"] = values["layer_types"][:int(override_layers)]
+            values["layer_types"] = values["layer_types"][: int(override_layers)]
         # Disable PLE (its embedding dim depends on num_layers).
         values["hidden_size_per_layer_input"] = 0

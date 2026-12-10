@@ -42,13 +42,17 @@ class Gemma4ForConditionalGeneration(nn.Module):
         if hf_config is None and vllm_config is not None:
             hf_config = vllm_config.model_config.hf_config
         self._model = (
-            self.from_configs(hf_config, neuron_config) if hf_config is not None else None
+            self.from_configs(hf_config, neuron_config)
+            if hf_config is not None
+            else None
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self._model.model.embed_tokens(input_ids)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, *args, **kwargs):
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, *args, **kwargs
+    ):
         return self._model(input_ids, positions, *args, **kwargs)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -75,7 +79,9 @@ class Gemma4ForConditionalGeneration(nn.Module):
     def _validate_config(
         cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
     ) -> None:
-        quantization = getattr(neuron_config, "quantization", None) if neuron_config else None
+        quantization = (
+            getattr(neuron_config, "quantization", None) if neuron_config else None
+        )
         if quantization not in (None, "bf16"):
             raise ValueError(
                 f"Gemma 4 contrib model supports BF16 only, got quantization={quantization!r}"
@@ -95,12 +101,20 @@ class Gemma4ForConditionalGeneration(nn.Module):
                 f"Gemma 3: attn_logit_softcapping={config.attn_logit_softcapping!r} is not implemented"
             )
         if config.use_bidirectional_attention:
-            raise ValueError("Gemma 3: use_bidirectional_attention (encoder use) is not implemented")
+            raise ValueError(
+                "Gemma 3: use_bidirectional_attention (encoder use) is not implemented"
+            )
         if config.torch_dtype not in (torch.bfloat16, None):
-            raise ValueError(f"Gemma 3: BF16 only, got torch_dtype={config.torch_dtype}")
+            raise ValueError(
+                f"Gemma 3: BF16 only, got torch_dtype={config.torch_dtype}"
+            )
         if config.head_dim > 512 or config.head_dim % 2:
             raise ValueError(f"Gemma 3: head_dim {config.head_dim} is not supported")
         if config.num_attention_heads % config.num_key_value_heads:
-            raise ValueError("Gemma 3: num_attention_heads must be a multiple of num_key_value_heads")
+            raise ValueError(
+                "Gemma 3: num_attention_heads must be a multiple of num_key_value_heads"
+            )
         if set(config.layer_types) - {"sliding_attention", "full_attention"}:
-            raise ValueError(f"Gemma 3: unknown layer_types {sorted(set(config.layer_types))}")
+            raise ValueError(
+                f"Gemma 3: unknown layer_types {sorted(set(config.layer_types))}"
+            )

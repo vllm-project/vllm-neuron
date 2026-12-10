@@ -3,3 +3,7 @@ extend = "../../../../../../pyproject.toml"
 
 [lint]
 ignore = ["E711", "E712", "E741", "F541", "F601", "F841", "G004"]
+
+# Not reformatted either, for the same reason.
+[format]
+exclude = ["attention_tkg.py", "attention_block_tkg.py"]

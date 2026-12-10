@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PyTorch decode attention of the Gemma 4 layers (the model's default path).
+"""PyTorch decode attention of the Gemma 4 layers (the head_dim 512 default, ``GEMMA4_D256_DECODE=0``, and the fallback).
 
 Kept free of nki / vLLM imports so the NKI kernel test (``test/unit/test_swa_decode_sim.py``) checks the kernel
 against exactly the function ``Gemma4Attention`` runs.

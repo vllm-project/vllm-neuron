@@ -7,19 +7,19 @@
 | `nkilib_d256/attention_block_tkg.py` | Patched copy of nkilib `experimental/transformer/attention_block_tkg.py` |
 | `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
 | `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
-| `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` when `GEMMA4_D256_DECODE=1` (head_dim 256) or `GEMMA4_D512_DECODE=1` (head_dim 512 global layers). |
-| `decode_torch.py` | The model's PyTorch decode attention (the default path, and the reference of the kernel tests). |
+| `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
+| `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
 | `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
 
 The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
 must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry point. Every helper the two files do not change
 (QKV, RoPE, output projection, masks, allocator) comes from the installed `nkilib`.
 
-## Sliding-window decode (`GEMMA4_D256_DECODE=1`)
+## Sliding-window decode (`GEMMA4_D256_DECODE`, on by default)
 
 | Env | Default | Effect |
 |---|---|---|
-| `GEMMA4_D256_DECODE` | `0` | `1`: the sliding-window layers (head_dim 256) run decode attention through `swa_decode.py`. Global layers (512): see `GEMMA4_D512_DECODE` below. |
+| `GEMMA4_D256_DECODE` | `1` | `1`: the sliding-window layers (head_dim 256; Gemma 3: every head_dim 256 layer) run decode attention through `swa_decode.py`. `0`: PyTorch path. Global layers (512): see `GEMMA4_D512_DECODE` below. |
 | `GEMMA4_D256_KERNEL` | `gemma4` | `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nkilib 2.34. `vendored`: `nkilib_d256/attention_tkg.py`. |
 | `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the gemma4 kernel: `auto` follows `partitioned_kv_load_recommended` (on at >= 4 folded batches per core), `0`/`1` force it. |
 
@@ -41,7 +41,7 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
 
 | Env | Default | Effect |
 |---|---|---|
-| `GEMMA4_D512_DECODE` | `0` | `1`: the Gemma 4 full-attention layers (head_dim 512, 1 KV head per rank at TP4) run decode attention through the same `swa_decode.py` kernel, with the gemma4 nkilib kernel. Independent of `GEMMA4_D256_DECODE`. |
+| `GEMMA4_D512_DECODE` | `0` | Opt-in (helps at long contexts only; see the top-level README). `1`: the Gemma 4 full-attention layers (head_dim 512, 1 KV head per rank at TP4) run decode attention through the same `swa_decode.py` kernel, with the gemma4 nkilib kernel. Independent of `GEMMA4_D256_DECODE`. |
 | `GEMMA4_D512_SHARD` | `sprior` | LNC2 sharding. `sprior`: the kernel's stock rule (`batch_shard_sprior_max=0`): small folded batches split the table across the two cores (12288 -> 6144 per core, no flash tiling) and combine the softmax across cores. `batch`: `batch_shard_sprior_max` = 2x the table, so even batches batch-shard (each core flash-tiles 8192 + 4096); odd batches still split the table. |
 | `GEMMA4_D512_MAX_TOKENS` | `16` | Steps with more decode tokens (B x S) stay on PyTorch. The kernel allocator's SBUF estimate at a 12288 table reaches ~204 KB of 213 KB per partition at 16 tokens (LNC1, simulator). |
 

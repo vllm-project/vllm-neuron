@@ -371,7 +371,13 @@ _FULL_CASES = {1: [2000], 3: [2047, 40, 1500]}
 @pytest.mark.parametrize("lnc", [1, 2])
 @pytest.mark.parametrize("B", [1, 3])
 def test_full_attention_layer_no_window(B, lnc, kernel):
-    c = _make_case(_FULL_CASES[B], seed=500 + 10 * B + lnc, frame_blocks=64, window=None, trim=False)
+    c = _make_case(
+        _FULL_CASES[B],
+        seed=500 + 10 * B + lnc,
+        frame_blocks=64,
+        window=None,
+        trim=False,
+    )
     got = _run(c, lnc, kernel, window=_NO_WINDOW, q_scale=1.0 / 16)
     ref = _reference(c, window=None, scaling=1.0 / 16)
     _check(got, ref)

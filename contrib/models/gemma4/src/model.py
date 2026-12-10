@@ -75,23 +75,42 @@ from .torch_ops import (  # noqa: F401  (re-exported names)
 logger = logging.getLogger(__name__)
 
 # Head_dim 256 decode attention through an NKI kernel (src/kernels/swa_decode.py) instead of the PyTorch path.
-# Off by default. Gemma 4: the sliding-window layers (its global layers are head_dim 512). Gemma 3: every head_dim 256
-# layer, sliding (runner's trimmed window frame) and full attention (the full or context-bucketed table, no window).
-# GEMMA4_D256_KERNEL picks the kernel ("gemma4": nkilib.models.gemma4 attention_tkg, the default; "vendored":
-# src/kernels/nkilib_d256), GEMMA4_D256_PKV its partitioned K load.
-_D256_DECODE = os.environ.get("GEMMA4_D256_DECODE", "0").strip().lower() in ("1", "true", "yes", "on")
+# On by default (measured on trn2: same Hugging Face argmax agreement as the PyTorch path, lower TPOT on Gemma 4 31B
+# and Gemma 3 12B); GEMMA4_D256_DECODE=0 keeps the PyTorch path. Gemma 4: the sliding-window layers (its global layers
+# are head_dim 512). Gemma 3: every head_dim 256 layer, sliding (runner's trimmed window frame) and full attention (the
+# full or context-bucketed table, no window). Steps the kernel cannot take (CPU without the NKI simulator, FP8 cache,
+# large or speculative buckets) fall back to PyTorch per step. GEMMA4_D256_KERNEL picks the kernel ("gemma4":
+# nkilib.models.gemma4 attention_tkg, the default; "vendored": src/kernels/nkilib_d256), GEMMA4_D256_PKV its
+# partitioned K load.
+_D256_DECODE = os.environ.get("GEMMA4_D256_DECODE", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 # Window passed to the decode kernel for a full-attention layer: larger than any context, so start = 0.
 _NO_WINDOW = 1 << 24
 # Gemma 3 only: with GEMMA4_D256_DECODE=1, also run the full-attention (head_dim 256) layers through the kernel.
-_D256_GLOBAL = os.environ.get("GEMMA4_D256_GLOBAL", "1").strip().lower() in ("1", "true", "yes", "on")
+_D256_GLOBAL = os.environ.get("GEMMA4_D256_GLOBAL", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 # Gemma 4 head_dim 512 full-attention (global) layers: decode attention through the same kernel module, with no window,
 # the partitioned K load off and the LNC2 sharding from GEMMA4_D512_SHARD ("sprior", the default: the kernel's stock
-# rule; "batch": batch-shard even folded batches). Off by default; independent of GEMMA4_D256_DECODE.
-_D512_DECODE = os.environ.get("GEMMA4_D512_DECODE", "0").strip().lower() in ("1", "true", "yes", "on")
+# rule; "batch": batch-shard even folded batches). Off by default: on trn2 it lowered TPOT at long contexts (4k
+# prompts, 4 sequences) but raised it at short ones when decode_context_length_buckets are used. Independent of
+# GEMMA4_D256_DECODE.
+_D512_DECODE = os.environ.get("GEMMA4_D512_DECODE", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 # Decode tokens (B * S) per step above which the global layers stay on PyTorch: the kernel allocator's SBUF estimate at a
 # 12288-token table is ~204 KB of 213 KB per partition at 16 (LNC1, simulator), so larger batches are not assumed to fit.
 _D512_MAX_TOKENS = int(os.environ.get("GEMMA4_D512_MAX_TOKENS", "16"))
-
 
 
 # =============================================================================
@@ -183,14 +202,22 @@ class Gemma4Attention(nn.Module):
         # QK norms (with learnable weight). Gemma 3 keeps them in float32 (1 + w folded in at load).
         norm_dtype = torch.float32 if config.norm_offset else self.dtype
         self.q_norm = Gemma4RMSNorm(
-            self.head_dim, config.rms_norm_eps, norm_dtype, fp32_scale=config.norm_offset
+            self.head_dim,
+            config.rms_norm_eps,
+            norm_dtype,
+            fp32_scale=config.norm_offset,
         )
         self.k_norm = Gemma4RMSNorm(
-            self.head_dim, config.rms_norm_eps, norm_dtype, fp32_scale=config.norm_offset
+            self.head_dim,
+            config.rms_norm_eps,
+            norm_dtype,
+            fp32_scale=config.norm_offset,
         )
 
         # V norm (without learnable weight); Gemma 3 has none
-        self.v_norm = Gemma4VNorm(self.head_dim, config.rms_norm_eps) if geo.v_norm else None
+        self.v_norm = (
+            Gemma4VNorm(self.head_dim, config.rms_norm_eps) if geo.v_norm else None
+        )
 
         # Sliding window: only for SWA layers, global layers use full context
         self.sliding_window = geo.sliding_window
@@ -201,21 +228,25 @@ class Gemma4Attention(nn.Module):
         self.use_swa_decode_kernel = (
             _D256_DECODE
             and self.head_dim == 256
-            and (
-                self.sliding_window is not None
-                or (self.is_gemma3 and _D256_GLOBAL)
-            )
+            and (self.sliding_window is not None or (self.is_gemma3 and _D256_GLOBAL))
         )
         self.use_global_decode_kernel = (
-            _D512_DECODE and self.is_global and self.head_dim == 512 and self.sliding_window is None
+            _D512_DECODE
+            and self.is_global
+            and self.head_dim == 512
+            and self.sliding_window is None
         )
         if self.use_global_decode_kernel:
             from .kernels.swa_decode import HAS_GEMMA4_KERNEL, env_global_shard
 
-            self._global_shard = env_global_shard()  # validate the env value at build time
+            self._global_shard = (
+                env_global_shard()
+            )  # validate the env value at build time
             if not HAS_GEMMA4_KERNEL:  # needs nkilib.models.gemma4 (nkilib >= 2.34)
                 self.use_global_decode_kernel = False
-                logger.warning("GEMMA4_D512_DECODE=1 ignored: nkilib.models.gemma4 attention_tkg not installed")
+                logger.warning(
+                    "GEMMA4_D512_DECODE=1 ignored: nkilib.models.gemma4 attention_tkg not installed"
+                )
             elif not getattr(Gemma4Attention, "_logged_d512", False):
                 Gemma4Attention._logged_d512 = True
                 logger.info(
@@ -233,12 +264,21 @@ class Gemma4Attention(nn.Module):
                 )
             else:
                 logger.info(
-                    "Gemma 4: sliding-window decode attention uses the NKI kernel (%s)", env_kernel_choice()
+                    "Gemma 4: sliding-window decode attention uses the NKI kernel (%s); "
+                    "GEMMA4_D256_DECODE=0 selects the PyTorch path",
+                    env_kernel_choice(),
                 )
+        elif not _D256_DECODE and layer_idx == 0:
+            logger.info(
+                "GEMMA4_D256_DECODE=0: head_dim 256 decode attention runs on the PyTorch path"
+            )
 
         # Per-layer RoPE (Gemma 3 full-attention layers: linear scaling)
         self.rotary_emb = Gemma4RotaryEmbedding(
-            self.head_dim, geo.rope_theta, geo.partial_rotary_factor, geo.rope_linear_factor
+            self.head_dim,
+            geo.rope_theta,
+            geo.partial_rotary_factor,
+            geo.rope_linear_factor,
         )
 
         # KV caches bound externally
@@ -422,8 +462,13 @@ class Gemma4Attention(nn.Module):
             v_flat = v.reshape(-1, self.head_dim).to(self.cache_dtype)
 
         write_kv(
-            self.kv_flat, k_flat, v_flat, block_indices, position_indices,
-            self.num_key_value_heads_per_rank, self.kv_dims,
+            self.kv_flat,
+            k_flat,
+            v_flat,
+            block_indices,
+            position_indices,
+            self.num_key_value_heads_per_rank,
+            self.kv_dims,
         )
         k_cache_r, v_cache_r = self._kv_views()
 
@@ -453,13 +498,21 @@ class Gemma4Attention(nn.Module):
             # Full prefill: expand KV for GQA + torch SDPA (head_dim 256/512 exceeds the NKI flash-attention limit
             # of 128), causal or sliding-window causal mask (torch_ops.prefill_attention_torch).
             attn_output = prefill_attention_torch(
-                q, k, v, self.num_key_value_groups, self.scaling, self.sliding_window, self.dtype
+                q,
+                k,
+                v,
+                self.num_key_value_groups,
+                self.scaling,
+                self.sliding_window,
+                self.dtype,
             )
         # attn_output: [Nh, T, Dh]
 
         # Reshape to [T, H] for output projection
-        attn_output = attn_output.transpose(0, 1).contiguous().view(
-            tokens, self.num_attention_heads_per_rank * self.head_dim
+        attn_output = (
+            attn_output.transpose(0, 1)
+            .contiguous()
+            .view(tokens, self.num_attention_heads_per_rank * self.head_dim)
         )
 
         # Step 7: Output Projection
@@ -480,21 +533,36 @@ class Gemma4Attention(nn.Module):
         q: [Nh, B*S_decode, Dh]; k, v: [B, Nkv, S_ctx, Dh]. Returns [B*S_decode, Nh*Dh].
         """
         return grouped_decode_attention_torch(
-            q, k, v, positions, swa_kv_pos_offset, B, S_decode, S_ctx,
-            self.num_key_value_heads_per_rank, self.num_key_value_groups, self.scaling,
+            q,
+            k,
+            v,
+            positions,
+            swa_kv_pos_offset,
+            B,
+            S_decode,
+            S_ctx,
+            self.num_key_value_heads_per_rank,
+            self.num_key_value_groups,
+            self.scaling,
             self.sliding_window,
         )
 
     def _swa_decode_kernel_ok(self, q, tokens, S_decode, block_table):
-        if not (self.use_swa_decode_kernel or self.use_global_decode_kernel) or not can_run_kernel(q):
+        if not (
+            self.use_swa_decode_kernel or self.use_global_decode_kernel
+        ) or not can_run_kernel(q):
             return False
         if self.use_global_decode_kernel and tokens > _D512_MAX_TOKENS:
             return False
         from .kernels.swa_decode import swa_decode_eligible, swa_decode_kernel_fits
 
         if not swa_decode_eligible(
-            tokens, S_decode, self.cache_dtype, self.num_attention_heads_per_rank,
-            self.num_key_value_heads_per_rank, self.head_dim,
+            tokens,
+            S_decode,
+            self.cache_dtype,
+            self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank,
+            self.head_dim,
         ):
             return False
         # Static guard: every K/V gather of this bucket must stay within the 64 KiB DGE element limit, else
@@ -502,18 +570,33 @@ class Gemma4Attention(nn.Module):
         lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
         if self.use_global_decode_kernel:
             return swa_decode_kernel_fits(
-                self.num_attention_heads_per_rank, tokens, tuple(block_table.shape), self.kv_dims, lnc,
-                kernel="gemma4", pkv="0", shard=self._global_shard,
+                self.num_attention_heads_per_rank,
+                tokens,
+                tuple(block_table.shape),
+                self.kv_dims,
+                lnc,
+                kernel="gemma4",
+                pkv="0",
+                shard=self._global_shard,
             )
         return swa_decode_kernel_fits(
-            self.num_attention_heads_per_rank, tokens, tuple(block_table.shape), self.kv_dims, lnc,
+            self.num_attention_heads_per_rank,
+            tokens,
+            tuple(block_table.shape),
+            self.kv_dims,
+            lnc,
         )
 
-    def _swa_decode_kernel(self, q, k, v, block_table, positions, swa_kv_pos_offset, token):
+    def _swa_decode_kernel(
+        self, q, k, v, block_table, positions, swa_kv_pos_offset, token
+    ):
         """Attention through ``kernels/swa_decode.py`` on the flat cache (read only, after ``token``)."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .kernels.swa_decode import swa_decode_attention, swa_decode_attention_kernel
+        from .kernels.swa_decode import (
+            swa_decode_attention,
+            swa_decode_attention_kernel,
+        )
 
         lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
         if self.scaling != 1.0:
@@ -524,17 +607,36 @@ class Gemma4Attention(nn.Module):
             # K load (nothing to gain at 1 KV head per rank), sharding from GEMMA4_D512_SHARD.
             return swa_decode_attention(
                 wrap_nki(swa_decode_attention_kernel)[lnc],
-                q.to(self.cache_dtype), k.to(self.cache_dtype), v.to(self.cache_dtype),
-                self.kv_flat, self.kv_dims, block_table, positions, swa_kv_pos_offset,
-                None, token, lnc, kernel="gemma4", pkv="0", shard=self._global_shard,
+                q.to(self.cache_dtype),
+                k.to(self.cache_dtype),
+                v.to(self.cache_dtype),
+                self.kv_flat,
+                self.kv_dims,
+                block_table,
+                positions,
+                swa_kv_pos_offset,
+                None,
+                token,
+                lnc,
+                kernel="gemma4",
+                pkv="0",
+                shard=self._global_shard,
             )
         # Full-attention layers (Gemma 3): no window, the whole table is visible.
         window = self.sliding_window if self.sliding_window is not None else _NO_WINDOW
         return swa_decode_attention(
             wrap_nki(swa_decode_attention_kernel)[lnc],
-            q.to(self.cache_dtype), k.to(self.cache_dtype), v.to(self.cache_dtype),
-            self.kv_flat, self.kv_dims, block_table, positions, swa_kv_pos_offset,
-            window, token, lnc,
+            q.to(self.cache_dtype),
+            k.to(self.cache_dtype),
+            v.to(self.cache_dtype),
+            self.kv_flat,
+            self.kv_dims,
+            block_table,
+            positions,
+            swa_kv_pos_offset,
+            window,
+            token,
+            lnc,
         )
 
     def forward_decode(
@@ -614,7 +716,13 @@ class Gemma4Attention(nn.Module):
         # Write the new rows, then gather the blocks this step attends to. Both go through kernels on
         # the flat cache; the token orders the gather after the write.
         token = write_kv(
-            self.kv_flat, k_flat, v_flat, block_indices, position_indices, nkh, self.kv_dims
+            self.kv_flat,
+            k_flat,
+            v_flat,
+            block_indices,
+            position_indices,
+            nkh,
+            self.kv_dims,
         )
         if self._swa_decode_kernel_ok(q, tokens, S_decode, block_table):
             # NKI attention over the trimmed SWA frame or the full global table; mask built in the kernel.
@@ -629,7 +737,9 @@ class Gemma4Attention(nn.Module):
         S_ctx = max_blocks_per_seq * block_size
         # Clamp -1 (sentinel for unallocated blocks) to 0; masked positions are ignored by the attention mask.
         block_ids = torch.clamp(block_table.reshape(-1), min=0)
-        k_blocks, v_blocks = gather_kv(self.kv_flat, block_ids, self.kv_dims, after=token)
+        k_blocks, v_blocks = gather_kv(
+            self.kv_flat, block_ids, self.kv_dims, after=token
+        )
         # Reshape: [B, max_blocks, nkh, block_size, head_dim] -> [B, nkh, S_ctx, head_dim]
         k_gathered = (
             k_blocks.view(B, max_blocks_per_seq, nkh, block_size, self.head_dim)
@@ -669,7 +779,11 @@ def _num_intermediate_chunks(intermediate_size: int) -> int:
     """Fewest equal, 128-aligned chunks of I that each fit the CTE MLP kernel."""
     for n in range(1, intermediate_size // 128 + 1):
         size, rem = divmod(intermediate_size, n)
-        if rem == 0 and size % 128 == 0 and math.ceil(size / _MLP_I_TILE) <= _MLP_PSUM_BANKS:
+        if (
+            rem == 0
+            and size % 128 == 0
+            and math.ceil(size / _MLP_I_TILE) <= _MLP_PSUM_BANKS
+        ):
             return n
     return 1
 
@@ -690,7 +804,9 @@ class Gemma4MLP(nn.Module):
 
         self.hidden_size = config.hidden_size
         self.intermediate_size_per_rank = config.intermediate_size // self.world_size
-        self.prefill_mlp_chunks = _num_intermediate_chunks(self.intermediate_size_per_rank)
+        self.prefill_mlp_chunks = _num_intermediate_chunks(
+            self.intermediate_size_per_rank
+        )
 
         self.gate_proj_weight = nn.Parameter(
             torch.empty(
@@ -838,9 +954,9 @@ class Gemma4DecoderLayer(nn.Module):
         # If hidden_size_per_layer_input is set, this layer carries the
         # per-layer modulator: gate(hidden) * per_layer_input -> projection
         # -> norm, then added to hidden_states before layer_scalar.
-        self.hidden_size_per_layer_input = getattr(
-            config, "hidden_size_per_layer_input", 0
-        ) or 0
+        self.hidden_size_per_layer_input = (
+            getattr(config, "hidden_size_per_layer_input", 0) or 0
+        )
         if self.hidden_size_per_layer_input > 0:
             tp_dg = get_tp_group().device_group
             # hidden_size (2560) -> hidden_size_per_layer_input (256)
@@ -934,18 +1050,18 @@ class Gemma4DecoderLayer(nn.Module):
 
         # ---- Per-layer input injection (PLE; not used by the 31B checkpoint) ----
         # Applied before the per-layer scalar.
-        if (
-            per_layer_input is not None
-            and self.per_layer_input_gate is not None
-        ):
+        if per_layer_input is not None and self.per_layer_input_gate is not None:
             gate = self.per_layer_input_gate(hidden_states)
             # tanh-approx GeLU inlined (Dynamo can't trace
             # torch._C._nn.gelu in this stack).
-            gate = 0.5 * gate * (
-                1.0
-                + torch.tanh(
-                    0.7978845608028654
-                    * (gate + 0.044715 * gate * gate * gate)
+            gate = (
+                0.5
+                * gate
+                * (
+                    1.0
+                    + torch.tanh(
+                        0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
+                    )
                 )
             )
             gated = gate * per_layer_input
@@ -988,9 +1104,13 @@ class Gemma4Model(nn.Module):
         # The reference (HuggingFace) stores this as a bf16 buffer, causing
         # truncation (e.g., sqrt(5376)=73.32 -> bf16: 73.5). We replicate the
         # bf16 rounding on CPU to avoid .item() on meta tensors during init.
-        self.embed_scale = torch.tensor(
-            config.hidden_size**0.5, dtype=config.torch_dtype, device="cpu"
-        ).float().item()
+        self.embed_scale = (
+            torch.tensor(
+                config.hidden_size**0.5, dtype=config.torch_dtype, device="cpu"
+            )
+            .float()
+            .item()
+        )
 
         self.layers = nn.ModuleList(
             [
@@ -1023,9 +1143,9 @@ class Gemma4Model(nn.Module):
         # space and projected through a per-layer modulator inside each decoder
         # layer. The 31B checkpoint sets it to 0 or None, so this path is not
         # used by it and is not tested.
-        self.hidden_size_per_layer_input = getattr(
-            config, "hidden_size_per_layer_input", 0
-        ) or 0
+        self.hidden_size_per_layer_input = (
+            getattr(config, "hidden_size_per_layer_input", 0) or 0
+        )
         if self.hidden_size_per_layer_input > 0:
             num_layers = config.num_hidden_layers
             ple_total_dim = num_layers * self.hidden_size_per_layer_input
@@ -1043,9 +1163,7 @@ class Gemma4Model(nn.Module):
             )
             # Scaled embedding factor (sqrt of the per-layer dim), stored as
             # a plain float (not buffer) to avoid meta-tensor .to() issues.
-            self.embed_scale_per_layer = float(
-                self.hidden_size_per_layer_input**0.5
-            )
+            self.embed_scale_per_layer = float(self.hidden_size_per_layer_input**0.5)
             # Projection from hidden_size → total_ple_dim.
             # Upstream uses ColumnParallelLinear with gather_output=True.
             self.per_layer_model_projection = nxdi_nn.ColumnParallelLinear(
@@ -1072,9 +1190,7 @@ class Gemma4Model(nn.Module):
                 self.embed_tokens_per_layer.weight,
                 sharding_weight_loader(
                     shard_dim=0,
-                    shard_size=(
-                        self.embed_tokens_per_layer.vocab_size_per_rank
-                    ),
+                    shard_size=(self.embed_tokens_per_layer.vocab_size_per_rank),
                     num_shards=self.world_size,
                     is_storage_transposed=False,
                     pad_shard=True,
@@ -1139,26 +1255,18 @@ class Gemma4Model(nn.Module):
         # Local T (matches hidden_states' first dim after scatter).
         T_local = per_layer_embeds.shape[0]
         per_layer_embeds = per_layer_embeds * self.embed_scale_per_layer
-        per_layer_embeds = per_layer_embeds.view(
-            T_local, num_layers, per_layer_dim
-        )
+        per_layer_embeds = per_layer_embeds.view(T_local, num_layers, per_layer_dim)
 
         # Step 2: project hidden_states → reshape → normalize.
         per_layer_projection = self.per_layer_model_projection(hidden_states)
-        per_layer_projection = (
-            per_layer_projection * self.per_layer_projection_scale
-        )
+        per_layer_projection = per_layer_projection * self.per_layer_projection_scale
         per_layer_projection = per_layer_projection.view(
             T_local, num_layers, per_layer_dim
         )
-        per_layer_projection = self.per_layer_projection_norm(
-            per_layer_projection
-        )
+        per_layer_projection = self.per_layer_projection_norm(per_layer_projection)
 
         # Step 3: combine.
-        return (
-            per_layer_projection + per_layer_embeds
-        ) * self.per_layer_input_scale
+        return (per_layer_projection + per_layer_embeds) * self.per_layer_input_scale
 
     def forward(
         self,
@@ -1377,10 +1485,18 @@ class Gemma4ForCausalLM(nn.Module):
 
         One object per shared buffer: distinct overlapping inputs would be merged into a synthetic base.
         """
-        assert v.storage_offset() == k.storage_offset() + k.numel(), "K and V planes must be adjacent"
+        assert v.storage_offset() == k.storage_offset() + k.numel(), (
+            "K and V planes must be adjacent"
+        )
         # Key on bytes, not on the layer's own shape: SWA ([N,4,32,256]) and global ([N,1,64,512])
         # layers over one buffer must get the SAME tensor object.
-        key = ("flat", k.untyped_storage().data_ptr(), k.storage_offset(), 2 * k.numel(), k.dtype)
+        key = (
+            "flat",
+            k.untyped_storage().data_ptr(),
+            k.storage_offset(),
+            2 * k.numel(),
+            k.dtype,
+        )
         if key not in cache:
             cache[key] = k.as_strided((2 * k.numel(),), (1,), k.storage_offset())
         return cache[key]
@@ -1441,11 +1557,13 @@ class Gemma4ForCausalLM(nn.Module):
             num_layers,
             prefix,
             k_eq_v_layers=[
-                i for i in range(num_layers)
+                i
+                for i in range(num_layers)
                 if config.attention_k_eq_v and config.is_global_layer(i)
             ],
             layer_scalar=config.use_layer_scalar,
-            per_layer_input=(getattr(config, "hidden_size_per_layer_input", 0) or 0) > 0,
+            per_layer_input=(getattr(config, "hidden_size_per_layer_input", 0) or 0)
+            > 0,
         )
 
         load_result = checkpoint.load_sharded_pipelined(
@@ -1456,7 +1574,11 @@ class Gemma4ForCausalLM(nn.Module):
         # Convert to model dtype (Gemma 3 norm weights: float32, then 1 + w)
         target_dtype = config.torch_dtype
         for name, tensor in rank_sharded.items():
-            want = torch.float32 if config.norm_offset and is_offset_norm(name) else target_dtype
+            want = (
+                torch.float32
+                if config.norm_offset and is_offset_norm(name)
+                else target_dtype
+            )
             if tensor.dtype != want:
                 rank_sharded[name] = tensor.to(want)
         if config.norm_offset:
@@ -1471,7 +1593,10 @@ class Gemma4ForCausalLM(nn.Module):
             logger.info(
                 "Gemma 3 weight load: prefix=%r, %d norm weights folded (1 + w), %d vision/projector tensors "
                 "not loaded, %d other unused tensors",
-                prefix, folded, len(vision), len(unexpected) - len(vision),
+                prefix,
+                folded,
+                len(vision),
+                len(unexpected) - len(vision),
             )
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)

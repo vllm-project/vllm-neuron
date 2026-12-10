@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Integration test for Google Gemma 3 12B (text) on the shared Gemma 3 / Gemma 4 definition, on Neuron (Trn2).
 
-One Trainium2 chip, TP=4, logical NeuronCore config 2, head_dim 256 NKI decode attention on every layer
-(``GEMMA4_D256_DECODE=1``). Checks a factual answer, arithmetic, greedy determinism, a prompt that crosses the
-1024-token sliding window and several prefill segments, and an odd batch of 3 requests decoded together (each
-equal to the same request decoded alone).
+One Trainium2 chip, TP=4, logical NeuronCore config 2, with the README's tested Gemma 3 12B recipe. The head_dim
+256 NKI decode attention runs on every layer by default (``GEMMA4_D256_DECODE``; ``0`` tests the PyTorch path).
+Checks a factual answer, arithmetic, greedy determinism, a prompt that crosses the 1024-token sliding window and
+several prefill segments, and an odd batch of 3 requests decoded together (each equal to the same request decoded
+alone).
 
     pip install -e contrib/models/gemma4
-    GEMMA4_D256_DECODE=1 NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \\
+    NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \\
         pytest contrib/models/gemma4/test/integration/test_model_gemma3.py -v -s --timeout=7200
 
 The checkpoint is gated on the Hugging Face Hub; set ``GEMMA3_MODEL_PATH`` to a local copy or log in first.
@@ -42,6 +43,7 @@ def llm():
             "neuron_config": {
                 "num_batched_tokens_buckets": [512],
                 "num_seqs_buckets": [1, 4, 8],
+                "enable_structured_outputs": True,
                 "on_device_sampling_config": {"all_greedy": True},
             }
         },
@@ -64,7 +66,10 @@ def _chat(llm, prompts, max_tokens=64):
 
 
 def test_capital(llm):
-    assert "paris" in _chat(llm, "What is the capital of France? Answer in one word.").lower()
+    assert (
+        "paris"
+        in _chat(llm, "What is the capital of France? Answer in one word.").lower()
+    )
 
 
 def test_arithmetic(llm):

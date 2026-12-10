@@ -22,14 +22,19 @@ import types
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("nki") is None or importlib.util.find_spec("nkilib") is None,
+    importlib.util.find_spec("nki") is None
+    or importlib.util.find_spec("nkilib") is None,
     reason="needs nki/nkilib",
 )
 
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 
 _KDIR = pathlib.Path(__file__).resolve().parents[2] / "src" / "kernels"
-Q, D, BLOCK = 8, 512, 64  # one TP4 rank of the Gemma 4 global layers: 8 q heads, 1 KV head
+Q, D, BLOCK = (
+    8,
+    512,
+    64,
+)  # one TP4 rank of the Gemma 4 global layers: 8 q heads, 1 KV head
 
 
 def _mod():
@@ -44,19 +49,48 @@ def _mod():
 def _stock(ctx, B, lnc, shard="sprior"):
     m = _mod()
     with contextlib.redirect_stdout(io.StringIO()):
-        return m._dma_elem_plan_impl(ctx // BLOCK, BLOCK, B, Q, 1, lnc, "gemma4", "0", shard, D, 2, stock_v_cap=True)
+        return m._dma_elem_plan_impl(
+            ctx // BLOCK,
+            BLOCK,
+            B,
+            Q,
+            1,
+            lnc,
+            "gemma4",
+            "0",
+            shard,
+            D,
+            2,
+            stock_v_cap=True,
+        )
 
 
 # neuronx-cc 2.29 on the stock kernel (sprior): (ctx, B, lnc) -> compiles?
 _STOCK_NCC = {
-    (2048, 1, 2): True, (2048, 1, 1): True, (2048, 4, 2): True, (2048, 4, 1): True,
-    (2048, 8, 2): True, (2048, 8, 1): False,
-    (4096, 1, 2): True, (4096, 1, 1): True, (4096, 4, 2): True, (4096, 4, 1): False,
-    (4096, 8, 2): False, (4096, 8, 1): False,
-    (8192, 1, 2): True, (8192, 1, 1): True, (8192, 4, 2): False, (8192, 4, 1): False,
-    (8192, 8, 2): False, (8192, 8, 1): False,
-    (12288, 1, 2): True, (12288, 1, 1): True, (12288, 4, 2): False, (12288, 4, 1): False,
-    (12288, 8, 2): False, (12288, 8, 1): False,
+    (2048, 1, 2): True,
+    (2048, 1, 1): True,
+    (2048, 4, 2): True,
+    (2048, 4, 1): True,
+    (2048, 8, 2): True,
+    (2048, 8, 1): False,
+    (4096, 1, 2): True,
+    (4096, 1, 1): True,
+    (4096, 4, 2): True,
+    (4096, 4, 1): False,
+    (4096, 8, 2): False,
+    (4096, 8, 1): False,
+    (8192, 1, 2): True,
+    (8192, 1, 1): True,
+    (8192, 4, 2): False,
+    (8192, 4, 1): False,
+    (8192, 8, 2): False,
+    (8192, 8, 1): False,
+    (12288, 1, 2): True,
+    (12288, 1, 1): True,
+    (12288, 4, 2): False,
+    (12288, 4, 1): False,
+    (12288, 8, 2): False,
+    (12288, 8, 1): False,
 }
 
 
@@ -83,7 +117,9 @@ def test_patched_path_fits(ctx, B, lnc, shard):
     m = _mod()
     p = m.dma_elem_plan(ctx // BLOCK, BLOCK, B, Q, 1, lnc, "gemma4", "0", shard, D)
     assert p.fits, p
-    assert m.dma_descriptors_fit(ctx // BLOCK, BLOCK, B, Q, 1, lnc, "gemma4", "0", shard, D)
+    assert m.dma_descriptors_fit(
+        ctx // BLOCK, BLOCK, B, Q, 1, lnc, "gemma4", "0", shard, D
+    )
 
 
 @pytest.fixture
@@ -108,7 +144,9 @@ def test_guard_refuses_and_logs(stock_guard, caplog):
     with caplog.at_level("WARNING"):
         assert not m.dma_descriptors_fit(*args)
         assert not m.dma_descriptors_fit(*args)
-    msgs = [r.getMessage() for r in caplog.records if "PyTorch fallback" in r.getMessage()]
+    msgs = [
+        r.getMessage() for r in caplog.records if "PyTorch fallback" in r.getMessage()
+    ]
     assert len(msgs) == 1 and "V gather 131072 B" in msgs[0]
     assert _mod()._dma_elem_plan_impl(*args, 2).fits  # patched copy
 
@@ -123,10 +161,26 @@ def test_inputs_refuse_oversized_config(stock_guard):
     table = torch.zeros(B, M, dtype=torch.int32)
     dims = (B * M + 1, 1, BLOCK, D)
     with pytest.raises(ValueError, match="DGE element limit"):
-        m.swa_decode_inputs(q, k, k, table, torch.zeros(B, dtype=torch.int64), None, None, dims, 2, "gemma4", "0",
-                            "sprior")
-    assert not m.swa_decode_kernel_fits(Q, B, (B, M), dims, 2, kernel="gemma4", pkv="0", shard="sprior")
-    assert m.swa_decode_kernel_fits(Q, 1, (1, M), dims, 2, kernel="gemma4", pkv="0", shard="sprior")
+        m.swa_decode_inputs(
+            q,
+            k,
+            k,
+            table,
+            torch.zeros(B, dtype=torch.int64),
+            None,
+            None,
+            dims,
+            2,
+            "gemma4",
+            "0",
+            "sprior",
+        )
+    assert not m.swa_decode_kernel_fits(
+        Q, B, (B, M), dims, 2, kernel="gemma4", pkv="0", shard="sprior"
+    )
+    assert m.swa_decode_kernel_fits(
+        Q, 1, (1, M), dims, 2, kernel="gemma4", pkv="0", shard="sprior"
+    )
 
 
 def test_d256_sliding_layers_unaffected():
@@ -135,4 +189,6 @@ def test_d256_sliding_layers_unaffected():
     for B in (1, 4, 8, 16, 32):
         for lnc in (1, 2):
             for kernel in ("gemma4", "vendored"):
-                assert m.dma_elem_plan(36, 32, B * 4, 2, 1, lnc, kernel, "auto", "batch", 256).fits
+                assert m.dma_elem_plan(
+                    36, 32, B * 4, 2, 1, lnc, kernel, "auto", "batch", 256
+                ).fits
