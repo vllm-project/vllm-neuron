@@ -6,6 +6,7 @@
 |---|---|
 | `nkilib_d256/attention_block_tkg.py` | Patched copy of nkilib `experimental/transformer/attention_block_tkg.py` |
 | `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
+| `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` when `GEMMA4_D256_DECODE=1` (head_dim 256) or `GEMMA4_D512_DECODE=1` (head_dim 512 global layers). |
 | `decode_torch.py` | The model's PyTorch decode attention (the default path, and the reference of the kernel tests). |
 | `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
@@ -49,6 +50,16 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
 - Partitioned K load is forced off (one KV head per rank: nothing to amortize).
 - V is a separate cache plane (V = v_norm(k_raw), K = RoPE(k_norm(k_raw))), so K=V needs nothing special.
 - Q is passed unscaled (Gemma 4 scale 1.0).
+- Kernel: `nkilib_g4_d512/attention_tkg.py`, the 2.34 gemma4 kernel with one change. The stock kernel batches V block rows
+  into one indirect gather up to 128 rows; at d 512 that is 128 KiB per descriptor element, and neuronx-cc 2.29 rejects any
+  element above 64 KiB (`NCC_IBVF083`). It happens whenever folds or batches are batched (LNC2 B >= 4 at an 8192 bucket,
+  B >= 8 at 4096, LNC1 B >= 4, ...). The copy caps the batch at 64 KiB / (d x 2 B) rows (64 at d 512). d <= 256 is unchanged.
+- DMA guard: `dma_elem_plan` / `dma_descriptors_fit` mirror the kernel's sharding, block resize, flash tiles, batch tiles and
+  V-gather batching at trace time and compute the largest K and V gather element of each bucket. A config above 64 KiB
+  logs one warning ("decode attention kernel refused, PyTorch fallback ...") and takes the PyTorch path
+  (`Gemma4Attention._swa_decode_kernel_ok`); `swa_decode_inputs` raises if called with one. The simulator does not model
+  DGE descriptor limits, so this is the only check before a compile. Verdicts were checked against neuronx-cc 2.29 compiles
+  (`test/unit/test_dma_descriptor_guard.py`).
 
 ## Provenance
 
@@ -56,6 +67,7 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
   SDK 2.34. md5 of the unmodified 2.34 files (they equal the installed copies):
   - `core/attention/attention_tkg.py`: `ed3750d26448c5e7951b67d65ad459be`
   - `experimental/transformer/attention_block_tkg.py`: `4f2dd863dd190296caa48873cc315ca7`
+  - `models/gemma4/attention/attention_tkg.py`: `22a334797d29ca161e7b2c561ad05cd0` (base of `nkilib_g4_d512/`)
 - Patches: branch `gemma3-trn2-perf-2.34` of `github.com/jimburtoft/nki-library`, rebased from `gemma3-trn2-perf-2.33`. Its
   `GEMMA3_TRN2_PATCHES.md` describes them:
   1. `attention_block_tkg`: in-kernel output projection for `d_head = n * 128`. Marker: `SUPPORTS_D256_OUT_PROJ`.
@@ -67,6 +79,8 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
      of batches. Marker: `D_TILED_STITCH`. `NKILIB_ATTN_TKG_D_TILED_STITCH_BYTES=0` restores the per-batch stitch. 2.34 added
      `append_active_kv`, so the active KV gets its own tile. The group stitch overwrites the tail slot, so it is off whenever
      2.34 takes the append path.
+  5. `nkilib_g4_d512/attention_tkg.py` (not on the branch; marker `gemma4 contrib patch`): `_compute_pv_matmul_and_store` caps
+     `V_CAP` at `64 KiB / (d_head x dtype bytes)` rows.
 - Vendoring edits (the only differences from the branch files):
   - a provenance header;
   - relative imports rewritten to absolute `nkilib.*`, except that `attention_block_tkg` imports `attention_tkg` from the

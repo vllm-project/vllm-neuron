@@ -38,6 +38,7 @@ to the next legal width (``plan_frame``). With the gemma4 kernel and an even fol
 import contextlib
 import functools
 import io
+import logging
 import math
 import os
 from typing import Callable, NamedTuple, Optional
@@ -61,15 +62,25 @@ try:  # nkilib >= 2.34
         attention_tkg as _gemma4_attention_tkg,
     )
 
+    # head_dim > 256 (Gemma 4 global layers): patched copy that keeps the batched V gather <= 64 KiB per element.
+    from .nkilib_g4_d512.attention_tkg import (
+        attention_tkg as _gemma4_d512_attention_tkg,
+    )
+
     HAS_GEMMA4_KERNEL = True
 except ImportError:  # pragma: no cover - older nkilib
     _g4_utils = None
     _gemma4_attention_tkg = None
+    _gemma4_d512_attention_tkg = None
     HAS_GEMMA4_KERNEL = False
 
 __all__ = [
+    "DGE_ELEM_MAX_BYTES",
     "HAS_GEMMA4_KERNEL",
+    "DmaElemPlan",
     "FramePlan",
+    "dma_descriptors_fit",
+    "dma_elem_plan",
     "env_global_shard",
     "env_kernel_choice",
     "grouped_decode_attention_torch",
@@ -79,7 +90,10 @@ __all__ = [
     "swa_decode_eligible",
     "swa_decode_finish",
     "swa_decode_inputs",
+    "swa_decode_kernel_fits",
 ]
+
+_log = logging.getLogger(__name__)
 
 P_MAX = 128
 MAX_S_ACTIVE = 7  # attention_tkg intended range
@@ -253,6 +267,172 @@ def _plan_frame_impl(
     return FramePlan(m, sp_shard, b_shard, bssm, use_pkv)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Static DMA-descriptor guard (python ints only)
+# ---------------------------------------------------------------------------------------------------------------
+
+DGE_ELEM_MAX_BYTES = 64 * 1024  # vector DGE innermost element limit of neuronx-cc 2.29 (NCC_IBVF083)
+_V_CAP_ROWS = 128  # attention_tkg unswapped V-gather cap, in block rows (stock 2.34)
+_V_CAP_ROWS_SWAPPED = 160  # QK-swap V-gather cap (d_head <= 128 only)
+
+
+def _dma_batch(num_folds: int, bs: int, granularity: int, cap: int, batching_cap: int = 64):
+    """Mirror of attention_tkg ``_compute_dma_batch_params`` (auto-alloc): (folds, batches) per gather."""
+    n = 1
+    for k in range(num_folds, 0, -1):
+        if num_folds % k == 0 and k <= batching_cap and k * granularity <= cap:
+            n = k
+            break
+    m = 1
+    if n == num_folds and bs > 1:
+        for j in range(bs, 0, -1):
+            if bs % j == 0 and n * j <= batching_cap and n * j * granularity <= cap:
+                m = j
+                break
+    return n, m
+
+
+class DmaElemPlan(NamedTuple):
+    resized_block_len: int
+    k_elem_bytes: int  # largest innermost element of one K-prior indirect gather
+    v_elem_bytes: int  # largest innermost element of one V-prior indirect gather
+
+    @property
+    def fits(self) -> bool:
+        return max(self.k_elem_bytes, self.v_elem_bytes) <= DGE_ELEM_MAX_BYTES
+
+
+def _dma_elem_plan_impl(
+    blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head, elem_bytes,
+    stock_v_cap=False,
+) -> DmaElemPlan:
+    """``stock_v_cap``: model the unpatched installed kernel (V_CAP 128 rows at any d_head), for tests."""
+    plan = _plan_frame_impl(blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard)
+    gemma4 = kernel == "gemma4"
+    utils = _g4_utils if gemma4 else _core_utils
+    m, bssm = plan.blocks, plan.batch_shard_sprior_max
+    s_prior_full = m * block_len
+    extra = (bssm,) if gemma4 else ()
+    resized, _ = utils.resize_cache_block_len_for_attention_tkg_kernel(
+        m, block_len, lnc, P_MAX, folded_bs, q_per_kv, s_active, s_prior_full, True, False, *extra
+    )
+    bs_per_nc = folded_bs // (lnc if plan.batch_sharded else 1)
+    s_prior = s_prior_full // (lnc if plan.sprior_sharded else 1)
+    _, fa = utils.uses_flash_attention(True, s_prior)
+    if s_prior > fa:
+        tiles = {fa} | ({s_prior % fa} if s_prior % fa else set())
+    else:
+        tiles = {s_prior}
+    swapped = utils.is_qk_swapped(
+        folded_bs, q_per_kv, d_head, s_active, s_prior_full, lnc, P_MAX, True, elem_bytes == 2, False, False,
+        *((1, bssm) if gemma4 else ()),
+    )
+    n_prgs = lnc if (plan.batch_sharded or plan.sprior_sharded) else 1
+    dma_t = (
+        elem_bytes == 2
+        and d_head <= P_MAX
+        and not (resized < 8 or (resized <= 16 and d_head <= 16 and bs_per_nc < 4 and n_prgs == 2))
+    )
+    if dma_t:
+        k_bytes = d_head * (2 if d_head == 64 else 1) * elem_bytes  # dma_transpose gathers d-wide rows
+    else:
+        k_bytes = (block_len if plan.partitioned_kv_load else resized) * d_head * elem_bytes
+    if swapped:
+        v_cap, v_bs = _V_CAP_ROWS_SWAPPED, [P_MAX // 32]
+    else:
+        v_cap = _V_CAP_ROWS
+        if gemma4 and d_head > 256 and not stock_v_cap:  # the patched nkilib_g4_d512 copy
+            v_cap = min(v_cap, DGE_ELEM_MAX_BYTES // (d_head * elem_bytes))
+        v_bs = set()
+        for t in tiles:
+            _, tile_bs = utils.uses_batch_tiling(bs_per_nc, q_per_kv, s_active, t, True, elem_bytes, swapped)
+            v_bs |= {tile_bs} | ({bs_per_nc % tile_bs} if bs_per_nc % tile_bs else set())
+    v_rows = 0
+    for t in tiles:
+        folds = t // (resized * P_MAX)
+        for b in v_bs:
+            n, mb = _dma_batch(folds, b, resized, v_cap)
+            v_rows = max(v_rows, n * mb * resized)
+    return DmaElemPlan(resized, k_bytes, v_rows * d_head * elem_bytes)
+
+
+@functools.lru_cache(maxsize=None)
+def dma_elem_plan(
+    blocks: int,
+    block_len: int,
+    folded_bs: int,
+    q_per_kv: int,
+    s_active: int,
+    lnc: int,
+    kernel: str,
+    pkv: str,
+    shard: str,
+    d_head: int,
+    elem_bytes: int = 2,
+) -> DmaElemPlan:
+    """Innermost element size (bytes) of the K- and V-prior indirect gathers the kernel will emit for one bucket.
+
+    Mirrors the kernel's own trace-time planning (sharding, block resize, flash tiles, batch tiles, V-gather
+    batching) with the kernel ``swa_decode_attention_kernel`` will call. ``fits`` is False when any gather would
+    exceed the 64 KiB vector-DGE element limit, which neuronx-cc rejects (NCC_IBVF083) and the simulator does not
+    model.
+    """
+    with contextlib.redirect_stdout(io.StringIO()):
+        return _dma_elem_plan_impl(
+            blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head, elem_bytes
+        )
+
+
+_dma_guard_logged: set = set()
+
+
+@torch._dynamo.assume_constant_result
+def dma_descriptors_fit(
+    blocks: int,
+    block_len: int,
+    folded_bs: int,
+    q_per_kv: int,
+    s_active: int,
+    lnc: int,
+    kernel: str,
+    pkv: str,
+    shard: str,
+    d_head: int,
+) -> bool:
+    """Trace-time constant: True when every K/V gather stays within the DGE element limit; logs a refusal once."""
+    p = dma_elem_plan(blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head)
+    if not p.fits:
+        key = (blocks, block_len, folded_bs, q_per_kv, s_active, lnc, kernel, pkv, shard, d_head)
+        if key not in _dma_guard_logged:
+            _dma_guard_logged.add(key)
+            _log.warning(
+                "decode attention kernel refused, PyTorch fallback: table %dx%d, folded batch %d, d %d, lnc %d, "
+                "shard %s: resized block %d, K gather %d B, V gather %d B > %d B DGE element limit",
+                blocks, block_len, folded_bs, d_head, lnc, shard, p.resized_block_len, p.k_elem_bytes,
+                p.v_elem_bytes, DGE_ELEM_MAX_BYTES,
+            )
+    return p.fits
+
+
+def swa_decode_kernel_fits(
+    q_heads: int,
+    tokens: int,
+    block_table_shape: tuple,
+    kv_dims: tuple,
+    lnc: int,
+    kernel: Optional[str] = None,
+    pkv: Optional[str] = None,
+    shard: str = "batch",
+) -> bool:
+    """``dma_descriptors_fit`` from the step's shapes (same arguments as ``swa_decode_attention``)."""
+    _, kv_heads, block_len, d = kv_dims
+    B, M = block_table_shape
+    return dma_descriptors_fit(
+        int(M), int(block_len), int(B) * int(kv_heads), int(q_heads) // int(kv_heads), int(tokens) // int(B),
+        int(lnc), kernel or env_kernel_choice(), pkv if pkv is not None else _env_pkv(), shard, int(d),
+    )
+
+
 def swa_decode_eligible(
     tokens: int, s_active: int, cache_dtype, q_heads: int, kv_heads: int, d_head: int
 ) -> bool:
@@ -415,7 +595,8 @@ def swa_decode_attention_kernel(
             batch_shard_sprior_max=batch_shard_sprior_max,
             partitioned_kv_load=partitioned_kv_load,
         )
-        attn = _gemma4_attention_tkg
+        # d_head <= 256 keeps the installed kernel; above, the patched copy (V-gather cap, see nkilib_g4_d512).
+        attn = _gemma4_d512_attention_tkg if d_head > 256 else _gemma4_attention_tkg
     else:
         cfg = _core_utils.AttnTKGConfig(
             bs=folded,
@@ -508,6 +689,12 @@ def swa_decode_inputs(
     S = tokens // B
     q_per_kv = q_heads // kv_heads
     folded = B * kv_heads
+    pkv = pkv if pkv is not None else _env_pkv()
+    if not dma_descriptors_fit(M, block_len, folded, q_per_kv, S, lnc, kernel, pkv, shard, d):
+        raise ValueError(
+            f"decode kernel config exceeds the {DGE_ELEM_MAX_BYTES} B DGE element limit "
+            f"(table {M}x{block_len}, folded batch {folded}, d {d}, lnc {lnc}); gate with swa_decode_kernel_fits"
+        )
     plan = plan_frame(
         M,
         block_len,
@@ -516,7 +703,7 @@ def swa_decode_inputs(
         S,
         lnc,
         kernel,
-        pkv if pkv is not None else _env_pkv(),
+        pkv,
         shard,
     )
 

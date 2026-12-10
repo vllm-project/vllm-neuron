@@ -485,16 +485,28 @@ class Gemma4Attention(nn.Module):
             self.sliding_window,
         )
 
-    def _swa_decode_kernel_ok(self, q, tokens, S_decode):
+    def _swa_decode_kernel_ok(self, q, tokens, S_decode, block_table):
         if not (self.use_swa_decode_kernel or self.use_global_decode_kernel) or not can_run_kernel(q):
             return False
         if self.use_global_decode_kernel and tokens > _D512_MAX_TOKENS:
             return False
-        from .kernels.swa_decode import swa_decode_eligible
+        from .kernels.swa_decode import swa_decode_eligible, swa_decode_kernel_fits
 
-        return swa_decode_eligible(
+        if not swa_decode_eligible(
             tokens, S_decode, self.cache_dtype, self.num_attention_heads_per_rank,
             self.num_key_value_heads_per_rank, self.head_dim,
+        ):
+            return False
+        # Static guard: every K/V gather of this bucket must stay within the 64 KiB DGE element limit, else
+        # neuronx-cc fails (NCC_IBVF083). Refused configs log once and take the PyTorch path.
+        lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+        if self.use_global_decode_kernel:
+            return swa_decode_kernel_fits(
+                self.num_attention_heads_per_rank, tokens, tuple(block_table.shape), self.kv_dims, lnc,
+                kernel="gemma4", pkv="0", shard=self._global_shard,
+            )
+        return swa_decode_kernel_fits(
+            self.num_attention_heads_per_rank, tokens, tuple(block_table.shape), self.kv_dims, lnc,
         )
 
     def _swa_decode_kernel(self, q, k, v, block_table, positions, swa_kv_pos_offset, token):
@@ -604,7 +616,7 @@ class Gemma4Attention(nn.Module):
         token = write_kv(
             self.kv_flat, k_flat, v_flat, block_indices, position_indices, nkh, self.kv_dims
         )
-        if self._swa_decode_kernel_ok(q, tokens, S_decode):
+        if self._swa_decode_kernel_ok(q, tokens, S_decode, block_table):
             # NKI attention over the trimmed SWA frame or the full global table; mask built in the kernel.
             attn_output = self._swa_decode_kernel(
                 q, k, v, block_table, positions, swa_kv_pos_offset, token

@@ -254,6 +254,43 @@ _PARAMS += [(64, B, 1, "sprior") for B in (1, 3)]
 _PARAMS += [(192, B, lnc, sh) for B in (1, 3, 4) for lnc in (1, 2) for sh in ("sprior", "batch") if lnc == 2 or sh == "sprior"]
 
 
+# Decode-context buckets of hardware run 1 (2048 / 4096 / 8192, plus the full 12288 table) at B 1 / 4 / 8, LNC2. The
+# B >= 4 cases batch V gathers across folds or batches: on the stock kernel they exceed the 64 KiB DGE element limit
+# (NCC_IBVF083 at compile time, not modelled by the simulator); this runs the patched nkilib_g4_d512 copy.
+_BUCKET_CASES = {
+    (32, 1): [2047],
+    (32, 4): [2047, 64, 1000, 1500],
+    (32, 8): [2047, 64, 1000, 1500, 5, 2000, 1024, 777],
+    (64, 1): [4095],
+    (64, 4): [4095, 2048, 64, 3333],
+    (64, 8): [4095, 2048, 64, 3333, 4000, 1, 2500, 3071],
+    (128, 1): [8191],
+    (128, 4): [8191, 4096, 64, 6000],
+    (128, 8): [8191, 4096, 64, 6000, 7000, 3, 5000, 8000],
+    (192, 1): [12287],
+    (192, 4): [12000, 12287, 8192, 300],
+    (192, 8): [12000, 12287, 8192, 300, 9000, 64, 4097, 11111],
+}
+_BUCKET_PARAMS = [(fb, B, 2, sh) for fb in (32, 64, 128, 192) for B in (1, 4, 8) for sh in ("sprior", "batch")]
+
+
+@pytest.mark.parametrize("frame_blocks,B,lnc,shard", _BUCKET_PARAMS)
+def test_global_d512_buckets_match_torch_decode(frame_blocks, B, lnc, shard):
+    m = _mod()
+    c = _make_case(_BUCKET_CASES[(frame_blocks, B)], frame_blocks, seed=7000 + 1000 * frame_blocks + 10 * B)
+    plan = m.dma_elem_plan(frame_blocks, BLOCK, B, G, 1, lnc, "gemma4", "0", shard, D)
+    assert plan.fits, plan  # every K/V gather <= 64 KiB with the patched kernel
+    got, launch = _run(c, lnc, shard)
+    err, cos = _check(got, _reference(c))
+    print(
+        f"\n[d512 bucket] ctx={frame_blocks * BLOCK} B={B} lnc={lnc} shard={shard}: max|err|={err:.3e} cos={cos:.6f} "
+        f"resized block {plan.resized_block_len}, K/V gather {plan.k_elem_bytes}/{plan.v_elem_bytes} B, "
+        f"SBUF estimate={launch.sbuf_peak} B/partition"
+    )
+    if launch.sbuf_peak is not None:
+        assert launch.sbuf_peak <= SBUF_BYTES
+
+
 @pytest.mark.parametrize("frame_blocks,B,lnc,shard", _PARAMS)
 def test_global_d512_matches_torch_decode(frame_blocks, B, lnc, shard):
     import torch

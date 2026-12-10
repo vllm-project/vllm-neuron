@@ -16,4 +16,4 @@ gemma4 = "gemma4_neuron:register"
 
 [tool.setuptools]
 package-dir = {"gemma4_neuron" = "src"}
-packages = ["gemma4_neuron", "gemma4_neuron.kernels", "gemma4_neuron.kernels.nkilib_d256"]
+packages = ["gemma4_neuron", "gemma4_neuron.kernels", "gemma4_neuron.kernels.nkilib_d256", "gemma4_neuron.kernels.nkilib_g4_d512"]
