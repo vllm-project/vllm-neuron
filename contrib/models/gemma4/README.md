@@ -496,10 +496,13 @@ VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -
 
 The Gemma 3 parity and config tests and the DMA-descriptor guard tests need only torch and transformers (no vLLM). The Gemma 3
 tests compare a small random Gemma 3 against the Hugging Face model in float32 (prefill logits and one decode step on a
-window-trimmed paged table), parse the four Hub configs, and check that the Gemma 4 path is unchanged:
+window-trimmed paged table), parse the four Hub configs, and check that the Gemma 4 path is unchanged. The variant tests check
+that the four Gemma 4 Hub configs are accepted (31B) or rejected with the reason (E2B, E4B, 26B-A4B), and the torch MLP fallback
+(explicit tanh GELU against `F.gelu(approximate="tanh")`, and which shapes take it):
 
 ```bash
 pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py \
+    contrib/models/gemma4/test/unit/test_variants_and_mlp_cpu.py \
     contrib/models/gemma4/test/unit/test_dma_descriptor_guard.py -v
 ```
 

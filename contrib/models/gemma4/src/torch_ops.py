@@ -373,3 +373,64 @@ def bf16_rounded_embed_scale(hidden_size: int, dtype: torch.dtype) -> float:
 def gelu_tanh(x: torch.Tensor) -> torch.Tensor:
     """``gelu_pytorch_tanh`` written out (reference for the MLP; the model uses the NKI MLP kernel)."""
     return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+
+
+# Shape rules of the nkilib MLP kernel as vllm_neuron.functional.mlp._can_use_kernel applies them (vllm-neuron 0.32,
+# bf16, no bias, ComputationMode.AUTO). model.py asks the plugin's own predicate when it can import it; this copy is
+# the fallback and what the CPU tests check.
+_MLP_PMAX = 128
+_MLP_TKG_T_LIMIT = (
+    128  # _TKG_H_SHARDING_T_LIMIT: at or below it the TKG constraint applies
+)
+_MLP_BS_TILE = (
+    128  # nkilib BS_TILE_SIZE: TKG shards on T when T >= 128 * lnc and T % lnc == 0
+)
+_MLP_PSUM_BANKS = 8
+_MLP_I_TILE = 512
+_MLP_MIN_H_I_SHARD, _MLP_MIN_I_I_SHARD, _MLP_MAX_T_I_SHARD = 7168, 1024, 256
+
+
+def mlp_kernel_fits(T: int, H: int, inter: int, lnc: int) -> bool:
+    """Whether the NKI MLP kernel takes a ``[T, H] x [H, inter]`` bf16 call (no bias) at ``lnc`` logical cores.
+
+    False means ``NF.mlp`` would fall back to its torch path, whose ``F.gelu(approximate="tanh")`` the Neuron
+    compile path cannot trace. TKG (T <= 128) shards H unless T >= 128 * lnc: ``(H // 128) % lnc == 0``, so
+    ``H % 256 == 0`` at LNC=2. CTE: the intermediate tiles must fit the PSUM banks, ``ceil(I_eff / 512) <= 8``.
+    """
+    if H % _MLP_PMAX:
+        return False
+    if T <= _MLP_TKG_T_LIMIT:
+        if T >= _MLP_BS_TILE * lnc and T % lnc == 0:
+            return True
+        return (H // _MLP_PMAX) % lnc == 0
+    shard_i = (
+        H >= _MLP_MIN_H_I_SHARD
+        and inter >= _MLP_MIN_I_I_SHARD
+        and T <= _MLP_MAX_T_I_SHARD
+    )
+    i_eff = inter // lnc if shard_i else inter
+    return -(-i_eff // _MLP_I_TILE) <= _MLP_PSUM_BANKS
+
+
+def geglu_mlp_torch(
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    up_w: torch.Tensor,
+    down_w: torch.Tensor,
+    norm_weight: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Traceable GeGLU MLP: ``down(gelu_tanh(x @ gate) * (x @ up))``, weights stored ``[H, I]`` / ``[I, H]``.
+
+    For shapes the NKI MLP kernel rejects. The tanh GELU is written out (float32, then cast to the activation dtype,
+    as HF ``gelu_pytorch_tanh`` rounds it) instead of ``F.gelu``, which Dynamo does not trace on the Neuron backend.
+    ``norm_weight`` applies the pre-FFN RMSNorm first, as the kernel's fused norm does (``w * norm(x)``).
+    """
+    dtype = x.dtype
+    if norm_weight is not None:
+        xf = x.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+        x = norm_weight.reshape(-1) * xf.to(dtype)
+    gate = x @ gate_w
+    up = x @ up_w
+    return (gelu_tanh(gate.float()).to(dtype) * up) @ down_w

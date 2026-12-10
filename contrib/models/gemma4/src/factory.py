@@ -88,8 +88,20 @@ class Gemma4ForConditionalGeneration(nn.Module):
             )
         if hf_config is None:
             return
-        from .config import GEMMA3_MODEL_TYPES, Gemma4Config, _model_type
+        from .config import (
+            GEMMA3_MODEL_TYPES,
+            Gemma4Config,
+            _model_type,
+            unsupported_gemma4_reasons,
+        )
 
+        reasons = unsupported_gemma4_reasons(hf_config)
+        if reasons:
+            # These checkpoints load and then produce wrong output, so fail here instead.
+            raise ValueError(
+                "This Gemma 4 variant is not supported by the gemma4 contrib model (only the dense Gemma 4 31B "
+                "layout is implemented): " + "; ".join(reasons)
+            )
         if _model_type(hf_config) in GEMMA3_MODEL_TYPES:
             cls._validate_gemma3(Gemma4Config.from_configs(hf_config))
 

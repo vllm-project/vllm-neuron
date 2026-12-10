@@ -369,6 +369,41 @@ def _as_dict(cfg) -> dict:
     return dict(cfg)
 
 
+def unsupported_gemma4_reasons(hf_config) -> list[str]:
+    """Gemma 4 features this definition does not implement, read from the raw HF config.
+
+    Such a checkpoint loads (the tensors it cannot use are skipped) and then serves garbage, so the factory rejects
+    it at load. Read from the HF config itself, before ``GEMMA4_NUM_LAYERS`` can switch PLE off. Empty for Gemma 4
+    31B (and for any Gemma 3 config).
+    """
+    if _model_type(hf_config) not in GEMMA4_MODEL_TYPES:
+        return []
+    top = _as_dict(hf_config)
+    text = top.get("text_config")
+    cfg = {**top, **(_as_dict(text) if text is not None else {})}
+    reasons = []
+    if cfg.get("enable_moe_block") or (cfg.get("num_experts") or 0) > 0:
+        reasons.append(
+            f"MoE (enable_moe_block={cfg.get('enable_moe_block')!r}, num_experts={cfg.get('num_experts')!r}): "
+            "the mixture-of-experts block is not implemented"
+        )
+    if (cfg.get("num_kv_shared_layers") or 0) > 0:
+        reasons.append(
+            f"KV sharing (num_kv_shared_layers={cfg['num_kv_shared_layers']}): the last layers reuse the KV cache "
+            "of earlier layers, which is not implemented"
+        )
+    if (cfg.get("hidden_size_per_layer_input") or 0) > 0:
+        reasons.append(
+            f"per-layer input embeddings (hidden_size_per_layer_input={cfg['hidden_size_per_layer_input']}): "
+            "the PLE path is not validated"
+        )
+    if cfg.get("use_double_wide_mlp"):
+        reasons.append(
+            "use_double_wide_mlp=True: the double-width MLP layers are not implemented"
+        )
+    return reasons
+
+
 def _model_type(hf_config) -> str | None:
     if isinstance(hf_config, (str, bytes)):
         with open(hf_config) as f:

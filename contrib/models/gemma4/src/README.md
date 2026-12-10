@@ -10,7 +10,7 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization and Gemma 3 options that are not implemented |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 variants other than the dense 31B layout (MoE, KV sharing, per-layer input embeddings, double-width MLP) |
 | `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
 | `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
@@ -31,10 +31,15 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
 - At TP=4 the MLP intermediate size per rank is 5376. The prefill MLP kernel requires `ceil(I / 512) <= 8`, so prefill splits I into two
   chunks and sums the partial down projections (the sum is exact because GeGLU is elementwise over I). Decode calls the kernel on the full
   width.
+- Where the MLP kernel rejects a shape (gemma-3-1b decode: hidden size 1152 is not a multiple of 256, which TKG needs at LNC=2), the
+  MLP runs in torch with the tanh GELU written out (`torch_ops.geglu_mlp_torch`). The plugin's own fallback calls
+  `F.gelu(approximate="tanh")`, which the Neuron compile path cannot trace. The decision uses the plugin's predicate
+  (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
 - `model.py` also contains a per-layer input embedding path (PLE) that the 31B checkpoint does not use (`hidden_size_per_layer_input` is 0).
-  It is not tested.
+  It is not tested, and the factory rejects checkpoints that set it (gemma-4-E2B/E4B, which also share KV across their last layers;
+  on hardware gemma-4-E4B loaded and produced wrong output before the check was added). Gemma 4 MoE (gemma-4-26B-A4B) is rejected too.
 
 ## Gemma 3 on the same definition
 

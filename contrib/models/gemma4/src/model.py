@@ -65,8 +65,10 @@ from .torch_ops import (  # noqa: F401  (re-exported names)
     bf16_rounded_embed_scale,
     detect_text_prefix,
     fold_norm_offset,
+    geglu_mlp_torch,
     is_offset_norm,
     manual_sdpa,
+    mlp_kernel_fits,
     prefill_attention_torch,
     text_weight_mappings,
     VISION_PREFIXES,
@@ -870,29 +872,33 @@ class Gemma4MLP(nn.Module):
         # PSUM banks (ceil(I / 512) <= 8). At TP=4 the per-rank I is 5376, so split
         # I into chunks that fit and sum the partial down projections, which is
         # exact because GeGLU is elementwise over I. Otherwise NF.mlp falls back
-        # to torch GELU, which the Neuron compile path cannot trace.
+        # to torch GELU, which the Neuron compile path cannot trace. Shapes the
+        # kernel rejects outright (gemma-3-1b decode: H=1152 is not a multiple of
+        # 256 at LNC=2) take _mlp_call's traceable torch path instead.
         chunks = self.prefill_mlp_chunks if is_prefill else 1
         if chunks == 1:
-            output = NF.mlp(
+            output = self._mlp_call(
                 hidden_states,
                 self.gate_proj_weight,
                 self.up_proj_weight,
                 self.down_proj_weight,
-                act_fn=ActFnType.GELU_Tanh_Approx,
-                **norm_kwargs,
+                norm_weight,
+                norm_eps,
+                norm_kwargs,
             )
         else:
             step = self.intermediate_size_per_rank // chunks
             output = None
             for c in range(chunks):
                 sl = slice(c * step, (c + 1) * step)
-                part = NF.mlp(
+                part = self._mlp_call(
                     hidden_states,
                     self.gate_proj_weight[:, sl],
                     self.up_proj_weight[:, sl],
                     self.down_proj_weight[sl, :],
-                    act_fn=ActFnType.GELU_Tanh_Approx,
-                    **norm_kwargs,
+                    norm_weight,
+                    norm_eps,
+                    norm_kwargs,
                 )
                 output = part if output is None else output + part
 
@@ -903,6 +909,37 @@ class Gemma4MLP(nn.Module):
                 self.tp_group.all_reduce(output)
 
         return output
+
+    @staticmethod
+    def _mlp_call(hidden, gate_w, up_w, down_w, norm_weight, norm_eps, norm_kwargs):
+        """NF.mlp where the NKI kernel takes the shape; the traceable torch GeGLU where it would not.
+
+        Only on a device that runs kernels: elsewhere (CPU mode) NF.mlp's own torch path is used, as before.
+        """
+        if can_run_kernel(hidden) and not mlp_kernel_accepts(hidden, gate_w):
+            return geglu_mlp_torch(hidden, gate_w, up_w, down_w, norm_weight, norm_eps)
+        return NF.mlp(
+            hidden,
+            gate_w,
+            up_w,
+            down_w,
+            act_fn=ActFnType.GELU_Tanh_Approx,
+            **norm_kwargs,
+        )
+
+
+def mlp_kernel_accepts(hidden: torch.Tensor, gate_w: torch.Tensor) -> bool:
+    """The plugin's own MLP-kernel predicate (bf16, no bias, AUTO mode); the replicated rules if it is not importable."""
+    if _plugin_can_use_mlp_kernel is not None:
+        return _plugin_can_use_mlp_kernel(hidden, gate_w)
+    T, H = hidden.shape
+    return mlp_kernel_fits(T, H, gate_w.shape[1], get_logical_nc_config())
+
+
+try:
+    from vllm_neuron.functional.mlp import _can_use_kernel as _plugin_can_use_mlp_kernel
+except ImportError:  # private helper; other plugin versions may not have it
+    _plugin_can_use_mlp_kernel = None
 
 
 # =============================================================================
