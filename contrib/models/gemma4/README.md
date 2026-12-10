@@ -3,10 +3,13 @@
 This folder serves two Google model families from **one model definition**:
 
 - [Gemma 4 31B](https://huggingface.co/google/gemma-4-31B-it) (`Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM`).
-- Google Gemma 3 text checkpoints (`Gemma3ForConditionalGeneration`): gemma-3-12b-it is tested on Trainium; gemma-3-4b-it
-  and gemma-3-27b-it load through the same code but were not run on Trainium. gemma-3-1b-it is published as
-  `Gemma3ForCausalLM`; it can run here with `--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`
-  (not tested, see [Gemma 3 (text)](#gemma-3-text)).
+- Google Gemma 3 text checkpoints (`Gemma3ForConditionalGeneration`): gemma-3-4b-it, gemma-3-12b-it and gemma-3-27b-it are
+  tested on Trainium2. gemma-3-1b-it is published as `Gemma3ForCausalLM`; it can run here with
+  `--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'` (see [Gemma 3 (text)](#gemma-3-text)).
+
+Other Gemma 4 checkpoints (gemma-4-E2B-it, gemma-4-E4B-it, gemma-4-26B-A4B-it) are **not supported**: they use KV sharing across
+layers, per-layer input embeddings or a mixture-of-experts block, which this definition does not implement. The factory rejects
+them at load with the reason.
 
 `Gemma3ForCausalLM` is **not** registered by this package. That architecture (for example rnj-1) stays with
 [contrib/models/gemma3](../gemma3/README.md), and both packages can be installed together.
@@ -259,14 +262,20 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | ---------------- | ----------------------------------- | ------------------------------- | ---------------- |
 | Gemma 4 31B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Working (original contrib; not re-tested with the changes listed under Attribution) | Not tested |
 | Gemma 3 12B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 3 4B, Trn2 | Not tested | Not tested | Not tested |
-| Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 | Not tested | Not tested | Not tested |
-| Gemma 3 1B (`--hf-overrides`), Trn2 | Not tested | Not tested | Not tested |
-| Any model, Trn3 | Not tested | Not tested | Not tested |
+| Gemma 3 4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Failed to compile before this change (MLP fallback not traceable); fixed in this change, see re-test | Not tested | Not tested |
+| Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 4 E2B / E4B, any instance | Not supported (rejected at load: KV sharing, per-layer input embeddings) | Not supported | Not supported |
+| Gemma 4 26B-A4B, any instance | Not supported (rejected at load: MoE) | Not supported | Not supported |
 
 SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
 0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0, nki 0.8.0 with nki-library 2.34), with only this folder installed. The original
 Gemma 4 configuration ran unchanged on 0.32; no code change was needed to move from 0.29.
+
+Trn3: one device of a `trn3-dev1.48xlarge` (Trn3 UltraServer), 4 logical cores at LNC=2, TP=4, on the Neuron DLC for SDK 2.34 with
+vLLM Neuron 0.32.0.1.3.0, with only this folder installed.
 
 SDK 2.33: tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped
 (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0), with only this folder installed, before the NKI decode kernels and
@@ -282,10 +291,11 @@ Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested
 | Tensor parallelism | ✅ TP=4 (other values not tested) |
 | Several sequences per server (`--max-num-seqs` 4) | ✅ outputs identical to single-request decoding (0.29) |
 | `--max-num-seqs` 8 | ✅ on 0.32 with the [throughput configuration](#throughput-configuration-gemma-4-31b) |
-| NKI decode attention, head_dim 256 layers (`GEMMA4_D256_DECODE`, default on) | ✅ Gemma 4 31B and Gemma 3 12B on 0.32; Hugging Face argmax agreement equal to the PyTorch path (see Accuracy) |
+| NKI decode attention, head_dim 256 layers (`GEMMA4_D256_DECODE`, default on) | ✅ Gemma 4 31B and Gemma 3 4B / 12B on 0.32 (Trn2; Gemma 4 31B and Gemma 3 12B also on Trn3); Hugging Face argmax agreement equal to the PyTorch path (see Accuracy) |
 | NKI decode attention, head_dim 512 global layers (`GEMMA4_D512_DECODE=1`, default off) | ✅ Gemma 4 on 0.32 (compiles and serves; faster only at long contexts) |
 | Decode context buckets (`decode_context_length_buckets`) | ✅ Gemma 4 on 0.32 |
-| Gemma 3 text checkpoints | ✅ gemma-3-12b-it on 0.32 |
+| Gemma 3 text checkpoints | ✅ gemma-3-4b-it, gemma-3-12b-it, gemma-3-27b-it on 0.32 |
+| Gemma 4 MoE, KV sharing, per-layer input embeddings (26B-A4B, E2B, E4B) | ❌ rejected at load |
 | FP8 KV cache | ❌ the plugin rejects `--kv-cache-dtype fp8` with prefix caching because segmented prefill cannot read a non-packed FP8 cache, and the packed layout is not implemented for this model |
 | FP8 weights (compressed-tensors checkpoints) | ❌ not implemented; see the TODO below |
 | Vision and audio inputs | ❌ |
@@ -305,6 +315,19 @@ at a time so that decode runs at an odd batch; the first 48 (Gemma 4) or 64 (Gem
 | Gemma 4 31B | head_dim 256 NKI decode + `decode_context_length_buckets` [2048, 4096, 8192] | 426/432 | 0.875 |
 | Gemma 3 12B | Gemma 3 configuration, PyTorch attention (`GEMMA4_D256_DECODE=0`) | 576/576 | 0.000 |
 | Gemma 3 12B | Gemma 3 configuration, head_dim 256 NKI decode (default) | 576/576 | 0.000 |
+| Gemma 3 4B | Gemma 3 configuration, head_dim 256 NKI decode (default) | 574/576 | 0.25 |
+| Gemma 3 27B | Gemma 3 configuration (head_dim 128: PyTorch attention) | 574/576 | 0.25 |
+
+The Gemma 3 4B and 27B disagreements are near-ties (margin 0.25 or less).
+
+**Trn3** (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2), same method and prompts:
+
+| Model | Configuration | Argmax agreement |
+|---|---|---|
+| Gemma 4 31B | PyTorch attention (`GEMMA4_D256_DECODE=0`) | 427/432 |
+| Gemma 4 31B | head_dim 256 NKI decode (default) | 427/432 |
+| Gemma 3 12B | PyTorch attention (`GEMMA4_D256_DECODE=0`) | 576/576 |
+| Gemma 3 12B | head_dim 256 NKI decode (default) | 573/576 |
 
 For Gemma 4 the disagreements are near-ties of the BF16 model, not an effect of the kernel: both arms disagree at the same places
 (prompt 0 position 2, margin 0.875; prompt 1 position 8, 0.375; prompt 5, 0.5; prompt 6, 0.125 to 0.25). The kernel arm has one
@@ -395,6 +418,30 @@ full-attention layers):
 
 Cold engine start: 351 to 371 s.
 
+### Gemma 3 4B and 27B, vLLM Neuron 0.32 (SDK 2.34)
+
+Gemma 3 configuration as for 12B (`--max-model-len 8192`, `--max-num-seqs 8`, `num_seqs_buckets` [1, 4, 8]), default settings
+(4B: head_dim 256 NKI decode on every layer; 27B: head_dim 128, PyTorch attention), 1024 / 128:
+
+| Model | c | tok/s | TPOT p50 | Cold engine start |
+|---|---|---:|---:|---:|
+| Gemma 3 4B | 1 | 58.0 | 12.4 ms | 391 s |
+| Gemma 3 4B | 8 | 163.0 | 32.3 ms | |
+| Gemma 3 27B | 1 | 21.5 | 39.4 ms | 581 s |
+| Gemma 3 27B | 8 | 61.3 | 105.1 ms | |
+
+### Trn3, vLLM Neuron 0.32 (SDK 2.34)
+
+One device of a `trn3-dev1.48xlarge` (Trn3 UltraServer): 4 logical cores at LNC=2, TP=4, default head_dim 256 NKI decode,
+1024 / 128. Measured on a shared host, one run per cell, so treat these as indicative:
+
+| Model | c | tok/s | TPOT p50 |
+|---|---|---:|---:|
+| Gemma 4 31B | 1 | 24.7 | 31.7 ms |
+| Gemma 4 31B | 4 | 51.5 | 57.0 ms |
+| Gemma 3 12B | 1 | 46.6 | 16.7 ms |
+| Gemma 3 12B | 4 | 101.6 | 28.2 ms |
+
 ### Gemma 4 31B, vLLM Neuron 0.29 (SDK 2.33), original contrib
 
 Minimal configuration, PyTorch attention.
@@ -438,12 +485,14 @@ weights are not loaded. The Gemma 3 differences (RMSNorm `1 + w`, softmax scale 
 scaling on the full-attention layers, no V-norm or per-layer scalar) are switched on by the config's `model_type`, see
 [src/README.md](src/README.md). `Gemma3ForCausalLM` is not registered here (it belongs to
 [contrib/models/gemma3](../gemma3/README.md)); a text-only checkpoint such as gemma-3-1b-it can run on this definition with
-`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'` (not tested).
+`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`. Its hidden size (1152) is not a multiple of 256, so
+the NKI MLP kernel rejects its decode shapes at LNC=2; those steps run the MLP in torch with the tanh GELU written out (see
+[src/README.md](src/README.md)). Its single KV head is replicated across the TP=4 ranks.
 
-gemma-3-12b-it is tested on Trainium (see Accuracy and Performance). By default (`GEMMA4_D256_DECODE=1`) Gemma 3 runs the NKI
+gemma-3-4b-it, gemma-3-12b-it and gemma-3-27b-it are tested on Trainium2 (see Accuracy and Performance). By default (`GEMMA4_D256_DECODE=1`) Gemma 3 runs the NKI
 decode kernel on every head_dim 256 layer: the sliding-window layers on the window-trimmed table, the full-attention layers on the
 full (or context-bucketed) table. `GEMMA4_D256_GLOBAL=0` keeps the full-attention layers on PyTorch. gemma-3-27b has head_dim 128
-and takes the PyTorch attention path; gemma-3-4b, 27b and 1b were not run on Trainium.
+and takes the PyTorch attention path.
 
 At load, the log reports the checkpoint prefix, the number of norm weights folded (`1 + w`) and the number of vision tensors skipped;
 for gemma-3-12b-it: `prefix='language_model.model.', 289 norm weights folded (1 + w), 439 vision/projector tensors not loaded,
@@ -475,8 +524,8 @@ vllm serve google/gemma-3-12b-it \
 
 - <https://huggingface.co/google/gemma-4-31B-it> (Apache-2.0; not gated)
 - <https://huggingface.co/google/gemma-3-12b-it> (Gemma terms of use; gated)
-- <https://huggingface.co/google/gemma-3-4b-it>, <https://huggingface.co/google/gemma-3-27b-it>,
-  <https://huggingface.co/google/gemma-3-1b-it> (Gemma terms of use; gated; not tested on Trainium)
+- <https://huggingface.co/google/gemma-3-4b-it>, <https://huggingface.co/google/gemma-3-27b-it> (Gemma terms of use; gated)
+- <https://huggingface.co/google/gemma-3-1b-it> (Gemma terms of use; gated; with `--hf-overrides`, see above)
 
 ## Testing
 
