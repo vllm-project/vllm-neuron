@@ -52,6 +52,10 @@ import torch
 # The checkpoint that the recorded runs used.
 MODEL_PATH = "microsoft/Phi-4-mini-instruct"
 
+# Phi-4 runs on the Llama 3-backed implementation (``src/llama3_backed.py``): its
+# 10 KV heads do not divide TP 4. ``PHI4_MODEL_PATH`` overrides the checkpoint.
+PHI4_MODEL_PATH = os.environ.get("PHI4_MODEL_PATH", "microsoft/phi-4")
+
 # Prompts to validate. The HF reference logits come from these same prompts,
 # so no expected text or logits are hard-coded here.
 PROMPTS = [
@@ -154,6 +158,39 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         batch_size: Number of prompts to run in a single batch.
         seq_len: Maximum model (context + generation) length to configure.
     """
+    _run_logit_validation(MODEL_PATH, TENSOR_PARALLEL_SIZE, batch_size, seq_len)
+
+
+# Phi-4 on the Llama 3-backed implementation at TP 4 (one trn2.3xlarge, LNC 2),
+# with the KV heads replicated (default) and shared (PHI3_SHARED_KV=1).
+@pytest.mark.integration
+@pytest.mark.parametrize("shared_kv", [False, True], ids=["replicated_kv", "shared_kv"])
+@pytest.mark.parametrize(
+    "batch_size, seq_len",
+    [
+        (1, 4096),
+        (4, 4096),
+    ],
+)
+def test_phi4_llama3_backed_accuracy(
+    monkeypatch: pytest.MonkeyPatch, batch_size: int, seq_len: int, shared_kv: bool
+) -> None:
+    """Serve Phi-4 through the Llama 3-backed implementation and validate its logits.
+
+    Args:
+        monkeypatch: Sets ``PHI3_SHARED_KV`` for the engine processes.
+        batch_size: Number of prompts to run in a single batch.
+        seq_len: Maximum model (context + generation) length to configure.
+        shared_kv: Run with ``PHI3_SHARED_KV=1``.
+    """
+    monkeypatch.setenv("PHI3_SHARED_KV", "1" if shared_kv else "0")
+    _run_logit_validation(PHI4_MODEL_PATH, 4, batch_size, seq_len)
+
+
+def _run_logit_validation(
+    model_path: str, tensor_parallel_size: int, batch_size: int, seq_len: int
+) -> None:
+    """Serve ``model_path`` through vLLM and validate its logits against HF."""
 
     from transformers import AutoConfig, AutoTokenizer
     from vllm import LLM
@@ -180,14 +217,14 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     _register_model()
 
     # Compute (or load from cache) the HuggingFace reference logits for PROMPTS.
-    model_config = AutoConfig.from_pretrained(MODEL_PATH)
+    model_config = AutoConfig.from_pretrained(model_path)
     model_config.torch_dtype = torch.bfloat16
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     cached_goldens = get_cached_reference_goldens(
-        model_id=MODEL_PATH,
-        model_checkpoint=MODEL_PATH,
+        model_id=model_path,
+        model_checkpoint=model_path,
         model_config=model_config,
         tokenizer=tokenizer,
         prompts=PROMPTS,
@@ -208,8 +245,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     #
     # The two bucket lists pin compilation to the one shape this case uses.
     llm = LLM(
-        model=MODEL_PATH,
-        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
+        model=model_path,
+        tensor_parallel_size=tensor_parallel_size,
         dtype="bfloat16",
         max_model_len=seq_len,
         max_num_batched_tokens=seq_len,

@@ -54,8 +54,9 @@ vllm serve microsoft/Phi-4-mini-instruct --tensor-parallel-size 4 \
         "on_device_sampling_config": {"max_top_k": 32}}}'
 ```
 
-Phi-4 with a packed FP8 KV cache and shared KV heads (Llama 3-backed; needs the
-NKI Library fix, see the known limitation under Options):
+Phi-4 with a packed FP8 KV cache and shared KV heads (Llama 3-backed). **Not
+reproducible on the public SDK 2.34 DLAMI yet**: it needs the NKI Library fix
+described under Options.
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_SHARED_KV=1 \
@@ -223,10 +224,21 @@ the pinned revision from the HuggingFace hub, or uses `PHI3_CHECKPOINT_PATH`
 when that points at a checkpoint already on disk.
 
 The integration test serves the model through vLLM on Neuron and validates its
-logits against a HuggingFace reference. It needs 8 NeuronCores:
+logits against a HuggingFace reference.
+
+- `test_model_accuracy`: Phi-4-mini on the native implementation, TP 8 (8
+  NeuronCores).
+- `test_phi4_llama3_backed_accuracy`: Phi-4 on the Llama 3-backed
+  implementation, TP 4 (one trn2.3xlarge at LNC 2), with replicated and shared
+  (`PHI3_SHARED_KV=1`) KV heads, batch 1 and 4. `PHI4_MODEL_PATH` points it at a
+  local checkpoint.
 
 ```bash
 pytest contrib/models/phi3/test/integration/test_model.py \
+    -v -s --timeout=7200
+# Phi-4 only, on a trn2.3xlarge:
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
+pytest contrib/models/phi3/test/integration/test_model.py -k phi4_llama3_backed \
     -v -s --timeout=7200
 ```
 
@@ -306,7 +318,13 @@ GSM8K: first 400 test questions, chat template, greedy, 768 max new tokens,
 | Phi-4-mini | native | 16384 | BF16 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` | **91.25 %** | 9/9 | | | |
 | Phi-4-mini | Llama 3-backed | 16384 | packed FP8 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1`, 8k prefill segment | **93.0 %** | 9/9 | | | |
 | Phi-4 | Llama 3-backed | 4096 | BF16 | | 96.5 % | | 801 | 842 | 15.5 ms |
-| Phi-4 | Llama 3-backed | 4096 | packed FP8 (NKI Library fix) | `PHI3_SHARED_KV=1` | 97.0 % | | 1,389 | 1,868 | 14.4 ms |
+| Phi-4 | Llama 3-backed | 4096 | packed FP8 (NKI Library fix\*) | `PHI3_SHARED_KV=1` | 97.0 % | | 1,389 | 1,868 | 14.4 ms |
+
+\* **Not reproducible on the public SDK 2.34 DLAMI yet.** This row used the NKI
+Library with a prefill QKV kernel fix that is not in a public release (see the
+known limitation under Options). On the public DLAMI, Phi-4 with a packed FP8 KV
+cache fails to compile with `NCC_IBIR229`; use a BF16 KV cache until the fix
+ships.
 
 At `max_model_len` > 4096 the LongRoPE long factors apply to every position
 (see `src/README.md`); that costs about 6 points of GSM8K on short prompts
@@ -378,9 +396,12 @@ Informational aggregate checks, both parametrizations: `agg_bc`, `agg_l2_1.2x`, 
 
 ### Exceptions
 
-- **Not run on vLLM Neuron 0.32.0.1.3.0:** the module tests and the
-  integration test (the unit tests, 24, pass on the SDK 2.34 DLAMI); TP other
-  than 4; Trn3. Phi-4 runs used the Llama 3-backed implementation only.
+- **Run on vLLM Neuron 0.32.0.1.3.0** (SDK 2.34 DLAMI, trn2.3xlarge):
+  `test_phi4_llama3_backed_accuracy` (4 passed: replicated and shared KV heads,
+  batch 1 and 4) and the 24 unit tests.
+- **Not run on vLLM Neuron 0.32.0.1.3.0:** the module tests; the native
+  `test_model_accuracy` at TP 8 (the native implementation was validated at TP 4
+  with GSM8K and needle retrieval instead, see the table above); Trn3.
 - **Not run on vLLM Neuron 0.29.0.1.2.0:** the module tests; TP 1, 2 and 4 on
   device; `LLM(...)` through the installed entry point (the integration test
   registers the factory itself, and `vllm serve` is the path that ran through
