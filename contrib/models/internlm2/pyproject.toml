@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``internlm2_neuron`` package and registers
+# InternLM2ForCausalLM with vLLM in every process (front end, engine core,
+# Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/internlm2
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-internlm2"
+version = "0.1.0"
+description = "InternLM2 (InternLM2ForCausalLM, internlm2-7b) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+internlm2_neuron = "internlm2_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"internlm2_neuron" = "src"}
+packages = ["internlm2_neuron"]
