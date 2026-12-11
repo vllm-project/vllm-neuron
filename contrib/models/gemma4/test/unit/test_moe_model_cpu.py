@@ -379,6 +379,60 @@ def test_moe_layer_matches_hf(case):
     torch.testing.assert_close(got, want, **TOL)
 
 
+def test_prefill_padding_mask():
+    """Runner layout: real positions strictly increase, then bucket padding repeats the last real position."""
+    from gemma4_neuron.torch_ops import prefill_padding_mask
+
+    pos = torch.tensor([7, 8, 9, 10, 10, 10, 10, 10], dtype=torch.int32)
+    assert prefill_padding_mask(pos).tolist() == [True] * 4 + [False] * 4
+    assert prefill_padding_mask(torch.arange(5)).all()  # no padding
+    assert prefill_padding_mask(torch.tensor([0, 0, 0])).tolist() == [
+        True,
+        False,
+        False,
+    ]
+
+
+def test_bucket_padding_rows_take_no_expert(case, monkeypatch):
+    """Task 048 regression. A 20-token prompt in a 512-token bucket: the padding rows (token 0 at the last real
+    position, as neuron_model_runner pads) must reach the experts with zero affinities, so they take no moe_cte block.
+    Routed like real rows they filled hundreds of blocks next to the real tokens' blocks, and on trn2 the real rows'
+    expert output then changed from run to run (greedy " A A A ..." on prompt 0). The real rows' logits must not move."""
+    import gemma4_neuron.moe as moe_mod
+
+    seen = []
+    real = moe_mod.geglu_experts_torch
+
+    def spy(x, gate_up, down, affinities):
+        seen.append(affinities.detach().clone())
+        return real(x, gate_up, down, affinities)
+
+    monkeypatch.setattr(moe_mod, "geglu_experts_torch", spy)
+    ids, n_real, n_pad = case["ids"], 20, 12
+    model = _our_model(case["ckpt"])
+    _bind_cache(model)
+    padded = torch.cat([ids[:n_real], torch.zeros(n_pad, dtype=ids.dtype)])
+    pos = torch.cat(
+        [
+            torch.arange(n_real, dtype=torch.int32),
+            torch.full((n_pad,), n_real - 1, dtype=torch.int32),
+        ]
+    )
+    meta = _meta(model, pos, n_real, decode=False)
+    for m in meta.values():
+        m["slot_mapping"] = torch.cat(
+            [m["slot_mapping"][:n_real], torch.full((n_pad,), -1, dtype=torch.int64)]
+        )
+    got = model(
+        padded, pos, attn_metadata=meta, sampling_positions=torch.arange(n_real)
+    ).float()
+    assert len(seen) == len(LAYER_TYPES)
+    for aff in seen:
+        assert ((aff[:n_real] != 0).sum(-1) == TOP_K).all()
+        assert (aff[n_real:] == 0).all()
+    torch.testing.assert_close(got, case["ref"][:n_real], **TOL)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Negative controls
 # ---------------------------------------------------------------------------------------------------------------
@@ -406,8 +460,8 @@ def test_negative_router_on_normed_input(case, monkeypatch):
 
     real = moe_mod.Gemma4MoE.forward
 
-    def normed(self, residual, expert_input, is_prefill):
-        return real(self, expert_input, expert_input, is_prefill)
+    def normed(self, residual, expert_input, is_prefill, positions=None):
+        return real(self, expert_input, expert_input, is_prefill, positions)
 
     monkeypatch.setattr(moe_mod.Gemma4MoE, "forward", normed)
     _assert_far(_our_model(case["ckpt"]), case)
@@ -424,7 +478,7 @@ def test_negative_single_post_ffn_norm(case, monkeypatch):
     """post_ffn_1(dense + experts) (one norm over the sum) instead of post_ffn_1(dense) + post_ffn_2(experts)."""
     import gemma4_neuron.model as model_mod
 
-    def wrong(self, residual, is_prefill):
+    def wrong(self, residual, is_prefill, positions=None):
         dense = self.mlp(
             residual,
             is_prefill=is_prefill,

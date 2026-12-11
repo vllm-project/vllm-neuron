@@ -1098,7 +1098,10 @@ class Gemma4DecoderLayer(nn.Module):
         return max_query_len <= decode_token_threshold
 
     def _dense_and_experts(
-        self, residual: torch.Tensor, is_prefill: bool
+        self,
+        residual: torch.Tensor,
+        is_prefill: bool,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``post_ffn_1(mlp(pre_ffn(x))) + post_ffn_2(experts(pre_ffn_2(x), router(x)))`` (Gemma 4 MoE layers).
 
@@ -1119,7 +1122,10 @@ class Gemma4DecoderLayer(nn.Module):
             collectives=False,
         )
         experts = self.moe(
-            x, self.pre_feedforward_layernorm_2(x), is_prefill=is_prefill
+            x,
+            self.pre_feedforward_layernorm_2(x),
+            is_prefill=is_prefill,
+            positions=positions,
         )
         hidden = dense.shape[-1]
         both = torch.cat([dense, experts.to(dense.dtype)], dim=-1)
@@ -1173,7 +1179,9 @@ class Gemma4DecoderLayer(nn.Module):
         # MLP with fused pre-norm + post norm + residual fused
         residual = hidden_states
         if self.moe is not None:
-            hidden_states = self._dense_and_experts(residual, is_prefill=not is_decode)
+            hidden_states = self._dense_and_experts(
+                residual, is_prefill=not is_decode, positions=positions
+            )
             hidden_states = residual + self.post_feedforward_layernorm(hidden_states)
         elif self.norm_offset:
             # Gemma 3: the pre-FFN norm stays in torch. Its 1 + w weight is float32, and the MLP kernel would apply

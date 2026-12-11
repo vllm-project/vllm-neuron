@@ -53,6 +53,7 @@ from .torch_ops import (
     moe_router_torch,
     pack_expert_down,
     pack_expert_gate_up,
+    prefill_padding_mask,
 )
 
 logger = logging.getLogger(__name__)
@@ -278,17 +279,25 @@ class Gemma4MoE(nn.Module):
         residual: torch.Tensor,
         expert_input: torch.Tensor,
         is_prefill: bool,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """This rank's partial expert output ``[T, H]``.
 
         ``residual``: the raw residual (router input), ``expert_input``: ``pre_feedforward_layernorm_2(residual)``; both
-        hold every token (the layer all-gathers the prefill shard first). Bucket padding rows are routed like real rows:
-        each row's output depends only on that row, and the blockwise mapping has slots for every row, so padding costs
-        compute but cannot change a real row. A NaN row (garbage in unused padding) gets zero affinities: NaN != 0
-        would route it to every expert and overflow the blockwise mapping.
+        hold every token (the layer all-gathers the prefill shard first). ``positions``: ``[T]`` positions of those
+        tokens (prefill).
+
+        Prefill bucket padding rows get zero affinities (``prefill_padding_mask``), so they take no expert block, as
+        the plugin's gpt-oss model does with ``padding_mask``. Routed like real rows, the hundreds of identical padding
+        rows of a short prompt fill blocks that the ``moe_cte`` kernel runs next to the real tokens' blocks, and on
+        trn2 that made the real rows' expert output change from run to run (Task 048). A NaN row (garbage in unused
+        padding) also gets zero affinities: NaN != 0 would route it to every expert and overflow the blockwise mapping.
         """
         affinities, expert_index = self.route(residual)
         affinities = torch.where(affinities == affinities, affinities, 0.0)
+        if is_prefill and positions is not None:
+            real = prefill_padding_mask(positions.reshape(-1))
+            affinities = affinities * real.to(affinities.dtype).unsqueeze(1)
         x = expert_input.to(self.dtype)
         if self.padded_hidden_size > self.hidden_size:
             x = nn.functional.pad(x, (0, self.padded_hidden_size - self.hidden_size))

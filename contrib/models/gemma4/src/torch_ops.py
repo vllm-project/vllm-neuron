@@ -545,6 +545,19 @@ def moe_router_torch(
     return weights, torch.cat(indices, dim=-1).to(torch.int32).contiguous()
 
 
+def prefill_padding_mask(positions: torch.Tensor) -> torch.Tensor:
+    """``[T]`` bool, True for the real tokens of a prefill step, False for bucket padding.
+
+    The vLLM-Neuron runner pads a prefill step to its token bucket with token 0 at the position of the last real token
+    (``neuron_model_runner`` keeps padding positions at or below the last real one), and real positions strictly
+    increase. A row is padding when its position repeats the previous row's. This needs no ``argmax`` (whose choice
+    among equal maxima is not guaranteed on device) and no host-side count.
+    """
+    same = positions[1:] == positions[:-1]
+    first = torch.zeros(1, dtype=torch.bool, device=positions.device)
+    return torch.logical_not(torch.cat([first, same]))
+
+
 def expert_activation(gate: torch.Tensor) -> torch.Tensor:
     """Expert gate activation: ``gelu_pytorch_tanh`` (written out; float32, as in ``geglu_mlp_torch``)."""
     return gelu_tanh(gate.float())
