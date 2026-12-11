@@ -4,6 +4,9 @@
 #: The module of each Neuron KV connector class.
 NEURON_CONNECTOR_MODULES = {
     "NeuronNixlConnector": "vllm_neuron.vllm.kv_connector.neuron_nixl_connector",
+    "NeuronMooncakeConnector": (
+        "vllm_neuron.vllm.kv_connector.neuron_mooncake_connector"
+    ),
     "NeuronDecodeBenchConnector": (
         "vllm_neuron.vllm.kv_connector.neuron_decode_bench_connector"
     ),
