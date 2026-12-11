@@ -264,7 +264,7 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | Gemma 3 12B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Failed to compile before this change (MLP fallback not traceable); fixed in this change, see re-test | Not tested | Not tested |
+| Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (decode MLP uses a traceable PyTorch GELU: hidden size 1152 is outside the NKI MLP kernel tiling) | Not tested | Not tested |
 | Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 4 E2B / E4B, any instance | Not supported (rejected at load: KV sharing, per-layer input embeddings) | Not supported | Not supported |
@@ -317,8 +317,9 @@ at a time so that decode runs at an odd batch; the first 48 (Gemma 4) or 64 (Gem
 | Gemma 3 12B | Gemma 3 configuration, head_dim 256 NKI decode (default) | 576/576 | 0.000 |
 | Gemma 3 4B | Gemma 3 configuration, head_dim 256 NKI decode (default) | 574/576 | 0.25 |
 | Gemma 3 27B | Gemma 3 configuration (head_dim 128: PyTorch attention) | 574/576 | 0.25 |
+| Gemma 3 1B | Gemma 3 configuration with `--hf-overrides`, head_dim 256 NKI decode (default) | 571/576 | 0.25 |
 
-The Gemma 3 4B and 27B disagreements are near-ties (margin 0.25 or less).
+The Gemma 3 1B, 4B and 27B disagreements are near-ties (margin 0.25 or less).
 
 **Trn3** (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2), same method and prompts:
 
@@ -418,13 +419,16 @@ full-attention layers):
 
 Cold engine start: 351 to 371 s.
 
-### Gemma 3 4B and 27B, vLLM Neuron 0.32 (SDK 2.34)
+### Gemma 3 1B, 4B and 27B, vLLM Neuron 0.32 (SDK 2.34)
 
 Gemma 3 configuration as for 12B (`--max-model-len 8192`, `--max-num-seqs 8`, `num_seqs_buckets` [1, 4, 8]), default settings
-(4B: head_dim 256 NKI decode on every layer; 27B: head_dim 128, PyTorch attention), 1024 / 128:
+(1B and 4B: head_dim 256 NKI decode on every layer; 27B: head_dim 128, PyTorch attention; 1B also needs
+`--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'`), 1024 / 128:
 
 | Model | c | tok/s | TPOT p50 | Cold engine start |
 |---|---|---:|---:|---:|
+| Gemma 3 1B | 1 | 83.0 | 7.6 ms | 260 s |
+| Gemma 3 1B | 8 | 197.1 | 25.0 ms | |
 | Gemma 3 4B | 1 | 58.0 | 12.4 ms | 391 s |
 | Gemma 3 4B | 8 | 163.0 | 32.3 ms | |
 | Gemma 3 27B | 1 | 21.5 | 39.4 ms | 581 s |
