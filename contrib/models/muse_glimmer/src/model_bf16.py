@@ -201,8 +201,10 @@ class MuseGlimmerAttention(nn.Module):
 
     def _qk_gammas(self, device):
         # <-- MUSE: weight-less Q/K norm. K gamma 1; Q gamma = full softmax scale.
+        # Q gamma stays fp32: in bf16, 3.87 / sqrt(128) = 0.342063 rounds to 0.341797,
+        # which scales every attention score 0.08 % low.
         q = torch.full(
-            (1, self.head_dim), self.q_gamma_value, dtype=self.dtype, device=device
+            (1, self.head_dim), self.q_gamma_value, dtype=torch.float32, device=device
         )
         k = torch.ones((1, self.head_dim), dtype=self.dtype, device=device)
         return q, k
