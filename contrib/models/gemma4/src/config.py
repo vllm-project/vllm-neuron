@@ -94,6 +94,9 @@ class LayerGeometry(NamedTuple):
     k_eq_v: bool  # V reuses K (no v_proj in the checkpoint)
     v_norm: bool  # scale-free RMSNorm on V
     scaling: float  # softmax scale on Q.K
+    intermediate_size: int  # MLP width (Gemma 4 E2B: doubled on the KV-shared layers)
+    kv_shared: bool  # computes Q only and attends over the K/V of ``kv_source_layer``
+    kv_source_layer: int  # layer whose K/V (and cache) this layer uses; the layer itself unless kv_shared
 
 
 # Fields only Gemma 3 sets. The Gemma 4 path never reads them from the HF config, so its graph cannot change.
@@ -132,11 +135,19 @@ class Gemma4Config:
     # Per-layer type list: "sliding_attention" or "full_attention"
     layer_types: list[str] = field(default_factory=list)
 
-    # Per-layer input embeddings (PLE). The 31B checkpoint sets these to 0 or None;
-    # the PLE path in model.py is not used by it and is not tested.
+    # Gemma 4 E2B / E4B. All three are off (0 / False) in the 31B checkpoint and in every Gemma 3 config.
+    # Per-layer input embeddings (PLE): a second embedding table of num_layers * hidden_size_per_layer_input
+    # columns, plus a gated per-layer residual after the MLP.
     hidden_size_per_layer_input: int | None = 0
     vocab_size_per_layer_input: int | None = None
+    # KV sharing: the last num_kv_shared_layers layers project Q only and attend over the K/V of the last
+    # earlier layer of the same type (``kv_source_layer``).
     num_kv_shared_layers: int | None = 0
+    # E2B: the MLP of the KV-shared layers is twice as wide.
+    use_double_wide_mlp: bool = False
+    # Layer count of the checkpoint, set when GEMMA4_NUM_LAYERS truncates the model: the PLE tensors are packed
+    # per layer, so the loader keeps the first num_hidden_layers slices of them.
+    checkpoint_num_hidden_layers: int | None = None
 
     # RoPE parameters per layer type
     rope_parameters: dict = field(
@@ -318,7 +329,56 @@ class Gemma4Config:
                 if self.query_pre_attn_scalar is None
                 else float(self.query_pre_attn_scalar) ** -0.5
             ),
+            intermediate_size=self.get_layer_intermediate_size(layer_idx),
+            kv_shared=self.is_kv_shared_layer(layer_idx),
+            kv_source_layer=self.kv_source_layer(layer_idx),
         )
+
+    # -- KV sharing (Gemma 4 E2B / E4B) --
+
+    @property
+    def first_kv_shared_layer_idx(self) -> int:
+        """Index of the first KV-shared layer; ``num_hidden_layers`` when no layer shares (31B, Gemma 3).
+
+        Counted from the checkpoint's layer count, so a GEMMA4_NUM_LAYERS truncation keeps the sharing pattern of
+        the layers it keeps.
+        """
+        shared = self.num_kv_shared_layers or 0
+        if shared <= 0:
+            return self.num_hidden_layers
+        total = self.checkpoint_num_hidden_layers or self.num_hidden_layers
+        return total - shared
+
+    def is_kv_shared_layer(self, layer_idx: int) -> bool:
+        first = self.first_kv_shared_layer_idx
+        return 0 < first <= layer_idx
+
+    def kv_source_layer(self, layer_idx: int) -> int:
+        """Layer whose K/V ``layer_idx`` attends over: itself, or for a KV-shared layer the last layer of the same
+        type before the first shared layer (transformers ``Gemma4TextAttention.store_full_length_kv``)."""
+        if not self.is_kv_shared_layer(layer_idx):
+            return layer_idx
+        layer_type = self.layer_types[layer_idx]
+        first = self.first_kv_shared_layer_idx
+        for j in range(first - 1, -1, -1):
+            if self.layer_types[j] == layer_type:
+                return j
+        raise ValueError(
+            f"KV-shared layer {layer_idx} ({layer_type}) has no earlier {layer_type} layer to read K/V from"
+        )
+
+    def stores_shared_kv(self, layer_idx: int) -> bool:
+        """True for the layers whose K/V the KV-shared layers read."""
+        return any(
+            self.kv_source_layer(j) == layer_idx
+            for j in range(self.first_kv_shared_layer_idx, self.num_hidden_layers)
+        )
+
+    def get_layer_intermediate_size(self, layer_idx: int) -> int:
+        """MLP width; E2B doubles it on the KV-shared layers (transformers ``Gemma4TextMLP``)."""
+        if self.use_double_wide_mlp and self.is_kv_shared_layer(layer_idx):
+            return 2 * self.intermediate_size
+        return self.intermediate_size
 
     def get_layer_head_dim(self, layer_idx: int) -> int:
         if self.layer_types[layer_idx] == "full_attention":
@@ -328,7 +388,11 @@ class Gemma4Config:
     def get_layer_num_kv_heads(self, layer_idx: int) -> int:
         if self.layer_types[layer_idx] == "full_attention":
             v = self.num_global_key_value_heads
-            return v if v is not None else self.num_key_value_heads
+            # transformers applies num_global_key_value_heads only together with attention_k_eq_v (31B,
+            # 26B-A4B); E2B / E4B global layers keep num_key_value_heads.
+            if v is None or (not self.is_gemma3 and not self.attention_k_eq_v):
+                return self.num_key_value_heads
+            return v
         return self.num_key_value_heads
 
     def get_layer_rope_theta(self, layer_idx: int) -> float:
@@ -387,19 +451,12 @@ def unsupported_gemma4_reasons(hf_config) -> list[str]:
             f"MoE (enable_moe_block={cfg.get('enable_moe_block')!r}, num_experts={cfg.get('num_experts')!r}): "
             "the mixture-of-experts block is not implemented"
         )
-    if (cfg.get("num_kv_shared_layers") or 0) > 0:
+    # KV sharing, per-layer input embeddings and the double-width MLP (E2B / E4B) are implemented.
+    shared = cfg.get("num_kv_shared_layers") or 0
+    layers = cfg.get("num_hidden_layers") or 0
+    if shared and layers and shared >= layers:
         reasons.append(
-            f"KV sharing (num_kv_shared_layers={cfg['num_kv_shared_layers']}): the last layers reuse the KV cache "
-            "of earlier layers, which is not implemented"
-        )
-    if (cfg.get("hidden_size_per_layer_input") or 0) > 0:
-        reasons.append(
-            f"per-layer input embeddings (hidden_size_per_layer_input={cfg['hidden_size_per_layer_input']}): "
-            "the PLE path is not validated"
-        )
-    if cfg.get("use_double_wide_mlp"):
-        reasons.append(
-            "use_double_wide_mlp=True: the double-width MLP layers are not implemented"
+            f"KV sharing with num_kv_shared_layers={shared} >= num_hidden_layers={layers}: no layer computes K/V"
         )
     return reasons
 
@@ -416,12 +473,19 @@ def _model_type(hf_config) -> str | None:
 
 
 def _apply_layer_override(values: dict) -> None:
-    """Debug override: limit num_hidden_layers via the GEMMA4_NUM_LAYERS env var (both families)."""
+    """Debug override: limit num_hidden_layers via the GEMMA4_NUM_LAYERS env var (both families).
+
+    The checkpoint's layer count is kept in ``checkpoint_num_hidden_layers``: KV sharing is counted from it (a
+    truncation to fewer layers than the first shared layer has no shared layer), and the PLE loaders keep the first
+    ``num_hidden_layers`` per-layer slices of the packed PLE tensors.
+    """
     override_layers = os.environ.get("GEMMA4_NUM_LAYERS")
     if override_layers is not None:
-        values["num_hidden_layers"] = int(override_layers)
+        n = int(override_layers)
+        values.setdefault(
+            "checkpoint_num_hidden_layers", values.get("num_hidden_layers")
+        )
+        values["num_hidden_layers"] = n
         # Truncate layer_types to match.
         if "layer_types" in values:
-            values["layer_types"] = values["layer_types"][: int(override_layers)]
-        # Disable PLE (its embedding dim depends on num_layers).
-        values["hidden_size_per_layer_input"] = 0
+            values["layer_types"] = values["layer_types"][:n]

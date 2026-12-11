@@ -7,9 +7,9 @@ This folder serves two Google model families from **one model definition**:
   tested on Trainium2. gemma-3-1b-it is published as `Gemma3ForCausalLM`; it can run here with
   `--hf-overrides '{"architectures": ["Gemma3ForConditionalGeneration"]}'` (see [Gemma 3 (text)](#gemma-3-text)).
 
-Other Gemma 4 checkpoints (gemma-4-E2B-it, gemma-4-E4B-it, gemma-4-26B-A4B-it) are **not supported**: they use KV sharing across
-layers, per-layer input embeddings or a mixture-of-experts block, which this definition does not implement. The factory rejects
-them at load with the reason.
+gemma-4-E4B-it and gemma-4-E2B-it (KV sharing across the last layers, per-layer input embeddings, and on E2B a double-width MLP
+on the KV-shared layers) are implemented and match Hugging Face on CPU (see [Testing](#testing)); they are **not yet tested on
+Trainium**. gemma-4-26B-A4B-it (mixture-of-experts block) is **not supported**: the factory rejects it at load with the reason.
 
 `Gemma3ForCausalLM` is **not** registered by this package. That architecture (for example rnj-1) stays with
 [contrib/models/gemma3](../gemma3/README.md), and both packages can be installed together.
@@ -267,7 +267,7 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (decode MLP uses a traceable PyTorch GELU: hidden size 1152 is outside the NKI MLP kernel tiling) | Not tested | Not tested |
 | Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 4 E2B / E4B, any instance | Not supported (rejected at load: KV sharing, per-layer input embeddings) | Not supported | Not supported |
+| Gemma 4 E2B / E4B, any instance | Implemented, CPU parity with Hugging Face only; not tested on Trainium | Not tested | Not tested |
 | Gemma 4 26B-A4B, any instance | Not supported (rejected at load: MoE) | Not supported | Not supported |
 
 SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
@@ -295,7 +295,8 @@ Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested
 | NKI decode attention, head_dim 512 global layers (`GEMMA4_D512_DECODE=1`, default off) | ✅ Gemma 4 on 0.32 (compiles and serves; faster only at long contexts) |
 | Decode context buckets (`decode_context_length_buckets`) | ✅ Gemma 4 on 0.32 |
 | Gemma 3 text checkpoints | ✅ gemma-3-4b-it, gemma-3-12b-it, gemma-3-27b-it on 0.32 |
-| Gemma 4 MoE, KV sharing, per-layer input embeddings (26B-A4B, E2B, E4B) | ❌ rejected at load |
+| Gemma 4 KV sharing, per-layer input embeddings, double-width MLP (E2B, E4B) | ⚠️ implemented; CPU parity with Hugging Face (TP=1 and TP=2), not tested on Trainium |
+| Gemma 4 MoE (26B-A4B) | ❌ rejected at load |
 | FP8 KV cache | ❌ the plugin rejects `--kv-cache-dtype fp8` with prefix caching because segmented prefill cannot read a non-packed FP8 cache, and the packed layout is not implemented for this model |
 | FP8 weights (compressed-tensors checkpoints) | ❌ not implemented; see the TODO below |
 | Vision and audio inputs | ❌ |
@@ -550,13 +551,24 @@ VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -
 The Gemma 3 parity and config tests and the DMA-descriptor guard tests need only torch and transformers (no vLLM). The Gemma 3
 tests compare a small random Gemma 3 against the Hugging Face model in float32 (prefill logits and one decode step on a
 window-trimmed paged table), parse the four Hub configs, and check that the Gemma 4 path is unchanged. The variant tests check
-that the four Gemma 4 Hub configs are accepted (31B) or rejected with the reason (E2B, E4B, 26B-A4B), and the torch MLP fallback
-(explicit tanh GELU against `F.gelu(approximate="tanh")`, and which shapes take it):
+that the four Gemma 4 Hub configs are accepted (31B, E2B, E4B) or rejected with the reason (26B-A4B), that the E2B / E4B per-layer
+geometry (KV-sharing source layer, KV heads, MLP width) equals transformers' own layers, and the torch MLP fallback (explicit
+tanh GELU against `F.gelu(approximate="tanh")`, and which shapes take it):
 
 ```bash
 pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py \
     contrib/models/gemma4/test/unit/test_variants_and_mlp_cpu.py \
     contrib/models/gemma4/test/unit/test_dma_descriptor_guard.py -v
+```
+
+`test_e_variants_model_cpu.py` runs `model.py` itself (TP=1, vLLM Neuron CPU mode) on a small random E4B-like and E2B-like
+config (10 layers, the last 4 KV-shared, per-layer input embeddings, window 8) loaded through `load_weights` from a Hub-layout
+safetensors file, with the KV cache from `get_kv_spec` / `bind_kv_cache`. It compares prefill logits of every position, a
+chunked prefill and one decode step on a window-trimmed paged table against Hugging Face `Gemma4ForCausalLM` in float32, and
+checks that dropping KV sharing, using the wrong source layer, or dropping the per-layer inputs moves the logits far off:
+
+```bash
+VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_e_variants_model_cpu.py -v
 ```
 
 The NKI decode-attention tests run the kernels on the NKI CPU simulator (target trn2) against the model's own PyTorch decode math.

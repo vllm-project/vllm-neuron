@@ -238,12 +238,16 @@ def prefill_attention_torch(q, k, v, groups, scaling, sliding_window, dtype):
 # (gemma-3-1b-it): ``model.``.
 TEXT_PREFIX_CANDIDATES = ("model.language_model.", "language_model.model.", "model.")
 
-# Parameters of the multimodal checkpoints that are never loaded (text decoder only).
+# Parameters of the multimodal checkpoints that are never loaded (text decoder only). Gemma 4 E2B / E4B also ship an
+# audio tower and the vision / audio embedders.
 VISION_PREFIXES = (
     "vision_tower.",
     "multi_modal_projector.",
     "model.vision_tower.",
     "model.multi_modal_projector.",
+    "model.audio_tower.",
+    "model.embed_audio.",
+    "model.embed_vision.",
 )
 
 # Our parameter names of every RMSNorm weight that carries Gemma 3's ``1 + w`` (folded at load).
@@ -277,27 +281,38 @@ def text_weight_mappings(
     k_eq_v_layers=(),
     layer_scalar: bool = True,
     per_layer_input: bool = False,
+    kv_shared_layers=(),
 ) -> dict:
     """``{our parameter name: checkpoint key(s)}`` for the text decoder.
 
     Q/K/V map to a 3-element list (fused by the QKV weight loader). Layers in ``k_eq_v_layers`` have no
     v_proj (Gemma 4 global layers) and reuse k_proj. The LM head is tied to the embedding.
+
+    Gemma 4 E2B / E4B: layers in ``kv_shared_layers`` load only q_proj (``q_proj_weight``) and q_norm; the
+    checkpoint's k_proj / v_proj / k_norm of those layers are not used (as in transformers). ``per_layer_input``
+    maps the PLE weights.
     """
     mappings = dict()
     k_eq_v_layers = set(k_eq_v_layers)
+    kv_shared_layers = set(kv_shared_layers)
     for layer_id in range(num_layers):
         src = f"{prefix}layers.{layer_id}"
         target_prefix = f"model.layers.{layer_id}"
 
-        qkv_sources = [
-            f"{src}.self_attn.q_proj.weight",
-            f"{src}.self_attn.k_proj.weight",
-        ]
-        if layer_id in k_eq_v_layers:
-            qkv_sources.append(f"{src}.self_attn.k_proj.weight")
+        if layer_id in kv_shared_layers:
+            mappings[f"{target_prefix}.self_attn.q_proj_weight"] = (
+                f"{src}.self_attn.q_proj.weight"
+            )
         else:
-            qkv_sources.append(f"{src}.self_attn.v_proj.weight")
-        mappings[f"{target_prefix}.self_attn.qkv_proj_weight"] = qkv_sources
+            qkv_sources = [
+                f"{src}.self_attn.q_proj.weight",
+                f"{src}.self_attn.k_proj.weight",
+            ]
+            if layer_id in k_eq_v_layers:
+                qkv_sources.append(f"{src}.self_attn.k_proj.weight")
+            else:
+                qkv_sources.append(f"{src}.self_attn.v_proj.weight")
+            mappings[f"{target_prefix}.self_attn.qkv_proj_weight"] = qkv_sources
         mappings[f"{target_prefix}.self_attn.o_proj_weight"] = (
             f"{src}.self_attn.o_proj.weight"
         )
@@ -305,9 +320,10 @@ def text_weight_mappings(
         mappings[f"{target_prefix}.self_attn.q_norm.weight"] = (
             f"{src}.self_attn.q_norm.weight"
         )
-        mappings[f"{target_prefix}.self_attn.k_norm.weight"] = (
-            f"{src}.self_attn.k_norm.weight"
-        )
+        if layer_id not in kv_shared_layers:
+            mappings[f"{target_prefix}.self_attn.k_norm.weight"] = (
+                f"{src}.self_attn.k_norm.weight"
+            )
 
         for norm in (
             "input_layernorm",
@@ -329,21 +345,23 @@ def text_weight_mappings(
             mappings[f"{target_prefix}.layer_scalar"] = f"{src}.layer_scalar"
 
         if per_layer_input:
-            for name in (
-                "per_layer_input_gate",
-                "per_layer_projection",
-                "post_per_layer_input_norm",
-            ):
-                mappings[f"{target_prefix}.{name}.weight"] = f"{src}.{name}.weight"
+            for name in ("per_layer_input_gate", "per_layer_projection"):
+                mappings[f"{target_prefix}.{name}_weight"] = f"{src}.{name}.weight"
+            mappings[f"{target_prefix}.post_per_layer_input_norm.weight"] = (
+                f"{src}.post_per_layer_input_norm.weight"
+            )
 
     mappings["model.embed_tokens.weight"] = f"{prefix}embed_tokens.weight"
     if per_layer_input:
-        for name in (
-            "embed_tokens_per_layer",
-            "per_layer_model_projection",
-            "per_layer_projection_norm",
-        ):
-            mappings[f"model.{name}.weight"] = f"{prefix}{name}.weight"
+        mappings["model.embed_tokens_per_layer.weight"] = (
+            f"{prefix}embed_tokens_per_layer.weight"
+        )
+        mappings["model.per_layer_model_projection_weight"] = (
+            f"{prefix}per_layer_model_projection.weight"
+        )
+        mappings["model.per_layer_projection_norm.weight"] = (
+            f"{prefix}per_layer_projection_norm.weight"
+        )
     mappings[FINAL_NORM] = f"{prefix}norm.weight"
     mappings["lm_head.weight"] = f"{prefix}embed_tokens.weight"
     return mappings

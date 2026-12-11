@@ -7,6 +7,9 @@ Layers repeat five sliding-window layers and one global layer:
   - global: head_dim 512, 4 KV heads, V = K (no v_proj in the checkpoint), partial RoPE
     (25% of the dims are rotated), RoPE theta 1e6
 
+Gemma 4 E2B / E4B add KV sharing (the last layers attend over the K/V of an earlier layer of the same type), per-layer
+input embeddings (PLE) and, on E2B, a double-width MLP on the KV-shared layers; see README.md in this folder.
+
 Other features of the architecture:
   - QK normalization (RMSNorm) after the projection; V normalization (RMSNorm without scale)
   - layer_scalar per layer (learned multiplicative factor)
@@ -40,6 +43,7 @@ from vllm_neuron import envs
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
     fused_qkv_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
@@ -62,10 +66,12 @@ from .torch_ops import (  # noqa: F401  (re-exported names)
     Gemma4RotaryEmbedding,
     Gemma4VNorm,
     apply_rotary_pos_emb,
+    _apply_rotary_emb as apply_rotary_emb,
     bf16_rounded_embed_scale,
     detect_text_prefix,
     fold_norm_offset,
     geglu_mlp_torch,
+    gelu_tanh,
     is_offset_norm,
     manual_sdpa,
     mlp_kernel_fits,
@@ -157,6 +163,17 @@ class Gemma4Attention(nn.Module):
         self.num_key_value_heads = geo.num_kv_heads
         self.is_global = config.is_global_layer(layer_idx)
         self.k_eq_v = geo.k_eq_v
+        self.layer_type = geo.layer_type
+
+        # KV sharing (Gemma 4 E2B / E4B): a shared layer projects Q only and attends over the K/V of
+        # ``kv_source_layer`` (same layer type, so same geometry). It has no cache of its own: bind_kv_cache gives it
+        # the source's buffer, and every attention-metadata lookup uses the source's name (the runner builds
+        # metadata only for layers in get_kv_spec). The source publishes its post-norm, post-RoPE K/V and its
+        # cache-write token in the per-forward ``shared_kv`` dict (see Gemma4Model.forward).
+        self.kv_shared = geo.kv_shared
+        self.kv_source_layer = geo.kv_source_layer
+        self.stores_shared_kv = config.stores_shared_kv(layer_idx)
+        self.attn_layer_name = f"layers.{self.kv_source_layer}.self_attn"
 
         # Gemma 4 uses scaling = 1.0 (no 1/sqrt(head_dim) factor on the query); Gemma 3 uses
         # query_pre_attn_scalar ** -0.5.
@@ -190,9 +207,15 @@ class Gemma4Attention(nn.Module):
             self.num_attention_heads * self.head_dim
         ) // self.world_size
 
-        self.qkv_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
-        )
+        if self.kv_shared:
+            # Q only: the checkpoint's k_proj / v_proj / k_norm of a shared layer are unused (as in transformers).
+            self.q_proj_weight = nn.Parameter(
+                torch.empty(self.hidden_size, q_size, dtype=self.dtype)
+            )
+        else:
+            self.qkv_proj_weight = nn.Parameter(
+                torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
+            )
         self.o_proj_weight = nn.Parameter(
             torch.empty(o_proj_in_features, self.hidden_size, dtype=self.dtype)
         )
@@ -209,16 +232,22 @@ class Gemma4Attention(nn.Module):
             norm_dtype,
             fp32_scale=config.norm_offset,
         )
-        self.k_norm = Gemma4RMSNorm(
-            self.head_dim,
-            config.rms_norm_eps,
-            norm_dtype,
-            fp32_scale=config.norm_offset,
+        self.k_norm = (
+            None
+            if self.kv_shared
+            else Gemma4RMSNorm(
+                self.head_dim,
+                config.rms_norm_eps,
+                norm_dtype,
+                fp32_scale=config.norm_offset,
+            )
         )
 
         # V norm (without learnable weight); Gemma 3 has none
         self.v_norm = (
-            Gemma4VNorm(self.head_dim, config.rms_norm_eps) if geo.v_norm else None
+            Gemma4VNorm(self.head_dim, config.rms_norm_eps)
+            if geo.v_norm and not self.kv_shared
+            else None
         )
 
         # Sliding window: only for SWA layers, global layers use full context
@@ -299,17 +328,28 @@ class Gemma4Attention(nn.Module):
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
-        set_weight_loader(
-            self.qkv_proj_weight,
-            fused_qkv_weight_loader(
-                q_size=self.q_size,
-                kv_size=self.kv_size,
-                shard_dim=1,
-                num_shards=self.world_size,
-                is_storage_transposed=True,
-                num_kv_replicas=self.num_kv_replicas,
-            ),
-        )
+        if self.kv_shared:
+            set_weight_loader(
+                self.q_proj_weight,
+                sharding_weight_loader(
+                    shard_dim=1,
+                    shard_size=self.q_size,
+                    num_shards=self.world_size,
+                    is_storage_transposed=True,
+                ),
+            )
+        else:
+            set_weight_loader(
+                self.qkv_proj_weight,
+                fused_qkv_weight_loader(
+                    q_size=self.q_size,
+                    kv_size=self.kv_size,
+                    shard_dim=1,
+                    num_shards=self.world_size,
+                    is_storage_transposed=True,
+                    num_kv_replicas=self.num_kv_replicas,
+                ),
+            )
         set_weight_loader(
             self.o_proj_weight,
             sharding_weight_loader(
@@ -354,14 +394,63 @@ class Gemma4Attention(nn.Module):
         """
         return manual_sdpa(q, k, v, attn_mask, self.scaling)
 
+    def _project_qkv(self, hidden_states: torch.Tensor, positions: torch.Tensor):
+        """Q, K, V ``[heads, T, Dh]`` after QK norm, V norm and RoPE. K and V are None on a KV-shared layer."""
+        tokens = hidden_states.shape[0]
+        if self.kv_shared:
+            q = torch.matmul(hidden_states, self.q_proj_weight)
+            k = v = None
+        else:
+            qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
+            q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+            k = k.view(
+                tokens, self.num_key_value_heads_per_rank, self.head_dim
+            ).transpose(0, 1)
+            v = v.view(
+                tokens, self.num_key_value_heads_per_rank, self.head_dim
+            ).transpose(0, 1)
+            k = self.k_norm(k)
+            # V Normalization (operates on dim=-1, works directly on 3D); not in Gemma 3
+            if self.v_norm is not None:
+                v = self.v_norm(v)
+        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim).transpose(
+            0, 1
+        )
+        q = self.q_norm(q)
+        # RoPE (per-layer, possibly partial). A shared layer uses its own RoPE, which equals the source's (same
+        # layer type); K arrives already rotated.
+        cos, sin = self.rotary_emb(
+            positions, device=hidden_states.device, dtype=hidden_states.dtype
+        )
+        if k is None:
+            q = apply_rotary_emb(q, cos.unsqueeze(0), sin.unsqueeze(0))
+        else:
+            q, k = self._apply_partial_rotary(q, k, cos, sin)
+        return q, k, v
+
+    def _publish_shared_kv(self, shared_kv, k, v, token):
+        """Source layer: hand this step's K/V and the cache-write token to the KV-shared layers of its type."""
+        if self.stores_shared_kv and shared_kv is not None:
+            shared_kv[self.layer_type] = (k, v, token)
+
+    def _source_kv(self, shared_kv):
+        """KV-shared layer: the source layer's ``(k, v, token)`` of this step."""
+        if shared_kv is None or self.layer_type not in shared_kv:
+            raise RuntimeError(
+                f"layer {self.layer_idx} shares the KV of layer {self.kv_source_layer}, which has not run in this "
+                "forward"
+            )
+        return shared_kv[self.layer_type]
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         attn_metadata: object | None = None,
+        shared_kv: dict | None = None,
     ):
-        layer_name = f"layers.{self.layer_idx}.self_attn"
+        layer_name = self.attn_layer_name
         max_query_len = attn_metadata[layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
 
@@ -371,6 +460,7 @@ class Gemma4Attention(nn.Module):
                 positions,
                 position_embeddings,
                 attn_metadata,
+                shared_kv=shared_kv,
             )
         else:
             if self.world_size > 1:
@@ -381,6 +471,7 @@ class Gemma4Attention(nn.Module):
                 positions,
                 position_embeddings,
                 attn_metadata,
+                shared_kv=shared_kv,
             )
 
     # -- Prefill path --
@@ -394,60 +485,8 @@ class Gemma4Attention(nn.Module):
             self.kv_flat[half:].view(n, h, bs, d),
         )
 
-    def forward_prefill(
-        self,
-        hidden_states: torch.Tensor,
-        positions: torch.LongTensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        attn_metadata: object | None = None,
-    ) -> torch.Tensor:
-        if attn_metadata is None:
-            return torch.zeros_like(hidden_states)
-
-        hidden_states = hidden_states.to(self.dtype)
-        tokens, hidden = hidden_states.shape
-
-        # Step 1: QKV projection (torch matmul)
-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
-
-        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
-
-        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )
-        k = k.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )
-        v = v.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )
-
-        # Step 2: QK Normalization (before RoPE)
-        q, k = self._apply_qk_norm(q, k)
-
-        # Step 3: V Normalization (operates on dim=-1, works directly on 3D); not in Gemma 3
-        if self.v_norm is not None:
-            v = self.v_norm(v)
-
-        # Step 4: Apply RoPE (per-layer, possibly partial)
-        cos, sin = self.rotary_emb(
-            positions, device=hidden_states.device, dtype=hidden_states.dtype
-        )
-        q, k = self._apply_partial_rotary(q, k, cos, sin)
-
-        # Step 5: Update KV Cache
-        layer_name = f"layers.{self.layer_idx}.self_attn"
-        slot_mapping = attn_metadata[layer_name]["slot_mapping"]
-        block_size = attn_metadata[layer_name]["block_size"]
-        block_table = attn_metadata[layer_name]["block_table_tensor"]
-        cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
-        kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
-
-        block_indices, position_indices = paged_slot_indices(
-            slot_mapping, block_size, self.cache_num_blocks
-        )
-
-        # Quantize K/V before writing to FP8 cache: fp8(clamp(tensor * scale))
+    def _cache_rows(self, k, v):
+        """K/V ``[heads, T, Dh]`` -> rows in the cache dtype (FP8 cache: fp8(clamp(tensor * scale)))."""
         if self.cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             k_flat = (
                 (k.reshape(-1, self.head_dim) * self.k_scale)
@@ -462,8 +501,15 @@ class Gemma4Attention(nn.Module):
         else:
             k_flat = k.reshape(-1, self.head_dim).to(self.cache_dtype)
             v_flat = v.reshape(-1, self.head_dim).to(self.cache_dtype)
+        return k_flat, v_flat
 
-        write_kv(
+    def _write_prefill_kv(self, k, v, meta, block_size):
+        """Step 5 of prefill: write this chunk's K/V into the paged cache."""
+        block_indices, position_indices = paged_slot_indices(
+            meta["slot_mapping"], block_size, self.cache_num_blocks
+        )
+        k_flat, v_flat = self._cache_rows(k, v)
+        return write_kv(
             self.kv_flat,
             k_flat,
             v_flat,
@@ -472,6 +518,39 @@ class Gemma4Attention(nn.Module):
             self.num_key_value_heads_per_rank,
             self.kv_dims,
         )
+
+    def forward_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+        attn_metadata: object | None = None,
+        shared_kv: dict | None = None,
+    ) -> torch.Tensor:
+        if attn_metadata is None:
+            return torch.zeros_like(hidden_states)
+
+        hidden_states = hidden_states.to(self.dtype)
+        tokens, hidden = hidden_states.shape
+
+        # Steps 1-4: QKV projection, QK norm, V norm, RoPE (Q only on a KV-shared layer)
+        q, k, v = self._project_qkv(hidden_states, positions)
+
+        layer_name = self.attn_layer_name
+        block_size = attn_metadata[layer_name]["block_size"]
+        block_table = attn_metadata[layer_name]["block_table_tensor"]
+        cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
+        kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
+
+        if self.kv_shared:
+            # This chunk's K/V from the source layer. The segmented path reads the source's cache, which the source
+            # wrote earlier in this graph: the read is of the same flat tensor after that in-place write, the same
+            # ordering the source's own segmented read relies on.
+            k, v, _ = self._source_kv(shared_kv)
+        else:
+            self._write_prefill_kv(k, v, attn_metadata[layer_name], block_size)
+            self._publish_shared_kv(shared_kv, k, v, None)
+
         k_cache_r, v_cache_r = self._kv_views()
 
         # Step 6: Attention
@@ -647,12 +726,16 @@ class Gemma4Attention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         attn_metadata: object,
+        shared_kv: dict | None = None,
     ):
         """Decode attention in PyTorch (head_dim 256 and 512 are above the 128 that the plugin's
         NKI attention kernels accept): QKV projection, QK norm, V norm, RoPE, KV write and
         block gather through the kernels in kv_write.py, then attention over the gathered blocks.
+
+        A KV-shared layer computes Q only, writes nothing, and reads the source layer's cache with the source's
+        write token, so its gather (or kernel) is ordered after the source's write of this step.
         """
-        layer_name = f"layers.{self.layer_idx}.self_attn"
+        layer_name = self.attn_layer_name
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
         block_size = attn_metadata[layer_name]["block_size"]
         max_blocks_per_seq = attn_metadata[layer_name]["max_blocks_per_seq"]
@@ -667,65 +750,28 @@ class Gemma4Attention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         nkh = self.num_key_value_heads_per_rank
 
-        # Step 1: QKV projection (torch matmul)
-        qkv = torch.matmul(hidden_states, self.qkv_proj_weight)
-        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        # Steps 1-4: QKV projection, QK norm, V norm, RoPE (Q only on a KV-shared layer)
+        q, k, v = self._project_qkv(hidden_states, positions)
 
-        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )  # [Nh, T, Dh]
-        k = k.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )  # [Nkv, T, Dh]
-        v = v.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(
-            0, 1
-        )  # [Nkv, T, Dh]
-
-        # Step 2: QK Normalization
-        q, k = self._apply_qk_norm(q, k)
-
-        # Step 3: V Normalization (operates on dim=-1, works directly on 3D); not in Gemma 3
-        if self.v_norm is not None:
-            v = self.v_norm(v)
-
-        # Step 4: RoPE (per-layer)
-        cos, sin = self.rotary_emb(
-            positions, device=hidden_states.device, dtype=hidden_states.dtype
-        )
-        q, k = self._apply_partial_rotary(q, k, cos, sin)
-
-        # Step 5: KV cache update
-        block_indices, position_indices = paged_slot_indices(
-            slot_mapping, block_size, self.cache_num_blocks
-        )
-
-        # Quantize K/V before writing to FP8 cache
-        if self.cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            k_flat = (
-                (k.reshape(-1, self.head_dim) * self.k_scale)
-                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                .to(self.cache_dtype)
-            )
-            v_flat = (
-                (v.reshape(-1, self.head_dim) * self.v_scale)
-                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-                .to(self.cache_dtype)
-            )
+        if self.kv_shared:
+            k, v, token = self._source_kv(shared_kv)
         else:
-            k_flat = k.reshape(-1, self.head_dim).to(self.cache_dtype)
-            v_flat = v.reshape(-1, self.head_dim).to(self.cache_dtype)
-
-        # Write the new rows, then gather the blocks this step attends to. Both go through kernels on
-        # the flat cache; the token orders the gather after the write.
-        token = write_kv(
-            self.kv_flat,
-            k_flat,
-            v_flat,
-            block_indices,
-            position_indices,
-            nkh,
-            self.kv_dims,
-        )
+            # Step 5: KV cache update. Write the new rows, then gather the blocks this step attends to. Both go
+            # through kernels on the flat cache; the token orders the gather after the write.
+            block_indices, position_indices = paged_slot_indices(
+                slot_mapping, block_size, self.cache_num_blocks
+            )
+            k_flat, v_flat = self._cache_rows(k, v)
+            token = write_kv(
+                self.kv_flat,
+                k_flat,
+                v_flat,
+                block_indices,
+                position_indices,
+                nkh,
+                self.kv_dims,
+            )
+            self._publish_shared_kv(shared_kv, k, v, token)
         if self._swa_decode_kernel_ok(q, tokens, S_decode, block_table):
             # NKI attention over the trimmed SWA frame or the full global table; mask built in the kernel.
             attn_output = self._swa_decode_kernel(
@@ -797,7 +843,7 @@ class Gemma4MLP(nn.Module):
     No bias on any projection.
     """
 
-    def __init__(self, config: Gemma4Config):
+    def __init__(self, config: Gemma4Config, layer_idx: int = 0):
         super().__init__()
 
         self.tp_group = get_tp_group()
@@ -805,7 +851,9 @@ class Gemma4MLP(nn.Module):
         self.rank = self.tp_group.rank_in_group
 
         self.hidden_size = config.hidden_size
-        self.intermediate_size_per_rank = config.intermediate_size // self.world_size
+        # Per layer: Gemma 4 E2B doubles the width on its KV-shared layers (use_double_wide_mlp).
+        intermediate_size = config.get_layer_intermediate_size(layer_idx)
+        self.intermediate_size_per_rank = intermediate_size // self.world_size
         self.prefill_mlp_chunks = _num_intermediate_chunks(
             self.intermediate_size_per_rank
         )
@@ -976,7 +1024,7 @@ class Gemma4DecoderLayer(nn.Module):
             config.hidden_size, config.rms_norm_eps, norm_dtype, **norm_kw
         )
         self.self_attn = Gemma4Attention(config, layer_idx=layer_idx)
-        self.mlp = Gemma4MLP(config)
+        self.mlp = Gemma4MLP(config, layer_idx)
         self.layer_idx = layer_idx
 
         # Per-layer learned scalar (multiplied at end of forward). Gemma 3 has none.
@@ -987,46 +1035,39 @@ class Gemma4DecoderLayer(nn.Module):
         else:
             self.layer_scalar = None
 
-        # ---- Per-layer input embeddings (PLE). Not used by the 31B checkpoint, not tested. ----
-        # If hidden_size_per_layer_input is set, this layer carries the
-        # per-layer modulator: gate(hidden) * per_layer_input -> projection
-        # -> norm, then added to hidden_states before layer_scalar.
+        # ---- Per-layer input embeddings (PLE; Gemma 4 E2B / E4B) ----
+        # After the MLP residual and before layer_scalar:
+        #   h = h + post_per_layer_input_norm(per_layer_projection(gelu_tanh(per_layer_input_gate(h)) * ple_i))
+        # The weights are small (2 x H x 256 per layer), so they are replicated: no collective, and the prefill
+        # residual can stay token-sharded. Stored [in, out] for torch.matmul.
         self.hidden_size_per_layer_input = (
             getattr(config, "hidden_size_per_layer_input", 0) or 0
         )
         if self.hidden_size_per_layer_input > 0:
-            tp_dg = get_tp_group().device_group
-            # hidden_size (2560) -> hidden_size_per_layer_input (256)
-            self.per_layer_input_gate = nxdi_nn.ColumnParallelLinear(
-                config.hidden_size,
-                self.hidden_size_per_layer_input,
-                bias=False,
-                gather_output=True,
-                dtype=config.torch_dtype,
-                tp_group=tp_dg,
+            ple = self.hidden_size_per_layer_input
+            self.per_layer_input_gate_weight = nn.Parameter(
+                torch.empty(config.hidden_size, ple, dtype=config.torch_dtype)
             )
-            # 256 -> hidden_size (2560)
-            self.per_layer_projection = nxdi_nn.RowParallelLinear(
-                self.hidden_size_per_layer_input,
-                config.hidden_size,
-                bias=False,
-                input_is_parallel=False,
-                dtype=config.torch_dtype,
-                tp_group=tp_dg,
+            self.per_layer_projection_weight = nn.Parameter(
+                torch.empty(ple, config.hidden_size, dtype=config.torch_dtype)
             )
-            # Post-PLE norm (over hidden_size).
+            for w in (
+                self.per_layer_input_gate_weight,
+                self.per_layer_projection_weight,
+            ):
+                set_weight_loader(w, _replicated_transposed_loader())
             self.post_per_layer_input_norm = Gemma4RMSNorm(
                 config.hidden_size,
                 config.rms_norm_eps,
                 config.torch_dtype,
             )
         else:
-            self.per_layer_input_gate = None
-            self.per_layer_projection = None
+            self.per_layer_input_gate_weight = None
+            self.per_layer_projection_weight = None
             self.post_per_layer_input_norm = None
 
     def _is_decode(self, attn_metadata) -> bool:
-        layer_name = f"layers.{self.layer_idx}.self_attn"
+        layer_name = self.self_attn.attn_layer_name
         max_query_len = attn_metadata[layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
         return max_query_len <= decode_token_threshold
@@ -1050,6 +1091,7 @@ class Gemma4DecoderLayer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         attn_metadata: object | None = None,
         per_layer_input: torch.Tensor | None = None,
+        shared_kv: dict | None = None,
     ) -> torch.Tensor:
         is_decode = self._is_decode(attn_metadata)
 
@@ -1061,6 +1103,7 @@ class Gemma4DecoderLayer(nn.Module):
             positions=positions,
             position_embeddings=position_embeddings,
             attn_metadata=attn_metadata,
+            shared_kv=shared_kv,
         )
         hidden_states = self._fused_norm_residual(
             self.post_attention_layernorm, hidden_states, residual
@@ -1085,32 +1128,64 @@ class Gemma4DecoderLayer(nn.Module):
             self.post_feedforward_layernorm, hidden_states, residual
         )
 
-        # ---- Per-layer input injection (PLE; not used by the 31B checkpoint) ----
-        # Applied before the per-layer scalar.
-        if per_layer_input is not None and self.per_layer_input_gate is not None:
-            gate = self.per_layer_input_gate(hidden_states)
-            # tanh-approx GeLU inlined (Dynamo can't trace
-            # torch._C._nn.gelu in this stack).
-            gate = (
-                0.5
-                * gate
-                * (
-                    1.0
-                    + torch.tanh(
-                        0.7978845608028654 * (gate + 0.044715 * gate * gate * gate)
-                    )
-                )
+        # ---- Per-layer input injection (PLE), before the per-layer scalar ----
+        if per_layer_input is not None and self.per_layer_input_gate_weight is not None:
+            dtype = hidden_states.dtype
+            gate = torch.matmul(hidden_states, self.per_layer_input_gate_weight)
+            # tanh GELU written out (Dynamo does not trace F.gelu on the Neuron backend), rounded to the activation
+            # dtype as HF gelu_pytorch_tanh is.
+            gate = gelu_tanh(gate.float()).to(dtype)
+            contribution = torch.matmul(
+                gate * per_layer_input.to(dtype), self.per_layer_projection_weight
             )
-            gated = gate * per_layer_input
-            contribution = self.per_layer_projection(gated)
-            contribution = self.post_per_layer_input_norm(contribution)
-            hidden_states = hidden_states + contribution
+            hidden_states = hidden_states + self.post_per_layer_input_norm(contribution)
 
         # Per-layer scalar
         if self.layer_scalar is not None:
             hidden_states = hidden_states * self.layer_scalar
 
         return hidden_states
+
+
+def _replicated_transposed_loader(rows: int | None = None) -> SafetensorsWeightLoader:
+    """Whole checkpoint Linear weight ``[out, in]`` on every rank, as ``[in, out]``.
+
+    ``rows``: keep only the first ``rows`` output rows (the PLE projection under a GEMMA4_NUM_LAYERS truncation).
+    """
+
+    def transform(slices, rank):
+        w = slices[0][:rows] if rows is not None else slices[0][:]
+        return w.t()
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def _vocab_sharded_loader(
+    shard_size: int, num_shards: int, columns: int | None = None
+) -> SafetensorsWeightLoader:
+    """This rank's vocab rows of an embedding table, zero-padded to ``shard_size`` (the last rank).
+
+    ``columns``: keep only the first ``columns`` columns (the packed PLE table under a GEMMA4_NUM_LAYERS
+    truncation); None loads every column (the stock sharding loader).
+    """
+    base = sharding_weight_loader(
+        shard_dim=0,
+        shard_size=shard_size,
+        num_shards=num_shards,
+        is_storage_transposed=False,
+        pad_shard=True,
+    )
+    if columns is None:
+        return base
+
+    def transform(slices, rank):
+        start = (rank % num_shards) * shard_size
+        rows = slices[0][start : start + shard_size, :columns]
+        if rows.shape[0] < shard_size:
+            rows = torch.nn.functional.pad(rows, (0, 0, 0, shard_size - rows.shape[0]))
+        return rows
+
+    return SafetensorsWeightLoader(transform=transform)
 
 
 # =============================================================================
@@ -1174,68 +1249,60 @@ class Gemma4Model(nn.Module):
             ),
         )
 
-        # ---- Per-layer input embeddings (PLE) ----
-        # If hidden_size_per_layer_input is set, the model carries a parallel
-        # "per-layer input" stream: each token is also embedded into a per-layer
-        # space and projected through a per-layer modulator inside each decoder
-        # layer. The 31B checkpoint sets it to 0 or None, so this path is not
-        # used by it and is not tested.
+        # ---- Per-layer input embeddings (PLE; Gemma 4 E2B / E4B) ----
+        # Computed once before the layer loop (transformers get_per_layer_inputs / project_per_layer_inputs):
+        #   tok  = embed_tokens_per_layer(ids) * sqrt(P)                    [T, L, P]
+        #   proj = norm(per_layer_model_projection(inputs_embeds) * H**-0.5) [T, L, P]
+        #   ple  = (proj + tok) * 2**-0.5
+        # The table ([vocab, L * P], 5.25 GiB on E4B) is vocab-sharded like the main embedding, with the same token
+        # scatter in prefill. The projection ([H, L * P]) and its norm are replicated.
         self.hidden_size_per_layer_input = (
             getattr(config, "hidden_size_per_layer_input", 0) or 0
         )
         if self.hidden_size_per_layer_input > 0:
             num_layers = config.num_hidden_layers
             ple_total_dim = num_layers * self.hidden_size_per_layer_input
-            # PLE vocab embedding can be a smaller vocab than main embed.
-            self.vocab_size_per_layer_input = getattr(
-                config, "vocab_size_per_layer_input", config.vocab_size
+            # A GEMMA4_NUM_LAYERS truncation keeps the first num_layers slices of the packed checkpoint tensors.
+            ckpt_layers = config.checkpoint_num_hidden_layers or num_layers
+            truncate = ple_total_dim if ckpt_layers != num_layers else None
+            self.vocab_size_per_layer_input = (
+                getattr(config, "vocab_size_per_layer_input", None) or config.vocab_size
             )
-            # Vocab embedding for the per-layer stream.
-            # Output shape per token: [num_layers * per_layer_dim].
             self.embed_tokens_per_layer = VocabDimShardedEmbedding(
                 vocab_size=self.vocab_size_per_layer_input,
                 embed_dim=ple_total_dim,
                 dtype=config.torch_dtype,
                 tp_group=self.tp_group.device_group,
             )
-            # Scaled embedding factor (sqrt of the per-layer dim), stored as
-            # a plain float (not buffer) to avoid meta-tensor .to() issues.
-            self.embed_scale_per_layer = float(self.hidden_size_per_layer_input**0.5)
-            # Projection from hidden_size → total_ple_dim.
-            # Upstream uses ColumnParallelLinear with gather_output=True.
-            self.per_layer_model_projection = nxdi_nn.ColumnParallelLinear(
-                config.hidden_size,
-                ple_total_dim,
-                bias=False,
-                gather_output=True,
-                dtype=config.torch_dtype,
-                tp_group=self.tp_group.device_group,
+            set_weight_loader(
+                self.embed_tokens_per_layer.weight,
+                _vocab_sharded_loader(
+                    self.embed_tokens_per_layer.vocab_size_per_rank,
+                    self.world_size,
+                    columns=truncate,
+                ),
             )
-            # Norm over the per-layer slice (acts on size per_layer_dim).
+            # sqrt(P) rounded to the model dtype, as the HF scaled embedding applies it (P = 256 is exact).
+            self.embed_scale_per_layer = bf16_rounded_embed_scale(
+                self.hidden_size_per_layer_input, config.torch_dtype
+            )
+            self.per_layer_model_projection_weight = nn.Parameter(
+                torch.empty(config.hidden_size, ple_total_dim, dtype=config.torch_dtype)
+            )
+            set_weight_loader(
+                self.per_layer_model_projection_weight,
+                _replicated_transposed_loader(rows=truncate),
+            )
             self.per_layer_projection_norm = Gemma4RMSNorm(
                 self.hidden_size_per_layer_input,
                 config.rms_norm_eps,
                 config.torch_dtype,
             )
-            # Combination scale: (projection + embeds) * rsqrt(2)
-            # Stored as a plain float (not buffer) for the same reason.
             self.per_layer_input_scale = float(2.0**-0.5)
-            # Projection scale: divide projection output by sqrt(hidden_size).
             self.per_layer_projection_scale = float(config.hidden_size**-0.5)
-            # Sharded loader for the PLE vocab embedding.
-            set_weight_loader(
-                self.embed_tokens_per_layer.weight,
-                sharding_weight_loader(
-                    shard_dim=0,
-                    shard_size=(self.embed_tokens_per_layer.vocab_size_per_rank),
-                    num_shards=self.world_size,
-                    is_storage_transposed=False,
-                    pad_shard=True,
-                ),
-            )
         else:
             self.embed_tokens_per_layer = None
-            self.per_layer_model_projection = None
+            self.per_layer_model_projection_weight = None
             self.per_layer_projection_norm = None
             self.vocab_size_per_layer_input = None
 
@@ -1246,64 +1313,31 @@ class Gemma4Model(nn.Module):
         is_prefill: bool,
         rank: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        """Compute the per-layer input stream (PLE; not used by the 31B checkpoint, not tested).
+        """The per-layer input stream ``[T_local, L, P]``; None when the checkpoint has no PLE.
 
-        Steps:
-          1. Look up input_ids in embed_tokens_per_layer →
-             [T, num_layers * per_layer_dim], scale by sqrt(per_layer_dim),
-             reshape to [T, num_layers, per_layer_dim].
-          2. Project hidden_states (post-embedding inputs_embeds) via
-             per_layer_model_projection → [T, num_layers * per_layer_dim],
-             scale by 1/sqrt(hidden_size), reshape to
-             [T, num_layers, per_layer_dim], normalize.
-          3. Combine (projection + embeds) * rsqrt(2).
-
-        Returns None when hidden_size_per_layer_input is 0.
-
-        NOTE on shapes: in prefill mode the embeddings are scatter_tokens=True
-        (each rank sees T/world_size tokens). We use the actual local
-        token dim after embedding, NOT input_ids.shape[0].
+        ``hidden_states`` is the scaled token embedding that enters layer 0. In prefill both it and the PLE rows
+        are token-sharded (``scatter_tokens``), so T_local is the local token count. Ids outside the PLE vocab get
+        a zero table row (the sharded embedding masks them).
         """
         if self.embed_tokens_per_layer is None:
             return None
-
         num_layers = self.config.num_hidden_layers
         per_layer_dim = self.hidden_size_per_layer_input
 
-        # Step 1: per-layer embedding from input ids.
-        # Mask out-of-vocab ids (PLE vocab can be smaller).
-        if (
-            self.vocab_size_per_layer_input is not None
-            and self.vocab_size_per_layer_input < self.config.vocab_size
-        ):
-            ple_mask = torch.logical_and(
-                input_ids >= 0,
-                input_ids < self.vocab_size_per_layer_input,
-            )
-            ple_input_ids = torch.where(
-                ple_mask, input_ids, torch.zeros_like(input_ids)
-            )
-        else:
-            ple_input_ids = input_ids
-
-        per_layer_embeds = self.embed_tokens_per_layer(
-            ple_input_ids, scatter_tokens=is_prefill, rank=rank
+        tok = self.embed_tokens_per_layer(
+            input_ids, scatter_tokens=is_prefill, rank=rank
         )
-        # Local T (matches hidden_states' first dim after scatter).
-        T_local = per_layer_embeds.shape[0]
-        per_layer_embeds = per_layer_embeds * self.embed_scale_per_layer
-        per_layer_embeds = per_layer_embeds.view(T_local, num_layers, per_layer_dim)
-
-        # Step 2: project hidden_states → reshape → normalize.
-        per_layer_projection = self.per_layer_model_projection(hidden_states)
-        per_layer_projection = per_layer_projection * self.per_layer_projection_scale
-        per_layer_projection = per_layer_projection.view(
-            T_local, num_layers, per_layer_dim
+        t_local = tok.shape[0]
+        tok = (tok * self.embed_scale_per_layer).view(
+            t_local, num_layers, per_layer_dim
         )
-        per_layer_projection = self.per_layer_projection_norm(per_layer_projection)
 
-        # Step 3: combine.
-        return (per_layer_projection + per_layer_embeds) * self.per_layer_input_scale
+        proj = torch.matmul(hidden_states, self.per_layer_model_projection_weight)
+        proj = (proj * self.per_layer_projection_scale).view(
+            t_local, num_layers, per_layer_dim
+        )
+        proj = self.per_layer_projection_norm(proj)
+        return (proj + tok) * self.per_layer_input_scale
 
     def forward(
         self,
@@ -1335,6 +1369,11 @@ class Gemma4Model(nn.Module):
             rank=rank,
         )
 
+        # KV sharing (E2B / E4B): each source layer puts (k, v, cache-write token) of this step here, keyed by
+        # layer type, and the KV-shared layers of that type read it (transformers shared_kv_states). Empty and
+        # unused for the 31B and Gemma 3.
+        shared_kv: dict = {}
+
         # No shared position embeddings: each layer computes its own RoPE
         for layer_idx, decoder_layer in enumerate(self.layers):
             ple_slice = (
@@ -1348,6 +1387,7 @@ class Gemma4Model(nn.Module):
                 position_embeddings=None,
                 attn_metadata=attn_metadata,
                 per_layer_input=ple_slice,
+                shared_kv=shared_kv,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -1503,6 +1543,9 @@ class Gemma4ForCausalLM(nn.Module):
         """
         layers = []
         for i, layer in enumerate(self.model.layers):
+            if layer.self_attn.kv_shared:
+                # No cache of its own: it reads its source layer's (bind_kv_cache aliases it).
+                continue
             layer_name = f"layers.{i}.self_attn"
             layers.append(
                 LayerSpec(
@@ -1546,7 +1589,8 @@ class Gemma4ForCausalLM(nn.Module):
         """
         shared: dict = {}
         for i, layer in enumerate(self.model.layers):
-            layer_name = f"layers.{i}.self_attn"
+            # A KV-shared layer binds its source layer's cache: the same flat tensor object.
+            layer_name = layer.self_attn.attn_layer_name
             if layer_name not in kv_caches:
                 raise Exception(f"KV cache for layer {layer_name} not initialized")
             k, v = kv_caches[layer_name][0], kv_caches[layer_name][1]
@@ -1601,6 +1645,9 @@ class Gemma4ForCausalLM(nn.Module):
             layer_scalar=config.use_layer_scalar,
             per_layer_input=(getattr(config, "hidden_size_per_layer_input", 0) or 0)
             > 0,
+            kv_shared_layers=[
+                i for i in range(num_layers) if config.is_kv_shared_layer(i)
+            ],
         )
 
         load_result = checkpoint.load_sharded_pipelined(
@@ -1657,7 +1704,8 @@ class Gemma4ForCausalLM(nn.Module):
 
             for scale_name in ("k_scale", "v_scale"):
                 prefix = getattr(self, "_checkpoint_prefix", "model.language_model.")
-                key = f"{prefix}layers.{layer_id}.self_attn.{scale_name}"
+                # A KV-shared layer reads its source layer's cache, so it uses the source's scales.
+                key = f"{prefix}layers.{attn.kv_source_layer}.self_attn.{scale_name}"
                 if key in checkpoint._tensor_name_to_file:
                     val = 1.0 / checkpoint._get_slice(key)[:].to(
                         dtype=torch.bfloat16, device=device

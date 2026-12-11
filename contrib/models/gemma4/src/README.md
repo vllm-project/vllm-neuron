@@ -10,7 +10,7 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 variants other than the dense 31B layout (MoE, KV sharing, per-layer input embeddings, double-width MLP) |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 MoE |
 | `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
 | `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
@@ -37,9 +37,46 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
   (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
-- `model.py` also contains a per-layer input embedding path (PLE) that the 31B checkpoint does not use (`hidden_size_per_layer_input` is 0).
-  It is not tested, and the factory rejects checkpoints that set it (gemma-4-E2B/E4B, which also share KV across their last layers;
-  on hardware gemma-4-E4B loaded and produced wrong output before the check was added). Gemma 4 MoE (gemma-4-26B-A4B) is rejected too.
+- Gemma 4 MoE (gemma-4-26B-A4B) is rejected at load. Before the check existed it loaded and produced wrong output.
+
+## Gemma 4 E2B / E4B
+
+Three additions, all off for the 31B and for Gemma 3 (their configs set none of the fields, so their graphs do not change: a
+test compares prefill, chunked prefill and decode logits bit for bit against the previous code).
+
+**KV sharing.** The last `num_kv_shared_layers` layers (E4B: 18 of 42, from layer 24; E2B: 20 of 35, from layer 15) project Q
+only. Each reads the K/V of the last earlier layer of its own type (E4B: sliding layers read layer 22, full-attention layers
+layer 23; E2B: 13 and 14), the layer transformers marks `store_full_length_kv`. vLLM's own mechanism
+(`kv_sharing_target_layer_name`) is not read by the Neuron runner, which builds the cache from `get_kv_spec()` and binds it with
+`bind_kv_cache()`, so the model does it itself:
+
+- `config.py`: `is_kv_shared_layer`, `kv_source_layer`, `stores_shared_kv`; `LayerGeometry.kv_shared` / `kv_source_layer`.
+- `get_kv_spec()` lists only the layers that compute K/V (E4B 24, E2B 15), which also leaves the shared layers' KV memory unused.
+- `bind_kv_cache()` gives a shared layer its source's flat tensor (the same object) and geometry.
+- A shared layer holds `q_proj_weight`, `q_norm` and `o_proj`, no K/V weights, and looks up its attention metadata under the
+  source's layer name (the runner builds metadata only for spec layers). It writes nothing.
+- `Gemma4Model.forward` keeps a per-forward dict keyed by layer type. The source puts this step's post-norm, post-RoPE K/V and
+  the token returned by its `write_kv` there. Single-shot prefill attends over those K/V directly (as transformers does). A
+  segmented prefill chunk reads the source's cache, which the source wrote earlier in the same graph, through the same flat
+  tensor (the ordering the source's own segmented read relies on). Decode passes the source's token as `after=` to `gather_kv`
+  or to the NKI decode kernel, so the shared layer's reads are ordered after the source's write of this step.
+- The checkpoint still ships k_proj / v_proj / k_norm for the shared layers; they are not mapped (transformers ignores them too).
+- With `attention_k_eq_v` false (E2B / E4B), the global layers keep `num_key_value_heads` (transformers applies
+  `num_global_key_value_heads` only with K=V): 2 KV heads on E4B, 1 on E2B, so TP=4 replicates them x2 / x4.
+
+**Per-layer input embeddings (PLE).** `embed_tokens_per_layer` (`[262144, L * 256]`, 5.25 GiB on E4B) is a
+`VocabDimShardedEmbedding`, sharded and token-scattered like the main embedding. `per_layer_model_projection`, its norm and the
+per-layer `per_layer_input_gate` / `per_layer_projection` / `post_per_layer_input_norm` are replicated (about 0.15 GiB on E4B), so
+the PLE path needs no collective and works on the token-sharded prefill residual. The per-layer term is added after the MLP
+residual and before `layer_scalar`, with the tanh GELU written out. `GEMMA4_NUM_LAYERS` keeps PLE: the loaders take the first
+`num_hidden_layers` slices of the packed PLE tensors.
+
+**Double-width MLP (E2B).** `use_double_wide_mlp` doubles the MLP width on the KV-shared layers (12288 instead of 6144);
+`Gemma4MLP` takes its width from `config.get_layer_intermediate_size(layer_idx)`. At TP=4 that is 1536 / 3072 per rank, one CTE
+chunk each.
+
+The checkpoints also carry an audio tower and the vision / audio embedders; those tensors are not mapped. Serve text only
+(`--limit-mm-per-prompt '{"image":0,"audio":0}'`).
 
 ## Gemma 3 on the same definition
 
