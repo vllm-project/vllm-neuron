@@ -450,3 +450,54 @@ def test_layer_override_keeps_ple(case, monkeypatch):
     assert model.model.embed_tokens_per_layer.weight.shape[1] == n * PLE
     assert not any(layer.self_attn.kv_shared for layer in model.model.layers)
     torch.testing.assert_close(_prefill(model, ids), ref, **TOL)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# NKI decode kernels on the KV-shared layers (simulator only)
+# ---------------------------------------------------------------------------------------------------------------
+
+KERNEL_GEOMETRY = dict(
+    head_dim=256, global_head_dim=512, hidden_size=128, num_attention_heads=2
+)
+
+
+@pytest.mark.skipif(
+    os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1"
+)
+@pytest.mark.parametrize("d512", [False, True], ids=["d256", "d256+d512"])
+def test_decode_kernels_on_shared_layers(tmp_path, monkeypatch, d512):
+    """head_dim 256 / 512 in bf16: the sliding layers (and with GEMMA4_D512_DECODE the global layers), shared ones
+    included, decode through the NKI kernel in the simulator, reading the source's cache after the source's write
+    token. Same answer as the PyTorch decode path of the same model, and close to HF fp32."""
+    import gemma4_neuron.model as model_mod
+
+    calls = []
+    real = model_mod.Gemma4Attention._swa_decode_kernel
+
+    def spy(self, *a, **kw):
+        calls.append((self.layer_idx, self.kv_shared))
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(model_mod.Gemma4Attention, "_swa_decode_kernel", spy)
+    hf = _hf_model(KERNEL_GEOMETRY)
+    ids = torch.randint(0, VOCAB, (SEQ,), generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        ref = hf(input_ids=ids[None]).logits[0].float()
+    ckpt = _write_checkpoint(hf, str(tmp_path))
+    bf16 = {**KERNEL_GEOMETRY, "torch_dtype": "bfloat16"}
+
+    def run(kernels):
+        monkeypatch.setattr(model_mod, "_D256_DECODE", kernels)
+        monkeypatch.setattr(model_mod, "_D512_DECODE", kernels and d512)
+        return _decode(_our_model(ckpt, bf16), ids)
+
+    torch_path = run(False)
+    assert not calls
+    got = run(True)
+    sliding = [i for i, t in enumerate(LAYER_TYPES) if t == S]
+    full = [i for i, t in enumerate(LAYER_TYPES) if t == F]
+    assert sorted(i for i, _ in calls) == sorted(sliding + (full if d512 else []))
+    assert any(shared for _, shared in calls)
+    torch.testing.assert_close(got, torch_path, rtol=0, atol=0.1)
+    hf_err = (torch_path - ref[-1]).abs().max().item()
+    assert (got - ref[-1]).abs().max().item() < max(2 * hf_err, 0.2)

@@ -571,6 +571,15 @@ checks that dropping KV sharing, using the wrong source layer, or dropping the p
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_e_variants_model_cpu.py -v
 ```
 
+With `NKI_SIMULATOR=1` the same file also runs the KV-cache write/gather kernels and the NKI decode attention on the shared
+layers in the simulator. `test_e_variants_decode_sim.py` runs the decode attention kernel at the E2B / E4B per-rank shapes
+(1 or 2 KV heads, window 512 on the runner's 640-token frame at block 32 and 64, head_dim 512 global layers with V != K,
+B 1 / 4 / 8, LNC 1 and 2) against the PyTorch decode path, and checks the DMA-descriptor guard over the serving buckets:
+
+```bash
+NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_e_variants_decode_sim.py -v
+```
+
 The NKI decode-attention tests run the kernels on the NKI CPU simulator (target trn2) against the model's own PyTorch decode math.
 They need `nki` and `nkilib` 2.34 but not vLLM, and skip without `NKI_SIMULATOR=1`:
 
