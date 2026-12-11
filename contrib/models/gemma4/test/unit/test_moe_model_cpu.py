@@ -394,20 +394,23 @@ def test_prefill_padding_mask():
 
 
 def test_bucket_padding_rows_take_no_expert(case, monkeypatch):
-    """Task 048 regression. A 20-token prompt in a 512-token bucket: the padding rows (token 0 at the last real
-    position, as neuron_model_runner pads) must reach the experts with zero affinities, so they take no moe_cte block.
-    Routed like real rows they filled hundreds of blocks next to the real tokens' blocks, and on trn2 the real rows'
-    expert output then changed from run to run (greedy " A A A ..." on prompt 0). The real rows' logits must not move."""
+    """Task 048 regression. A 20-token prompt in a padded prefill bucket (token 0 at the last real position, as
+    neuron_model_runner pads): on the moe_cte path the padding rows must reach the kernel with zero affinities, so they
+    take no expert block. Routed like real rows they filled hundreds of blocks next to the real tokens' blocks, and on
+    trn2 the real rows' expert output then changed from run to run (greedy " A A A ..." on prompt 0). The real rows'
+    logits must not move. The kernel is stood in for by the torch experts (CPU)."""
     import gemma4_neuron.moe as moe_mod
 
     seen = []
-    real = moe_mod.geglu_experts_torch
 
-    def spy(x, gate_up, down, affinities):
+    def fake_cte(self, x, affinities):
         seen.append(affinities.detach().clone())
-        return real(x, gate_up, down, affinities)
+        return moe_mod.geglu_experts_torch(
+            x, self.gate_up_proj_weight, self.down_proj_weight, affinities
+        )
 
-    monkeypatch.setattr(moe_mod, "geglu_experts_torch", spy)
+    monkeypatch.setattr(moe_mod.Gemma4MoE, "prefill_path", lambda self, x: "cte")
+    monkeypatch.setattr(moe_mod.Gemma4MoE, "_experts_cte", fake_cte)
     ids, n_real, n_pad = case["ids"], 20, 12
     model = _our_model(case["ckpt"])
     _bind_cache(model)
