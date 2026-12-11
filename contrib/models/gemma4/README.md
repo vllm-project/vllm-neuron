@@ -9,7 +9,8 @@ This folder serves two Google model families from **one model definition**:
 
 gemma-4-E4B-it and gemma-4-E2B-it (KV sharing across the last layers, per-layer input embeddings, and on E2B a double-width MLP
 on the KV-shared layers) are implemented and match Hugging Face on CPU (see [Testing](#testing)); they are **not yet tested on
-Trainium**. gemma-4-26B-A4B-it (mixture-of-experts block) is **not supported**: the factory rejects it at load with the reason.
+Trainium**. gemma-4-26B-A4B-it (128 routed experts, top-8, next to a dense MLP on every layer) is implemented the same way:
+CPU parity with Hugging Face and its MoE kernels checked in the NKI simulator, **not yet tested on Trainium**.
 
 `Gemma3ForCausalLM` is **not** registered by this package. That architecture (for example rnj-1) stays with
 [contrib/models/gemma3](../gemma3/README.md), and both packages can be installed together.
@@ -268,7 +269,7 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 4 E2B / E4B, any instance | Implemented, CPU parity with Hugging Face only; not tested on Trainium | Not tested | Not tested |
-| Gemma 4 26B-A4B, any instance | Not supported (rejected at load: MoE) | Not supported | Not supported |
+| Gemma 4 26B-A4B, any instance | Implemented, CPU parity with Hugging Face (TP=1/2/4) and NKI simulator only; not tested on Trainium | Not supported | Not supported |
 
 SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
 0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0, nki 0.8.0 with nki-library 2.34), with only this folder installed. The original
@@ -296,7 +297,7 @@ Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested
 | Decode context buckets (`decode_context_length_buckets`) | ✅ Gemma 4 on 0.32 |
 | Gemma 3 text checkpoints | ✅ gemma-3-4b-it, gemma-3-12b-it, gemma-3-27b-it on 0.32 |
 | Gemma 4 KV sharing, per-layer input embeddings, double-width MLP (E2B, E4B) | ⚠️ implemented; CPU parity with Hugging Face (TP=1 and TP=2), not tested on Trainium |
-| Gemma 4 MoE (26B-A4B) | ❌ rejected at load |
+| Gemma 4 MoE (26B-A4B) | ⚠️ implemented; CPU parity with Hugging Face, MoE kernels checked in the NKI simulator, not tested on Trainium |
 | FP8 KV cache | ❌ the plugin rejects `--kv-cache-dtype fp8` with prefix caching because segmented prefill cannot read a non-packed FP8 cache, and the packed layout is not implemented for this model |
 | FP8 weights (compressed-tensors checkpoints) | ❌ not implemented; see the TODO below |
 | Vision and audio inputs | ❌ |
@@ -551,7 +552,8 @@ VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -
 The Gemma 3 parity and config tests and the DMA-descriptor guard tests need only torch and transformers (no vLLM). The Gemma 3
 tests compare a small random Gemma 3 against the Hugging Face model in float32 (prefill logits and one decode step on a
 window-trimmed paged table), parse the four Hub configs, and check that the Gemma 4 path is unchanged. The variant tests check
-that the four Gemma 4 Hub configs are accepted (31B, E2B, E4B) or rejected with the reason (26B-A4B), that the E2B / E4B per-layer
+that the four Gemma 4 Hub configs are accepted (MoE configurations outside the implemented one are rejected with the reason),
+that the 26B-A4B MoE fields and weight mappings parse (against the real Hub files when they are in the local cache), that the E2B / E4B per-layer
 geometry (KV-sharing source layer, KV heads, MLP width) equals transformers' own layers, and the torch MLP fallback (explicit
 tanh GELU against `F.gelu(approximate="tanh")`, and which shapes take it):
 
@@ -599,6 +601,18 @@ NKI_SIMULATOR=1 pytest --noconftest \
 
 Simulator results are development evidence only. Correctness and performance are shown on Trainium hardware (Accuracy,
 Performance and the integration tests below).
+
+`test_moe_model_cpu.py` runs `model.py` on a small random 26B-A4B-like config (4 layers, 8 experts top-2, K = V global
+layers with 2 KV heads) loaded from a Hub-layout safetensors file, against Hugging Face in float32: prefill, chunked prefill
+and one decode step, the router and one MoE layer against transformers' modules, the per-rank expert weight layout at TP=4,
+and negative controls (no `per_expert_scale`, router on the normed input, a missing or merged post-FFN norm, SiLU experts).
+With `NKI_SIMULATOR=1` it also runs the model with the MoE kernels (`moe_tkg` decode; the GELU-tanh `moe_cte` prefill at
+`NEURON_LOGICAL_NC_CONFIG=2`). `test_moe_kernels_sim.py` runs both kernels at the 26B-A4B TP=4 rank shape against NumPy:
+
+```bash
+VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_moe_model_cpu.py -v
+NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_kernels_sim.py -v
+```
 
 ### Integration tests (Trn2)
 

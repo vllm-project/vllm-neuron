@@ -145,6 +145,11 @@ class Gemma4Config:
     num_kv_shared_layers: int | None = 0
     # E2B: the MLP of the KV-shared layers is twice as wide.
     use_double_wide_mlp: bool = False
+    # Gemma 4 26B-A4B: routed experts next to the dense MLP on every layer (moe.py). Off in every other config.
+    enable_moe_block: bool = False
+    num_experts: int | None = None
+    top_k_experts: int | None = None
+    moe_intermediate_size: int | None = None
     # Layer count of the checkpoint, set when GEMMA4_NUM_LAYERS truncates the model: the PLE tensors are packed
     # per layer, so the loader keeps the first num_hidden_layers slices of them.
     checkpoint_num_hidden_layers: int | None = None
@@ -437,8 +442,8 @@ def unsupported_gemma4_reasons(hf_config) -> list[str]:
     """Gemma 4 features this definition does not implement, read from the raw HF config.
 
     Such a checkpoint loads (the tensors it cannot use are skipped) and then serves garbage, so the factory rejects
-    it at load. Read from the HF config itself, before ``GEMMA4_NUM_LAYERS`` can switch PLE off. Empty for Gemma 4
-    31B (and for any Gemma 3 config).
+    it at load. Read from the HF config itself, before ``GEMMA4_NUM_LAYERS`` can switch PLE off. Empty for the Gemma 4
+    Hub checkpoints (31B, E2B, E4B, 26B-A4B) and for any Gemma 3 config.
     """
     if _model_type(hf_config) not in GEMMA4_MODEL_TYPES:
         return []
@@ -446,11 +451,26 @@ def unsupported_gemma4_reasons(hf_config) -> list[str]:
     text = top.get("text_config")
     cfg = {**top, **(_as_dict(text) if text is not None else {})}
     reasons = []
-    if cfg.get("enable_moe_block") or (cfg.get("num_experts") or 0) > 0:
+    moe_on = bool(cfg.get("enable_moe_block"))
+    experts = cfg.get("num_experts") or 0
+    if experts and not moe_on:
         reasons.append(
-            f"MoE (enable_moe_block={cfg.get('enable_moe_block')!r}, num_experts={cfg.get('num_experts')!r}): "
-            "the mixture-of-experts block is not implemented"
+            f"num_experts={experts} with enable_moe_block={cfg.get('enable_moe_block')!r}: experts without the MoE block"
         )
+    if moe_on:
+        # The MoE block (26B-A4B) is implemented: 128 experts, top-8, GELU-tanh experts next to the dense MLP.
+        top_k = cfg.get("top_k_experts") or 0
+        inter = cfg.get("moe_intermediate_size") or 0
+        if not (experts > 1 and 0 < top_k <= min(experts, 8) and inter > 0):
+            reasons.append(
+                f"MoE with num_experts={experts!r}, top_k_experts={top_k!r}, moe_intermediate_size={inter!r}: "
+                "needs num_experts > 1, 1 <= top_k_experts <= min(num_experts, 8) and moe_intermediate_size > 0"
+            )
+        act = cfg.get("hidden_activation", "gelu_pytorch_tanh")
+        if act != "gelu_pytorch_tanh":
+            reasons.append(
+                f"MoE with hidden_activation={act!r}: only gelu_pytorch_tanh is implemented"
+            )
     # KV sharing, per-layer input embeddings and the double-width MLP (E2B / E4B) are implemented.
     shared = cfg.get("num_kv_shared_layers") or 0
     layers = cfg.get("num_hidden_layers") or 0

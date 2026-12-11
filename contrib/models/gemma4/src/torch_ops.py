@@ -282,6 +282,7 @@ def text_weight_mappings(
     layer_scalar: bool = True,
     per_layer_input: bool = False,
     kv_shared_layers=(),
+    moe: bool = False,
 ) -> dict:
     """``{our parameter name: checkpoint key(s)}`` for the text decoder.
 
@@ -291,6 +292,10 @@ def text_weight_mappings(
     Gemma 4 E2B / E4B: layers in ``kv_shared_layers`` load only q_proj (``q_proj_weight``) and q_norm; the
     checkpoint's k_proj / v_proj / k_norm of those layers are not used (as in transformers). ``per_layer_input``
     maps the PLE weights.
+
+    Gemma 4 26B-A4B (``moe``): every layer also maps the router (``router.proj`` / ``router.scale`` /
+    ``router.per_expert_scale``), the experts (``experts.gate_up_proj`` / ``experts.down_proj``, packed by the loaders
+    in ``moe.py``) and the three extra norms.
     """
     mappings = dict()
     k_eq_v_layers = set(k_eq_v_layers)
@@ -344,6 +349,10 @@ def text_weight_mappings(
         if layer_scalar:
             mappings[f"{target_prefix}.layer_scalar"] = f"{src}.layer_scalar"
 
+        if moe:
+            for ours, theirs in MOE_PARAM_MAP.items():
+                mappings[f"{target_prefix}.{ours}"] = f"{src}.{theirs}"
+
         if per_layer_input:
             for name in ("per_layer_input_gate", "per_layer_projection"):
                 mappings[f"{target_prefix}.{name}_weight"] = f"{src}.{name}.weight"
@@ -365,6 +374,29 @@ def text_weight_mappings(
     mappings[FINAL_NORM] = f"{prefix}norm.weight"
     mappings["lm_head.weight"] = f"{prefix}embed_tokens.weight"
     return mappings
+
+
+# Gemma 4 MoE layer parameters (ours, relative to the decoder layer) -> checkpoint names.
+MOE_PARAM_MAP = {
+    "moe.router_proj_weight": "router.proj.weight",
+    "moe.router_scale": "router.scale",
+    "moe.per_expert_scale": "router.per_expert_scale",
+    "moe.gate_up_proj_weight": "experts.gate_up_proj",
+    "moe.down_proj_weight": "experts.down_proj",
+    "pre_feedforward_layernorm_2.weight": "pre_feedforward_layernorm_2.weight",
+    "post_feedforward_layernorm_1.weight": "post_feedforward_layernorm_1.weight",
+    "post_feedforward_layernorm_2.weight": "post_feedforward_layernorm_2.weight",
+}
+_FLOAT32_MOE_SUFFIXES = (
+    ".moe.router_proj_weight",
+    ".moe.router_scale",
+    ".moe.per_expert_scale",
+)
+
+
+def is_float32_moe_param(name: str) -> bool:
+    """The MoE router parameters, held in float32 whatever the model dtype."""
+    return name.endswith(_FLOAT32_MOE_SUFFIXES)
 
 
 def is_offset_norm(name: str) -> bool:
@@ -452,3 +484,138 @@ def geglu_mlp_torch(
     gate = x @ gate_w
     up = x @ up_w
     return (gelu_tanh(gate.float()).to(dtype) * up) @ down_w
+
+
+# =============================================================================
+# Mixture of experts (Gemma 4 26B-A4B)
+# =============================================================================
+
+
+def moe_router_torch(
+    x: torch.Tensor,
+    proj_weight: torch.Tensor,
+    scale: torch.Tensor,
+    per_expert_scale: torch.Tensor,
+    top_k: int,
+    eps: float,
+    hf_rounding_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """transformers ``Gemma4TextRouter``: the affinities ``[T, E]`` (float32, zero off the top-k) and the indices ``[T, K]``.
+
+    ``x`` is the raw residual (not the pre-FFN-normed input). Steps: RMSNorm without a weight, times
+    ``scale * H**-0.5``, projection to E logits, float32 softmax, top-k, renormalize over the top-k, times
+    ``per_expert_scale`` of the selected experts. Everything runs in float32 by default. With
+    ``hf_rounding_dtype`` (the model dtype) the normed input, the scaled input and the logits are rounded to it, as the
+    transformers module does in a bf16 model.
+
+    The top-k is K rounds of max / mask: each round takes the highest index among the maxima, clamped into range, so a
+    NaN row (padding garbage) still yields valid indices for the kernels' indirect weight loads. It selects the same
+    experts as ``torch.topk`` unless two probabilities are exactly equal at the K-th place.
+    """
+    hidden = x.shape[-1]
+    num_experts = proj_weight.shape[0]
+    xf = x.float()
+    xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    if hf_rounding_dtype is not None:
+        xr = xf.to(hf_rounding_dtype)
+        xr = xr * scale.to(hf_rounding_dtype) * (hidden**-0.5)
+        logits = (xr @ proj_weight.to(hf_rounding_dtype).t()).float()
+    else:
+        xf = xf * (scale.float() * hidden**-0.5)
+        logits = xf @ proj_weight.float().t()
+    probs = torch.softmax(logits, dim=-1)
+
+    expert_ids = torch.arange(num_experts, device=probs.device, dtype=torch.int32)
+    remaining = probs
+    selected = torch.zeros_like(probs, dtype=torch.bool)
+    indices = []
+    for _ in range(top_k):
+        peak = remaining.amax(dim=-1, keepdim=True)
+        index = torch.where(remaining == peak, expert_ids, -1).amax(
+            dim=-1, keepdim=True
+        )
+        index = index.clamp(0, num_experts - 1)
+        hit = expert_ids == index
+        indices.append(index)
+        selected = selected | hit
+        remaining = remaining.masked_fill(hit, -1.0)
+    weights = probs * selected.to(probs.dtype)
+    weights = weights / weights.sum(dim=-1, keepdim=True)
+    weights = weights * per_expert_scale.float()
+    return weights, torch.cat(indices, dim=-1).to(torch.int32).contiguous()
+
+
+def expert_activation(gate: torch.Tensor) -> torch.Tensor:
+    """Expert gate activation: ``gelu_pytorch_tanh`` (written out; float32, as in ``geglu_mlp_torch``)."""
+    return gelu_tanh(gate.float())
+
+
+def geglu_experts_torch(
+    x: torch.Tensor,
+    gate_up: torch.Tensor,
+    down: torch.Tensor,
+    affinities: torch.Tensor,
+) -> torch.Tensor:
+    """Routed experts in torch: ``sum_e affinity[t, e] * down_e(gelu_tanh(x @ gate_e) * (x @ up_e))``.
+
+    ``x`` ``[T, H_p]``; ``gate_up`` ``[E, H_p, 2, I_p]`` and ``down`` ``[E, I_p, H_p]`` in the kernel layout (zero
+    padding included); ``affinities`` ``[T, E]``, zero for the experts a token did not select. Every expert runs on every
+    token (static shapes, traceable), so this is the CPU path and the fallback for shapes the kernels do not take.
+    The affinity scales each expert's output after the down projection (POST_SCALE), as in transformers.
+    """
+    dtype = x.dtype
+    gate = torch.einsum("th,ehi->eti", x, gate_up[:, :, 0, :])
+    up = torch.einsum("th,ehi->eti", x, gate_up[:, :, 1, :])
+    act = expert_activation(gate).to(dtype) * up
+    out = torch.einsum("eti,eih->eth", act, down)
+    return torch.einsum("eth,te->th", out.float(), affinities.float()).to(dtype)
+
+
+def moe_padded_sizes(
+    hidden_size: int,
+    intermediate_per_rank: int,
+    hidden_tile: int,
+    min_intermediate: int = 128,
+) -> tuple[int, int]:
+    """``(H_p, I_p)`` of the expert weights on one rank.
+
+    H is padded to a multiple of ``hidden_tile``: the nkilib ``moe_cte`` shard_on_block kernel reads whole 512-column
+    tiles of H (26B-A4B: 2816 -> 3072). I per rank is padded to at least ``min_intermediate`` (the kernels need
+    >= 128) and to a multiple of 16 (vector DGE partition alignment). Zero padding adds exactly zero to the output.
+    """
+    h_p = -(-hidden_size // hidden_tile) * hidden_tile
+    i_p = max(intermediate_per_rank, min_intermediate)
+    i_p = -(-i_p // 16) * 16
+    return h_p, i_p
+
+
+def expert_shard_rows(
+    intermediate_size: int, rank: int, num_shards: int
+) -> tuple[int, int]:
+    """``(start, size)`` of this rank's slice of the expert intermediate dimension (I-sharding over TP)."""
+    shard = intermediate_size // num_shards
+    return (rank % num_shards) * shard, shard
+
+
+def pack_expert_gate_up(
+    gate: torch.Tensor, up: torch.Tensor, padded_hidden: int, padded_inter: int
+) -> torch.Tensor:
+    """This rank's rows of checkpoint ``experts.gate_up_proj`` (``[E, 2 * I, H]``: gate rows, then up rows), as
+    ``gate`` / ``up`` ``[E, I_r, H]`` -> ``[E, H_p, 2, I_p]`` (the kernels' fused layout), zero-padded."""
+    shard, hidden = gate.shape[1], gate.shape[2]
+    out = torch.stack([gate, up], dim=1).permute(0, 3, 1, 2)  # [E, H, 2, I_r]
+    return torch.nn.functional.pad(
+        out, (0, padded_inter - shard, 0, 0, 0, padded_hidden - hidden)
+    ).contiguous()
+
+
+def pack_expert_down(
+    down: torch.Tensor, padded_hidden: int, padded_inter: int
+) -> torch.Tensor:
+    """This rank's columns of checkpoint ``experts.down_proj`` (``[E, H, I]``), as ``[E, H, I_r]`` ->
+    ``[E, I_p, H_p]``, zero-padded."""
+    hidden, shard = down.shape[1], down.shape[2]
+    out = down.transpose(1, 2)  # [E, I_r, H]
+    return torch.nn.functional.pad(
+        out, (0, padded_hidden - hidden, 0, padded_inter - shard)
+    ).contiguous()

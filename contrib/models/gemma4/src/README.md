@@ -10,10 +10,12 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 MoE |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 MoE configurations outside the implemented one (top-k <= 8, GELU-tanh experts) |
 | `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
 | `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
+| `moe.py` | Gemma 4 26B-A4B router and routed experts (decode `NF.moe_tkg`, prefill `kernels/moe_prefill.py`, torch fallback) |
+| `kernels/moe_prefill.py`, `kernels/nkilib_moe_gelu/` | MoE prefill through a patched copy of the nki-library 2.34 `moe_cte` shard_on_block kernel with a GELU-tanh gate (stock 2.34 returns NaN for GELU); provenance in `kernels/README.md` |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
 | `kernels/swa_decode.py` | NKI decode attention on precomputed Q/K/V for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, opt-in, the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), plus the DMA-descriptor guard, the frame planner and the torch-side input/output layout |
 | `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
@@ -37,7 +39,8 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
   (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
-- Gemma 4 MoE (gemma-4-26B-A4B) is rejected at load. Before the check existed it loaded and produced wrong output.
+- Gemma 4 MoE (gemma-4-26B-A4B): see [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts). Before the MoE block existed the
+  checkpoint was rejected at load (it had loaded and produced wrong output).
 
 ## Gemma 4 E2B / E4B
 
@@ -77,6 +80,39 @@ chunk each.
 
 The checkpoints also carry an audio tower and the vision / audio embedders; those tensors are not mapped. Serve text only
 (`--limit-mm-per-prompt '{"image":0,"audio":0}'`).
+
+## Gemma 4 26B-A4B (mixture of experts)
+
+Every layer runs the dense GeGLU MLP (I 2112) and 128 routed experts (top-8, GeGLU, I 704) side by side, with three more
+norms (transformers `Gemma4TextDecoderLayer`):
+
+```
+m = mlp(pre_feedforward_layernorm(r))
+e = experts(pre_feedforward_layernorm_2(r), router(r))          # router reads the raw residual r
+h = r + post_feedforward_layernorm(post_feedforward_layernorm_1(m) + post_feedforward_layernorm_2(e)); h *= layer_scalar
+```
+
+- Router (`moe.py`, torch, float32): RMSNorm without a weight, `* router.scale * H**-0.5`, projection, softmax, top-k by K
+  rounds of max (highest index among equal maxima, indices clamped into range for the kernels' indirect loads), renormalize
+  over the top-k, then `* per_expert_scale` of the selected experts. The router tensors are bf16 in the checkpoint and held
+  in float32. `GEMMA4_MOE_ROUTER=hf` reproduces transformers' bf16 roundings instead.
+- Experts: TP shards the intermediate dimension (176 per rank at TP=4; all 128 experts on every rank). One weight layout for
+  every path: `gate_up [E, H_p, 2, I_p]`, `down [E, I_p, H_p]`, H padded to 3072 (the prefill kernel reads whole 512-column
+  tiles), I to at least 128 (TP=8: 88 -> 128). The loader splits the checkpoint's fused `gate_up_proj [E, 2I, H]` into gate
+  and up rows, then slices I. Zero padding adds exactly zero.
+- Decode: `NF.moe_tkg`, GELU-tanh, POST_SCALE; only the routed experts while `T * 8 / 128 < 1` (up to 15 tokens), every
+  expert above.
+- Prefill: `NF.build_blockwise_mapping`, then the vendored GELU-tanh `moe_cte` shard_on_block kernel (`kernels/moe_prefill.py`;
+  LNC=2 only). The plugin's own `NF.moe_cte` cannot be used: nki-library 2.34 has no GELU branch there (NaN output), and its
+  torch fallback raises for GELU-tanh.
+- Torch path (`torch_ops.geglu_experts_torch`, every expert on every token, traceable): CPU mode without the simulator, LNC=1
+  prefill, or `GEMMA4_MOE_PREFILL` / `GEMMA4_MOE_DECODE=torch`.
+- Collectives: prefill gathers the sequence-parallel shard once for both branches; the dense MLP and the experts each leave a
+  partial sum per rank, and one reduce-scatter (prefill) or all-reduce (decode) over `[T, 2H]` combines them before the
+  per-branch norms. The post-FFN norm is not fused into the MLP kernel on these layers.
+- Attention: the global layers have 2 KV heads with K = V, so TP=4 replicates them x2 (`num_kv_replicas`); the sliding layers
+  have 8 KV heads (2 per rank) and the 1024 window, the same per-rank geometry as the 31B, so the head_dim 256 decode kernel
+  applies unchanged.
 
 ## Gemma 3 on the same definition
 

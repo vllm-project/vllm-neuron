@@ -149,12 +149,13 @@ def _as_object(d):
     )
 
 
-# E2B / E4B (KV sharing, per-layer input embeddings, double-width MLP) are implemented; only MoE is rejected.
+# Every Gemma 4 Hub layout is implemented (31B; E2B / E4B: KV sharing, per-layer input embeddings, double-width
+# MLP; 26B-A4B: MoE).
 _EXPECT = {
     "gemma-4-31B-it": None,
     "gemma-4-E2B-it": None,
     "gemma-4-E4B-it": None,
-    "gemma-4-26B-A4B-it": ["MoE"],
+    "gemma-4-26B-A4B-it": None,
 }
 
 
@@ -186,10 +187,28 @@ def test_rejection_ignores_layer_override(monkeypatch):
     factory.Gemma4ForConditionalGeneration._validate_config(
         _hub("gemma-4-E4B-it"), None
     )
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"]["top_k_experts"] = 16
     with pytest.raises(ValueError, match="MoE"):
-        factory.Gemma4ForConditionalGeneration._validate_config(
-            _hub("gemma-4-26B-A4B-it"), None
-        )
+        factory.Gemma4ForConditionalGeneration._validate_config(hf, None)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"top_k_experts": 16}, "top_k_experts"),
+        ({"top_k_experts": 0}, "top_k_experts"),
+        ({"moe_intermediate_size": None}, "moe_intermediate_size"),
+        ({"hidden_activation": "silu"}, "hidden_activation"),
+        ({"enable_moe_block": False}, "experts without the MoE block"),
+    ],
+)
+def test_moe_configs_outside_the_implementation_are_rejected(change, reason):
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"].update(change)
+    with pytest.raises(ValueError, match="not supported") as exc:
+        factory.Gemma4ForConditionalGeneration._validate_config(hf, None)
+    assert reason in str(exc.value)
 
 
 def test_kv_sharing_without_any_source_is_rejected():
@@ -428,6 +447,127 @@ def test_31b_and_a4b_global_kv_heads_unchanged():
             cfg.get_layer_intermediate_size(i) == cfg.intermediate_size
             for i in range(n)
         )
+
+
+def test_a4b_config_parsing():
+    """26B-A4B: MoE fields reach Gemma4Config; the geometry per layer type; the per-rank expert sizes at TP 4.
+
+    (A transformers config object without a source path loses num_global_key_value_heads; the real-file test below
+    covers the path through config.json.)"""
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"]["layer_types"] = _hub_layer_types(30, 6)
+    cfg = cfgmod.Gemma4Config.from_configs(hf)
+    obj = cfgmod.Gemma4Config.from_configs(_as_object(hf))
+    assert (
+        obj.enable_moe_block,
+        obj.num_experts,
+        obj.top_k_experts,
+        obj.moe_intermediate_size,
+    ) == (True, 128, 8, 704)
+    assert cfg.enable_moe_block is True
+    assert (cfg.num_experts, cfg.top_k_experts, cfg.moe_intermediate_size) == (
+        128,
+        8,
+        704,
+    )
+    assert (cfg.hidden_size, cfg.intermediate_size, cfg.num_hidden_layers) == (
+        2816,
+        2112,
+        30,
+    )
+    assert cfg.attention_k_eq_v and cfg.sliding_window == 1024
+    for i in range(30):
+        g = cfg.layer_geometry(i)
+        if (i + 1) % 6 == 0:
+            assert (g.head_dim, g.num_kv_heads, g.k_eq_v, g.sliding_window) == (
+                512,
+                2,
+                True,
+                None,
+            )
+        else:
+            assert (g.head_dim, g.num_kv_heads, g.k_eq_v, g.sliding_window) == (
+                256,
+                8,
+                False,
+                1024,
+            )
+        assert not g.kv_shared and g.intermediate_size == 2112
+    assert ops.moe_padded_sizes(2816, 704 // 4, 512) == (3072, 176)
+    assert ops.moe_padded_sizes(2816, 704 // 4, 128) == (2816, 176)
+    assert ops.moe_padded_sizes(2816, 704 // 8, 512) == (3072, 128)
+    # Dense MLP alongside: I 2112 / 4 = 528 per rank. Prefill takes the CTE MLP kernel in one chunk; decode at LNC 2
+    # needs H % 256 == 0, and 2816 = 11 x 256.
+    assert ops.mlp_kernel_fits(512, 2816, 528, 2) and ops.mlp_kernel_fits(
+        1, 2816, 528, 2
+    )
+
+
+def test_a4b_config_from_real_hub_file():
+    """The real google/gemma-4-26B-A4B-it config.json (from the local Hugging Face cache; skipped if absent)."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        pytest.skip("huggingface_hub not installed")
+    path = try_to_load_from_cache("google/gemma-4-26B-A4B-it", "config.json")
+    if not isinstance(path, str):
+        pytest.skip(
+            "gemma-4-26B-A4B-it config.json not in the local Hugging Face cache"
+        )
+    import json
+
+    raw = json.load(open(path))
+    assert cfgmod.unsupported_gemma4_reasons(raw) == []
+    factory.Gemma4ForConditionalGeneration._validate_config(raw, None)
+    cfg = cfgmod.Gemma4Config.from_configs(raw)
+    assert cfg.enable_moe_block and (
+        cfg.num_experts,
+        cfg.top_k_experts,
+        cfg.moe_intermediate_size,
+    ) == (128, 8, 704)
+    assert cfg.num_global_key_value_heads == 2 and cfg.global_head_dim == 512
+    assert [i for i in range(30) if cfg.is_global_layer(i)] == [5, 11, 17, 23, 29]
+    assert {cfg.get_layer_num_kv_heads(i) for i in (5, 11)} == {
+        2
+    } and cfg.get_layer_num_kv_heads(0) == 8
+
+
+def test_a4b_weight_mappings_cover_the_checkpoint():
+    """MoE mappings reference exactly the 26B-A4B text tensors (from the Hub index in the local cache, if present)."""
+    got = ops.text_weight_mappings(
+        30, "model.language_model.", k_eq_v_layers=[5, 11, 17, 23, 29], moe=True
+    )
+    t, p = "model.layers.3", "model.language_model.layers.3"
+    assert got[f"{t}.moe.gate_up_proj_weight"] == f"{p}.experts.gate_up_proj"
+    assert got[f"{t}.moe.down_proj_weight"] == f"{p}.experts.down_proj"
+    assert got[f"{t}.moe.router_proj_weight"] == f"{p}.router.proj.weight"
+    assert got[f"{t}.moe.per_expert_scale"] == f"{p}.router.per_expert_scale"
+    for n in (
+        "pre_feedforward_layernorm_2",
+        "post_feedforward_layernorm_1",
+        "post_feedforward_layernorm_2",
+    ):
+        assert got[f"{t}.{n}.weight"] == f"{p}.{n}.weight"
+    assert ops.is_float32_moe_param(f"{t}.moe.router_scale")
+    assert not ops.is_float32_moe_param(f"{t}.moe.gate_up_proj_weight")
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return
+    index = try_to_load_from_cache(
+        "google/gemma-4-26B-A4B-it", "model.safetensors.index.json"
+    )
+    if not isinstance(index, str):
+        return
+    import json
+
+    names = set(json.load(open(index))["weight_map"])
+    referenced = set()
+    for v in got.values():
+        referenced |= set(v if isinstance(v, list) else [v])
+    assert referenced <= names, sorted(referenced - names)[:5]
+    unused = {n for n in names - referenced if not n.startswith(ops.VISION_PREFIXES)}
+    assert unused == set(), sorted(unused)[:5]
 
 
 def test_e_variant_layer_override(monkeypatch):

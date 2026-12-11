@@ -1,0 +1,95 @@
+--- a/nkilib/core/moe/moe_cte/moe_cte_utils.py	2026-12-11 10:46:22.023237223 +0000
++++ b/nkilib/core/moe/moe_cte/moe_cte_utils.py	2026-12-11 10:47:55.743981895 +0000
+@@ -52,7 +52,7 @@
+ from ...utils.allocator import SbufManager
+ from ...utils.common_types import ActFnType, ExpertAffinityScaleMode
+ from ...utils.kernel_assert import kernel_assert
+-from ...utils.kernel_helpers import _sbm_alloc, reduce
++from ...utils.kernel_helpers import _sbm_alloc, get_nl_act_fn_from_type, reduce
+ from ...utils.kernel_helpers import div_ceil as _div_ceil
+ from ...utils.stream_shuffle_broadcast import stream_shuffle_broadcast as _stream_shuffle_broadcast
+ 
+@@ -529,7 +529,8 @@
+         B (int): Block size (number of tokens per block)
+         I_TP (int): Intermediate size per shard
+         dtype: Data type for intermediate computations
+-        activation_function (ActFnType): Activation function (SiLU, Swish, etc.)
++        activation_function (ActFnType): Gate activation. SquaredReLU, or any type
++            get_nl_act_fn_from_type maps (SiLU, GELU, GELU_Tanh_Approx, Swish, ReLU).
+         expert_affinity_T_broadcasted (nl.NkiTensor, optional): Broadcasted expert affinities (TILE_SIZE, B)
+         gup_scale (list, optional): FP8 dequantization scales [GUP_N_TILES][2] for gate/up projections
+         expert_affinity_multiply_on_I (bool): Controls where expert affinity scaling is applied.
+@@ -556,6 +557,9 @@
+                 elif activation_function == Swish:
+                     tmp = gelu_apprx_sigmoid(gate_proj)
+                     intermediate = tmp * up_proj
++                elif activation_function == GELU_Tanh_Approx:
++                    tmp = gelu_apprx_tanh(gate_proj)
++                    intermediate = tmp * up_proj
+         return intermediate_states_lst
+ 
+     Example:
+@@ -591,6 +595,10 @@
+             tmp_lst.append(nl.ndarray((TILE_SIZE, B), dtype=dtype, buffer=nl.sbuf))
+ 
+     free_size = gate_and_up_proj_states[0][0][0].shape[-1]
++    # SquaredReLU needs two instructions; every other gate activation is one nl op.
++    act_op = None
++    if activation_function != ActFnType.SquaredReLU:
++        act_op = get_nl_act_fn_from_type(activation_function)
+ 
+     for i_tile_idx in range(GUP_N_TILES):
+         num_tile = min(TILE_SIZE, I_TP - TILE_SIZE * i_tile_idx)
+@@ -644,16 +652,9 @@
+                         data=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+                         dst=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+                     )
+-                elif activation_function == ActFnType.SiLU:
+-                    nisa.activation(
+-                        op=nl.silu,
+-                        data=gate_and_up_proj_states[1][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+-                        scale=1.0,
+-                        dst=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+-                    )
+-                elif activation_function == ActFnType.Swish:
++                else:
+                     nisa.activation(
+-                        op=nl.gelu_apprx_sigmoid,
++                        op=act_op,
+                         data=gate_and_up_proj_states[1][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+                         scale=1.0,
+                         dst=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+@@ -677,9 +678,9 @@
+                     data2=gate_and_up_proj_states[1][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+                 )
+ 
+-            elif activation_function == ActFnType.SiLU:
++            else:
+                 nisa.activation(
+-                    op=nl.silu,
++                    op=act_op,
+                     data=gate_and_up_proj_states[0][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+                     scale=1.0,
+                     dst=tmp_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+@@ -691,21 +692,6 @@
+                     data2=gate_and_up_proj_states[1][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+                 )
+ 
+-            elif activation_function == ActFnType.Swish:
+-                nisa.activation(
+-                    op=nl.gelu_apprx_sigmoid,
+-                    data=gate_and_up_proj_states[0][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+-                    scale=1.0,
+-                    dst=tmp_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+-                )
+-
+-                nisa.tensor_tensor(
+-                    dst=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+-                    data1=tmp_lst[i_tile_idx][0:num_tile, start_idx:end_idx],
+-                    data2=gate_and_up_proj_states[1][b_psum_idx][i_tile_idx][0:num_tile, 0:free_size],
+-                    op=nl.multiply,
+-                )
+-
+             if expert_affinity_T_broadcasted != None and expert_affinity_multiply_on_I:
+                 nisa.tensor_tensor(
+                     dst=intermediate_states_lst[i_tile_idx][0:num_tile, start_idx:end_idx],

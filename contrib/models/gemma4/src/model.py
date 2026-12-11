@@ -72,6 +72,7 @@ from .torch_ops import (  # noqa: F401  (re-exported names)
     fold_norm_offset,
     geglu_mlp_torch,
     gelu_tanh,
+    is_float32_moe_param,
     is_offset_norm,
     manual_sdpa,
     mlp_kernel_fits,
@@ -906,8 +907,11 @@ class Gemma4MLP(nn.Module):
         is_prefill: bool,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 1e-6,
+        collectives: bool = True,
     ) -> torch.Tensor:
-        if is_prefill and self.world_size > 1:
+        """With ``collectives=False`` the input already holds every token and the caller reduces this rank's partial
+        output (the Gemma 4 MoE layers reduce it together with the experts' partial output)."""
+        if collectives and is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
         norm_kwargs = {}
@@ -950,7 +954,7 @@ class Gemma4MLP(nn.Module):
                 )
                 output = part if output is None else output + part
 
-        if self.world_size > 1:
+        if collectives and self.world_size > 1:
             if is_prefill:
                 output = self.tp_group.reduce_scatter(output, dim=0)
             else:
@@ -1027,6 +1031,27 @@ class Gemma4DecoderLayer(nn.Module):
         self.mlp = Gemma4MLP(config, layer_idx)
         self.layer_idx = layer_idx
 
+        # ---- Mixture of experts (Gemma 4 26B-A4B): routed experts next to the dense MLP on every layer ----
+        #   h = residual + post_ffn(post_ffn_1(mlp(pre_ffn(residual))) + post_ffn_2(experts(pre_ffn_2(residual))))
+        # The router reads the raw residual (moe.py).
+        self.moe = None
+        if getattr(config, "enable_moe_block", False):
+            from .moe import Gemma4MoE
+
+            self.moe = Gemma4MoE(config, layer_idx)
+            for name in (
+                "pre_feedforward_layernorm_2",
+                "post_feedforward_layernorm_1",
+                "post_feedforward_layernorm_2",
+            ):
+                setattr(
+                    self,
+                    name,
+                    Gemma4RMSNorm(
+                        config.hidden_size, config.rms_norm_eps, config.torch_dtype
+                    ),
+                )
+
         # Per-layer learned scalar (multiplied at end of forward). Gemma 3 has none.
         if config.use_layer_scalar:
             self.layer_scalar = nn.Parameter(
@@ -1072,6 +1097,42 @@ class Gemma4DecoderLayer(nn.Module):
         decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
         return max_query_len <= decode_token_threshold
 
+    def _dense_and_experts(
+        self, residual: torch.Tensor, is_prefill: bool
+    ) -> torch.Tensor:
+        """``post_ffn_1(mlp(pre_ffn(x))) + post_ffn_2(experts(pre_ffn_2(x), router(x)))`` (Gemma 4 MoE layers).
+
+        Prefill gathers the sequence-parallel shard once for both branches. Each branch leaves a partial sum per TP rank
+        (the dense MLP shards I, the experts shard their I); one reduce-scatter (prefill) or all-reduce (decode) over
+        ``[T, 2H]`` combines both before the per-branch norms, which need the full sums.
+        """
+        world_size = self.mlp.world_size
+        tp_group = self.mlp.tp_group
+        x = residual
+        if is_prefill and world_size > 1:
+            x = tp_group.all_gather(x, dim=0)
+        dense = self.mlp(
+            x,
+            is_prefill=is_prefill,
+            norm_weight=self.pre_feedforward_layernorm.weight,
+            norm_eps=self.pre_feedforward_layernorm.variance_epsilon,
+            collectives=False,
+        )
+        experts = self.moe(
+            x, self.pre_feedforward_layernorm_2(x), is_prefill=is_prefill
+        )
+        hidden = dense.shape[-1]
+        both = torch.cat([dense, experts.to(dense.dtype)], dim=-1)
+        if world_size > 1:
+            if is_prefill:
+                both = tp_group.reduce_scatter(both, dim=0)
+            else:
+                both = tp_group.all_reduce(both)
+        dense, experts = both[:, :hidden], both[:, hidden:]
+        return self.post_feedforward_layernorm_1(
+            dense
+        ) + self.post_feedforward_layernorm_2(experts)
+
     def _fused_norm_residual(
         self, norm: Gemma4RMSNorm, hidden_states: torch.Tensor, residual: torch.Tensor
     ) -> torch.Tensor:
@@ -1111,7 +1172,10 @@ class Gemma4DecoderLayer(nn.Module):
 
         # MLP with fused pre-norm + post norm + residual fused
         residual = hidden_states
-        if self.norm_offset:
+        if self.moe is not None:
+            hidden_states = self._dense_and_experts(residual, is_prefill=not is_decode)
+            hidden_states = residual + self.post_feedforward_layernorm(hidden_states)
+        elif self.norm_offset:
             # Gemma 3: the pre-FFN norm stays in torch. Its 1 + w weight is float32, and the MLP kernel would apply
             # it in bf16 (1 + w rounds to 1 for small w).
             hidden_states = self.mlp(
@@ -1124,9 +1188,10 @@ class Gemma4DecoderLayer(nn.Module):
                 norm_weight=self.pre_feedforward_layernorm.weight,
                 norm_eps=self.pre_feedforward_layernorm.variance_epsilon,
             )
-        hidden_states = self._fused_norm_residual(
-            self.post_feedforward_layernorm, hidden_states, residual
-        )
+        if self.moe is None:
+            hidden_states = self._fused_norm_residual(
+                self.post_feedforward_layernorm, hidden_states, residual
+            )
 
         # ---- Per-layer input injection (PLE), before the per-layer scalar ----
         if per_layer_input is not None and self.per_layer_input_gate_weight is not None:
@@ -1648,6 +1713,7 @@ class Gemma4ForCausalLM(nn.Module):
             kv_shared_layers=[
                 i for i in range(num_layers) if config.is_kv_shared_layer(i)
             ],
+            moe=bool(getattr(config, "enable_moe_block", False)),
         )
 
         load_result = checkpoint.load_sharded_pipelined(
@@ -1660,7 +1726,8 @@ class Gemma4ForCausalLM(nn.Module):
         for name, tensor in rank_sharded.items():
             want = (
                 torch.float32
-                if config.norm_offset and is_offset_norm(name)
+                if (config.norm_offset and is_offset_norm(name))
+                or is_float32_moe_param(name)
                 else target_dtype
             )
             if tensor.dtype != want:

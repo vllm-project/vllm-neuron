@@ -100,7 +100,7 @@ class Gemma4ForConditionalGeneration(nn.Module):
             # These checkpoints load and then produce wrong output, so fail here instead.
             raise ValueError(
                 "This Gemma 4 variant is not supported by the gemma4 contrib model (the dense layouts are "
-                "implemented: 31B, E2B, E4B): " + "; ".join(reasons)
+                "implemented: 31B, E2B, E4B, 26B-A4B): " + "; ".join(reasons)
             )
         if _model_type(hf_config) in GEMMA3_MODEL_TYPES:
             cls._validate_gemma3(Gemma4Config.from_configs(hf_config))
