@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``step3p7_neuron`` package and registers
+# Step3p7ForConditionalGeneration with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/step3p7
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-step3p7"
+version = "0.1.0"
+description = "Step3p7ForConditionalGeneration (Step-3.7-Flash, text decoder) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+step3p7_neuron = "step3p7_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"step3p7_neuron" = "src"}
+packages = ["step3p7_neuron"]
