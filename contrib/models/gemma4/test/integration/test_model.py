@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Integration test for Gemma 4 31B (text), served through vLLM on Neuron (Trn2).
 
-Serves the real checkpoint with the configuration from the README (one
+Serves the real checkpoint with the minimal configuration from the README (one
 Trainium2 chip, TP=4, logical NeuronCore config 2) and checks a factual answer,
 arithmetic, greedy determinism, a long prompt and strict-JSON structured output.
+The head_dim 256 NKI decode attention runs with its default (``GEMMA4_D256_DECODE``
+on); export ``GEMMA4_D256_DECODE=0`` to test the PyTorch path instead.
 
 Install the package so that the TP worker processes see the model too:
 
@@ -11,7 +13,8 @@ Install the package so that the TP worker processes see the model too:
     NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
         pytest contrib/models/gemma4/test/integration/test_model.py -v -s --timeout=7200
 
-Starting the engine compiles the graphs (5 to 8 minutes in our runs on a trn2.3xlarge, see the README).
+Starting the engine compiles the graphs (about 9 to 10 minutes cold on a trn2.3xlarge with vLLM Neuron 0.32,
+see the README). Use a fresh ``VLLM_CACHE_ROOT`` when switching ``GEMMA4_*`` flags.
 """
 
 import glob
@@ -64,7 +67,10 @@ def _chat(llm, prompt, max_tokens=64, **sp_kwargs):
 
 
 def test_capital(llm):
-    assert "paris" in _chat(llm, "What is the capital of France? Answer in one word.").lower()
+    assert (
+        "paris"
+        in _chat(llm, "What is the capital of France? Answer in one word.").lower()
+    )
 
 
 def test_arithmetic(llm):
@@ -79,7 +85,9 @@ def test_greedy_is_deterministic(llm):
 def test_long_prompt_segmented_prefill(llm):
     # ~3k tokens: several 512-token prefill segments, crossing the 1024 sliding window.
     filler = " ".join(f"item{i}" for i in range(1500))
-    prompt = f"Here is a list: {filler}\nThe secret word is BANANA. What is the secret word?"
+    prompt = (
+        f"Here is a list: {filler}\nThe secret word is BANANA. What is the secret word?"
+    )
     assert "banana" in _chat(llm, prompt, max_tokens=16).lower()
 
 

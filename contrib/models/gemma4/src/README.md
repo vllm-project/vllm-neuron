@@ -1,30 +1,202 @@
 # Gemma 4 on vLLM Neuron: implementation notes and a debugging story
 
 How the model is built, and why decode time grew with the size of the KV cache before it was fixed. The second half is a checklist for
-porting other models that mix layer shapes. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16) with vLLM Neuron 0.29.0.1.2.0.
+porting other models that mix layer shapes. Later sections cover the NKI decode attention path and a decode profile at 1 and 8
+sequences. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16). The debugging story used vLLM Neuron 0.29.0.1.2.0; the NKI decode
+path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 
 ## Files
 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration` and `Gemma4ForCausalLM`; rejects non-BF16 quantization |
-| `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops) |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 variants other than the dense 31B layout (MoE, KV sharing, per-layer input embeddings, double-width MLP) |
+| `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
+| `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
+| `kernels/swa_decode.py` | NKI decode attention on precomputed Q/K/V for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, opt-in, the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), plus the DMA-descriptor guard, the frame planner and the torch-side input/output layout |
+| `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
+| `kernels/nkilib_d256/` | Patched copies of two nki-library 2.34 files (`attention_tkg.py`, `attention_block_tkg.py`), selectable with `GEMMA4_D256_KERNEL=vendored`; provenance in `kernels/README.md` |
+| `kernels/nkilib_g4_d512/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (V-gather batch capped at 64 KiB per DMA descriptor element); used only by the head_dim 512 path |
+| `kernels/decode.py` | Wrapper sketch around the vendored fused `attention_block_tkg`; not called (that kernel has no V-norm) |
 
 ## Architecture notes
 
 - Layers repeat five sliding-window layers (head_dim 256, 16 KV heads, 1024-token window) and one global layer (head_dim 512, 4 KV
   heads, V = K, partial RoPE). Both head dims are above the 128 accepted by the plugin's NKI attention kernels (`MAX_HEAD_DIM` in
-  `functional/attention/attention_cte.py`), so attention is PyTorch over the gathered blocks, with float32 scores.
+  `functional/attention/attention_cte.py`), so the plugin's attention path is PyTorch over the gathered blocks, with float32
+  scores. Decode attention of the head_dim 256 layers runs by default through an NKI kernel that calls nki-library directly (see
+  [NKI decode attention](#nki-decode-attention)); the head_dim 512 global layers can opt in. Prefill stays PyTorch.
 - At TP=4 the MLP intermediate size per rank is 5376. The prefill MLP kernel requires `ceil(I / 512) <= 8`, so prefill splits I into two
   chunks and sums the partial down projections (the sum is exact because GeGLU is elementwise over I). Decode calls the kernel on the full
   width.
+- Where the MLP kernel rejects a shape (gemma-3-1b decode: hidden size 1152 is not a multiple of 256, which TKG needs at LNC=2), the
+  MLP runs in torch with the tanh GELU written out (`torch_ops.geglu_mlp_torch`). The plugin's own fallback calls
+  `F.gelu(approximate="tanh")`, which the Neuron compile path cannot trace. The decision uses the plugin's predicate
+  (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
 - `model.py` also contains a per-layer input embedding path (PLE) that the 31B checkpoint does not use (`hidden_size_per_layer_input` is 0).
-  It is not tested.
+  It is not tested, and the factory rejects checkpoints that set it (gemma-4-E2B/E4B, which also share KV across their last layers;
+  on hardware gemma-4-E4B loaded and produced wrong output before the check was added). Gemma 4 MoE (gemma-4-26B-A4B) is rejected too.
+
+## Gemma 3 on the same definition
+
+The two decoders share one skeleton: four norms per layer, GeGLU (`gelu_pytorch_tanh`), QK RMS norms before RoPE, scaled embeddings,
+a tied LM head, and five sliding-window layers per full-attention layer. The differences are per-layer or per-model parameters:
+
+| Parameter | Gemma 3 (12b; defaults from transformers 5.17 `Gemma3TextConfig`) | Gemma 4 31B |
+|---|---|---|
+| RMSNorm | `x * (1 + w)`; the `+1` is folded into the weight at load | `x * w` |
+| Softmax scale | `query_pre_attn_scalar ** -0.5` (256 -> 1/16; 27b: 168) | 1.0 |
+| head_dim / KV heads | 256 / 8 for both layer types (1b: 256 / 1; 27b: 128 / 16) | sliding 256 / 16, global 512 / 4 |
+| V | `v_proj`, no V-norm | global layers K = V (`attention_k_eq_v`); V-norm on every layer |
+| RoPE | sliding theta 1e4; full-attention theta 1e6 with linear scaling x8 | sliding 1e4; global 1e6 proportional, partial 0.25 |
+| Per-layer scalar / final logit softcap | none / none | per-layer scalar / 30.0 |
+| Window, vocabulary | 1024 (1b: 512), 262208 (1b: 262144) | 1024, 262144 |
+| Checkpoint prefix | `language_model.model.` (1b: `model.`) | `model.language_model.` |
+
+`config.py` dispatches on `model_type`. For `gemma3` / `gemma3_text` it sets `model_family="gemma3"` and the switches below; every switch
+defaults to the Gemma 4 value, so the Gemma 4 graph does not change.
+
+| Gemma 3 difference | Where |
+|---|---|
+| RMSNorm `(1 + w) * norm(x)` | `norm_offset`: norm weights are kept in float32 and `1 + w` is folded in at load (`torch_ops.fold_norm_offset`); the norm multiplies in float32 before the cast, as HF does. The pre-FFN norm runs in torch instead of inside the MLP kernel, which would apply the weight in bf16. |
+| softmax scale `query_pre_attn_scalar ** -0.5` | `LayerGeometry.scaling` (Gemma 4: 1.0). The d256 decode kernel applies no scale, so Q is scaled first (1/16, exact in bf16). |
+| one head_dim / KV-head count for both layer types | `global_head_dim = head_dim`, `num_global_key_value_heads = num_key_value_heads` |
+| full-attention RoPE theta 1e6 with linear x8 | `LayerGeometry.rope_linear_factor` divides `inv_freq` (HF `_compute_linear_scaling_rope_parameters`) |
+| no V-norm, K=V, layer_scalar or final softcap | `use_v_norm`, `attention_k_eq_v`, `use_layer_scalar`, `final_logit_softcapping=None` |
+| checkpoint prefix `language_model.model.` (1b: `model.`) | `torch_ops.detect_text_prefix`; vision tower and projector tensors are never mapped |
+
+By default (`GEMMA4_D256_DECODE=1`), Gemma 3 runs every head_dim 256 layer through `kernels/swa_decode.py`: the sliding layers on the runner's
+trimmed window frame, and the full-attention layers on the full (or `decode_context_length_buckets`) table, starting at block 0 with no
+window. `GEMMA4_D256_GLOBAL=0` keeps the full-attention layers on PyTorch. gemma-3-27b (head_dim 128) takes the PyTorch path.
+
+## NKI decode attention
+
+Measured on vLLM Neuron 0.32.0.1.3.0 with nki 0.8.0 / nki-library 2.34. The head_dim 256 path is on by default
+(`GEMMA4_D256_DECODE=0` turns it off); the head_dim 512 path is opt-in (`GEMMA4_D512_DECODE=1`). The flags are listed in the
+[top-level README](../README.md#nki-decode-attention-environment-flags) and in `kernels/README.md`.
+
+**What moves to the kernel.** Only decode attention. The QKV projection, QK-norm, the scale-free V-norm and RoPE stay in torch, and
+the cache write stays `kv_write.write_kv`. The nki-library fused block kernel (`attention_block_tkg`) is not used, because it has no
+V-norm and Gemma 4's V-norm cannot be folded into the projection weights. `kernels/swa_decode.py` is one `nki.jit` kernel that:
+
+1. takes the flat KV tensor of the shared buffer (the same object `write_kv` mutates; read only) and views it inside the kernel as the
+   K and V block pools, so no torch op reads the cache (see the debugging story below for why that matters);
+2. takes the per-head block table OR-ed with `write_token & 0`, so the reads are ordered after the cache write in the same graph;
+3. builds the mask once, in the kernel, from frame coordinates: `pos - swa_kv_pos_offset`, window start `max(0, pos - W + 1)`
+   (sliding layers) or no start position (global layers: slot `j` is visible when `j < pos`);
+4. transposes Q and K in 128-wide d tiles, then calls an nki-library `attention_tkg` as a sub-kernel.
+
+**Which `attention_tkg`.** `GEMMA4_D256_KERNEL=gemma4` (default) uses `nkilib.models.gemma4.attention.attention_tkg` from the
+installed nki-library 2.34: same interface as the core kernel (precomputed Q/K/V, head_dim up to 512), plus `batch_shard_sprior_max`
+and a partitioned K load. No patch is needed for it. `GEMMA4_D256_KERNEL=vendored` uses `kernels/nkilib_d256/attention_tkg.py`, a
+patched copy of nki-library 2.34 `core/attention/attention_tkg.py`. The patches (from the `gemma3-trn2-perf-2.34` branch of a public
+nki-library fork, rebased from 2.33) add a grouped stitch of the active-token K/V for `d_head > 128`; md5s of the base files, the
+patch list and the licence note are in `kernels/README.md`. Delete the copies once a released nki-library carries the changes.
+
+**Frames and sharding.** The sliding layers decode over the runner's window-trimmed table: 36 blocks x 32 = 1152 tokens for Gemma 4.
+The stock core kernel at LNC=2 splits the prior across the two physical cores for small batches and then needs a multiple of 256
+tokens per core, which 1152 is not. The `gemma4` kernel is given `batch_shard_sprior_max` = 2x the frame instead, so the folded batch
+(B x KV heads, always even) is split by batch at every B and the frame is used as is. For the vendored kernel, `plan_frame` pads the
+table with null blocks to 1280. The global layers (`GEMMA4_D512_DECODE=1`) use the full table (192 blocks x 64 = 12,288 tokens, or a
+`decode_context_length_buckets` table) from block 0, the kernel's stock sharding rule by default (`GEMMA4_D512_SHARD=sprior`: 6144
+tokens per core and a cross-core softmax combine), and no partitioned K load (one KV head per rank).
+
+**DMA descriptor limit at head_dim 512.** The first hardware compile of the global-layer kernel failed in neuronx-cc 2.29 with
+`NCC_IBVF083` ("vector DGE elem_size (innermost dim) exceeds the 64KB descriptor limit") at the V-prior block gather. The stock
+nki-library 2.34 Gemma 4 kernel batches up to 128 V block rows into one indirect DMA, whose innermost element is
+`rows x d x 2 bytes`: at d 512 that reaches 96 to 128 KiB as soon as folds or batches are batched (for example LNC=2, 4 sequences,
+an 8192-token bucket). The NKI simulator does not model this limit. `kernels/nkilib_g4_d512/` caps the batch at
+`64 KiB / (d x 2 bytes)` rows (64 at d 512; d <= 256 is unchanged), and a trace-time guard (`swa_decode.dma_elem_plan`) mirrors the
+kernel's tiling, so any bucket that would still exceed the limit logs once and takes the PyTorch path. The guard's verdicts match
+neuronx-cc 2.29 compiles of the stock kernel on 24 configurations, and all 48 patched configurations tested compile.
+
+**Results on trn2 (one run per cell).** The head_dim 256 path lowered TPOT by 2.6 to 19 % on Gemma 4 31B and raised throughput by
+5 to 26 % on Gemma 3 12B, with the same Hugging Face argmax agreement as the PyTorch path, so it is on by default. The head_dim 512
+path, with decode context buckets, raised TPOT by 8 % at 1k-token prompts and 1 sequence and lowered it by 11 % at 4k-token prompts
+and 4 sequences: with buckets the PyTorch global path reads only 2048 tokens at short contexts, and the kernel's fixed cost (d 512
+K transposes on the tensor engine, the cross-core softmax combine) is larger. It stays opt-in. Tables are in the
+[top-level README](../README.md#performance).
+
+**Gemma 3.** Every head_dim 256 layer can take the kernel; the full-attention layers use the full table with no window. The kernel
+applies no softmax scale, so Q is pre-scaled by `query_pre_attn_scalar ** -0.5` (1/16 for 256, exact in BF16).
+
+**Trap: `print` inside a planning helper breaks the Dynamo trace.** The nki-library frame helpers
+(`resize_cache_block_len_for_attention_tkg_kernel` and others) print an INFO line. Called from the model's `forward`, they run under
+`torch.compile(fullgraph=True)`, and Dynamo cannot trace `print`, so the first hardware compile failed at trace time. The planning is
+plain integer arithmetic on shapes, so it does not belong in the graph at all:
+
+```python
+@functools.lru_cache(maxsize=None)
+def _plan_frame_cached(*shape_args):
+    with contextlib.redirect_stdout(io.StringIO()):  # helpers print; run them eagerly
+        return _plan_frame_impl(*shape_args)
+
+
+@torch._dynamo.assume_constant_result
+def plan_frame(*shape_args):
+    return _plan_frame_cached(*shape_args)
+```
+
+`torch._dynamo.assume_constant_result` makes Dynamo call the function eagerly at trace time and bake the result in as a constant.
+That is correct only because every argument is a Python int or str fixed for the graph (block count, block size, folded batch,
+LNC, kernel choice); never use it on a function of tensor values.
+
+**Eligibility.** BF16 cache, at most 128 decode tokens per step and at most 7 per sequence; the global layers also stop at
+`GEMMA4_D512_MAX_TOKENS` (16). Anything else (FP8 cache, larger buckets, speculative decoding) takes the PyTorch path.
+
+**Prefill is unchanged.** It still calls the plugin's `segmented_attention`, which falls back to PyTorch above head_dim 128 and
+gathers the full padded table for each 512-token segment. nki-library 2.34 `attention_segmented_cte` accepts head_dim up to 512
+(with segments of at most 2048 tokens above 256); wiring it in is open work.
+
+## Decode profile: 1 vs 8 sequences
+
+vLLM Neuron 0.32.0.1.3.0, Gemma 4 31B, TP=4, LNC=2, `--max-model-len 12288`, `GEMMA4_D256_DECODE=1` (sliding layers on the NKI
+kernel, global layers on PyTorch), 1024 input / 128 output tokens with `--ignore-eos`. Device profiles of rank 0, captured from a live
+server during decode-only windows (all prompts prefilled, `C` requests running, none waiting). Median device wall time per decode
+step:
+
+| Component (ms per step, rank 0) | B=1 | B=8 | Change |
+|---|---:|---:|---:|
+| Global-layer attention (PyTorch, FP32, 10 layers) | 1.95 | 16.30 | **+14.35** |
+| Global-layer KV gather (`kv_write.py`, indirect DMA) | 1.92 | 13.99 | **+12.07** |
+| Sliding-window attention kernel (50 layers) | 4.61 | 12.61 | **+8.00** |
+| MLP (nki-library `mlp_tkg`) | 16.85 | 17.38 | +0.53 |
+| QKV projection | 3.06 | 3.60 | +0.54 |
+| Output projection (all layers) | 2.93 | 2.21 | -0.72 |
+| KV write | 0.77 | 0.49 | -0.28 |
+| Collectives (125 all-reduce) | 2.03 | 2.21 | +0.17 |
+| Norms, residual, RoPE | 1.28 | 1.99 | +0.71 |
+| LM head, embedding, sampling, other | 1.35 | 1.61 | +0.26 |
+| **Device step** | **36.89** | **72.64** | **+35.75** |
+
+The system trace puts the step period at 41.6-42.6 ms at B=1 and 80.0-82.7 ms at B=8, of which 88-89 % is device time, so the step is
+device-bound. Findings:
+
+- 96 % of the growth is three items, all proportional to batch x **padded** context: global attention, the global KV gather and the
+  sliding-window kernel. The MLP, projections and collectives are batch-invariant and bound by weight reads (the MLP reads 10.4 GB
+  per step, 84 % of the HBM floor).
+- The global KV gather reads the `max_model_len`-padded table: 251.7 MB per physical core per step at B=1 (10 layers x 192 blocks x
+  64 tokens x 512 x 2 bytes x K and V), 10.7x the live ~1.1k-token context. The gather kernel runs on both physical cores without
+  splitting the work, so both repeat the full gather.
+- Global attention at B=8 computes QK^T over the full 12,288-token padded context in FP32 (8.05 GFLOP per step).
+- In the sliding-window kernel, 96 % of the tensor-engine FLOPs are transposes; its vector and scalar engine time grows 14x and 28x
+  from B=1 to B=8.
+
+Levers, in the order the profile ranks them: `decode_context_length_buckets` to shrink the global table to the context bucket;
+reading the global KV inside the d512 kernel (`GEMMA4_D512_DECODE=1`) or splitting the gather across the physical cores; less
+transpose and vector work in the sliding-window kernel at B=8; asynchronous scheduling for the 5-10 ms host gap.
+
+Measured effect of the first two (1024 input / 128 output tokens, one run each): context buckets [2048, 4096, 8192] took TPOT at 8
+sequences from 103 ms to 64.7 ms and at 1 sequence from about 41 ms to 37.8 ms. Adding `GEMMA4_D512_DECODE=1` on top did not help
+at this context (40.9 ms at 1 sequence, 67.0 ms at 8); it helped at 4k-token prompts and 4 sequences (79.5 ms to 70.7 ms).
+
+Capture notes: the profiler's device buffer did not fit next to the 8-sequence KV setting, so B=1 was captured with a smaller KV
+cache; the B=8 capture needed a temporary admission override in the plugin scheduler (not part of this folder). Neither changes the
+decode graph that was profiled.
 
 ## The KV cache: one flat tensor per shared buffer
 
@@ -97,3 +269,6 @@ Between 450 and 1300 blocks the time after the change was the same.
 4. Make sure every layer that shares a buffer receives the same tensor object, and that no other view of that storage is reachable from
    the module.
 5. Gate every optimization on a greedy-token hash of a fixed prompt.
+6. Keep shape planning out of the traced graph: any helper that prints or branches on Python state fails under
+   `fullgraph=True`. Wrap integer-only planning in `torch._dynamo.assume_constant_result` (see the NKI decode section).
+7. The compile cache does not key on kernel source or environment flags: use a fresh `VLLM_CACHE_ROOT` per A/B arm.

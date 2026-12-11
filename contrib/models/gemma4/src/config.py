@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Gemma4 Config
-======================
+Gemma 4 / Gemma 3 text config
+=============================
 
-Model-specific config adapter for Gemma4 31B.
+One config adapter for both families served by this package. ``from_configs`` dispatches on ``model_type``:
 
-Architecture highlights:
+Gemma 4 (``gemma4`` / ``gemma4_text``; Gemma 4 31B):
   - Heterogeneous layers: SWA (head_dim=256, 16 KV heads) and Global
     (head_dim=512, 4 KV heads)
   - attention_k_eq_v on global layers (V copies K, no v_proj in checkpoint)
@@ -19,17 +19,37 @@ Architecture highlights:
   - tie_word_embeddings=True
   - vocab_size=262144
 
-HF config nests text parameters under text_config. This config class
-extracts them to top-level for convenience.
+Gemma 3 (``gemma3`` / ``gemma3_text``; gemma-3-1b/4b/12b/27b-it), text decoder only:
+  - same skeleton (4 norms, QK-norm before RoPE, GeGLU, scaled and tied embeddings, 5 sliding : 1 full)
+  - RMSNorm is ``(1 + w) * norm(x)``: ``norm_offset`` is set and the model folds the 1 into the weights at load
+  - softmax scale ``query_pre_attn_scalar ** -0.5`` (256 -> 1/16; 27b: 168)
+  - one head_dim and KV-head count for both layer types (256 / 8 for 12b; 27b: 128 / 16; 1b: 256 / 1)
+  - RoPE: sliding theta 1e4, full theta 1e6 with linear scaling x8 (1b: no scaling)
+  - no V-norm, no K=V, no layer_scalar, no final softcap; vocab 262208 (1b: 262144); window 1024 (1b: 512)
+  The Hub's config.json omits most of these; their defaults live in transformers' ``Gemma3TextConfig``, so the
+  text config is always re-parsed through it.
+
+HF configs nest text parameters under text_config. This config class
+extracts them to top-level for convenience. The vision tower config is ignored.
 """
 
+from __future__ import annotations
+
 import json
+import os
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from transformers import PretrainedConfig
 
-from vllm_neuron.model.neuron_config import NeuronConfig
+if (
+    TYPE_CHECKING
+):  # annotation only: keeps this module importable without vLLM (CPU tests)
+    from vllm_neuron.model.neuron_config import NeuronConfig
+
+GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_text")
+GEMMA3_MODEL_TYPES = ("gemma3", "gemma3_text")
 
 
 # Global-layer geometry that some transformers releases (e.g. 5.17) drop when
@@ -38,21 +58,54 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 _GLOBAL_LAYER_FIELDS = ("global_head_dim", "num_global_key_value_heads")
 
 
-def _raw_fields_dropped_by_transformers(hf_config: PretrainedConfig, parsed: dict) -> dict:
-    nested = parsed.get("text_config") if isinstance(parsed.get("text_config"), dict) else {}
+def _raw_fields_dropped_by_transformers(
+    hf_config: PretrainedConfig, parsed: dict
+) -> dict:
+    nested = (
+        parsed.get("text_config") if isinstance(parsed.get("text_config"), dict) else {}
+    )
     missing = [k for k in _GLOBAL_LAYER_FIELDS if k not in parsed and k not in nested]
     name_or_path = getattr(hf_config, "_name_or_path", None)
     if not missing or not name_or_path:
         return {}
     from transformers.utils import cached_file
 
-    path = cached_file(name_or_path, "config.json", _raise_exceptions_for_missing_entries=False)
+    path = cached_file(
+        name_or_path, "config.json", _raise_exceptions_for_missing_entries=False
+    )
     if path is None:
         return {}
     with open(path) as f:
         raw = json.load(f)
     raw = {**raw, **raw.get("text_config", {})}
     return {k: raw[k] for k in missing if k in raw}
+
+
+class LayerGeometry(NamedTuple):
+    """Everything that differs between layers (and between the two families) in one decoder layer."""
+
+    layer_type: str  # "sliding_attention" or "full_attention"
+    head_dim: int
+    num_kv_heads: int
+    sliding_window: int | None  # None on full-attention layers
+    rope_theta: float
+    partial_rotary_factor: float
+    rope_linear_factor: float  # divides inv_freq (Gemma 3 full layers: 8); 1.0 = none
+    k_eq_v: bool  # V reuses K (no v_proj in the checkpoint)
+    v_norm: bool  # scale-free RMSNorm on V
+    scaling: float  # softmax scale on Q.K
+
+
+# Fields only Gemma 3 sets. The Gemma 4 path never reads them from the HF config, so its graph cannot change.
+_GEMMA3_ONLY_FIELDS = (
+    "model_family",
+    "query_pre_attn_scalar",
+    "attn_logit_softcapping",
+    "norm_offset",
+    "use_v_norm",
+    "use_layer_scalar",
+    "use_bidirectional_attention",
+)
 
 
 @dataclass
@@ -65,7 +118,9 @@ class Gemma4Config:
     num_key_value_heads: int = 16  # SWA layers
     head_dim: int = 256  # SWA layers
     global_head_dim: int = 512  # Global layers
-    num_global_key_value_heads: int | None = None  # Global layers (None = use num_key_value_heads)
+    num_global_key_value_heads: int | None = (
+        None  # Global layers (None = use num_key_value_heads)
+    )
     max_position_embeddings: int = 262144
     rms_norm_eps: float = 1e-6
     sliding_window: int | None = 1024
@@ -84,23 +139,45 @@ class Gemma4Config:
     num_kv_shared_layers: int | None = 0
 
     # RoPE parameters per layer type
-    rope_parameters: dict = field(default_factory=lambda: {
-        "full_attention": {
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 1000000.0,
-        },
-        "sliding_attention": {
-            "rope_theta": 10000.0,
-        },
-    })
+    rope_parameters: dict = field(
+        default_factory=lambda: {
+            "full_attention": {
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 1000000.0,
+            },
+            "sliding_attention": {
+                "rope_theta": 10000.0,
+            },
+        }
+    )
+
+    # Model family and the per-family switches. The defaults are Gemma 4; only _from_gemma3 changes them.
+    model_family: str = "gemma4"
+    query_pre_attn_scalar: float | None = None  # None: softmax scale 1.0 (Gemma 4)
+    attn_logit_softcapping: float | None = (
+        None  # not implemented; the factory rejects a value
+    )
+    norm_offset: bool = (
+        False  # RMSNorm is (1 + w) * norm(x); the 1 is folded into w at load
+    )
+    use_v_norm: bool = True
+    use_layer_scalar: bool = True
+    use_bidirectional_attention: bool = False  # Gemma 3 text: must stay False (causal)
 
     # Framework config
-    neuron_config: NeuronConfig | None = None
+    neuron_config: "NeuronConfig | None" = None
+
+    @property
+    def is_gemma3(self) -> bool:
+        return self.model_family == "gemma3"
 
     @classmethod
     def from_configs(
-        cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig = None
+        cls, hf_config: PretrainedConfig, neuron_config: "NeuronConfig" = None
     ):
+        if _model_type(hf_config) in GEMMA3_MODEL_TYPES:
+            return cls._from_gemma3(hf_config, neuron_config)
+
         if isinstance(hf_config, (str, bytes)):
             with open(hf_config) as f:
                 config_dict = json.load(f)
@@ -108,7 +185,9 @@ class Gemma4Config:
             config_dict = hf_config.to_dict()
             if hasattr(hf_config, "torch_dtype") and hf_config.torch_dtype is not None:
                 config_dict["torch_dtype"] = hf_config.torch_dtype
-            config_dict.update(_raw_fields_dropped_by_transformers(hf_config, config_dict))
+            config_dict.update(
+                _raw_fields_dropped_by_transformers(hf_config, config_dict)
+            )
         else:
             config_dict = hf_config
 
@@ -119,7 +198,9 @@ class Gemma4Config:
                 if k not in config_dict:
                     config_dict[k] = v
 
-        field_names = {f.name for f in cls.__dataclass_fields__.values()}
+        field_names = {f.name for f in cls.__dataclass_fields__.values()} - set(
+            _GEMMA3_ONLY_FIELDS
+        )
         filtered_dict = {k: v for k, v in config_dict.items() if k in field_names}
 
         if "torch_dtype" in filtered_dict and isinstance(
@@ -130,18 +211,114 @@ class Gemma4Config:
         if neuron_config is not None:
             filtered_dict["neuron_config"] = neuron_config
 
-        # Debug override: limit num_hidden_layers via env var.
-        import os
-        override_layers = os.environ.get("GEMMA4_NUM_LAYERS")
-        if override_layers is not None:
-            filtered_dict["num_hidden_layers"] = int(override_layers)
-            # Truncate layer_types to match.
-            if "layer_types" in filtered_dict:
-                filtered_dict["layer_types"] = filtered_dict["layer_types"][:int(override_layers)]
-            # Disable PLE (its embedding dim depends on num_layers).
-            filtered_dict["hidden_size_per_layer_input"] = 0
+        _apply_layer_override(filtered_dict)
 
         return cls(**filtered_dict)
+
+    @classmethod
+    def _from_gemma3(cls, hf_config, neuron_config=None):
+        """Gemma 3 (``Gemma3ForConditionalGeneration`` with a nested ``text_config``, or a flat ``gemma3_text``).
+
+        The text config is re-parsed through transformers' ``Gemma3TextConfig``, which fills the defaults the Hub
+        config.json leaves out (head_dim, query_pre_attn_scalar, vocab, layer_types, rope_parameters) and converts
+        the older ``rope_scaling`` / ``rope_local_base_freq`` / ``sliding_window_pattern`` fields.
+        """
+        from transformers import Gemma3TextConfig
+
+        top = _as_dict(hf_config)
+        text = top.get("text_config")
+        text = _as_dict(text) if text is not None else dict(top)
+        dtype = (
+            getattr(hf_config, "torch_dtype", None)
+            if isinstance(hf_config, PretrainedConfig)
+            else None
+        )
+        for d in (text, top):
+            if dtype is None:
+                dtype = d.get("torch_dtype") or d.get("dtype")
+        if isinstance(dtype, str):
+            dtype = getattr(torch, dtype)
+
+        skip = {
+            "model_type",
+            "architectures",
+            "_name_or_path",
+            "transformers_version",
+            "torch_dtype",
+            "dtype",
+            "vision_config",
+            "text_config",
+        }
+        tc = Gemma3TextConfig(
+            **{k: v for k, v in text.items() if k not in skip}
+        ).to_dict()
+
+        rope = tc["rope_parameters"]
+        for layer_type, params in rope.items():
+            if params.get("rope_type", "default") not in ("default", "linear"):
+                raise ValueError(
+                    f"Gemma 3 {layer_type} RoPE type {params.get('rope_type')!r} is not implemented "
+                    "(only default and linear)"
+                )
+        head_dim = tc["head_dim"]
+        kv_heads = tc["num_key_value_heads"]
+        values = dict(
+            model_family="gemma3",
+            vocab_size=tc["vocab_size"],
+            hidden_size=tc["hidden_size"],
+            intermediate_size=tc["intermediate_size"],
+            num_hidden_layers=tc["num_hidden_layers"],
+            num_attention_heads=tc["num_attention_heads"],
+            num_key_value_heads=kv_heads,
+            head_dim=head_dim,
+            # One geometry for both layer types.
+            global_head_dim=head_dim,
+            num_global_key_value_heads=kv_heads,
+            max_position_embeddings=tc["max_position_embeddings"],
+            rms_norm_eps=tc["rms_norm_eps"],
+            sliding_window=tc["sliding_window"],
+            final_logit_softcapping=tc.get("final_logit_softcapping"),
+            attn_logit_softcapping=tc.get("attn_logit_softcapping"),
+            attention_k_eq_v=False,
+            tie_word_embeddings=bool(
+                top.get("tie_word_embeddings", tc.get("tie_word_embeddings", True))
+            ),
+            layer_types=list(tc["layer_types"]),
+            hidden_size_per_layer_input=0,
+            rope_parameters=rope,
+            query_pre_attn_scalar=float(tc["query_pre_attn_scalar"]),
+            norm_offset=True,
+            use_v_norm=False,
+            use_layer_scalar=False,
+            use_bidirectional_attention=bool(
+                tc.get("use_bidirectional_attention") or False
+            ),
+        )
+        if dtype is not None:
+            values["torch_dtype"] = dtype
+        if neuron_config is not None:
+            values["neuron_config"] = neuron_config
+        _apply_layer_override(values)
+        return cls(**values)
+
+    def layer_geometry(self, layer_idx: int) -> LayerGeometry:
+        is_global = self.is_global_layer(layer_idx)
+        return LayerGeometry(
+            layer_type=self.layer_types[layer_idx],
+            head_dim=self.get_layer_head_dim(layer_idx),
+            num_kv_heads=self.get_layer_num_kv_heads(layer_idx),
+            sliding_window=None if is_global else self.sliding_window,
+            rope_theta=self.get_layer_rope_theta(layer_idx),
+            partial_rotary_factor=self.get_layer_partial_rotary_factor(layer_idx),
+            rope_linear_factor=self.get_layer_rope_linear_factor(layer_idx),
+            k_eq_v=is_global and self.attention_k_eq_v,
+            v_norm=self.use_v_norm,
+            scaling=(
+                1.0
+                if self.query_pre_attn_scalar is None
+                else float(self.query_pre_attn_scalar) ** -0.5
+            ),
+        )
 
     def get_layer_head_dim(self, layer_idx: int) -> int:
         if self.layer_types[layer_idx] == "full_attention":
@@ -163,10 +340,88 @@ class Gemma4Config:
 
     def get_layer_partial_rotary_factor(self, layer_idx: int) -> float:
         layer_type = self.layer_types[layer_idx]
+        if self.is_gemma3:
+            return 1.0
         if layer_type == "full_attention":
             params = self.rope_parameters.get("full_attention", {})
             return params.get("partial_rotary_factor", 0.25)
         return 1.0
 
+    def get_layer_rope_linear_factor(self, layer_idx: int) -> float:
+        """Linear RoPE scaling factor (Gemma 3 full layers); 1.0 for every Gemma 4 layer."""
+        if not self.is_gemma3:
+            return 1.0
+        params = self.rope_parameters.get(self.layer_types[layer_idx], {})
+        if params.get("rope_type") == "linear":
+            return float(params["factor"])
+        return 1.0
+
     def is_global_layer(self, layer_idx: int) -> bool:
         return self.layer_types[layer_idx] == "full_attention"
+
+
+def _as_dict(cfg) -> dict:
+    if isinstance(cfg, (str, bytes)):
+        with open(cfg) as f:
+            return json.load(f)
+    if isinstance(cfg, PretrainedConfig):
+        return cfg.to_dict()
+    return dict(cfg)
+
+
+def unsupported_gemma4_reasons(hf_config) -> list[str]:
+    """Gemma 4 features this definition does not implement, read from the raw HF config.
+
+    Such a checkpoint loads (the tensors it cannot use are skipped) and then serves garbage, so the factory rejects
+    it at load. Read from the HF config itself, before ``GEMMA4_NUM_LAYERS`` can switch PLE off. Empty for Gemma 4
+    31B (and for any Gemma 3 config).
+    """
+    if _model_type(hf_config) not in GEMMA4_MODEL_TYPES:
+        return []
+    top = _as_dict(hf_config)
+    text = top.get("text_config")
+    cfg = {**top, **(_as_dict(text) if text is not None else {})}
+    reasons = []
+    if cfg.get("enable_moe_block") or (cfg.get("num_experts") or 0) > 0:
+        reasons.append(
+            f"MoE (enable_moe_block={cfg.get('enable_moe_block')!r}, num_experts={cfg.get('num_experts')!r}): "
+            "the mixture-of-experts block is not implemented"
+        )
+    if (cfg.get("num_kv_shared_layers") or 0) > 0:
+        reasons.append(
+            f"KV sharing (num_kv_shared_layers={cfg['num_kv_shared_layers']}): the last layers reuse the KV cache "
+            "of earlier layers, which is not implemented"
+        )
+    if (cfg.get("hidden_size_per_layer_input") or 0) > 0:
+        reasons.append(
+            f"per-layer input embeddings (hidden_size_per_layer_input={cfg['hidden_size_per_layer_input']}): "
+            "the PLE path is not validated"
+        )
+    if cfg.get("use_double_wide_mlp"):
+        reasons.append(
+            "use_double_wide_mlp=True: the double-width MLP layers are not implemented"
+        )
+    return reasons
+
+
+def _model_type(hf_config) -> str | None:
+    if isinstance(hf_config, (str, bytes)):
+        with open(hf_config) as f:
+            return json.load(f).get("model_type")
+    if isinstance(hf_config, PretrainedConfig):
+        return getattr(hf_config, "model_type", None)
+    if isinstance(hf_config, dict):
+        return hf_config.get("model_type")
+    return None
+
+
+def _apply_layer_override(values: dict) -> None:
+    """Debug override: limit num_hidden_layers via the GEMMA4_NUM_LAYERS env var (both families)."""
+    override_layers = os.environ.get("GEMMA4_NUM_LAYERS")
+    if override_layers is not None:
+        values["num_hidden_layers"] = int(override_layers)
+        # Truncate layer_types to match.
+        if "layer_types" in values:
+            values["layer_types"] = values["layer_types"][: int(override_layers)]
+        # Disable PLE (its embedding dim depends on num_layers).
+        values["hidden_size_per_layer_input"] = 0

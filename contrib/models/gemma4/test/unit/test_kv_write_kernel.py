@@ -29,7 +29,9 @@ def _reference_write(planes, k_rows, v_rows, blk, pos, heads):
     return ref
 
 
-@pytest.mark.parametrize("tokens", [3, 70])  # 6 rows (1 tile) and 140 rows (2 tiles) per plane
+@pytest.mark.parametrize(
+    "tokens", [3, 70]
+)  # 6 rows (1 tile) and 140 rows (2 tiles) per plane
 def test_write_matches_index_put(tokens):
     from gemma4_neuron.kv_write import write_kv
 
@@ -41,7 +43,9 @@ def test_write_matches_index_put(tokens):
     v_rows = torch.randn(heads * tokens, dh).bfloat16()
 
     token = write_kv(flat, k_rows, v_rows, blk, pos, heads, dims)
-    assert torch.equal(flat.view_as(planes), _reference_write(planes, k_rows, v_rows, blk, pos, heads))
+    assert torch.equal(
+        flat.view_as(planes), _reference_write(planes, k_rows, v_rows, blk, pos, heads)
+    )
     assert token.shape == (128, 1) and not token.any()
 
 
@@ -58,7 +62,9 @@ def test_padding_slots_never_touch_real_blocks():
     write_kv(flat, rows, rows, blk, pos, heads, dims)
     out = flat.view_as(planes)
     assert not torch.equal(out[:, 2], planes[:, 2])  # slot 70 -> block 2 was written
-    assert torch.equal(out[:, 3:], planes[:, 3:])    # blocks >= 3, including the last one, untouched
+    assert torch.equal(
+        out[:, 3:], planes[:, 3:]
+    )  # blocks >= 3, including the last one, untouched
 
 
 @pytest.mark.parametrize("heads, bs, dh, nb", [(4, 32, 256, 5), (1, 64, 512, 40)])

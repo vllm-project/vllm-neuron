@@ -1,0 +1,103 @@
+# Vendored NKI kernels (head_dim 256 decode)
+
+## What is here
+
+| File | What it is |
+|---|---|
+| `nkilib_d256/attention_block_tkg.py` | Patched copy of nkilib `experimental/transformer/attention_block_tkg.py` |
+| `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
+| `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
+| `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
+| `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
+| `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
+
+The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
+must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry point. Every helper the two files do not change
+(QKV, RoPE, output projection, masks, allocator) comes from the installed `nkilib`.
+
+## Sliding-window decode (`GEMMA4_D256_DECODE`, on by default)
+
+| Env | Default | Effect |
+|---|---|---|
+| `GEMMA4_D256_DECODE` | `1` | `1`: the sliding-window layers (head_dim 256; Gemma 3: every head_dim 256 layer) run decode attention through `swa_decode.py`. `0`: PyTorch path. Global layers (512): see `GEMMA4_D512_DECODE` below. |
+| `GEMMA4_D256_KERNEL` | `gemma4` | `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nkilib 2.34. `vendored`: `nkilib_d256/attention_tkg.py`. |
+| `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the gemma4 kernel: `auto` follows `partitioned_kv_load_recommended` (on at >= 4 folded batches per core), `0`/`1` force it. |
+
+- Only attention moves to the kernel. QKV projection, QK-norm, the scale-free V-norm and RoPE stay in torch, and the cache
+  write stays `kv_write.write_kv` (the attention kernel does not write the cache). The fused `attention_block_tkg` is not
+  used because it has no V-norm.
+- Cache reads: the kernel takes the flat KV tensor of the shared buffer (the same object `write_kv` writes) and views it as
+  the K and V block pools inside the kernel. The block table goes through the kernel OR-ed with `token & 0`, so the reads
+  are ordered after the write. No torch op reads the cache.
+- Mask: once, in the kernel, from frame coordinates (`pos - swa_kv_pos_offset`, window start `max(0, pos - W + 1)`).
+- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4). The gemma4 kernel gets
+  `batch_shard_sprior_max`, so the folded batch (B x KV heads, always even) batch-shards on LNC2 and the frame is used as is.
+  The vendored kernel splits the prior across the LNC2 cores for small batches, and needs a multiple of 256 tokens there:
+  the table is padded with null blocks to 1280 (`plan_frame`). Both kernels put the active K/V in the last frame slot;
+  the runner keeps that slot free of prior tokens.
+- Eligibility: bf16 cache, B x S <= 128, S <= 7. Anything else (FP8 cache, larger buckets) takes the PyTorch path.
+
+## Global-layer decode (`GEMMA4_D512_DECODE=1`, head_dim 512)
+
+| Env | Default | Effect |
+|---|---|---|
+| `GEMMA4_D512_DECODE` | `0` | Opt-in (helps at long contexts only; see the top-level README). `1`: the Gemma 4 full-attention layers (head_dim 512, 1 KV head per rank at TP4) run decode attention through the same `swa_decode.py` kernel, with the gemma4 nkilib kernel. Independent of `GEMMA4_D256_DECODE`. |
+| `GEMMA4_D512_SHARD` | `sprior` | LNC2 sharding. `sprior`: the kernel's stock rule (`batch_shard_sprior_max=0`): small folded batches split the table across the two cores (12288 -> 6144 per core, no flash tiling) and combine the softmax across cores. `batch`: `batch_shard_sprior_max` = 2x the table, so even batches batch-shard (each core flash-tiles 8192 + 4096); odd batches still split the table. |
+| `GEMMA4_D512_MAX_TOKENS` | `16` | Steps with more decode tokens (B x S) stay on PyTorch. The kernel allocator's SBUF estimate at a 12288 table reaches ~204 KB of 213 KB per partition at 16 tokens (LNC1, simulator). |
+
+- No window: `start_pos_ids` is not passed, so slot `j` is visible when `j < pos`. The table is the full (or
+  context-bucketed) table from block 0; the active K/V overwrites the last slot, which `pos < frame` keeps free.
+- Partitioned K load is forced off (one KV head per rank: nothing to amortize).
+- V is a separate cache plane (V = v_norm(k_raw), K = RoPE(k_norm(k_raw))), so K=V needs nothing special.
+- Q is passed unscaled (Gemma 4 scale 1.0).
+- Kernel: `nkilib_g4_d512/attention_tkg.py`, the 2.34 gemma4 kernel with one change. The stock kernel batches V block rows
+  into one indirect gather up to 128 rows; at d 512 that is 128 KiB per descriptor element, and neuronx-cc 2.29 rejects any
+  element above 64 KiB (`NCC_IBVF083`). It happens whenever folds or batches are batched (LNC2 B >= 4 at an 8192 bucket,
+  B >= 8 at 4096, LNC1 B >= 4, ...). The copy caps the batch at 64 KiB / (d x 2 B) rows (64 at d 512). d <= 256 is unchanged.
+- DMA guard: `dma_elem_plan` / `dma_descriptors_fit` mirror the kernel's sharding, block resize, flash tiles, batch tiles and
+  V-gather batching at trace time and compute the largest K and V gather element of each bucket. A config above 64 KiB
+  logs one warning ("decode attention kernel refused, PyTorch fallback ...") and takes the PyTorch path
+  (`Gemma4Attention._swa_decode_kernel_ok`); `swa_decode_inputs` raises if called with one. The simulator does not model
+  DGE descriptor limits, so this is the only check before a compile. Verdicts were checked against neuronx-cc 2.29 compiles
+  (`test/unit/test_dma_descriptor_guard.py`).
+
+## Provenance
+
+- Base: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.34**, the version bundled with nki 0.8.0 / Neuron
+  SDK 2.34. md5 of the unmodified 2.34 files (they equal the installed copies):
+  - `core/attention/attention_tkg.py`: `ed3750d26448c5e7951b67d65ad459be`
+  - `experimental/transformer/attention_block_tkg.py`: `4f2dd863dd190296caa48873cc315ca7`
+  - `models/gemma4/attention/attention_tkg.py`: `22a334797d29ca161e7b2c561ad05cd0` (base of `nkilib_g4_d512/`)
+- Patches: branch `gemma3-trn2-perf-2.34` of `github.com/jimburtoft/nki-library`, rebased from `gemma3-trn2-perf-2.33`. Its
+  `GEMMA3_TRN2_PATCHES.md` describes them:
+  1. `attention_block_tkg`: in-kernel output projection for `d_head = n * 128`. Marker: `SUPPORTS_D256_OUT_PROJ`.
+  2. `attention_block_tkg`: in-kernel block-KV cache update for `d_head = n * 128` (bf16, non-transposed K cache), plus B > 128
+     Q/K tiling on the d-tiled path. Marker: `SUPPORTS_D256_BLOCK_KV_UPDATE`.
+  3. `attention_block_tkg`: multi-KV-head V extraction at `S_tkg == 1` with one DMA per batch tile.
+     `NKILIB_ABT_V_EXTRACT_PER_HEAD=1` restores the per-head copy.
+  4. `attention_tkg`: on the PE-transpose K path, the `d_head > 128` block-KV decode stitches the active-token K/V once per group
+     of batches. Marker: `D_TILED_STITCH`. `NKILIB_ATTN_TKG_D_TILED_STITCH_BYTES=0` restores the per-batch stitch. 2.34 added
+     `append_active_kv`, so the active KV gets its own tile. The group stitch overwrites the tail slot, so it is off whenever
+     2.34 takes the append path.
+  5. `nkilib_g4_d512/attention_tkg.py` (not on the branch; marker `gemma4 contrib patch`): `_compute_pv_matmul_and_store` caps
+     `V_CAP` at `64 KiB / (d_head x dtype bytes)` rows.
+- Vendoring edits (the only differences from the branch files):
+  - a provenance header;
+  - relative imports rewritten to absolute `nkilib.*`, except that `attention_block_tkg` imports `attention_tkg` from the
+    vendored sibling.
+
+  Callers with `d_head <= 128` take the stock code paths.
+- Delete these copies once a released nkilib carries the changes. Check for the markers above in the installed module.
+
+## Licence
+
+nki-library is Apache-2.0. The two kernel files keep its copyright and licence header unchanged at the top. The contrib itself
+is Apache-2.0 (`SPDX-License-Identifier` in each new file).
+
+## Tests
+
+`test/unit/test_swa_decode_sim.py` checks `swa_decode.py` against `decode_torch.py` (the model's own decode math) on the
+flat buffer, at LNC1/LNC2, batch 1/3/4, both kernels, trimmed frame with nonzero `swa_kv_pos_offset`.
+`test/unit/test_d256_kernels_sim.py` runs on the NKI CPU simulator (`NKI_SIMULATOR=1`, target trn2) and skips otherwise. It needs
+`nki` and `nkilib` but not vLLM (`pytest --noconftest`). Simulator results are development evidence only; correctness and
+performance still have to be shown on trn2 hardware.
