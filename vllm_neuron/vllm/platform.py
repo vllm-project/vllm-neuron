@@ -2697,14 +2697,16 @@ class NeuronPlatform(Platform):
             )
 
         # DI is optional: prefill and decode share one layout/semantics, so DCP
-        # runs single-node. If a connector IS set (P/D split) it must be Nixl.
+        # runs single-node. If a connector IS set (P/D split) it must be Nixl,
+        # or Mooncake (prefill without DCP into a DCP decode, ``remote_dcp_size``).
         # check_and_update_config runs this after the connector redirect, so the
         # names are the Neuron ones. There --kv-offloading-size has become a
         # NeuronOffloadingConnector, which does not handle the DCP block span.
         kv_config = vllm_config.kv_transfer_config
-        if kv_config is not None and kv_config.kv_connector != "NeuronNixlConnector":
+        dcp_connectors = ("NeuronNixlConnector", "NeuronMooncakeConnector")
+        if kv_config is not None and kv_config.kv_connector not in dcp_connectors:
             raise ValueError(
-                "DCP requires kv_connector='NeuronNixlConnector', got "
+                f"DCP requires kv_connector in {dcp_connectors}, got "
                 f"{kv_config.kv_connector!r}; CPU KV offloading (--kv-offloading-size "
                 "or OffloadingConnector) does not support DCP. "
                 'Set "kv_connector": "NeuronNixlConnector" in --kv-transfer-config'
