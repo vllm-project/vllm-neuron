@@ -101,9 +101,7 @@ class MuseGlimmerForConditionalGeneration(nn.Module):
         if not buckets:
             return 0
         embeds = max(buckets) // cls.get_vision_token_merge_factor(hf_config)
-        block = get_encoder_cache_block_size(
-            hf_config, encoder_neuron_config.encoder_attention_block_size
-        )
+        block = get_encoder_cache_block_size(hf_config, encoder_neuron_config)
         return math.ceil(embeds / block)
 
     @classmethod
