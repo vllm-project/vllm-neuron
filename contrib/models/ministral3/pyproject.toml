@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``ministral3_neuron`` package and registers the Ministral 3
+# architectures (Mistral3ForConditionalGeneration, Ministral3ForCausalLM) with vLLM Neuron in every
+# process (front end, engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/ministral3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-ministral3"
+version = "0.1.0"
+description = "Ministral 3 (Mistral3ForConditionalGeneration: text decoder + Pixtral vision) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+ministral3_neuron = "ministral3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"ministral3_neuron" = "src", "ministral3_neuron.kernels" = "src/kernels"}
+packages = ["ministral3_neuron", "ministral3_neuron.kernels"]
