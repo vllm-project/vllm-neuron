@@ -110,11 +110,12 @@ def inkernel_max_bs() -> int:
 
 
 def inkernel_mode() -> str:
-    """``MUSE_GLIMMER_KV_INKERNEL``: ``off`` (``0``, default), ``all`` (``1``) or ``packed``.
+    """``MUSE_GLIMMER_KV_INKERNEL``: ``off`` (``0``), ``all`` (``1``) or ``packed``.
 
-    Off by default on vllm-neuron 0.32: on trn2 the in-kernel write made a batch-1
-    decode step take about 1.4 s instead of 45 ms (the aliased cache update no
-    longer stays in place). Keep it opt-in until that is resolved.
+    Default: ``all`` with the unpacked FP8 K cache (trn2, vllm-neuron 0.32: batch-1
+    decode 19.5 ms vs 21.0 ms with the deferred write), ``off`` with the packed K
+    layout (``MUSE_GLIMMER_KV_PACKED``), where the in-kernel write took about 1.4 s
+    per decode step.
 
     Decode writes the new K/V inside the attention megakernel: the kernel runs with
     ``update_cache=True`` and the step's slot mapping, so the layer's K/V write is an
@@ -122,7 +123,8 @@ def inkernel_mode() -> str:
     packed K cache) instead of the deferred ``index_put_`` scatter after the layer loop.
     ``packed``: only the layers with a packed K cache; the others keep the deferred write.
     """
-    v = os.environ.get(INKERNEL_ENV, "0").strip().lower()
+    default = "0" if packed_mode() != "off" else "1"
+    v = os.environ.get(INKERNEL_ENV, default).strip().lower()
     v = {
         "": "off",
         "0": "off",

@@ -136,7 +136,7 @@ vllm serve meta-models/Muse-Glimmer-30B --served-model-name muse \
     --tensor-parallel-size 4 --max-model-len 8192 --max-num-batched-tokens 8192 \
     --max-num-seqs 64 --kv-cache-dtype fp8 --max-logprobs 0 --no-enable-prefix-caching \
     --limit-mm-per-prompt '{"image": 1, "video": 0}' --mm-processor-kwargs '{"max_image_tokens": 1024}' \
-    --reasoning-parser muse_glimmer \
+    --reasoning-parser muse_glimmer --disable-hybrid-kv-cache-manager \
     --additional-config '{
         "neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048, 4096, 8192],
                           "num_seqs_buckets": [1, 2, 4, 8, 16, 32, 64],
@@ -151,13 +151,15 @@ The first start compiles about 45 minutes of graphs (cold cache). Results, greed
 
 | Metric | Result |
 |---|---|
-| Single-stream TPOT | 21.0 ms |
+| Single-stream TPOT | 18.5 ms |
 | TTFT at 1k / 4k / 8k prompt tokens | 116 / 425 / 844 ms |
-| 128 in / 128 out, output tok/s at concurrency 32 / 64 / 128 | **667** / 658 / 643 (TPOT 42 / 59 / 60 ms) |
-| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 / 128 | **814** / 796 / 777 (TPOT 37 / 54 / 54 ms) |
+| 128 in / 128 out, output tok/s at concurrency 32 / 64 | 747 / **766** (TPOT 37 / 49 ms) |
+| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 | 941 / **951** (TPOT 32 / 44 ms) |
 | GSM8K (200 questions, chat, greedy) | 92.5-94.0 % (two server configs) |
 
-No request failed in any run. With `--max-num-seqs 32` and cap 0.12 the server uses less HBM and peaks at 569 / 664 tok/s on the same two shapes.
+No request failed in any run.
+
+**`--disable-hybrid-kv-cache-manager`** gives every layer one full-attention KV group, so the sliding-window and global layers no longer share pooled buffers with operands of different shapes. That makes each decode step about 10 % faster (B=16: 28.1 -> 25.4 ms; B=24: 32.5 -> 29.1 ms) and lets the in-kernel KV write stay in place. It does not reduce KV memory for the sliding-window layers, which vLLM Neuron 0.32 does not do for this model anyway. Without the flag the same server reached 667 / 814 tok/s.
 
 Accuracy against HF transformers BF16 (66 prompts: 43 text, 17 image, 6 video; 16 greedy tokens each): prompt token ids equal on all 66, the first generated token equal on all 66, and all 16 tokens equal on 60. All 6 divergences are near-ties (HF's top two logits within the FP8 noise). FP8 is close to BF16 but not identical; run a task-level eval before relying on it.
 
@@ -174,7 +176,7 @@ Accuracy against HF transformers BF16 (66 prompts: 43 text, 17 image, 6 video; 1
 | `MUSE_GLIMMER_DECODE_OPT` | `3` | neuronx-cc `-O` level of the decode graph only |
 | `MUSE_GLIMMER_PREFILL_QUANT_BEFORE_AG` | `1` with FP8 MLP | Quantize each rank's prefill rows to FP8 before the MLP all-gather |
 | `MUSE_GLIMMER_KV_PACKED` | `0` | Packed FP8 K layout. Slower on vLLM Neuron 0.32 (batch-1 decode 86 ms vs 21 ms); keep off |
-| `MUSE_GLIMMER_KV_INKERNEL` | `0` | Write decode K/V inside the attention kernel. Much slower on vLLM Neuron 0.32; keep off |
+| `MUSE_GLIMMER_KV_INKERNEL` | `1` (`0` with packed K) | Write decode K/V inside the attention kernel (batch-1 decode 19.5 vs 21.0 ms). With the packed K layout it is much slower on vLLM Neuron 0.32, so it defaults off there |
 | `MUSE_GLIMMER_SWA_TABLE_TOKENS` | `256` | Pad the trimmed sliding-window decode table to this many tokens (multiple of 256) |
 | `MUSE_GLIMMER_ENC_CACHE_BLOCK` | `1` | Tokens per encoder-cache block. vLLM Neuron 0.32 needs each image / video frame to fill whole blocks |
 | `MUSE_GLIMMER_VIS_SMALL_BLOCK`, `MUSE_GLIMMER_VIS_MLP=nki`, `MUSE_GLIMMER_VIS_LN=fused` | off | Faster vision encoder: smallest bucket for small images, NKI MLP, LayerNorm fused into the kernels |
