@@ -31,15 +31,15 @@ norm hook, and do not take non-gated ReLU^2 in the decode kernel.
 import logging
 
 import torch
+from nkilib.core.utils.common_types import NormType
 from torch import nn
-from vllm.distributed.parallel_state import get_tp_group
 from transformers import PretrainedConfig
+from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_neuron.functional as NF
-from nkilib.core.utils.common_types import NormType
+import vllm_neuron.nn as neuron_nn
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
-import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -49,6 +49,7 @@ from vllm_neuron.utils.weight_loader import (
     set_weight_loader,
     sharding_weight_loader,
 )
+
 from .config import ErgoNeuronConfig
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,9 @@ def _perm_interleave_to_half(d: int) -> torch.Tensor:
     new[j] = old[perm[j]], perm = [0,2,4,...,d-2, 1,3,...,d-1]."""
     # Explicit CPU device: the model is built under torch.device("meta"), and a meta index tensor
     # captured by the weight-loader closures turned the permuted Q/K weights into NaN (B1).
-    return torch.cat([torch.arange(0, d, 2, device="cpu"), torch.arange(1, d, 2, device="cpu")])
+    return torch.cat(
+        [torch.arange(0, d, 2, device="cpu"), torch.arange(1, d, 2, device="cpu")]
+    )
 
 
 def _rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -114,7 +117,10 @@ class ErgoRotaryEmbedding(nn.Module):
     def forward(self, position_ids, device, dtype):
         inv = 1.0 / (
             self.rope_theta
-            ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim)
+            ** (
+                torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device)
+                / self.head_dim
+            )
         )
         freqs = position_ids[:, None].float() * inv[None, :]
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -133,7 +139,7 @@ class ErgoAttention(nn.Module):
         self.hidden_size = config.hidden_size
         self.num_attention_heads = config.num_attention_heads
         self.num_key_value_heads = config.num_key_value_heads
-        self.scaling = config.head_dim ** -0.5
+        self.scaling = config.head_dim**-0.5
         self.eps = config.rms_norm_eps
         self.is_local = config.is_local_layer(layer_idx)
         self.sliding_window = config.local_attention_window if self.is_local else None
@@ -157,7 +163,9 @@ class ErgoAttention(nn.Module):
         self.qkv_split_indices = [self.q_size, self.q_size + self.kv_size]
 
         self.qkv_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype)
+            torch.empty(
+                self.hidden_size, self.q_size + 2 * self.kv_size, dtype=self.dtype
+            )
         )
         self.o_proj_weight = nn.Parameter(
             torch.empty(self.q_size, self.hidden_size, dtype=self.dtype)
@@ -180,16 +188,18 @@ class ErgoAttention(nn.Module):
 
         def qkv(slices, rank):
             w = slices[0]  # [NQ*D + 2*NKV*D, H] (out, in)
-            q = w[rank * nh * D:(rank + 1) * nh * D, :].view(nh, D, -1)[:, perm, :]
+            q = w[rank * nh * D : (rank + 1) * nh * D, :].view(nh, D, -1)[:, perm, :]
             kv0 = (rank // rep) * nkh if rep > 1 else rank * nkh
-            k = w[NQ * D + kv0 * D:NQ * D + (kv0 + nkh) * D, :].view(nkh, D, -1)[:, perm, :]
-            v = w[(NQ + NKV) * D + kv0 * D:(NQ + NKV) * D + (kv0 + nkh) * D, :]
+            k = w[NQ * D + kv0 * D : NQ * D + (kv0 + nkh) * D, :].view(nkh, D, -1)[
+                :, perm, :
+            ]
+            v = w[(NQ + NKV) * D + kv0 * D : (NQ + NKV) * D + (kv0 + nkh) * D, :]
             out = torch.cat([q.reshape(nh * D, -1), k.reshape(nkh * D, -1), v], 0)
             return out.t().contiguous()
 
         def o(slices, rank):
             w = slices[0]  # [H, NQ*D] (out, in)
-            return w[:, rank * nh * D:(rank + 1) * nh * D].t().contiguous()
+            return w[:, rank * nh * D : (rank + 1) * nh * D].t().contiguous()
 
         dt = self.dtype
 
@@ -211,26 +221,47 @@ class ErgoAttention(nn.Module):
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata):
         name = f"layers.{self.layer_idx}.self_attn"
-        if attn_metadata[name]["max_query_len"] <= attn_metadata[name]["decode_token_threshold"]:
-            return self.forward_decode(hidden_states, positions, position_embeddings, attn_metadata)
+        if (
+            attn_metadata[name]["max_query_len"]
+            <= attn_metadata[name]["decode_token_threshold"]
+        ):
+            return self.forward_decode(
+                hidden_states, positions, position_embeddings, attn_metadata
+            )
         if self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-        return self.forward_prefill(hidden_states, positions, position_embeddings, attn_metadata)
+        return self.forward_prefill(
+            hidden_states, positions, position_embeddings, attn_metadata
+        )
 
     def _write_kv(self, k, v, slot_mapping, block_size):
-        block_indices, position_indices = paged_slot_indices(slot_mapping, block_size, self.k_cache.shape[0])
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
         if self.k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            k_flat = (k.reshape(-1, self.head_dim) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(self.k_cache.dtype)
-            v_flat = (v.reshape(-1, self.head_dim) * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(self.v_cache.dtype)
+            k_flat = (
+                (k.reshape(-1, self.head_dim) * self.k_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.k_cache.dtype)
+            )
+            v_flat = (
+                (v.reshape(-1, self.head_dim) * self.v_scale)
+                .clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
+                .to(self.v_cache.dtype)
+            )
         else:
             k_flat = k.reshape(-1, self.head_dim).to(self.k_cache.dtype)
             v_flat = v.reshape(-1, self.head_dim).to(self.v_cache.dtype)
-        heads = torch.arange(self.nkh, dtype=torch.long, device=k.device).repeat_interleave(slot_mapping.shape[0])
+        heads = torch.arange(
+            self.nkh, dtype=torch.long, device=k.device
+        ).repeat_interleave(slot_mapping.shape[0])
         idx = (block_indices.repeat(self.nkh), heads, position_indices.repeat(self.nkh))
         self.k_cache.index_put_(idx, k_flat)
         self.v_cache.index_put_(idx, v_flat)
 
-    def forward_prefill(self, hidden_states, positions, position_embeddings, attn_metadata):
+    def forward_prefill(
+        self, hidden_states, positions, position_embeddings, attn_metadata
+    ):
         hidden_states = hidden_states.to(self.dtype)
         tokens = hidden_states.shape[0]
         cos, sin = self._cos_sin(position_embeddings)
@@ -268,11 +299,17 @@ class ErgoAttention(nn.Module):
         kv_segment_size = md.get("kv_segment_size")
         if kv_segment_size:
             attn = NF.segmented_attention(
-                q, k_cache=self.k_cache, v_cache=self.v_cache,
-                block_tables=md["block_table_tensor"], prior_tokens=md.get("cached_seq_len"),
-                block_size=block_size, kv_segment_size=kv_segment_size,
-                scale=self.scaling / self.k_scale_float, sliding_window=self.sliding_window,
-                tp_q=True, tp_out=True,
+                q,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_tables=md["block_table_tensor"],
+                prior_tokens=md.get("cached_seq_len"),
+                block_size=block_size,
+                kv_segment_size=kv_segment_size,
+                scale=self.scaling / self.k_scale_float,
+                sliding_window=self.sliding_window,
+                tp_q=True,
+                tp_out=True,
             )
             if self.v_scale_float != 1.0:
                 attn = attn / self.v_scale_float
@@ -280,16 +317,22 @@ class ErgoAttention(nn.Module):
             k = k.repeat_interleave(self.groups, dim=0)
             v = v.repeat_interleave(self.groups, dim=0)
             attn = NF.flash_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v,
-                scale=self.scaling, sliding_window=self.sliding_window,
-                tp_q=False, tp_out=True,
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v,
+                scale=self.scaling,
+                sliding_window=self.sliding_window,
+                tp_q=False,
+                tp_out=True,
             )
         out = NF.o_proj(attn.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
             out = self.tp_group.reduce_scatter(out, dim=0)
         return out.contiguous()
 
-    def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
+    def forward_decode(
+        self, hidden_states, positions, position_embeddings, attn_metadata
+    ):
         name = f"layers.{self.layer_idx}.self_attn"
         md = attn_metadata[name]
         slot_mapping, block_size = md["slot_mapping"], md["block_size"]
@@ -302,43 +345,98 @@ class ErgoAttention(nn.Module):
 
         cos, sin = self._cos_sin(position_embeddings)
         half = self.head_dim // 2
-        cos_k = cos[:, :half].reshape(B, S, half).permute(2, 0, 1).contiguous().to(self.dtype)
-        sin_k = sin[:, :half].reshape(B, S, half).permute(2, 0, 1).contiguous().to(self.dtype)
+        cos_k = (
+            cos[:, :half]
+            .reshape(B, S, half)
+            .permute(2, 0, 1)
+            .contiguous()
+            .to(self.dtype)
+        )
+        sin_k = (
+            sin[:, :half]
+            .reshape(B, S, half)
+            .permute(2, 0, 1)
+            .contiguous()
+            .to(self.dtype)
+        )
 
         pos = positions.reshape(1, B * S)
         start = None
         if self.sliding_window is not None:
             off = md.get("swa_kv_pos_offset")
             if off is not None:
-                pos = torch.clamp(pos - off.view(B, 1).expand(B, S).reshape(1, B * S), min=0)
+                pos = torch.clamp(
+                    pos - off.view(B, 1).expand(B, S).reshape(1, B * S), min=0
+                )
             start = torch.clamp(pos - self.sliding_window + 1, min=0)
         mask = NF.gen_attention_decode_mask(
-            pos_ids=pos.to(torch.float32), bs=B, q_head=self.nh, s_active=S, s_prior=S_ctx,
+            pos_ids=pos.to(torch.float32),
+            bs=B,
+            q_head=self.nh,
+            s_active=S,
+            s_prior=S_ctx,
             start_pos=start.to(torch.float32) if start is not None else None,
-            block_len=block_size, kv_heads=NF.cache_kv_heads(self.v_cache),
+            block_len=block_size,
+            kv_heads=NF.cache_kv_heads(self.v_cache),
         )
-        k_cache = self.k_cache.squeeze(1) if (self.nkh == 1 and self.k_cache.dim() == 4) else self.k_cache
-        v_cache = self.v_cache.squeeze(1) if (self.nkh == 1 and self.v_cache.dim() == 4) else self.v_cache
+        k_cache = (
+            self.k_cache.squeeze(1)
+            if (self.nkh == 1 and self.k_cache.dim() == 4)
+            else self.k_cache
+        )
+        v_cache = (
+            self.v_cache.squeeze(1)
+            if (self.nkh == 1 and self.v_cache.dim() == 4)
+            else self.v_cache
+        )
         output, K_new, V_new = NF.attention_decode(
-            X=X, X_hidden_dim_actual=self.hidden_size, rmsnorm_X_enabled=False,
-            W_qkv=self.qkv_proj_weight, bias_qkv=None,
-            rmsnorm_QK_pre_rope_enabled=True, rmsnorm_QK_pre_rope_eps=self.eps,
+            X=X,
+            X_hidden_dim_actual=self.hidden_size,
+            rmsnorm_X_enabled=False,
+            W_qkv=self.qkv_proj_weight,
+            bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_eps=self.eps,
             rmsnorm_QK_pre_rope_W_Q=self.q_norm_weight.view(1, -1),
             rmsnorm_QK_pre_rope_W_K=self.k_norm_weight.view(1, -1),
             rmsnorm_QK_post_rope_enabled=False,
-            cos=cos_k, sin=sin_k, rope_contiguous_layout=True, K_cache_transposed=False,
-            active_blocks_table=block_table.to(torch.int32), K_cache=k_cache, V_cache=v_cache,
-            attention_mask=mask, softmax_scale=self.scaling / self.k_scale_float, sink=None,
-            update_cache=False, W_out=self.o_proj_weight / self.v_scale_float, bias_out=None,
-            transposed_out=False, out_in_sb=False, k_scale=self.k_scale, v_scale=self.v_scale,
-            attention_dp=1, attention_dp_group=None, attention_dp_rank=0, kv_needs_a2a=False,
+            cos=cos_k,
+            sin=sin_k,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=block_table.to(torch.int32),
+            K_cache=k_cache,
+            V_cache=v_cache,
+            attention_mask=mask,
+            softmax_scale=self.scaling / self.k_scale_float,
+            sink=None,
+            update_cache=False,
+            W_out=self.o_proj_weight / self.v_scale_float,
+            bias_out=None,
+            transposed_out=False,
+            out_in_sb=False,
+            k_scale=self.k_scale,
+            v_scale=self.v_scale,
+            attention_dp=1,
+            attention_dp_group=None,
+            attention_dp_rank=0,
+            kv_needs_a2a=False,
         )
         nkh = self.nkh
-        block_indices, position_indices = paged_slot_indices(slot_mapping, block_size, self.k_cache.shape[0])
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
         n = slot_mapping.shape[0]
-        k_new = K_new.permute(1, 2, 0).reshape(B, nkh, S, self.head_dim).transpose(0, 1).reshape(-1, self.head_dim)
+        k_new = (
+            K_new.permute(1, 2, 0)
+            .reshape(B, nkh, S, self.head_dim)
+            .transpose(0, 1)
+            .reshape(-1, self.head_dim)
+        )
         v_new = V_new.transpose(0, 1).reshape(-1, self.head_dim)
-        heads = torch.arange(nkh, dtype=torch.long, device=hidden_states.device).repeat_interleave(n)
+        heads = torch.arange(
+            nkh, dtype=torch.long, device=hidden_states.device
+        ).repeat_interleave(n)
         idx = (block_indices.repeat(nkh), heads, position_indices.repeat(nkh))
         self.k_cache.index_put_(idx, k_new.to(self.k_cache.dtype))
         self.v_cache.index_put_(idx, v_new.to(self.v_cache.dtype))
@@ -359,11 +457,19 @@ class ErgoDenseFFN(nn.Module):
         H, I = config.hidden_size, config.first_dense_intermediate_size
         self.ip = I // tp
         self.up_weight = nn.Parameter(torch.empty(H, self.ip, dtype=config.torch_dtype))
-        self.down_weight = nn.Parameter(torch.empty(self.ip, H, dtype=config.torch_dtype))
+        self.down_weight = nn.Parameter(
+            torch.empty(self.ip, H, dtype=config.torch_dtype)
+        )
         ip = self.ip
         # ckpt up.weight [I, H] (out,in); down.weight [H, I] (out,in)
-        set_weight_loader(self.up_weight, _loader(lambda s, r: s[0][r * ip:(r + 1) * ip, :].t().contiguous()))
-        set_weight_loader(self.down_weight, _loader(lambda s, r: s[0][:, r * ip:(r + 1) * ip].t().contiguous()))
+        set_weight_loader(
+            self.up_weight,
+            _loader(lambda s, r: s[0][r * ip : (r + 1) * ip, :].t().contiguous()),
+        )
+        set_weight_loader(
+            self.down_weight,
+            _loader(lambda s, r: s[0][:, r * ip : (r + 1) * ip].t().contiguous()),
+        )
 
     def partials(self, x):
         return _relu2(x @ self.up_weight) @ self.down_weight
@@ -384,10 +490,18 @@ class ErgoMoE(nn.Module):
         self.gate_weight = nn.Parameter(torch.empty(H, E, dtype=torch.float32))
         self.router_bias = nn.Parameter(torch.zeros(E, dtype=torch.float32))
         # local experts, MXFP8
-        self.up_w = nn.Parameter(torch.empty(L, I, H, dtype=torch.float8_e4m3fn), requires_grad=False)
-        self.up_s = nn.Parameter(torch.empty(L, I, H // 32, dtype=torch.uint8), requires_grad=False)
-        self.down_w = nn.Parameter(torch.empty(L, H, I, dtype=torch.float8_e4m3fn), requires_grad=False)
-        self.down_s = nn.Parameter(torch.empty(L, H, I // 32, dtype=torch.uint8), requires_grad=False)
+        self.up_w = nn.Parameter(
+            torch.empty(L, I, H, dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        self.up_s = nn.Parameter(
+            torch.empty(L, I, H // 32, dtype=torch.uint8), requires_grad=False
+        )
+        self.down_w = nn.Parameter(
+            torch.empty(L, H, I, dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        self.down_s = nn.Parameter(
+            torch.empty(L, H, I // 32, dtype=torch.uint8), requires_grad=False
+        )
         self.out_norm = nn.Parameter(torch.ones(L, H, dtype=torch.float32))
         # shared expert, TP-sharded intermediate
         Is = config.shared_intermediate_size
@@ -397,34 +511,49 @@ class ErgoMoE(nn.Module):
         self.shared_down = nn.Parameter(torch.empty(isp, H, dtype=config.torch_dtype))
         self.shared_norm = nn.Parameter(torch.ones(H, dtype=torch.float32))
 
-        ex = lambda s, r: s[0][r * L:(r + 1) * L].contiguous()
+        ex = lambda s, r: s[0][r * L : (r + 1) * L].contiguous()
 
         # B2: trn2 compiles with --experimental-unsafe-fp8e4m3fn-as-fp8e4m3, so a byte with exponent
         # 15 (|x| >= 256, ~5-9% of Ergo expert weights) reads as inf/NaN. Halve every value and add 1
         # to the UE8M0 block scale: same dequantized weight, max 224, exponent 15 never used. e4m3 and
         # e4m3fn agree on exponents 0..14; only the lowest subnormal bit is rounded.
         def ex_w(s, r):
-            w = s[0][r * L:(r + 1) * L]
+            w = s[0][r * L : (r + 1) * L]
             return (w.to(torch.float32) * 0.5).to(torch.float8_e4m3fn).contiguous()
 
         def ex_s(s, r):
-            return (s[0][r * L:(r + 1) * L].to(torch.int16) + 1).clamp(max=254).to(torch.uint8).contiguous()
+            return (
+                (s[0][r * L : (r + 1) * L].to(torch.int16) + 1)
+                .clamp(max=254)
+                .to(torch.uint8)
+                .contiguous()
+            )
 
         for p in (self.up_w, self.down_w):
             set_weight_loader(p, _loader(ex_w))
         for p in (self.up_s, self.down_s):
             set_weight_loader(p, _loader(ex_s))
         set_weight_loader(self.out_norm, _loader(ex))
-        set_weight_loader(self.gate_weight, _loader(lambda s, r: s[0][:].to(torch.float32)))
+        set_weight_loader(
+            self.gate_weight, _loader(lambda s, r: s[0][:].to(torch.float32))
+        )
         # ckpt shared_up_proj [H, Is] (in,out); shared_down_proj [Is, H] (in,out)
-        set_weight_loader(self.shared_up, _loader(lambda s, r: s[0][:, r * isp:(r + 1) * isp].contiguous()))
-        set_weight_loader(self.shared_down, _loader(lambda s, r: s[0][r * isp:(r + 1) * isp, :].contiguous()))
+        set_weight_loader(
+            self.shared_up,
+            _loader(lambda s, r: s[0][:, r * isp : (r + 1) * isp].contiguous()),
+        )
+        set_weight_loader(
+            self.shared_down,
+            _loader(lambda s, r: s[0][r * isp : (r + 1) * isp, :].contiguous()),
+        )
 
     @staticmethod
     def _dequant(w8, s8):
         L, N, K = w8.shape
         scale = torch.exp2(s8.to(torch.float32) - 127.0).to(torch.bfloat16)
-        return (w8.to(torch.bfloat16).view(L, N, K // 32, 32) * scale.unsqueeze(-1)).view(L, N, K)
+        return (
+            w8.to(torch.bfloat16).view(L, N, K // 32, 32) * scale.unsqueeze(-1)
+        ).view(L, N, K)
 
     def _affinities(self, x):
         """[T, E] fp32: renormalized, scaled sigmoid weights on the top-k
@@ -447,16 +576,22 @@ class ErgoMoE(nn.Module):
         (local experts) and bf16 [T, H] shared partial."""
         T = x.shape[0]
         aff = self._affinities(x).view(T, self.tp, self.L)
-        local = torch.index_select(aff, 1, rank.reshape(1).to(torch.int64)).view(T, self.L)  # [T, L]
-        wu = self._dequant(self.up_w, self.up_s)        # [L, I, H]
-        wd = self._dequant(self.down_w, self.down_s)    # [L, H, I]
-        h = torch.matmul(x.unsqueeze(0), wu.transpose(1, 2))        # [L, T, I]
+        local = torch.index_select(aff, 1, rank.reshape(1).to(torch.int64)).view(
+            T, self.L
+        )  # [T, L]
+        wu = self._dequant(self.up_w, self.up_s)  # [L, I, H]
+        wd = self._dequant(self.down_w, self.down_s)  # [L, H, I]
+        h = torch.matmul(x.unsqueeze(0), wu.transpose(1, 2))  # [L, T, I]
         h = _relu2(h)
-        y = torch.matmul(h, wd.transpose(1, 2)).to(torch.float32)   # [L, T, H]
-        y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps) * self.out_norm.unsqueeze(1)
+        y = torch.matmul(h, wd.transpose(1, 2)).to(torch.float32)  # [L, T, H]
+        y = (
+            y
+            * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps)
+            * self.out_norm.unsqueeze(1)
+        )
         y = y.to(torch.bfloat16).to(torch.float32)
-        routed = (y * local.t().unsqueeze(-1)).sum(0)               # [T, H] fp32
-        shared = _relu2(x @ self.shared_up) @ self.shared_down     # [T, H] bf16 partial
+        routed = (y * local.t().unsqueeze(-1)).sum(0)  # [T, H] fp32
+        shared = _relu2(x @ self.shared_up) @ self.shared_down  # [T, H] bf16 partial
         return routed, shared
 
 
@@ -491,10 +626,11 @@ class ErgoDecoderLayer(nn.Module):
         md = attn_metadata[name]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
 
-        L = self.layer_idx
         x = _rms(residual, self.attention_norm.weight, self.eps).to(torch.bfloat16)
         a = self.self_attn(x, positions, position_embeddings, attn_metadata)
-        residual = self._mix(a, residual, self.post_attention_norm, self.post_attention_residual)
+        residual = self._mix(
+            a, residual, self.post_attention_norm, self.post_attention_residual
+        )
         f_in = _rms(residual, self.ffn_norm.weight, self.eps).to(torch.bfloat16)
 
         if is_prefill and self.world_size > 1:
@@ -513,8 +649,14 @@ class ErgoDecoderLayer(nn.Module):
         if self.is_moe:
             routed = packed[:, :H].to(torch.bfloat16).to(torch.float32)
             s = packed[:, H:]
-            s = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + self.eps) * self.mlp.shared_norm
-            branch = (routed + s.to(torch.bfloat16).to(torch.float32)).to(torch.bfloat16)
+            s = (
+                s
+                * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + self.eps)
+                * self.mlp.shared_norm
+            )
+            branch = (routed + s.to(torch.bfloat16).to(torch.float32)).to(
+                torch.bfloat16
+            )
         else:
             branch = packed.to(torch.bfloat16)
         return self._mix(branch, residual, self.post_ffn_norm, self.post_ffn_residual)
@@ -530,29 +672,54 @@ class ErgoModel(nn.Module):
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
         self.embed_tokens = VocabDimShardedEmbedding(
-            vocab_size=config.vocab_size, embed_dim=config.hidden_size,
-            dtype=torch.float32, tp_group=self.tp_group.device_group,
+            vocab_size=config.vocab_size,
+            embed_dim=config.hidden_size,
+            dtype=torch.float32,
+            tp_group=self.tp_group.device_group,
         )
         set_weight_loader(
             self.embed_tokens.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=self.embed_tokens.vocab_size_per_rank,
-                                   num_shards=self.world_size, is_storage_transposed=False, pad_shard=True),
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=self.embed_tokens.vocab_size_per_rank,
+                num_shards=self.world_size,
+                is_storage_transposed=False,
+                pad_shard=True,
+            ),
         )
-        self.layers = nn.ModuleList([ErgoDecoderLayer(config, i) for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList(
+            [ErgoDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
+        )
         self.norm = ErgoNorm(config.hidden_size)
         self.rotary_emb = ErgoRotaryEmbedding(config)
         self.aux_hidden_state_layers = []
 
-    def forward(self, input_ids, positions, attn_metadata=None, rank=None, inputs_embeds=None, is_token_ids=None):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        attn_metadata=None,
+        rank=None,
+        inputs_embeds=None,
+        is_token_ids=None,
+    ):
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
-        residual = self.embed_tokens(input_ids, scatter_tokens=is_prefill, rank=rank).to(torch.float32)
-        position_embeddings = self.rotary_emb(positions, device=residual.device, dtype=torch.bfloat16)
+        residual = self.embed_tokens(
+            input_ids, scatter_tokens=is_prefill, rank=rank
+        ).to(torch.float32)
+        position_embeddings = self.rotary_emb(
+            positions, device=residual.device, dtype=torch.bfloat16
+        )
         if rank is None:
             rank = torch.zeros(1, dtype=torch.int32, device=residual.device)
         for layer in self.layers:
-            residual = layer(residual, positions, position_embeddings, attn_metadata, rank)
-        h = _rms(residual, self.norm.weight, self.config.rms_norm_eps).to(torch.bfloat16)
+            residual = layer(
+                residual, positions, position_embeddings, attn_metadata, rank
+            )
+        h = _rms(residual, self.norm.weight, self.config.rms_norm_eps).to(
+            torch.bfloat16
+        )
         if is_prefill and self.world_size > 1:
             h = self.tp_group.all_gather(h, dim=0)
         return h, []
@@ -569,36 +736,64 @@ class ErgoForCausalLMNeuron(nn.Module):
         nc = config.neuron_config
         self.on_device_sampling_config = nc.on_device_sampling_config if nc else None
         self._gather_logits = (nc is not None and nc.max_logprobs != 0) or (
-            nc is not None and nc.debug_logits_dir is not None)
+            nc is not None and nc.debug_logits_dir is not None
+        )
         self.lm_head = neuron_nn.ColumnParallelLinear(
-            config.hidden_size, config.vocab_size, bias=False, dtype=config.torch_dtype,
-            gather_output=not self.on_device_sampling_config, tp_group=self.tp_group.device_group,
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+            dtype=config.torch_dtype,
+            gather_output=not self.on_device_sampling_config,
+            tp_group=self.tp_group.device_group,
         )
         set_weight_loader(
             self.lm_head.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=config.vocab_size // self.world_size,
-                                   num_shards=self.world_size, is_storage_transposed=False),
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=config.vocab_size // self.world_size,
+                num_shards=self.world_size,
+                is_storage_transposed=False,
+            ),
         )
         if self.on_device_sampling_config is not None:
-            self.sampler = Sampler(self.on_device_sampling_config, process_group=self.tp_group.device_group)
+            self.sampler = Sampler(
+                self.on_device_sampling_config, process_group=self.tp_group.device_group
+            )
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, inputs_embeds=None, is_token_ids=None, attn_metadata=None,
-                sampling_positions=None, sampling_params=None, spec_decode_metadata=None,
-                logit_mask=None, rank=None, **kwargs):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        is_token_ids=None,
+        attn_metadata=None,
+        sampling_positions=None,
+        sampling_params=None,
+        spec_decode_metadata=None,
+        logit_mask=None,
+        rank=None,
+        **kwargs,
+    ):
         positions = positions.to(torch.int32)
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
-            raise ValueError(f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP.")
+            raise ValueError(
+                f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
+            )
         h, _ = self.model(input_ids, positions, attn_metadata=attn_metadata, rank=rank)
         h = torch.index_select(h, 0, sampling_positions)
         logits = self.lm_head(h)
         if self.on_device_sampling_config is None:
             return logits
-        sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
-        gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
+        sampled = self.sampler(
+            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+        )
+        gathered = (
+            self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
+        )
         return sampled, gathered
 
     @classmethod
@@ -606,26 +801,44 @@ class ErgoForCausalLMNeuron(nn.Module):
         return cls(ErgoNeuronConfig.from_configs(hf_config, neuron_config))
 
     def get_kv_spec(self):
-        return KVSpec(layers=[
-            LayerSpec(name=f"layers.{i}.self_attn", num_kv_heads=l.self_attn.nkh, head_size=l.self_attn.head_dim,
-                      dtype=l.self_attn.dtype, sliding_window_size=l.self_attn.sliding_window, chunk_size=None)
-            for i, l in enumerate(self.model.layers)])
+        return KVSpec(
+            layers=[
+                LayerSpec(
+                    name=f"layers.{i}.self_attn",
+                    num_kv_heads=l.self_attn.nkh,
+                    head_size=l.self_attn.head_dim,
+                    dtype=l.self_attn.dtype,
+                    sliding_window_size=l.self_attn.sliding_window,
+                    chunk_size=None,
+                )
+                for i, l in enumerate(self.model.layers)
+            ]
+        )
 
     def bind_kv_cache(self, kv_caches):
         for i, l in enumerate(self.model.layers):
-            l.self_attn.k_cache, l.self_attn.v_cache = kv_caches[f"layers.{i}.self_attn"]
+            l.self_attn.k_cache, l.self_attn.v_cache = kv_caches[
+                f"layers.{i}.self_attn"
+            ]
 
     def load_weights(self, checkpoint_path, device, cache_dir):
-        m = {"model.embed_tokens.weight": "tok_embeddings.weight",
-             "lm_head.weight": "output.weight",
-             "model.norm.weight": "norm.weight"}
+        m = {
+            "model.embed_tokens.weight": "tok_embeddings.weight",
+            "lm_head.weight": "output.weight",
+            "model.norm.weight": "norm.weight",
+        }
         for i, layer in enumerate(self.model.layers):
             p, c = f"model.layers.{i}", f"layers.{i}"
             m[f"{p}.self_attn.qkv_proj_weight"] = f"{c}.attention.wqkv.weight"
             m[f"{p}.self_attn.o_proj_weight"] = f"{c}.attention.wo.weight"
             m[f"{p}.self_attn.q_norm_weight"] = f"{c}.attention.q_norm.weight"
             m[f"{p}.self_attn.k_norm_weight"] = f"{c}.attention.k_norm.weight"
-            for n in ("attention_norm", "post_attention_norm", "ffn_norm", "post_ffn_norm"):
+            for n in (
+                "attention_norm",
+                "post_attention_norm",
+                "ffn_norm",
+                "post_ffn_norm",
+            ):
                 m[f"{p}.{n}.weight"] = f"{c}.{n}.weight"
             for n in ("post_attention_residual", "post_ffn_residual"):
                 m[f"{p}.{n}.scale"] = f"{c}.{n}.scale"
@@ -645,21 +858,30 @@ class ErgoForCausalLMNeuron(nn.Module):
                 m[f"{p}.mlp.up_weight"] = f"{f}.up.weight"
                 m[f"{p}.mlp.down_weight"] = f"{f}.down.weight"
         ckpt = SafetensorsCheckpoint(checkpoint_path, cache_dir)
-        sd = ckpt.load_sharded_pipelined(self.rank, self.world_size, self, m, device).state_dict
+        sd = ckpt.load_sharded_pipelined(
+            self.rank, self.world_size, self, m, device
+        ).state_dict
         self._load_kv_cache_scales(device)
         self.load_state_dict(sd, strict=False, assign=True)
         if self.rank == 0:
             missing = sorted(set(self.state_dict()) - set(sd))
             if missing:
-                logger.warning("Ergo: %d parameters not loaded: %s", len(missing), missing[:20])
+                logger.warning(
+                    "Ergo: %d parameters not loaded: %s", len(missing), missing[:20]
+                )
 
     def load_weights_lite(self, checkpoint_path, device, cache_dir):
         self._load_kv_cache_scales(device)
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config
+
         from vllm_neuron.utils.dtype_utils import QUANTIZED_KV_CACHE_DTYPES
-        if get_current_vllm_config().cache_config.cache_dtype not in QUANTIZED_KV_CACHE_DTYPES:
+
+        if (
+            get_current_vllm_config().cache_config.cache_dtype
+            not in QUANTIZED_KV_CACHE_DTYPES
+        ):
             return
         for layer in self.model.layers:
             a = layer.self_attn

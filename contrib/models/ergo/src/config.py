@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model config of the Ergo Neuron implementation, read from the checkpoint ``config.json``."""
+
 import json
 from dataclasses import dataclass
 

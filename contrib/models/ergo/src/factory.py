@@ -12,7 +12,7 @@ real model through ``from_configs`` and never calls the stubs.
 """
 
 import torch
-import torch.nn as nn
+from torch import nn
 from transformers import PretrainedConfig
 
 from vllm_neuron.model.neuron_config import NeuronConfig
@@ -67,7 +67,7 @@ def check_quantization_config(hf_config) -> None:
             f"quantization_config with quant_method {quant.get('quant_method')!r} "
             "is set. The Ergo model reads the MXFP8 weights itself. Pass "
             "--hf-overrides '{\"quantization_config\": {}}' (or "
-            "hf_overrides={\"quantization_config\": {}} in LLM(...))."
+            'hf_overrides={"quantization_config": {}} in LLM(...)).'
         )
 
 
@@ -125,7 +125,9 @@ class ErgoForCausalLM(nn.Module):
         super().__init__()
         self._model = self.from_configs(hf_config, neuron_config)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, *args, **kwargs):
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, *args, **kwargs
+    ):
         """Send the forward pass to the built implementation."""
         return self._model(input_ids, positions, *args, **kwargs)
 
@@ -140,7 +142,9 @@ class ErgoForCausalLM(nn.Module):
         )
 
     @classmethod
-    def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None):
+    def from_configs(
+        cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None
+    ):
         """Validate the configs and return the Ergo text model.
 
         Example:

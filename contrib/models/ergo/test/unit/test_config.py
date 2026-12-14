@@ -76,7 +76,9 @@ def test_fp8_halving_keeps_dequantized_weight():
     w2 = (w.to(torch.float32) * 0.5).to(torch.float8_e4m3fn)
     s2 = (s.to(torch.int16) + 1).clamp(max=254).to(torch.uint8)
     a, b = _reference.dequant_mx(w, s), _reference.dequant_mx(w2, s2)
-    normal = w.to(torch.float32).abs() >= 2.0 ** -5  # e4m3 values that stay normal after halving
+    normal = (
+        w.to(torch.float32).abs() >= 2.0**-5
+    )  # e4m3 values that stay normal after halving
     assert torch.equal(a[normal], b[normal])
     assert w2.to(torch.float32).abs().max() <= 224
 
@@ -96,5 +98,5 @@ def test_interleave_to_half_permutation():
     cos = torch.cat([ang.cos(), ang.cos()], -1)[:, None, :]
     sin = torch.cat([ang.sin(), ang.sin()], -1)[:, None, :]
     xp = x[..., perm]
-    rot = torch.cat([-xp[..., D // 2:], xp[..., : D // 2]], -1)
+    rot = torch.cat([-xp[..., D // 2 :], xp[..., : D // 2]], -1)
     torch.testing.assert_close(interleaved, xp * cos + rot * sin)
