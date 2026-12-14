@@ -2,8 +2,9 @@
 
 How the model is built, and why decode time grew with the size of the KV cache before it was fixed. The second half is a checklist for
 porting other models that mix layer shapes. Later sections cover the NKI decode attention path and a decode profile at 1 and 8
-sequences. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16). The debugging story used vLLM Neuron 0.29.0.1.2.0; the NKI decode
-path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
+sequences, and the Gemma 4 E2B / E4B and 26B-A4B additions. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16). The
+debugging story used vLLM Neuron 0.29.0.1.2.0; the NKI decode path, the profile and the E2B / E4B / 26B-A4B sections use vLLM
+Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 
 ## Files
 
@@ -39,8 +40,10 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
   (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
-- Gemma 4 MoE (gemma-4-26B-A4B): see [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts). Before the MoE block existed the
-  checkpoint was rejected at load (it had loaded and produced wrong output).
+- Gemma 4 E2B / E4B and MoE (gemma-4-26B-A4B): see [Gemma 4 E2B / E4B](#gemma-4-e2b--e4b) and
+  [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts). Before these were implemented, the checkpoints loaded and produced
+  meaningless output, so the base contrib rejected them at load. `factory.py` now rejects only MoE configurations outside the
+  implemented one (more than 8 experts per token, an expert activation other than GELU-tanh).
 
 ## Gemma 4 E2B / E4B
 
@@ -81,6 +84,17 @@ chunk each.
 The checkpoints also carry an audio tower and the vision / audio embedders; those tensors are not mapped. Serve text only
 (`--limit-mm-per-prompt '{"image":0,"audio":0}'`).
 
+**Decode attention at the E-variant shapes.** At TP=4 every rank holds 2 query heads and 1 KV head per layer (E4B replicates its
+2 KV heads x2, E2B its 1 x4; the replication happens in the QKV loader, so the kernel sees one head). The sliding window is 512:
+the runner's trimmed table is 17 blocks rounded up to 128 tokens, a 640-token frame (20 x 32 or 10 x 64). At LNC=2 with an odd
+folded batch (1 sequence x 1 KV head) the `gemma4` kernel splits the prior across the two cores and pads the frame to 768 with
+null blocks; even folded batches are split by batch at 640. Every serving bucket stays under the 64 KiB DMA-descriptor limit.
+No kernel or planner change was needed.
+
+**On hardware (Trn2 and Trn3).** E4B and E2B match Hugging Face at the 31B level (569 to 574 of 576 argmax, every disagreement a
+near-tie; [README](../README.md#gemma-4-e2b--e4b-accuracy)), including prompts of 7k tokens, whose chunked prefill reads the
+source layers' segmented cache from the shared layers. At E4B size the NKI and PyTorch decode attention give the same TPOT.
+
 ## Gemma 4 26B-A4B (mixture of experts)
 
 Every layer runs the dense GeGLU MLP (I 2112) and 128 routed experts (top-8, GeGLU, I 704) side by side, with three more
@@ -113,6 +127,24 @@ h = r + post_feedforward_layernorm(post_feedforward_layernorm_1(m) + post_feedfo
 - Attention: the global layers have 2 KV heads with K = V, so TP=4 replicates them x2 (`num_kv_replicas`); the sliding layers
   have 8 KV heads (2 per rank) and the 1024 window, the same per-rank geometry as the 31B, so the head_dim 256 decode kernel
   applies unchanged.
+- Prefill token count: the blockwise mapping kernel needs the token count to be a multiple of `min(128, T // 16)` and the expert
+  kernel works on 128-row tiles, so `moe.py` pads the expert input to the next power of two (up to 2048) or multiple of 128 with
+  zero-weight rows. The serving buckets (512, 1024, ...) are already such sizes.
+- **Bucket padding rows get zero routing weights** (`torch_ops.prefill_padding_mask`). The runner pads a prefill step to its
+  bucket with token 0 at the position of the last real token, so a short prompt carries hundreds of identical padding rows. On
+  Trn2, letting them through the router into the blockwise mapping and `moe_cte` made greedy output nondeterministic (the same
+  request returned different first-token log-probabilities, -0.40 to -1.14). The torch and `moe_tkg` paths were deterministic,
+  and the standalone kernels were deterministic even with 492 duplicated rows, so the in-graph interaction is not fully
+  explained; giving the padding rows zero weights (as the plugin's own MoE models do with their padding mask) fixed it. A row is
+  padding when its position repeats the previous row's, which needs no `argmax` and no host-side count. Only the `moe_cte`
+  path applies the mask; the torch and `moe_tkg` graphs are unchanged.
+
+**On hardware.** The vendored `moe_cte`, the stock `moe_tkg` and the head_dim 256 decode kernel compiled and ran on Trn2 and Trn3
+with no change. Real weights on CPU (`model.py` at TP=1 against Hugging Face FP32, all 30 layers) agree on every argmax, with
+per-layer hidden-state relative error about 5e-7, so the remaining differences on device are BF16 rounding. This model is very
+sensitive to it: the BF16 Hugging Face reference itself moves by up to 9 logits with the CPU thread count, which is why its gate
+is teacher-forced on the FP32 greedy output ([README](../README.md#gemma-4-26b-a4b-accuracy)). With the kernels, 1024 / 128 at
+one client runs at 42.5 tok/s (TPOT 17.6 ms) on Trn2, against 5.2 tok/s with every expert on the PyTorch path.
 
 ## Gemma 3 on the same definition
 

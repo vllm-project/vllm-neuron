@@ -33,7 +33,8 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
   the K and V block pools inside the kernel. The block table goes through the kernel OR-ed with `token & 0`, so the reads
   are ordered after the write. No torch op reads the cache.
 - Mask: once, in the kernel, from frame coordinates (`pos - swa_kv_pos_offset`, window start `max(0, pos - W + 1)`).
-- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4). The gemma4 kernel gets
+- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4 31B and 26B-A4B; 640 tokens for E2B / E4B,
+  window 512, padded to 768 at LNC2 when the folded batch is odd). The gemma4 kernel gets
   `batch_shard_sprior_max`, so the folded batch (B x KV heads, always even) batch-shards on LNC2 and the frame is used as is.
   The vendored kernel splits the prior across the LNC2 cores for small batches, and needs a multiple of 256 tokens there:
   the table is padded with null blocks to 1280 (`plan_frame`). Both kernels put the active K/V in the last frame slot;
@@ -81,6 +82,11 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   simulator, so `moe.py` pads to 3072), `I_p >= 128` and `I_p % 16 == 0`, block size 128 (up to 1024 tokens) or 256. Output
   `[T, 2, H_p + E]`; shard 0 holds the sum.
 - Decode uses the stock `moe_tkg` (`NF.moe_tkg`), which already maps GELU-tanh through `get_nl_act_fn_from_type`.
+- Hardware: compiled and ran unchanged on Trn2 (`trn2.3xlarge`) and Trn3 (`trn3-dev1.48xlarge`) with neuronx-cc 2.29, inside the
+  26B-A4B model (accuracy and throughput in the top-level README). Standalone on Trn2 it is bitwise deterministic and within
+  4.3e-3 relative L2 of an FP32 reference at the 26B-A4B rank shape.
+- Padding rows of a prefill bucket must reach the kernel with zero routing weights; `moe.py` masks them (see
+  [src/README.md](../README.md#gemma-4-26b-a4b-mixture-of-experts)).
 
 ## Provenance
 
@@ -127,6 +133,8 @@ is Apache-2.0 (`SPDX-License-Identifier` in each new file).
 
 `test/unit/test_swa_decode_sim.py` checks `swa_decode.py` against `decode_torch.py` (the model's own decode math) on the
 flat buffer, at LNC1/LNC2, batch 1/3/4, both kernels, trimmed frame with nonzero `swa_kv_pos_offset`.
+`test/unit/test_e_variants_decode_sim.py` runs both decode attention paths at the E2B / E4B per-rank shapes (window 512 on a
+640-token frame, 1 or 2 KV heads, head_dim 512 with V != K) and the DMA guard over their serving buckets.
 `test/unit/test_moe_kernels_sim.py` runs the vendored MoE prefill kernel and the stock `moe_tkg` with GELU-tanh at the 26B-A4B
 TP=4 rank shape (H 3072, 128 experts, top-8, I 176) against NumPy, and checks the SiLU output against the stock kernel.
 `test/unit/test_d256_kernels_sim.py` runs on the NKI CPU simulator (`NKI_SIMULATOR=1`, target trn2) and skips otherwise. It needs
