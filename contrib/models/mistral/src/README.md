@@ -19,6 +19,7 @@ Deployment, compatibility, test results and known limitations: see
 | `config.py` | `MistralConfig`, parsed from the Hugging Face `config.json` (`from_configs`) |
 | `factory.py` | Registry entry; validates the config (rejects sliding window and quantized checkpoints) and builds the model with `from_configs`. Carries the `VllmModel` protocol stubs vLLM's front end inspects |
 | `model.py` | The model: `MistralRMSNorm`, `MistralRotaryEmbedding`, `MistralAttention`, `MistralMLP`, `MistralDecoderLayer`, `MistralModel`, `MistralForCausalLM` (`forward`, `get_kv_spec`, `bind_kv_cache`, `load_weights`) |
+| `fp8_mlp.py` | The opt-in decode optimizations: `MISTRAL_FUSE_DECODE_NORMS` / `MISTRAL_FP8_MLP` flags, per-output-channel FP8 quantization and weight loaders, the FP8 MLP call into the NKI library MLP kernel (decode on the token-generation kernel at any batch size, prefill with per-token FP8 activations), the TP 1 decode column-tiling rule, and the NKI prefill-MLP tile-size patch |
 
 ## Architecture
 

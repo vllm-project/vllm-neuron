@@ -58,6 +58,7 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
+from . import fp8_mlp
 from .config import MistralConfig
 
 logger = logging.getLogger(__name__)
@@ -480,8 +481,14 @@ class MistralAttention(nn.Module):
         positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        decode_ln_w: torch.Tensor | None = None,
+        decode_eps: float = 1e-6,
     ):
         """Dispatch to prefill or decode path based on metadata.
+
+        ``decode_ln_w``: with ``MISTRAL_FUSE_DECODE_NORMS=1`` the decoder layer
+        passes the un-normalized residual and the pre-attention RMSNorm weight,
+        and the decode megakernel runs the norm.
 
         >>> PARALLELISM: Dispatch logic <<<
         - Prefill: all-gather for SP before attention, reduce-scatter after
@@ -497,6 +504,8 @@ class MistralAttention(nn.Module):
                 positions,
                 position_embeddings,
                 attn_metadata,
+                ln_w=decode_ln_w,
+                eps=decode_eps,
             )
         else:
             # >>> PARALLELISM: All-gather from SP before attention <<<
@@ -774,6 +783,8 @@ class MistralAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
+        ln_w: torch.Tensor | None = None,
+        eps: float = 1e-6,
     ):
         """Decode: fused megakernel for single-token generation.
 
@@ -894,7 +905,10 @@ class MistralAttention(nn.Module):
         output = NF.attention_decode(
             X=X,
             X_hidden_dim_actual=self.hidden_size,
-            rmsnorm_X_enabled=False,
+            # MISTRAL_FUSE_DECODE_NORMS: the pre-attention RMSNorm runs in the kernel.
+            rmsnorm_X_enabled=ln_w is not None,
+            rmsnorm_X_eps=eps if ln_w is not None else None,
+            rmsnorm_X_gamma=ln_w.view(1, -1) if ln_w is not None else None,
             W_qkv=self.qkv_proj_weight,
             bias_qkv=None,
             rmsnorm_QK_pre_rope_enabled=False,
@@ -1017,6 +1031,40 @@ class MistralMLP(nn.Module):
             )
         )
 
+        # MISTRAL_FP8_MLP=1: FP8 weights and per-output-channel scales,
+        # quantized from the BF16 checkpoint at load (see fp8_mlp.py).
+        self.fp8 = fp8_mlp.fp8_mlp()
+        self.output_dtype = config.torch_dtype
+        if self.fp8:
+            if fp8_mlp.fp8_mlp_cte():
+                fp8_mlp.patch_nkilib_cte_row_scale_footprint()
+            H, inter = config.hidden_size, self.intermediate_size_per_rank
+            for name, shape in (
+                ("gate_proj_weight", (H, inter)),
+                ("up_proj_weight", (H, inter)),
+                ("down_proj_weight", (inter, H)),
+            ):
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(shape, dtype=torch.float8_e4m3fn),
+                        requires_grad=False,
+                    ),
+                )
+            for name, n in (
+                ("gate_proj_scale", inter),
+                ("up_proj_scale", inter),
+                ("down_proj_scale", H),
+            ):
+                setattr(
+                    self,
+                    name,
+                    nn.Parameter(
+                        torch.empty(128, n, dtype=torch.float32), requires_grad=False
+                    ),
+                )
+
         self._setup_weight_loaders(config)
 
     def _setup_weight_loaders(self, config):
@@ -1037,6 +1085,20 @@ class MistralMLP(nn.Module):
         gate_up_loader = with_rank_override(gate_up_loader, rank=self.mlp_tp_rank)
         down_loader = with_rank_override(down_loader, rank=self.mlp_tp_rank)
 
+        if self.fp8:
+            for proj, loader in (
+                ("gate_proj", gate_up_loader),
+                ("up_proj", gate_up_loader),
+                ("down_proj", down_loader),
+            ):
+                set_weight_loader(
+                    getattr(self, f"{proj}_weight"),
+                    fp8_mlp.fp8_loader(loader, "weight"),
+                )
+                set_weight_loader(
+                    getattr(self, f"{proj}_scale"), fp8_mlp.fp8_loader(loader, "scale")
+                )
+            return
         set_weight_loader(self.gate_proj_weight, gate_up_loader)
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
@@ -1068,17 +1130,37 @@ class MistralMLP(nn.Module):
         if is_prefill and self.mlp_tp_size > 1:
             hidden_states = self.mlp_tp_group.all_gather(hidden_states, dim=0)
 
-        result = NF.mlp(
-            hidden_states,
-            self.gate_proj_weight,
-            self.up_proj_weight,
-            self.down_proj_weight,
-            eps=eps,
-            ln_w=ln_w.view(1, -1) if ln_w is not None else None,
-            norm_type=NormType.RMS_NORM if ln_w is not None else NormType.NO_NORM,
-            fused_add_tensor=fused_add_tensor,
-            store_fused_add_result=fused_add_tensor is not None,
-        )
+        if self.fp8:
+            if fused_add_tensor is not None:
+                raise ValueError("The FP8 MLP does not support a fused residual add")
+            result = fp8_mlp.fp8_row_mlp(
+                hidden_states,
+                (self.gate_proj_weight, self.up_proj_weight, self.down_proj_weight),
+                (self.gate_proj_scale, self.up_proj_scale, self.down_proj_scale),
+                is_prefill=is_prefill,
+                ln_w=ln_w,
+                eps=eps,
+                output_dtype=self.output_dtype,
+            )
+        else:
+            result = NF.mlp(
+                hidden_states,
+                self.gate_proj_weight,
+                self.up_proj_weight,
+                self.down_proj_weight,
+                eps=eps,
+                ln_w=ln_w.view(1, -1) if ln_w is not None else None,
+                norm_type=NormType.RMS_NORM if ln_w is not None else NormType.NO_NORM,
+                fused_add_tensor=fused_add_tensor,
+                store_fused_add_result=fused_add_tensor is not None,
+                # TP=1: nkilib's decode MLP with column tiling fails validation
+                # above 7,168 intermediate per rank.
+                column_tiling=(
+                    None
+                    if is_prefill
+                    else fp8_mlp.decode_column_tiling(self.intermediate_size_per_rank)
+                ),
+            )
         if fused_add_tensor is not None:
             output, fused_add_result = result
         else:
@@ -1165,8 +1247,11 @@ class MistralDecoderLayer(nn.Module):
         self.post_attention_layernorm = MistralRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
         )
-        # <-- MODEL-SPECIFIC: BF16 only. Quantized checkpoints are rejected in
-        # MistralConfig.from_configs, so no FP8 attention/MLP variants exist here.
+        # Used when a kernel runs the RMSNorm (MISTRAL_FUSE_DECODE_NORMS, MISTRAL_FP8_MLP).
+        self.rms_norm_eps = config.rms_norm_eps
+        # <-- MODEL-SPECIFIC: BF16 checkpoints only. Quantized checkpoints are
+        # rejected in MistralConfig.from_configs; MISTRAL_FP8_MLP quantizes the
+        # BF16 MLP weights at load (fp8_mlp.py).
         self.self_attn = MistralAttention(config, layer_idx=layer_idx)
         self.mlp = MistralMLP(config)
 
@@ -1216,14 +1301,26 @@ class MistralDecoderLayer(nn.Module):
 
         # ── Self Attention ───────────────────────────────────────────────
         residual = hidden_states
-        # <-- MODEL-SPECIFIC: Pre-attention RMSNorm
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            position_embeddings=position_embeddings,
-            attn_metadata=attn_metadata,
-        )
+        if fp8_mlp.fuse_decode_norms():
+            # MISTRAL_FUSE_DECODE_NORMS: the pre-attention RMSNorm runs in the
+            # decode megakernel.
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                position_embeddings=position_embeddings,
+                attn_metadata=attn_metadata,
+                decode_ln_w=self.input_layernorm.weight,
+                decode_eps=self.rms_norm_eps,
+            )
+        else:
+            # <-- MODEL-SPECIFIC: Pre-attention RMSNorm
+            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                position_embeddings=position_embeddings,
+                attn_metadata=attn_metadata,
+            )
         # Attention outputs at attn_dp (supergroup all-reduce, stays gathered)
 
         # Residual add at attn_dp, then transition once to mlp_dp
@@ -1234,9 +1331,18 @@ class MistralDecoderLayer(nn.Module):
 
         # ── MLP Feed-Forward ─────────────────────────────────────────────
         residual = hidden_states
-        # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, is_prefill=False)
+        if fp8_mlp.fuse_decode_norms() or self.mlp.fp8:
+            # The pre-MLP RMSNorm runs in the MLP kernel.
+            hidden_states = self.mlp(
+                hidden_states,
+                is_prefill=False,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+            )
+        else:
+            # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=False)
         # MLP outputs at mlp_dp (supergroup all-reduce, stays gathered)
         hidden_states = residual + hidden_states
 
@@ -1262,9 +1368,18 @@ class MistralDecoderLayer(nn.Module):
 
         # ── MLP Feed-Forward ─────────────────────────────────────────────
         residual = hidden_states
-        # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, is_prefill=True)
+        if self.mlp.fp8:
+            # FP8 MLP: RMSNorm + per-token quantization after the SP gather.
+            hidden_states = self.mlp(
+                hidden_states,
+                is_prefill=True,
+                ln_w=self.post_attention_layernorm.weight,
+                eps=self.rms_norm_eps,
+            )
+        else:
+            # <-- MODEL-SPECIFIC: Pre-MLP RMSNorm
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=True)
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -1845,6 +1960,12 @@ class MistralForCausalLM(nn.Module, SupportsEagle3):
             mappings[f"{prefix}.mlp.down_proj_weight"] = (
                 f"{prefix}.mlp.down_proj.weight"
             )
+            if getattr(self.model.layers[layer_id].mlp, "fp8", False):
+                # FP8 MLP scales derive from the same BF16 tensors.
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    mappings[f"{prefix}.mlp.{proj}_scale"] = (
+                        f"{prefix}.mlp.{proj}.weight"
+                    )
 
         # <-- MODEL-SPECIFIC: Tied embeddings — load lm_head from embed_tokens
         # checkpoint key. Mistral-7B-v0.3 is untied, so this is normally skipped.

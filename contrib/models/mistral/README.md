@@ -97,26 +97,63 @@ for output in outputs:
 To iterate without Neuron hardware, set `VLLM_NEURON_CPU_MODE=1` and pass
 `enforce_eager=True`.
 
+### Optional decode optimizations
+
+Two environment variables turn on faster decode. Both are off by default, so
+without them the model runs the unchanged BF16 path. Set them in the
+environment of `vllm serve` (or of your script):
+
+| Variable | What it does |
+|---|---|
+| `MISTRAL_FUSE_DECODE_NORMS=1` | Decode runs the pre-attention RMSNorm inside the attention kernel and the pre-MLP RMSNorm inside the MLP kernel. Same weights and checkpoint. |
+| `MISTRAL_FP8_MLP=1` | Quantizes the MLP weights (gate, up, down; about 80 % of the weight bytes) to FP8 at load, one scale per output channel, from the BF16 checkpoint. No FP8 checkpoint is needed. Decode multiplies BF16 activations by the FP8 weights; prefill quantizes activations per token. Attention, embeddings and the LM head stay BF16. |
+
+```bash
+MISTRAL_FUSE_DECODE_NORMS=1 MISTRAL_FP8_MLP=1 \
+vllm serve /data/Mistral-7B-Instruct-v0.3 \
+    --served-model-name Mistral-7B-Instruct-v0.3 \
+    --tensor-parallel-size 4 \
+    --max-model-len 4096 \
+    --max-num-seqs 64 \
+    --max-num-batched-tokens 4096 \
+    --no-enable-prefix-caching
+```
+
+`MISTRAL_FP8_MLP=1` trades a small accuracy loss for speed (see
+[Results on Trn2](#results-on-trn2)). `MISTRAL_FP8_MLP_CTE=0` keeps FP8 decode
+but runs prefill in BF16 (slower prefill, same decode speed).
+
+The FP8 prefill MLP kernel in the NKI library of SDK 2.34 undercounts its
+on-chip memory for per-channel scales and fails with
+`NCC_INKI016 Stack out of memory` at this model size for prompts of 2,048
+tokens or more. `src/fp8_mlp.py` patches the kernel's tile-size estimate at
+load (only with `MISTRAL_FP8_MLP=1`), and skips the patch once the installed
+NKI library has the fix.
+
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn2 (`trn2.3xlarge`, LNC=2) | Working: TP 2 and TP 4 | Not tested |
-| Trn3                   | Not tested | Not tested |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | ------------------------------- | ------------------------------- | ---------------- |
+| Trn2 (`trn2.3xlarge`, LNC=2) | Working: TP 1 and TP 4, BF16 and the optional decode optimizations | Working: TP 2 and TP 4 (BF16) | Not tested |
+| Trn3                   | Not tested | Not tested | Not tested |
 
-Tested on the Neuron Deep Learning AMI (Ubuntu 24.04, SDK 2.33.0) with vLLM
-0.29.0, neuronx-cc 2.28.7631.0, Python 3.12, `mistralai/Mistral-7B-Instruct-v0.3`.
+Tested on the Neuron Deep Learning AMI (Ubuntu 24.04, SDK 2.34.0) with vLLM
+0.32.0, vLLM Neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866.0, NKI 0.8.0,
+Python 3.12, and earlier on SDK 2.33.0 with vLLM 0.29.0, neuronx-cc 2.28.7631.0,
+`mistralai/Mistral-7B-Instruct-v0.3`.
 CPU mode (`VLLM_NEURON_CPU_MODE=1`): unit, module and integration tests pass,
 the latter with the real 7B checkpoint at TP 1 and TP 2.
 
 | Feature | Status |
 |---|---|
 | BF16 | ✅ |
-| Tensor parallelism | ✅ TP 2 and TP 4 on Trn2 |
+| Tensor parallelism | ✅ TP 1, TP 2 and TP 4 on Trn2 |
+| Fused decode RMSNorms (`MISTRAL_FUSE_DECODE_NORMS=1`) | ✅ SDK 2.34 |
+| FP8 MLP from the BF16 checkpoint (`MISTRAL_FP8_MLP=1`) | ✅ SDK 2.34 (accuracy: see Results) |
 | Prefix caching | ✅ (see Usage for the size rule) |
 | Long context | ✅ to 14k input tokens at `--max-model-len 16384` |
 | Sampling (greedy, temperature, top-p, seeds, stop sequences) | ✅ |
-| TP 1 on Trn2 | ❌ did not work on vLLM Neuron 0.29.0.1.2.0: the fused decode MLP kernel runs out of SBUF at an intermediate size of 14336 per rank, so use TP 2 or more |
+| TP 1 on Trn2 | ✅ on SDK 2.34: the decode MLP turns column tiling off above 7,168 intermediate per rank, where the kernel ran out of SBUF (the cause of the ❌ on vLLM Neuron 0.29.0.1.2.0) |
 | Quantized checkpoints, `sliding_window` checkpoints (Mistral-7B-v0.1) | ❌ rejected by the factory |
 | Sequence parallelism, data parallelism inside one server, decode context parallelism, FP8 KV cache, Eagle3 target | Present in the code, not run for this model |
 
@@ -155,6 +192,33 @@ Every prompt passes the static top-k thresholds. The three-way aggregate
 sigma ratio against the FP32 reference is about 1.4 to 1.5 (MLP module tests
 alone: 0.8 to 1.1), so the extra error is outside the MLP; not traced further.
 
+### Results on Trn2 with SDK 2.34
+
+trn2.3xlarge, TP 4 unless stated, `mistralai/Mistral-7B-Instruct-v0.3`, vLLM 0.32.0 /
+vLLM Neuron 0.32.0.1.3.0. "Norms" = `MISTRAL_FUSE_DECODE_NORMS=1`, "FP8" =
+`MISTRAL_FP8_MLP=1` with fused norms.
+
+| Test | BF16 | Norms | FP8 |
+| ---- | ---- | ----- | --- |
+| Integration (logits vs Hugging Face), batch 1 / 2048, 4 / 2048, 2 / 8192 | 3 of 3 passed | 3 of 3 passed | 3 of 3 passed (FP8 tolerances, see the test) |
+| Integration at TP 1, batch 1 / 2048 | Passed | | |
+| GSM8K, 1,319 problems, greedy, zero-shot chain of thought | 60.58 % | 59.51 % | 58.53 % (FP8 alone 59.29 %) |
+| Decode time per token, batch 1 / 8 / 32 / 64 | 8.85 / 10.95 / 14.72 / 35.47 ms | 8.25 / 10.04 / 14.28 / 33.22 ms (-7 / -8 / -3 / -6 %) | 7.11 / 9.10 / 12.46 / 30.95 ms (-20 / -17 / -15 / -13 %) |
+| Serving peak, 128 in / 128 out | 2,124 tok/s | | 2,253 tok/s (+6 %) |
+| Serving peak, 1,024 in / 1,024 out | 2,255 tok/s | | 2,601 tok/s (+15 %) |
+
+Decode time: one engine, `--max-model-len 4096`, 1,024-token prompts, decode
+context bucket 2,048, time per output token over 128 tokens, two interleaved
+runs (they agree within 1 %). Serving: the `vllm serve` command in
+[Optional decode optimizations](#optional-decode-optimizations), random
+prompts, `vllm bench serve --ignore-eos`, concurrency doubled from 16 until two
+steps gain less than 5 %; the server admits at most 64 requests at once.
+
+Each GSM8K point is one run; differences of about a point are within run-to-run
+and per-option variation, but the FP8 MLP with fused norms is consistently the
+lowest. Check the accuracy cost on your own task before you enable
+`MISTRAL_FP8_MLP`.
+
 ### Integration test
 
 Serves the model through vLLM and validates its logits against a Hugging Face
@@ -178,10 +242,21 @@ checkpoint has near-tied top logits, and per-rank BF16 rounding at TP 2 shifts
 one of them by 2 ULPs. Top-k tolerances are the same in both modes and the
 device runs keep the 1 ULP rule.
 
+With `MISTRAL_FP8_MLP=1` the test uses wider top-k bounds (0.15 / 0.20 / 0.25 /
+0.30 for top 5 / 50 / 1000 / all) and a 2-ULP argmax rule on device (4 in CPU
+mode), because FP8 weights move the logits by more than BF16 rounding:
+
+```bash
+MISTRAL_FP8_MLP=1 MISTRAL_MODEL=/data/Mistral-7B-Instruct-v0.3 MISTRAL_TP=4 \
+    pytest contrib/models/mistral/test/integration/test_model.py -v -s --timeout=3600
+```
+
 ### Unit tests
 
-Config parsing, factory checks, registration, and RoPE / RMSNorm against
-Hugging Face transformers. No checkpoint or device needed:
+Config parsing, factory checks, registration, RoPE / RMSNorm against
+Hugging Face transformers, and the FP8 MLP helpers (per-channel quantization,
+weight loaders, CPU path, the NKI tile-size patch). No checkpoint or device
+needed:
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/mistral/test/unit/ -v
