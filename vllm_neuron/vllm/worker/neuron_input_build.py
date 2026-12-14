@@ -453,7 +453,15 @@ def compute_swa_num_blocks(
         # width a P_MAX multiple.
         full_ctx_blocks = block_row_width(max_model_len, block_size)
     lnc = get_logical_nc_config()
-    if fp8_packed or num_decode_rows % lnc != 0:
+    # The decode mask kernel shards s_prior across the logical cores when the
+    # batch does not batch-shard, which needs an s_prior that is a multiple of
+    # lnc * P_MAX. With speculative decoding (K + 1 tokens per row) and few
+    # query heads per row, a row bucket divisible by lnc can still be
+    # s_prior-sharded: GPT-OSS-20B TP4 + EAGLE3 at 4 rows (8 x 8 x 1 < P_MAX,
+    # s_prior 384 > lnc * P_MAX) failed NCC_INKI016 "Cannot resize cache blocks
+    # for block KV". Apply the LNC floor there too.
+    spec_shards_s_prior = num_spec_tokens > 0 and lnc > 1
+    if fp8_packed or num_decode_rows % lnc != 0 or spec_shards_s_prior:
         min_viable_blocks = (2 * lnc * SWA_ATTENTION_PMAX) // block_size
         # A floor wider than the block rows cannot be stored, and clipping it
         # leaves an s_prior the kernel cannot shard. Keep the window width.
