@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``hunyuan_v1_moe_neuron`` package and
+# registers HunYuanMoEV1ForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/hunyuan_v1_moe
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-hunyuan-v1-moe"
+version = "0.1.0"
+description = "HunYuanMoEV1ForCausalLM (Hunyuan-A13B-Instruct) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+hunyuan_v1_moe_neuron = "hunyuan_v1_moe_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"hunyuan_v1_moe_neuron" = "src"}
+packages = ["hunyuan_v1_moe_neuron"]
