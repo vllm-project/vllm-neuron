@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``minimax_m3_neuron`` package and registers
+# MiniMaxM3SparseForConditionalGeneration with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/minimax_m3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-minimax-m3"
+version = "0.1.0"
+description = "MiniMax-M3 text model (MiniMaxM3SparseForConditionalGeneration) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+minimax_m3_neuron = "minimax_m3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"minimax_m3_neuron" = "src"}
+packages = ["minimax_m3_neuron", "minimax_m3_neuron.kernels"]
