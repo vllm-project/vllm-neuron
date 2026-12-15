@@ -17,12 +17,21 @@ describes the implementation and the parallel layout.
 
 ## Usage
 
-Install `vllm-neuron` in your Neuron environment (see the top-level
-`README.md`), then install this folder:
+At LNC 2, Ergo needs the runner change tracked in
+[#307](https://github.com/vllm-project/vllm-neuron/issues/307) (see
+[Runner change](#runner-change)). Until the fix is in `main`, apply it to your
+`vllm-neuron` checkout before you install it (see the top-level `README.md`),
+then install this folder:
 
 ```bash
+git fetch https://github.com/leesjpe/vllm-neuron.git swa-lnc-rounding
+git cherry-pick FETCH_HEAD
+pip install --extra-index-url=https://pip.repos.neuron.amazonaws.com -e .
 pip install -e contrib/models/ergo
 ```
+
+Skip the `git fetch` and `git cherry-pick` lines once your `vllm-neuron`
+includes the #307 fix.
 
 The install adds a `vllm.general_plugins` entry point (`src/plugin.py`) that
 registers the `ergo` config class with `transformers.AutoConfig` and
@@ -124,8 +133,11 @@ block table to be a multiple of `lnc * 128` tokens. The runner rounded it to
 a multiple of 128 only, which gives 640 tokens for a 512-token window with
 `block_size` 32, and the decode graph failed to compile at LNC 2 with
 `NCC_INKI016 ... bucket_len=640, min_multiple=256`, at every decode bucket.
-This contribution includes a separate commit that rounds the width to the
-sharded tile in `neuron_model_runner.py` and `neuron_input_build.py`.
+
+The change that rounds the width to the sharded tile in
+`neuron_model_runner.py` and `neuron_input_build.py` is tracked in
+[#307](https://github.com/vllm-project/vllm-neuron/issues/307). The results
+below were measured with that change applied, as in [Usage](#usage).
 
 ## Compatibility Matrix
 
