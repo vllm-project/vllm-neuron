@@ -108,9 +108,9 @@ def _nki(kernel):
 # ── Row chunks of decode-shaped steps ──────────────────────────────────────────────────────────────────────────────
 # The row-wise parts of a step with n rows (B * T of a decode / MTP verify / MTP draft step) run in chunks of
 # _DECODE_ROW_CHUNK rows when n is above the chunk and not a multiple of 128: the hyper-connection reads, the MoE, the
-# attention q|k|v / o projections, the [in, out] weight-copy linears and the sampler's NKI top-k (platform_compat.py).
-# On the device, these parts give wrong results at some row counts between 32 and 128 (for example the MTP verify steps
-# of 48, 64 and 96 rows); row counts up to 32 and multiples of 128 give correct results. The rows of these parts are
+# attention q|k|v / o projections and the [in, out] weight-copy linears. Without these chunks, the MTP verify steps of
+# 48, 64 and 96 rows gave wrong results on the device (Neuron SDK 2.33); row counts up to 32 and multiples of 128 gave
+# correct results. The rows of these parts are
 # independent, so the result is the same up to the rounding of the matmul shapes. Prefill steps (multiples of 128
 # tokens) are not chunked.
 def _drc_rows(n: int) -> bool:

@@ -8,11 +8,11 @@ model code is the same. Three names are new:
 1. transformers does not know ``qwen4_moe``. ``register_hf_configs`` registers subclasses of the Qwen4-Exp config
    classes for ``qwen4_moe`` / ``qwen4_moe_text`` / ``qwen4_moe_vision``. The fields and their defaults are the same.
 2. The architecture names ``Qwen4MoeForConditionalGeneration`` / ``Qwen4MoeForCausalLM`` select the same model class
-   (``__init__.register``). vLLM keys some per-architecture settings by name; ``platform_compat`` (change 10) gives
+   (``__init__.register``). vLLM keys some per-architecture settings by name; ``platform_compat`` (change 9) gives
    the new names the Qwen4-Exp entries (``MODELS_CONFIG_MAP``: mamba state dtype, M-RoPE removal for a text-only run;
    the n-gram layer field of ``EngramConfig``).
 3. MTP: vLLM converts only ``qwen4_exp`` / ``qwen4_exp_text`` to the draft config (``qwen4_exp_mtp``, architecture
-   ``Qwen4ExpMTP``). ``platform_compat`` (change 9) gives ``qwen4_moe`` / ``qwen4_moe_text`` the same conversion, so
+   ``Qwen4ExpMTP``). ``platform_compat`` (change 8) gives ``qwen4_moe`` / ``qwen4_moe_text`` the same conversion, so
    the draft is ``Qwen4ExpMTP`` with all of vLLM's handling for it.
 """
 

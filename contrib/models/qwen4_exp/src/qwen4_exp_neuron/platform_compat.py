@@ -24,10 +24,9 @@ Changes (``install()`` unless noted):
 5. ``NeuronCachePageCopy._copy_rows`` and ``NeuronModelRunnerV2._kv_cache_page_copy_kernel``: copy the cache pages
    through the recurrent-state row kernels (prefix caching).
 6. ``NeuronModelRunnerV2._load_draft_model``: the MTP draft hidden-state count from the model.
-7. ``vllm_neuron.functional.topk._topk_nki``: split the rows of the sampler's NKI top-k into chunks.
-8. ``install_prefill_ctx()``: prefill context buckets in the V2 runner and worker (long context, opt-in).
-9. ``SpeculativeConfig.hf_config_override``: the MTP draft config for ``qwen4_moe`` (Qwen4-35B-A3B).
-10. ``MODELS_CONFIG_MAP`` and ``engram._NGRAM_LAYER_FIELDS``: the Qwen4-Exp entries for the ``Qwen4Moe*`` names.
+7. ``install_prefill_ctx()``: prefill context buckets in the V2 runner and worker (long context, opt-in).
+8. ``SpeculativeConfig.hf_config_override``: the MTP draft config for ``qwen4_moe`` (Qwen4-35B-A3B).
+9. ``MODELS_CONFIG_MAP`` and ``engram._NGRAM_LAYER_FIELDS``: the Qwen4-Exp entries for the ``Qwen4Moe*`` names.
 """
 
 from __future__ import annotations
@@ -381,49 +380,7 @@ def _patch_mtp_hidden_state_count() -> None:
     cls._load_draft_model = _load_draft_model
 
 
-# ── 7. Row chunks of the sampler's NKI top-k ───────────────────────────────────────────────────────────────────────
-def _check_sampler_topk() -> None:
-    _require_params("vllm_neuron.functional.topk._topk_nki", _resolve("vllm_neuron.functional.topk", "_topk_nki"),
-                    ("tensor", "k", "dim", "method"))
-
-
-def _topk_row_chunks(fn):
-    """``fn`` (``_topk_nki``) over row chunks of the decode-shaped steps (``layers._drc_rows``)."""
-    import torch
-
-    from .layers import _drc_rows, _drc_spans
-
-    def topk_nki(tensor, k, dim, method, **kw):
-        if dim < 0:
-            dim += tensor.ndim
-        n = tensor.numel() // tensor.shape[-1]
-        if dim != tensor.ndim - 1 or not _drc_rows(n):
-            return fn(tensor, k, dim, method, **kw)
-        flat = tensor.reshape(n, tensor.shape[-1])
-        parts = [fn(flat[a:b], k, 1, method, **kw) for a, b in _drc_spans(n)]
-        values = torch.cat([p[0] for p in parts]).reshape(*tensor.shape[:-1], k)
-        indices = torch.cat([p[1] for p in parts]).reshape(*tensor.shape[:-1], k)
-        return values, indices
-
-    topk_nki._qwen4_exp_row_chunks = True
-    return topk_nki
-
-
-def _patch_sampler_topk() -> None:
-    """Split the rows of ``vllm_neuron.functional.topk._topk_nki`` into chunks of 32 rows when a step has more than
-    32 rows and the count is not a multiple of 128 (see the row chunks in layers.py).
-
-    On the device, the NKI top-k gives wrong results at some row counts between 32 and 128 (the MTP verify steps of
-    48, 64 and 96 rows). The core sampler calls this function, so the model cannot split the rows at its own call
-    site. This change applies to the NKI top-k of every model in the process.
-    """
-    import vllm_neuron.functional.topk as topk_mod
-
-    if not getattr(topk_mod._topk_nki, "_qwen4_exp_row_chunks", False):
-        topk_mod._topk_nki = _topk_row_chunks(topk_mod._topk_nki)
-
-
-# ── 8. Prefill context buckets (long context, opt-in) ──────────────────────────────────────────────────────────────
+# ── 7. Prefill context buckets (long context, opt-in) ──────────────────────────────────────────────────────────────
 def _check_prefill_ctx() -> None:
     for name, names, keyword_only in (
         ("build_kernel_block_rows", ("state", "group", "idx_mapping_np", "padded_num_reqs"),
@@ -608,7 +565,7 @@ def install_prefill_ctx(buckets: list[int]) -> None:
     R2.NeuronModelRunnerV2._q4x_prefill_ctx = None
 
 
-# ── 9. MTP draft config of qwen4_moe ───────────────────────────────────────────────────────────────────────────────
+# ── 8. MTP draft config of qwen4_moe ───────────────────────────────────────────────────────────────────────────────
 def _check_qwen4_moe_draft_config() -> None:
     target = "vllm.config.speculative.SpeculativeConfig.hf_config_override"
     cls = _resolve("vllm.config.speculative", "SpeculativeConfig")
@@ -641,7 +598,7 @@ def _patch_qwen4_moe_draft_config() -> None:
     SpeculativeConfig.hf_config_override = staticmethod(_qwen4_moe_hf_config_override)
 
 
-# ── 10. Per-architecture vLLM tables for the Qwen4Moe names ────────────────────────────────────────────────────────
+# ── 9. Per-architecture vLLM tables for the Qwen4Moe names ─────────────────────────────────────────────────────────
 def _check_qwen4_moe_arch_tables() -> None:
     from .qwen4_moe import ARCH_ALIASES
 
@@ -680,7 +637,6 @@ def check() -> None:
     _check_page_copy_bucket()
     _check_page_copy_rows()
     _check_mtp_hidden_state_count()
-    _check_sampler_topk()
     if prefill_ctx.requested():
         _check_prefill_ctx()
     _check_qwen4_moe_draft_config()
@@ -699,7 +655,6 @@ def install(models: list[tuple[str, type]]) -> None:
     _patch_page_copy_bucket()
     _patch_page_copy_rows()
     _patch_mtp_hidden_state_count()
-    _patch_sampler_topk()
     _patch_qwen4_moe_draft_config()
     _patch_qwen4_moe_arch_tables()
     _INSTALLED.append(True)
