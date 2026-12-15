@@ -334,6 +334,7 @@ configuration. The same cache note applies: use a fresh `VLLM_CACHE_ROOT` when y
 | `GEMMA4_MOE_ROUTER` | `fp32` | `fp32`: router in float32 (the router weights are BF16 in the checkpoint, so they are held exactly). `hf`: round the intermediates to BF16 as transformers does in a BF16 model. Only `fp32` was run on hardware. |
 | `GEMMA4_MOE_HIDDEN_TILE` | `512` | H padding of the expert weights. `512`: 2816 -> 3072, which the prefill kernel needs (it reads whole 512-column tiles). `128`: no padding (8 % fewer expert bytes), but prefill can then not use `moe_cte`. Not run on hardware. |
 | `GEMMA4_MOE_BLOCK_SIZE` | `0` | Tokens per expert block of the prefill kernel. `0`: 128 up to 1024 tokens, 256 above. |
+| `GEMMA4_MOE_CTE_ACC` | `fp32` | Sum of a token's routed-expert outputs in the prefill kernel. `fp32`: float32 running sum, cast to BF16 once per rank before the TP reduction (passes the strict accuracy gate, same throughput). `bf16`: the stock kernel's BF16 running sum (one rounding per expert); debugging / comparison only. |
 
 The router, the dense MLP and the expert outputs of each layer are combined as transformers does; see
 [src/README.md](src/README.md#gemma-4-26b-a4b-mixture-of-experts).
@@ -367,10 +368,10 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 4 E4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
 | Gemma 4 E2B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 26B-A4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (accuracy gate teacher-forced, see [Accuracy](#accuracy)) | Not supported | Not supported |
+| Gemma 4 26B-A4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (strict accuracy gate on chat-templated prompts, see [Accuracy](#gemma-4-26b-a4b-accuracy)) | Not supported | Not supported |
 | Gemma 4 E4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not supported | Not supported |
 | Gemma 4 E2B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 26B-A4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working (accuracy gate teacher-forced) | Not supported | Not supported |
+| Gemma 4 26B-A4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working (teacher-forced gate, BF16 expert sum; strict gate run on Trn2) | Not supported | Not supported |
 
 SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
 0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0, nki 0.8.0 with nki-library 2.34), with only this folder installed. The original
@@ -471,28 +472,37 @@ argmax agreement at the level of the 31B, every disagreement a near-tie.
 
 ### Gemma 4 26B-A4B accuracy
 
-**Why this model has a different gate.** 26B-A4B is very sensitive to BF16 rounding, and the BF16 Hugging Face reference is not
-reproducible: scoring the *same* Neuron output with Hugging Face in BF16 on 8, 16 and 32 CPU threads gave 136, 138 and 142 of 144
-tokens on three prompts, with a max margin of 8.0, 9.3 and 0.9 logits. Hugging Face BF16 greedy decoding itself changes between
-runs at the first near-tie. Hugging Face BF16 scored against Hugging Face FP32 gets 384/394 with a max margin of 7.94.
+**Gate.** The method above (Neuron greedy tokens teacher-forced through Hugging Face, argmax agreement, every disagreement a
+near-tie), with the 9 prompts of the same topics and lengths (23 to 7,067 tokens) **wrapped in the model's chat template**, 48
+greedy tokens each. Pass: at least about 426/432 and a max margin of about 1 logit or less, the level of the 31B.
 
-The gate is therefore **teacher-forced on the Hugging Face FP32 greedy output**: Hugging Face FP32 generates 48 greedy tokens
-per prompt (394 tokens in total; one prompt stops at end-of-sequence after 10), Neuron is fed the same prompt plus that prefix,
-and the check is whether Neuron's argmax at each position equals the FP32 token. Both sides see the same prefix, so a near-tie
-early in the sequence cannot send the two outputs down different paths. Threshold: the Hugging Face BF16 level (at least 380/394,
-max margin at most about 8 logits).
+| Configuration (Trn2) | HF BF16, 32 threads | HF BF16, 8 threads | HF FP32 | Result |
+|---|---|---|---|---|
+| **default** (`moe_cte` prefill with a float32 expert sum, `moe_tkg` decode, head_dim 256 NKI decode) | **427/432, max 0.50** | **426/432, max 1.25** | **424/432, max 0.33** | pass |
+| default with `GEMMA4_MOE_CTE_ACC=bf16` (expert sum rounded to BF16 after every expert) | 416/432, max 1.94 | 421/432, max 1.38 | 423/432, max 0.79 | fails on count |
+| every MoE and attention path on PyTorch (debugging) | 419/432, max 2.00 | 422/432, max 1.00 | 417/432, max 1.39 | fails on count |
 
-| Instance | Configuration | Teacher-forced on HF FP32 greedy | Max margin (logits) |
-|---|---|---|---|
-| Hugging Face BF16 (CPU), for scale | | 384/394 | 7.94 |
-| Trn2 | default (MoE and attention kernels) | **381/394** | 2.98 |
-| Trn3 | default (MoE and attention kernels) | **388/394** | 4.11 |
+The float32 sum over a token's 8 routed experts in the prefill kernel (`src/kernels/README.md`) is what closes the gap: with a
+BF16 running sum, each token's sum is rounded once per expert, and over 30 layers that moves the output enough to flip
+near-ties. It beats the PyTorch expert path as well, whose expert outputs are summed in BF16. It costs no measurable throughput
+(see [Performance](#performance)), so it is the default and `GEMMA4_MOE_CTE_ACC=bf16` is kept only as a debugging / comparison
+switch.
 
-For reference, the free-running method of the other models (Neuron greedy output teacher-forced through Hugging Face BF16, 9
-prompts x 48 tokens) gives 416/432 on Trn2 and 420/432 on Trn3 for the default kernels. Its large maxima (13 to 19 logits) come
-after the two greedy paths split at a near-tie, and move with the reference's thread count as above. With every MoE and attention
-path on PyTorch (`GEMMA4_MOE_PREFILL=torch GEMMA4_MOE_DECODE=torch GEMMA4_D256_DECODE=0`, a debugging configuration) Trn2 gives
-426/432, max 1.13, on the free-running method. Repeated greedy requests give identical tokens on the default configuration.
+**Why chat-templated prompts.** 26B-A4B is instruction-tuned. On the raw completion prompts of the other models
+("Question: ... Answer:", no chat template) it falls into repetition loops, where many candidate tokens have nearly the same
+score; there a tiny difference sends the two greedy streams down different paths, and the later positions are scored on
+diverged text. On those prompts the BF16 reference is not reproducible either: scoring the same Neuron output with Hugging Face
+BF16 on 32, 16 and 8 CPU threads gives 426, 419 and 414 of 432 (max 1.1, 9.3 and 8.0 logits) for the all-PyTorch path, and
+Hugging Face BF16's own greedy output, scored by the same gate, gets only 409/432 (max 13.7) on 32 threads and 409/432 against
+Hugging Face FP32. For the default configuration the raw prompts give 419, 423 and 420 of 432 (32 / 16 / 8 threads; 417, 421 and 414 with
+`GEMMA4_MOE_CTE_ACC=bf16`) and 427/432 against Hugging Face FP32, with large maxima in the repetition loops. With the chat
+template the outputs are ordinary answers and no position has a large margin.
+
+**Secondary diagnostic: teacher-forced on the Hugging Face FP32 greedy output.** Hugging Face FP32 generates 48 greedy tokens
+per raw prompt (394 tokens; one prompt stops at end-of-sequence after 10) and Neuron is fed the same prefix, so both sides always
+see the same text. Measured with the BF16 expert sum (before the float32 sum became the default): Trn2 381/394 (max 2.98),
+Trn3 388/394 (max 4.11), Hugging Face BF16 384/394 (max 7.94). Repeated greedy requests give identical tokens on the default
+configuration.
 
 **Prefill bucket padding.** The runner pads a prefill step to its 512-token bucket with token 0 at the position of the last real
 token, so a 20-token prompt carries about 490 identical padding rows. Those rows must not be routed: `moe.py` marks a row as
@@ -599,14 +609,19 @@ The configurations under [Gemma 4 E2B / E4B](#gemma-4-e2b--e4b) and [Gemma 4 26B
 | Gemma 4 E4B | PyTorch attention | 4 | 123.6 | 0.93 s | 23.3 ms |
 | Gemma 4 E2B | default | 1 | 67.8 | 0.46 s | 11.3 ms |
 | Gemma 4 E2B | default | 4 | 157.7 | 0.76 s | 17.9 ms |
-| Gemma 4 26B-A4B | default (MoE kernels, head_dim 256 NKI decode) | 1 | 42.5 | 0.76 s | 17.6 ms |
-| Gemma 4 26B-A4B | default | 4 | 88.0 | not recorded | 33.0 ms |
+| Gemma 4 26B-A4B | default (MoE kernels with float32 expert sum, head_dim 256 NKI decode) | 1 | 41.7 | 0.77 s | 18.1 ms |
+| Gemma 4 26B-A4B | default | 4 | 86.5 | not recorded | 33.7 ms |
+| Gemma 4 26B-A4B | default, 4096 / 128 | 1 | 31.0 | not recorded | 18.3 ms |
+| Gemma 4 26B-A4B | default, 4096 / 128 | 4 | 59.7 | not recorded | 37.4 ms |
 | Gemma 4 26B-A4B | every MoE and attention path on PyTorch (debugging) | 1 | 5.2 | 13.8 s | 86.5 ms |
 | Gemma 4 26B-A4B | every MoE and attention path on PyTorch (debugging) | 4 | 9.3 | 23.0 s | 205.9 ms |
 
 - At E4B size, attention is a small part of the decode step: the NKI and PyTorch decode attention paths are within one run's
   noise of each other. The kernel stays on by default (same accuracy, shorter compile).
 - The PyTorch MoE path runs every expert on every token; it is there to check the graph, not to serve.
+- 26B-A4B with the BF16 expert sum (`GEMMA4_MOE_CTE_ACC=bf16`), same session: 40.9 / 87.8 tok/s (1024 / 128, c=1 / 4) and
+  31.7 / 60.4 tok/s (4096 / 128). The float32 sum is within run-to-run noise of it (an earlier session measured 42.5 / 88.0 tok/s
+  at 1024 / 128 with the BF16 sum), so no performance flag is needed.
 - Only TP=4 at `--max-num-seqs 4` was measured. Data parallelism (for example four TP=1 servers of E2B or E4B on one chip) and
   larger batches were not measured.
 
@@ -626,7 +641,9 @@ One device of a `trn3-dev1.48xlarge` (Trn3 UltraServer): 4 logical cores at LNC=
 | Gemma 4 26B-A4B | 1 | 47.8 | 15.5 ms |
 | Gemma 4 26B-A4B | 4 | 95.9 | 29.2 ms |
 
-E2B, E4B and 26B-A4B use the configurations of the Trn2 table above (`--max-model-len 8192`, `--max-num-seqs 4`). Engine start
+E2B, E4B and 26B-A4B use the configurations of the Trn2 table above (`--max-model-len 8192`, `--max-num-seqs 4`). The Trn3
+26B-A4B rows were measured with the BF16 expert sum, before the float32 sum became the default (no throughput difference on
+Trn2). Engine start
 with a cold cache: E4B 350 s, E2B 250 s, 26B-A4B 550 s to a ready server (engine initialization in the vLLM log: 192 s, 141 s,
 212 s).
 
@@ -783,7 +800,7 @@ NKI_SIMULATOR=1 pytest --noconftest \
 | `test_d256_kernels_sim.py` | the vendored nki-library copies: attention output, KV update and output projection against a NumPy reference; identical to the stock kernel where the stock kernel applies |
 | `test_dma_descriptor_guard.py` | the trace-time check that keeps kernel DMA descriptors under 64 KiB (verdicts checked against neuronx-cc 2.29 compiles) |
 | `test_e_variants_decode_sim.py` | head_dim 256 / 512 decode kernels at the E2B / E4B per-rank shapes (window 512, 1 or 2 KV heads, V != K on the global layers) |
-| `test_moe_kernels_sim.py` | the vendored GELU-tanh `moe_cte` prefill (T 128 / 512 / 2048) and the stock `moe_tkg` decode at the 26B-A4B TP=4 rank shape; SiLU output bitwise equal to the stock kernel; a canary that fails once the installed nki-library has its own GELU branch |
+| `test_moe_kernels_sim.py` | the vendored GELU-tanh `moe_cte` prefill (T 128 / 512 / 2048) and the stock `moe_tkg` decode at the 26B-A4B TP=4 rank shape; the float32 expert sum closer to FP32 than the BF16 sum; SiLU output bitwise equal to the stock kernel; a canary that fails once the installed nki-library has its own GELU branch |
 
 Simulator results are development evidence only. Correctness and performance are shown on Trainium hardware (Accuracy,
 Performance and the integration tests below).
@@ -821,11 +838,21 @@ NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
     pytest contrib/models/gemma4/test/integration/test_model_gemma3.py -v -s --timeout=7200
 ```
 
-Set `GEMMA4_D256_DECODE=0` (and a fresh `VLLM_CACHE_ROOT`) to run either file on the PyTorch attention path.
+Gemma 4 26B-A4B (the 26B-A4B recipe above; `GEMMA4_MOE_MODEL_PATH`, default `google/gemma-4-26B-A4B-it`): a factual answer,
+arithmetic, greedy determinism, a ~3k-token prompt across the window, and the first 12 greedy tokens of three chat-templated
+prompts of the accuracy gate against the tokens recorded on Trn2:
 
-`test_model.py` reads the checkpoint from `GEMMA4_MODEL_PATH` (default `google/gemma-4-31B-it`). E2B, E4B and 26B-A4B were
-validated on hardware with the serving configurations above and the Hugging Face comparison under [Accuracy](#accuracy), not
-with this file.
+```bash
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
+    pytest contrib/models/gemma4/test/integration/test_model_gemma4_moe.py -v -s --timeout=7200
+```
+
+Set `GEMMA4_D256_DECODE=0` (and a fresh `VLLM_CACHE_ROOT`) to run these files on the PyTorch attention path.
+
+`test_model.py` reads the checkpoint from `GEMMA4_MODEL_PATH` (default `google/gemma-4-31B-it`). E2B and E4B were validated on
+hardware with the serving configurations above and the Hugging Face comparison under [Accuracy](#accuracy), not with this
+file. The expected tokens of `test_model_gemma4_moe.py` come from the 26B-A4B gate run on Trn2; the file itself has not been run
+as a pytest session on hardware yet.
 
 ## TODO
 

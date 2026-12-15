@@ -11,7 +11,7 @@
 | `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
 | `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
 | `nkilib_moe_gelu/moe_cte_utils.py` | Patched copy of nkilib `core/moe/moe_cte/moe_cte_utils.py`: `compute_intermediate_states` gets a GELU / GELU-tanh gate |
-| `nkilib_moe_gelu/bwmm_shard_on_block.py` | Unmodified nkilib `core/moe/moe_cte/bwmm_shard_on_block.py` with absolute imports, so it calls the patched `compute_intermediate_states` |
+| `nkilib_moe_gelu/bwmm_shard_on_block.py` | Patched copy of nkilib `core/moe/moe_cte/bwmm_shard_on_block.py`: absolute imports, so it calls the patched `compute_intermediate_states`, and an `output_dtype` argument (float32 running sum over a token's experts) |
 | `moe_prefill.py` | `@nki.jit` entry point and `wrap_nki` call of the vendored `bwmm_shard_on_block` (Gemma 4 26B-A4B prefill experts, `moe.py`) |
 
 The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
@@ -81,6 +81,21 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `down [E, I_p, H_p]` with `H_p % 512 == 0` (the kernel reads whole 512-column tiles; H 2816 unpadded is out of bounds in the
   simulator, so `moe.py` pads to 3072), `I_p >= 128` and `I_p % 16 == 0`, block size 128 (up to 1024 tokens) or 256. Output
   `[T, 2, H_p + E]`; shard 0 holds the sum.
+- **Float32 sum over the routed experts** (second change, `bwmm_shard_on_block(output_dtype=...)`). With top-k > 1 the stock
+  kernel keeps each token's running sum in the output buffer, allocated in the dtype of `hidden_states`: every expert block
+  reads the sum back, adds its contribution and stores it, so a bf16 model rounds each token's sum to bf16 up to top-k times,
+  plus once in the two-core reduction. `output_dtype=nl.float32` allocates the accumulating output, the zero tiles of
+  `bwmm_output_initialization`, the loaded and zero-initialized `block_old` tiles and the block outputs of
+  `compute_block_output` in float32, so the sum, the skipped-token (`skip_token`) loads and stores and the final two-shard
+  reduction (`reduce_outputs`, whose staging tile and zero tile follow `output.dtype`) all stay in float32. Expert compute
+  (matmuls, activation, the bf16 `compute_dtype` tiles) is unchanged. The default `None` keeps the stock behaviour; the
+  non-accumulating output (top-1) is not affected. `moe_prefill.py` passes float32 by default (`GEMMA4_MOE_CTE_ACC=fp32`;
+  `bf16` restores the stock rounding for comparison) and returns float32 `[T, H_p]`; `model.py` casts the experts' partial
+  sum to the model dtype before the reduce-scatter / all-reduce that combines it with the dense MLP (one bf16 rounding per
+  rank instead of one per expert). On the 26B-A4B this is what makes the strict accuracy gate pass (top-level README,
+  Accuracy) at unchanged throughput. In the simulator at the 26B-A4B rank shape it lowers the relative L2 error against
+  float32 from 4.3e-3 to 2.7e-3 (`test_moe_kernels_sim.py::test_prefill_fp32_accumulation`). The same change is proposed
+  upstream.
 - Decode uses the stock `moe_tkg` (`NF.moe_tkg`), which already maps GELU-tanh through `get_nl_act_fn_from_type`.
 - Hardware: compiled and ran unchanged on Trn2 (`trn2.3xlarge`) and Trn3 (`trn3-dev1.48xlarge`) with neuronx-cc 2.29, inside the
   26B-A4B model (accuracy and throughput in the top-level README). Standalone on Trn2 it is bitwise deterministic and within
@@ -120,9 +135,12 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `0debadc6717a645fc84a26099afe096d`. After only the kernel patch, `moe_cte_utils.py` is `7a25ec594318404bce13390ea3c25833`.
   Vendored files (patch plus relative imports rewritten to absolute `nkilib.*`, and `bwmm_shard_on_block` importing
   `compute_intermediate_states` from the sibling): `moe_cte_utils.py` `4eefae66d7dde00b83a4e2ff06ce8a9f`,
-  `bwmm_shard_on_block.py` `c675e2caa25769e7943a1c9beee2a45d`. Delete
-  the directory once an SDK ships an nkilib whose `compute_intermediate_states` calls `get_nl_act_fn_from_type`
-  (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu` then fails).
+  `bwmm_shard_on_block.py` `c675e2caa25769e7943a1c9beee2a45d` before the float32-sum change,
+  `5984a03fba09e655160294dc6dc1cf78` after it (the `output_dtype` argument, its docstring, the output allocation and the
+  three `block_old` tiles that now follow `output.dtype`). Delete the directory once an SDK ships an nkilib whose
+  `compute_intermediate_states` calls `get_nl_act_fn_from_type` (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu`
+  then fails) and whose `bwmm_shard_on_block` can accumulate in float32; until the second change is released, keep at least
+  the `bwmm_shard_on_block` copy.
 
 ## Licence
 

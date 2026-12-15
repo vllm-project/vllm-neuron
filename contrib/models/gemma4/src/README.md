@@ -119,6 +119,10 @@ h = r + post_feedforward_layernorm(post_feedforward_layernorm_1(m) + post_feedfo
 - Prefill: `NF.build_blockwise_mapping`, then the vendored GELU-tanh `moe_cte` shard_on_block kernel (`kernels/moe_prefill.py`;
   LNC=2 only). The plugin's own `NF.moe_cte` cannot be used: nki-library 2.34 has no GELU branch there (NaN output), and its
   torch fallback raises for GELU-tanh.
+  The kernel keeps each token's running sum over its 8 experts in float32 (`output_dtype`, a second change to the vendored
+  copy; `GEMMA4_MOE_CTE_ACC=bf16` restores the stock BF16 sum). Its float32 `[T, H]` partial sum is cast to the model dtype in
+  `model.py` just before the reduce-scatter / all-reduce with the dense MLP, so each rank rounds once instead of once per
+  expert.
 - Torch path (`torch_ops.geglu_experts_torch`, every expert on every token, traceable): CPU mode without the simulator, LNC=1
   prefill, or `GEMMA4_MOE_PREFILL` / `GEMMA4_MOE_DECODE=torch`.
 - Collectives: prefill gathers the sequence-parallel shard once for both branches; the dense MLP and the experts each leave a
@@ -142,9 +146,13 @@ h = r + post_feedforward_layernorm(post_feedforward_layernorm_1(m) + post_feedfo
 **On hardware.** The vendored `moe_cte`, the stock `moe_tkg` and the head_dim 256 decode kernel compiled and ran on Trn2 and Trn3
 with no change. Real weights on CPU (`model.py` at TP=1 against Hugging Face FP32, all 30 layers) agree on every argmax, with
 per-layer hidden-state relative error about 5e-7, so the remaining differences on device are BF16 rounding. This model is very
-sensitive to it: the BF16 Hugging Face reference itself moves by up to 9 logits with the CPU thread count, which is why its gate
-is teacher-forced on the FP32 greedy output ([README](../README.md#gemma-4-26b-a4b-accuracy)). With the kernels, 1024 / 128 at
-one client runs at 42.5 tok/s (TPOT 17.6 ms) on Trn2, against 5.2 tok/s with every expert on the PyTorch path.
+sensitive to it. With the BF16 expert sum of the stock kernel, the strict gate (Hugging Face argmax on 9 chat-templated prompts x
+48 greedy tokens) gave 416/432; the float32 expert sum gives 427/432, max margin 0.50 (424/432, max 0.33 against Hugging Face
+FP32), better than the all-PyTorch path (419/432), at the same throughput ([README](../README.md#gemma-4-26b-a4b-accuracy)).
+The gate uses chat-templated prompts because raw completion prompts send this instruction-tuned model into repetition loops,
+where the BF16 reference itself moves by up to 9 logits with the CPU thread count; teacher-forcing on the FP32 greedy output is
+kept as a secondary diagnostic. With the kernels, 1024 / 128 at one client runs at 41.7 tok/s (TPOT 18.1 ms) on Trn2, against
+5.2 tok/s with every expert on the PyTorch path.
 
 ## Gemma 3 on the same definition
 
