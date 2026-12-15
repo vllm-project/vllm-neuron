@@ -559,10 +559,11 @@ def test_moe_kernels_in_model(case, monkeypatch, lnc):
     assert ("_experts_cte" in kinds) == (lnc == 2)
     assert torch.isfinite(pre).all() and torch.isfinite(dec).all()
     # bf16 through 4 layers: the kernels round differently from torch (logit std ~1.3). Bound them by the torch bf16
-    # path's own distance from HF fp32.
+    # path's own distance from HF fp32. The prefill kernel sums the experts in float32 (GEMMA4_MOE_CTE_ACC), so it can be
+    # closer to HF fp32 than the torch bf16 path is; kernel and torch then differ by up to both errors.
     for got, base, want in ((pre, torch_pre, ref[:-1]), (dec, torch_dec, ref[-1])):
         bf16_err = _mismatch(base, want)
-        assert _mismatch(got, base) < max(bf16_err, 0.1), (
+        assert _mismatch(got, base) < 2 * max(bf16_err, 0.1), (
             _mismatch(got, base),
             bf16_err,
         )

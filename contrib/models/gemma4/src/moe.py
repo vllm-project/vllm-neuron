@@ -72,6 +72,8 @@ MOE_HIDDEN_TILE = int(os.environ.get("GEMMA4_MOE_HIDDEN_TILE", "512"))
 MOE_BLOCK_SIZE = int(os.environ.get("GEMMA4_MOE_BLOCK_SIZE", "0"))
 # Router precision: "fp32" (default) or "hf" (the bf16 roundings of transformers in a bf16 model).
 MOE_ROUTER = os.environ.get("GEMMA4_MOE_ROUTER", "fp32").strip().lower()
+# Prefill kernel: sum a token's routed-expert outputs in float32 ("fp32", default) or in bf16 ("bf16").
+MOE_CTE_ACC = os.environ.get("GEMMA4_MOE_CTE_ACC", "fp32").strip().lower()
 
 _PREFILL_CHOICES = ("auto", "cte", "tkg", "torch")
 _DECODE_CHOICES = ("auto", "tkg", "torch")
@@ -94,6 +96,7 @@ def _check_env():
         ("GEMMA4_MOE_PREFILL", MOE_PREFILL, _PREFILL_CHOICES),
         ("GEMMA4_MOE_DECODE", MOE_DECODE, _DECODE_CHOICES),
         ("GEMMA4_MOE_ROUTER", MOE_ROUTER, _ROUTER_CHOICES),
+        ("GEMMA4_MOE_CTE_ACC", MOE_CTE_ACC, ("fp32", "bf16")),
     ):
         if value not in choices:
             raise ValueError(f"{name} must be one of {choices}, got {value!r}")
@@ -376,4 +379,5 @@ class Gemma4MoE(nn.Module):
             block_to_expert,
             block_size,
             self._lnc(),
+            fp32_accumulation=MOE_CTE_ACC == "fp32",
         )[:tokens]

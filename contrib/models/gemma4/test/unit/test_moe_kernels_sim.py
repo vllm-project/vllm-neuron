@@ -6,6 +6,7 @@ Shape: H 3072 (2816 padded to whole 512-column tiles), 128 experts, top-8, I 176
 affinities. Reference: NumPy float32 with a bf16 intermediate. Checked:
 
 - prefill (``bwmm_shard_on_block``, LNC 2, skip_token) at T 128 / 512 (block 128) and 2048 (block 256);
+- the vendored ``output_dtype=float32`` option (float32 sum over a token's experts) is closer to float32 than the bf16 sum;
 - the vendored copy's SiLU output is bitwise equal to the installed nkilib kernel (only the activation branch changed);
 - the installed nkilib 2.34 kernel returns NaN for GELU-tanh (the reason for the copy; fails once nkilib is fixed, then
   drop the copy);
@@ -105,7 +106,7 @@ def _blocks(aff, B):
     return pos, b2e
 
 
-def _cte(kernel, act, x, gu, dn, aff, B):
+def _cte(kernel, act, x, gu, dn, aff, B, **kw):
     import nki
     import nki.language as nl
     from nkilib.core.moe.moe_cte.moe_cte_utils import SkipMode
@@ -125,6 +126,7 @@ def _cte(kernel, act, x, gu, dn, aff, B):
         compute_dtype=nl.bfloat16,
         is_tensor_update_accumulating=True,
         expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+        **kw,
     )
     return np.asarray(out).astype(np.float32)[: x.shape[0], 0, : x.shape[1]]
 
@@ -144,6 +146,34 @@ def test_prefill_gelu_tanh(T, B):
     out = _cte(_vendored(), ActFnType.GELU_Tanh_Approx, x, gu, dn, aff, B)
     assert np.isfinite(out).all()
     assert _rel(out, _ref(x, gu, dn, aff)) < 1e-2
+
+
+@pytest.mark.parametrize("T", [128, 512])
+def test_prefill_fp32_accumulation(T):
+    """output_dtype=float32 (the model's default): the top-8 sum is not rounded to bf16 after every expert. Closer to the
+    float32 reference than the bf16 running sum (measured: 2.7e-3 vs 4.3e-3 relative L2)."""
+    import nki.language as nl
+    from nkilib.core.utils.common_types import ActFnType
+
+    x, gu, dn, aff, _ = _data(T, 3072, seed=T)
+    aff = aff.astype(_bf16()).astype(np.float32)
+    ref = _ref(x, gu, dn, aff)
+    bf = _rel(_cte(_vendored(), ActFnType.GELU_Tanh_Approx, x, gu, dn, aff, 128), ref)
+    f32 = _rel(
+        _cte(
+            _vendored(),
+            ActFnType.GELU_Tanh_Approx,
+            x,
+            gu,
+            dn,
+            aff,
+            128,
+            output_dtype=nl.float32,
+        ),
+        ref,
+    )
+    assert f32 < 3.5e-3
+    assert f32 < 0.8 * bf
 
 
 def test_prefill_silu_bitwise_equal_to_installed():

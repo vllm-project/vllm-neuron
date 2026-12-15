@@ -74,6 +74,7 @@ def bwmm_shard_on_block(
     up_clamp_upper_limit: float | None = None,
     up_clamp_lower_limit: float | None = None,
     block_sharding_strategy: BlockShardStrategy = BlockShardStrategy.PING_PONG,
+    output_dtype: Any = None,
 ):
     """
     Blockwise matrix multiplication kernel for context-encoding MoE layers.
@@ -117,6 +118,9 @@ def bwmm_shard_on_block(
         up_clamp_upper_limit (float, optional): Upper clamp limit for up projections
         up_clamp_lower_limit (float, optional): Lower clamp limit for up projections
         block_sharding_strategy (BlockShardStrategy): Block distribution strategy across cores
+        output_dtype (nki.dtype, optional): Dtype of the output and of the running sum over a token's experts
+            (default: the dtype of hidden_states). float32 sums the top-K expert outputs without a rounding per expert.
+            Only used with is_tensor_update_accumulating; the non-accumulating output keeps the hidden_states dtype.
 
     Returns:
         output (nl.NkiTensor): Expert-processed token representations in HBM. Shape depends on accumulation mode:
@@ -218,8 +222,9 @@ def bwmm_shard_on_block(
     )
 
     NUM_STATIC_BLOCKS = N
+    acc_dtype = hidden_states.dtype if output_dtype is None else output_dtype
     if is_tensor_update_accumulating:
-        output = nl.ndarray((dims.T, 2, dims.H), dtype=hidden_states.dtype, buffer=nl.shared_hbm)
+        output = nl.ndarray((dims.T, 2, dims.H), dtype=acc_dtype, buffer=nl.shared_hbm)
         bwmm_output_initialization(output, shard_id=shard_id)
         # Let the zeroing land before any block reads its tokens' running sums back
         if num_shards == 2:
@@ -522,7 +527,7 @@ def bwmm_shard_on_block(
                             output,
                             token_indices_lst[inner_block_iter],
                             NUM_TILES,
-                            compute_dtype,
+                            output.dtype,
                             skip_dma,
                             shard_id=shard_id,
                         )
@@ -532,7 +537,7 @@ def bwmm_shard_on_block(
                 else:
                     block_old = []
                     for alloc_idx in range(NUM_TILES):
-                        tmp = nl.ndarray((TILE_SIZE, H), dtype=compute_dtype, buffer=nl.sbuf)
+                        tmp = nl.ndarray((TILE_SIZE, H), dtype=output.dtype, buffer=nl.sbuf)
                         nisa.memset(tmp, value=0.0)
                         block_old.append(tmp)
 
@@ -873,7 +878,7 @@ def bwmm_shard_on_block(
                     original_block_old = block_old
                     block_old_zero = []
                     for alloc_idx in range(NUM_TILES):
-                        tmp = nl.ndarray((TILE_SIZE, H), dtype=compute_dtype, buffer=nl.sbuf)
+                        tmp = nl.ndarray((TILE_SIZE, H), dtype=output.dtype, buffer=nl.sbuf)
                         nisa.memset(tmp, value=0.0)
                         block_old_zero.append(tmp)
                     block_old = block_old_zero

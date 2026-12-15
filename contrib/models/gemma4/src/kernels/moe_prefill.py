@@ -32,8 +32,12 @@ def moe_cte_gelu_kernel(
     block_to_expert,
     block_size: int,
     skip_token: bool = True,
+    fp32_accumulation: bool = True,
 ):
-    """Plain-argument entry point: GELU-tanh gate, POST_SCALE affinities, accumulating output ``[T, 2, H_p]``."""
+    """Plain-argument entry point: GELU-tanh gate, POST_SCALE affinities, accumulating output ``[T, 2, H_p]``.
+
+    ``fp32_accumulation``: the running sum over a token's experts and the output are float32 (one bf16 rounding per
+    routed expert otherwise)."""
     return bwmm_shard_on_block(
         hidden_states=hidden_states,
         expert_affinities_masked=expert_affinities_masked,
@@ -47,6 +51,7 @@ def moe_cte_gelu_kernel(
         compute_dtype=nl.bfloat16,
         is_tensor_update_accumulating=True,
         expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+        output_dtype=nl.float32 if fp32_accumulation else None,
     )
 
 
@@ -59,8 +64,10 @@ def moe_cte_gelu(
     block_to_expert: torch.Tensor,
     block_size: int,
     lnc: int,
+    fp32_accumulation: bool = True,
 ) -> torch.Tensor:
-    """Run the kernel; returns ``[T, H_p]`` (shard 0 of the accumulating buffer holds the reduced sum)."""
+    """Run the kernel; returns ``[T, H_p]`` (shard 0 of the accumulating buffer holds the reduced sum), float32 with
+    ``fp32_accumulation``, else the dtype of ``hidden_states``."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     out = wrap_nki(moe_cte_gelu_kernel)[lnc](
@@ -71,6 +78,7 @@ def moe_cte_gelu(
         token_position_to_id.to(torch.int32),
         block_to_expert.to(torch.int32).reshape(-1, 1),
         block_size=block_size,
+        fp32_accumulation=fp32_accumulation,
     )
     # The kernel allocates [T, 2, H_p + E] (fused affinity columns in shared HBM); keep [T, H_p] of shard 0.
     return out[: hidden_states.shape[0], 0, : hidden_states.shape[-1]]
