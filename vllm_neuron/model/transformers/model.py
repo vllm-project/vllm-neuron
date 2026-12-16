@@ -24,6 +24,8 @@ Prototype scope:
 - mixture of experts, with the experts sharded over the ranks.
 """
 
+import contextlib
+import logging
 import re
 
 import torch
@@ -32,18 +34,27 @@ import transformers
 from packaging.version import Version
 from torch import nn
 from transformers import AttentionInterface, AutoModelForCausalLM, PretrainedConfig
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import WeightConverter, rename_source_key
 from transformers.integrations.moe import ExpertsInterface, batched_mm_experts_forward
 from vllm.config import (
     CacheConfig,
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import (
+    get_tp_group,
+    model_parallel_is_initialized,
+)
 
 import vllm_neuron.functional as NF
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn import Sampler
+from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
+
+logger = logging.getLogger(__name__)
 
 ATTN_IMPLEMENTATION = "neuron_paged"
 EXPERTS_IMPLEMENTATION = "neuron"
@@ -455,6 +466,42 @@ def _shard_size(size: int, parts: int, what: str) -> int:
     return size // parts
 
 
+# The attribute of a sharded parameter that says which part of the full tensor
+# it holds, as (indices, dim): the concatenation along dim of full[index] for
+# each index. The weight load takes the same part of the checkpoint tensor.
+_SHARD_ATTR = "_neuron_tp_shard"
+
+
+def _part(ndim: int, dim: int, start: int, stop: int) -> tuple[slice, ...]:
+    """The index of ``[start, stop)`` along ``dim`` of an ``ndim``-dim tensor."""
+    index = [slice(None)] * ndim
+    index[dim] = slice(start, stop)
+    return tuple(index)
+
+
+def _take(tensor, indices: list[tuple[slice, ...]], dim: int) -> torch.Tensor:
+    """The concatenation along ``dim`` of ``tensor[index]`` for each index: of a
+    tensor, or of a safetensors slice, which reads only those parts."""
+    pieces = [tensor[index] for index in indices]
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=dim)
+
+
+def _shard_param(
+    full: torch.Tensor, indices: list[tuple[slice, ...]], dim: int = 0
+) -> nn.Parameter:
+    """The shard of ``full`` that ``indices`` and ``dim`` select (see ``_take``),
+    with the weight loader that takes the same shard of the checkpoint tensor."""
+    param = nn.Parameter(_take(full, indices, dim).contiguous(), requires_grad=False)
+    setattr(param, _SHARD_ATTR, (indices, dim))
+    set_weight_loader(
+        param,
+        SafetensorsWeightLoader(
+            transform=lambda slices, rank: _take(slices[0], indices, dim)
+        ),
+    )
+    return param
+
+
 class _RowParallelLinear(nn.Module):
     """An ``nn.Linear`` sharded over its input features: all-reduces its output."""
 
@@ -463,9 +510,8 @@ class _RowParallelLinear(nn.Module):
         shard = _shard_size(
             linear.in_features, tp_size, "the input features of a row-parallel layer"
         )
-        self.weight = nn.Parameter(
-            linear.weight[:, rank * shard : (rank + 1) * shard].contiguous(),
-            requires_grad=False,
+        self.weight = _shard_param(
+            linear.weight, [_part(2, 1, rank * shard, (rank + 1) * shard)]
         )
         # Added once, after the reduction.
         self.bias = linear.bias
@@ -481,10 +527,10 @@ def _shard_colwise(linear: nn.Linear, rank: int, tp_size: int) -> None:
     shard = _shard_size(
         linear.out_features, tp_size, "the output features of a column-parallel layer"
     )
-    rows = slice(rank * shard, (rank + 1) * shard)
-    linear.weight = nn.Parameter(linear.weight[rows].contiguous(), requires_grad=False)
+    start, stop = rank * shard, (rank + 1) * shard
+    linear.weight = _shard_param(linear.weight, [_part(2, 0, start, stop)])
     if linear.bias is not None:
-        linear.bias = nn.Parameter(linear.bias[rows].contiguous(), requires_grad=False)
+        linear.bias = _shard_param(linear.bias, [_part(1, 0, start, stop)])
     linear.out_features = shard
 
 
@@ -558,28 +604,25 @@ def _shard_expert_param(
             f"Tensor-parallel style {style!r} of {attr} {param.shape}"
         )
     transposed = getattr(module, "is_transposed", False)
-    out_dim, in_dim = (-1, -2) if transposed else (-2, -1)
+    out_dim, in_dim = (2, 1) if transposed else (1, 2)
     # A packed [gate; up] parameter splits each half (or each gate/up pair).
     parts = tp_size * (2 if style == "packed_colwise" else 1)
     dim = in_dim if style == "rowwise" else out_dim
-    _shard_size(param.shape[dim], parts, f"{attr} {tuple(param.shape)}")
-    if style == "rowwise":
-        shard = param.chunk(tp_size, dim=in_dim)[rank]
-    elif style == "packed_colwise" and getattr(module, "is_concatenated", True):
+    size = _shard_size(param.shape[dim], parts, f"{attr} {tuple(param.shape)}")
+    if style == "packed_colwise" and getattr(module, "is_concatenated", True):
         # [gate; up]: keep this rank's slice of each half.
-        shard = torch.cat(
-            [
-                half.chunk(tp_size, dim=out_dim)[rank]
-                for half in param.chunk(2, dim=out_dim)
-            ],
-            dim=out_dim,
-        )
-    elif style in ("colwise", "packed_colwise"):
+        half = param.shape[dim] // 2
+        indices = [
+            _part(3, dim, h * half + rank * size, h * half + (rank + 1) * size)
+            for h in range(2)
+        ]
+    elif style in ("rowwise", "colwise", "packed_colwise"):
         # Interleaved [gate0, up0, gate1, up1, ...] slices like colwise.
-        shard = param.chunk(tp_size, dim=out_dim)[rank]
+        size = param.shape[dim] // tp_size
+        indices = [_part(3, dim, rank * size, (rank + 1) * size)]
     else:
         raise NotImplementedError(f"Tensor-parallel style {style!r} of {attr}")
-    setattr(module, attr, nn.Parameter(shard.contiguous(), requires_grad=False))
+    setattr(module, attr, _shard_param(param, indices, dim))
 
 
 def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
@@ -665,6 +708,53 @@ def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
                 _shard_colwise(module, rank, tp_size)
         else:
             _shard_colwise(module, rank, tp_size)
+
+
+@contextlib.contextmanager
+def _weights_on_meta():
+    """Builds modules on the CPU, but puts each parameter and persistent buffer
+    they register (what the checkpoint holds) on the meta device.
+
+    Under the runner's meta device, the non-persistent buffers of a model (e.g.
+    the rotary ``inv_freq``), which no checkpoint holds, would be meta too.
+    Built on the CPU they hold their values, while the weights take no memory
+    until they load.
+    """
+    register_parameter = nn.Module.register_parameter
+    register_buffer = nn.Module.register_buffer
+
+    def parameter_on_meta(module, name, param):
+        if param is not None and param.device.type != "meta":
+            param = nn.Parameter(param.to("meta"), requires_grad=param.requires_grad)
+        register_parameter(module, name, param)
+
+    def buffer_on_meta(module, name, tensor, persistent=True):
+        if persistent and tensor is not None:
+            tensor = tensor.to("meta")
+        register_buffer(module, name, tensor, persistent)
+
+    nn.Module.register_parameter = parameter_on_meta
+    nn.Module.register_buffer = buffer_on_meta
+    try:
+        with torch.device("cpu"):
+            yield
+    finally:
+        nn.Module.register_parameter = register_parameter
+        nn.Module.register_buffer = register_buffer
+
+
+def _tp_group():
+    """vLLM's tensor-parallel group, or None outside a vLLM worker (one rank)."""
+    return get_tp_group() if model_parallel_is_initialized() else None
+
+
+def _unwrapped_name(name: str, wrapped: list[str]) -> str:
+    """The name in the transformers model of a parameter of ``model``, where the
+    modules at the paths ``wrapped`` went into an ``_AllReduceOutput``."""
+    for path in wrapped:
+        if name.startswith(path + ".module."):
+            return path + name[len(path) + len(".module") :]
+    return name
 
 
 def _model_dtype(hf_config: PretrainedConfig) -> torch.dtype:
@@ -755,13 +845,14 @@ class TransformersForCausalLM(nn.Module):
         # attribute: Dynamo's precompile cache replaces, by object id, every
         # non-tensor module attribute it does not guard on, and a torch.dtype
         # singleton then corrupts the dtype of every tensor it serializes.
-        self.model = AutoModelForCausalLM.from_config(
-            hf_config,
-            **_remote_code_kwargs(hf_config),
-            **_model_kwargs(hf_config),
-            dtype=_model_dtype(hf_config),
-        )
-        self.model.eval()
+        on_meta = torch.get_default_device().type == "meta"  # the runner's
+        with _weights_on_meta() if on_meta else contextlib.nullcontext():
+            self.model = AutoModelForCausalLM.from_config(
+                hf_config,
+                **_remote_code_kwargs(hf_config),
+                **_model_kwargs(hf_config),
+                dtype=_model_dtype(hf_config),
+            )
         if not self.model.is_backend_compatible():
             # Its attention would not run over the paged KV cache.
             raise ValueError(
@@ -777,6 +868,14 @@ class TransformersForCausalLM(nn.Module):
                 f"{MIN_TRANSFORMERS_FOR_SHORT_CONVS} (installed: "
                 f"{transformers.__version__})."
             )
+        # The module structure is final from here, before any weight loads:
+        # the runner compiles it on the CPU without loading the weights
+        # (VLLM_NEURON_CPU_COMPILE).
+        _use_paged_short_convs(self.model)
+        self.model.eval()
+        tp_group = _tp_group()
+        if tp_group is not None and tp_group.world_size > 1:
+            _shard_for_tensor_parallel(self.model, tp_group)
 
         ods_config = neuron_config.on_device_sampling_config if neuron_config else None
         self.sampler = Sampler(ods_config) if ods_config is not None else None
@@ -868,11 +967,31 @@ class TransformersForCausalLM(nn.Module):
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None
     ) -> None:
-        # transformers loads the checkpoint, with its own key renames and
-        # weight conversions; the runner moves the model to the device after.
+        """Load each rank's shards of the checkpoint.
+
+        Where each weight of the model is a checkpoint tensor under the key
+        renames of transformers, the ranks read the safetensors files through
+        the OS page cache, each file once per host, and each rank takes its
+        shards only (``load_sharded_pipelined``), as the native models do.
+        Otherwise (a weight conversion, a pinned revision, remote code),
+        transformers loads the whole checkpoint on each rank, which keeps its
+        shards.
+        """
         vllm_config = get_current_vllm_config_or_none()
         model_config = vllm_config.model_config if vllm_config is not None else None
-        self.model = AutoModelForCausalLM.from_pretrained(
+        revision = model_config.revision if model_config is not None else None
+        if revision in (None, "main") and not _remote_code_kwargs(self.config):
+            # SafetensorsCheckpoint reads the default revision only.
+            checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+            if self._load_sharded(checkpoint, device):
+                return
+        logger.info(
+            "Loading the whole checkpoint %s on each rank with transformers",
+            checkpoint_path,
+        )
+        # transformers loads the checkpoint, with its own key renames and
+        # weight conversions; the runner moves the model to the device after.
+        full_model = AutoModelForCausalLM.from_pretrained(
             checkpoint_path,
             config=self.config,
             **_remote_code_kwargs(self.config),
@@ -880,13 +999,92 @@ class TransformersForCausalLM(nn.Module):
             dtype=self.model.dtype,
             cache_dir=cache_dir,
             # The runner passes no revision: load the one the config came from.
-            revision=model_config.revision if model_config is not None else None,
+            revision=revision,
         )
-        self.model.eval()
-        tp_group = get_tp_group()
-        if tp_group.world_size > 1:
-            _shard_for_tensor_parallel(self.model, tp_group)
-        _use_paged_short_convs(self.model)
+        self._load_from_full_model(full_model)
+
+    def _checkpoint_keys(self, checkpoint: SafetensorsCheckpoint) -> dict | None:
+        """The checkpoint key of each parameter and persistent buffer of
+        ``self.model``, under the key renames of transformers; None if one is
+        not a checkpoint tensor, or takes more than a rename (a conversion)."""
+        wrapped = [
+            path
+            for path, module in self.model.named_modules()
+            if isinstance(module, _AllReduceOutput)
+        ]
+        # named_parameters lists a tied weight once: tie_weights restores it.
+        names = [n for n, _ in self.model.named_parameters()]
+        all_params = dict(self.model.named_parameters(remove_duplicate=False))
+        names += [n for n in self.model.state_dict() if n not in all_params]
+        by_hf_name = {_unwrapped_name(n, wrapped): n for n in names}
+        transforms = get_model_conversion_mapping(self.model)
+        converters = [t for t in transforms if isinstance(t, WeightConverter)]
+        renamings = [t for t in transforms if not isinstance(t, WeightConverter)]
+        keys = {}
+        for key in checkpoint.get_tensor_names():
+            hf_name, converter = rename_source_key(
+                key,
+                renamings,
+                converters,
+                self.model.base_model_prefix,
+                dict.fromkeys(by_hf_name, True),
+            )
+            if hf_name in by_hf_name:
+                if converter is not None:
+                    return None
+                keys[by_hf_name[hf_name]] = key
+        missing = [n for n in names if n not in keys]
+        if missing:
+            logger.info("Weights not found in the checkpoint: %s", missing[:5])
+            return None
+        return keys
+
+    def _load_sharded(self, checkpoint: SafetensorsCheckpoint, device) -> bool:
+        """Load through ``load_sharded_pipelined``; False if the checkpoint
+        keys do not map to the weights (see ``_checkpoint_keys``)."""
+        if checkpoint.is_dummy:
+            keys = {}  # random weights: nothing is read
+        else:
+            keys = self._checkpoint_keys(checkpoint)
+            if keys is None:
+                return False
+        tp_group = _tp_group()
+        rank, world_size = (
+            (tp_group.rank_in_group, tp_group.world_size) if tp_group else (0, 1)
+        )
+        result = checkpoint.load_sharded_pipelined(
+            rank, world_size, self.model, keys, device
+        )
+        state = dict(result.state_dict)
+        params = dict(self.model.named_parameters(remove_duplicate=False))
+        for name, buffer in self.model.state_dict(keep_vars=True).items():
+            if name in params:
+                continue
+            # A persistent buffer (e.g. LFM2-MoE's expert_bias).
+            if checkpoint.is_dummy:
+                state[name] = torch.zeros_like(buffer, device="cpu")
+            else:
+                state[name] = checkpoint._get_slice(keys[name])[:].to(buffer.dtype)
+        self.model.load_state_dict(state, strict=False, assign=True)
+        self.model.tie_weights()
+        return True
+
+    def _load_from_full_model(self, full_model: nn.Module) -> None:
+        """Load the weights of ``full_model`` (unsharded) into ``self.model``,
+        each sharded parameter taking its part (``_SHARD_ATTR``)."""
+        full_state = full_model.state_dict()
+        wrapped = [
+            path
+            for path, module in self.model.named_modules()
+            if isinstance(module, _AllReduceOutput)
+        ]
+        state = {}
+        for name, tensor in self.model.state_dict(keep_vars=True).items():
+            value = full_state[_unwrapped_name(name, wrapped)]
+            shard = getattr(tensor, _SHARD_ATTR, None)
+            state[name] = value if shard is None else _take(value, *shard).contiguous()
+        self.model.load_state_dict(state, assign=True)
+        self.model.tie_weights()
 
     @torch.no_grad()
     def forward(

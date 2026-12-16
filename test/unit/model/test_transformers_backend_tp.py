@@ -23,6 +23,7 @@ from transformers import (
 
 from vllm_neuron.model.transformers.model import (
     TransformersForCausalLM,
+    _shard_expert_param,
     _shard_for_tensor_parallel,
 )
 
@@ -181,3 +182,12 @@ def test_refuses_an_uneven_split():
     with pytest.raises(NotImplementedError, match="not a multiple of"):
         _shard_for_tensor_parallel(model, _ThreadGroup(2).rank_view(0))
 
+
+def test_shards_interleaved_packed_experts():
+    """[gate0, up0, gate1, up1, ...] experts (is_concatenated False) slice like colwise."""
+    experts = torch.nn.Module()
+    experts.is_concatenated = False
+    experts.gate_up_proj = torch.nn.Parameter(torch.arange(2 * 8 * 3.0).view(2, 8, 3))
+    full = experts.gate_up_proj.detach().clone()
+    _shard_expert_param(experts, "gate_up_proj", "packed_colwise", rank=1, tp_size=2)
+    torch.testing.assert_close(experts.gate_up_proj.data, full[:, 4:])
