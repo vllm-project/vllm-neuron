@@ -505,6 +505,49 @@ class _AllReduceOutput(nn.Module):
         return self.tp_group.all_reduce(self.module(*args, **kwargs))
 
 
+class _GatherOutput(nn.Module):
+    """A column-parallel ``nn.Linear`` whose output is all-gathered on its last
+    dim (the ``colwise_gather_output`` style): what comes after it sees all the
+    features, e.g. the halves of a fused ``gate_up_proj`` or all the heads.
+    It holds the sharded weight and bias under their names in the linear.
+    """
+
+    def __init__(self, linear: nn.Linear, tp_group):
+        super().__init__()
+        self.weight = linear.weight
+        self.bias = linear.bias
+        self.tp_group = tp_group
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.tp_group.all_gather(F.linear(x, self.weight, self.bias), dim=-1)
+
+
+def _head_sharding(text_config: PretrainedConfig, tp_size: int) -> tuple[int, int]:
+    """For attention sharded by heads: the output features of a k/v projection,
+    and how many ranks share each KV head."""
+    num_heads = text_config.num_attention_heads
+    num_kv_heads = getattr(text_config, "num_key_value_heads", None) or num_heads
+    head_dim = getattr(text_config, "head_dim", None) or (
+        text_config.hidden_size // num_heads
+    )
+    if num_heads % tp_size:
+        raise NotImplementedError(
+            f"num_attention_heads={num_heads} is not divisible by "
+            f"tensor_parallel_size={tp_size}"
+        )
+    # With fewer KV heads than ranks, replicate them, as vLLM does: each rank
+    # keeps the KV head its query heads attend with.
+    kv_replicas = 1
+    if num_kv_heads % tp_size:
+        if tp_size % num_kv_heads:
+            raise NotImplementedError(
+                f"num_key_value_heads={num_kv_heads} and "
+                f"tensor_parallel_size={tp_size} must divide one another"
+            )
+        kv_replicas = tp_size // num_kv_heads
+    return num_kv_heads * head_dim, kv_replicas
+
+
 def _shard_expert_param(
     module: nn.Module, attr: str, style: str, rank: int, tp_size: int
 ) -> None:
@@ -544,30 +587,12 @@ def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
 
     The attention of transformers models reshapes its projections with
     ``view(..., -1, head_dim)``, so sharding the q/k/v projections by heads is
-    enough for it to run on the local heads.
+    enough for it to run on the local heads. Where the plan gathers them
+    (``colwise_gather_output``), the attention runs all the heads on every rank.
     """
     rank, tp_size = tp_group.rank_in_group, tp_group.world_size
     text_config = model.config.get_text_config()
-    num_heads = text_config.num_attention_heads
-    num_kv_heads = getattr(text_config, "num_key_value_heads", None) or num_heads
-    head_dim = getattr(text_config, "head_dim", None) or (
-        text_config.hidden_size // num_heads
-    )
-    if num_heads % tp_size:
-        raise NotImplementedError(
-            f"num_attention_heads={num_heads} is not divisible by "
-            f"tensor_parallel_size={tp_size}"
-        )
-    # With fewer KV heads than ranks, replicate them, as vLLM does: each rank
-    # keeps the KV head its query heads attend with.
-    kv_replicas = 1
-    if num_kv_heads % tp_size:
-        if tp_size % num_kv_heads:
-            raise NotImplementedError(
-                f"num_key_value_heads={num_kv_heads} and "
-                f"tensor_parallel_size={tp_size} must divide one another"
-            )
-        kv_replicas = tp_size // num_kv_heads
+    head_sharding = None  # set at the first projection sharded by heads
     # vLLM replaces some transformers config classes with its own (e.g.
     # lfm2_moe), which carry no plan: fall back to the model's config class.
     tp_plan = (
@@ -598,6 +623,10 @@ def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
         # for inference: the gradient all-reduce only matters in training.
         if style is None or style == "replicated_with_grad_allreduce":
             continue
+        if isinstance(module, nn.Embedding):
+            # The embedding stays replicated, and so does a tied LM head
+            # (transformers 5.17 to 5.19 plan "embedding_rowwise" for it).
+            continue
         if style == "moe_tp_experts":
             if getattr(module, "has_bias", False):
                 raise NotImplementedError(f"Tensor-parallel experts with bias ({name})")
@@ -605,21 +634,35 @@ def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
             parent = base_model.get_submodule(parent_name)
             setattr(parent, attr, _AllReduceOutput(module, tp_group))
             continue
-        if not isinstance(module, nn.Linear) or style not in ("colwise", "rowwise"):
+        if not isinstance(module, nn.Linear) or style not in (
+            "colwise",
+            "rowwise",
+            "colwise_gather_output",
+            "rowwise_split_input",
+        ):
             raise NotImplementedError(
                 f"Tensor-parallel style {style!r} of {name} ({type(module).__name__})"
             )
+        if style == "rowwise_split_input":
+            # Its input is whole on every rank (a colwise_gather_output comes
+            # before it): it stays replicated.
+            continue
         parent_name, _, attr = name.rpartition(".")
         parent = base_model.get_submodule(parent_name)
         if style == "rowwise":
             setattr(parent, attr, _RowParallelLinear(module, rank, tp_size, tp_group))
-        elif (
-            kv_replicas > 1
-            and type(parent).__name__.endswith("Attention")
-            and module.out_features == num_kv_heads * head_dim
-        ):
-            # A k/v projection: keep the one KV head of this rank.
-            _shard_colwise(module, rank // kv_replicas, num_kv_heads)
+        elif style == "colwise_gather_output":
+            _shard_colwise(module, rank, tp_size)
+            setattr(parent, attr, _GatherOutput(module, tp_group))
+        elif type(parent).__name__.endswith("Attention"):
+            if head_sharding is None:
+                head_sharding = _head_sharding(text_config, tp_size)
+            kv_features, kv_replicas = head_sharding
+            if kv_replicas > 1 and module.out_features == kv_features:
+                # A k/v projection: keep the one KV head of this rank.
+                _shard_colwise(module, rank // kv_replicas, tp_size // kv_replicas)
+            else:
+                _shard_colwise(module, rank, tp_size)
         else:
             _shard_colwise(module, rank, tp_size)
 

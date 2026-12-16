@@ -12,9 +12,19 @@ import threading
 
 import pytest
 import torch
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import (
+    AutoModelForCausalLM,
+    GlmConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+    Olmo2Config,
+    Phi3Config,
+)
 
-from vllm_neuron.model.transformers.model import _shard_for_tensor_parallel
+from vllm_neuron.model.transformers.model import (
+    TransformersForCausalLM,
+    _shard_for_tensor_parallel,
+)
 
 
 class _ThreadGroup:
@@ -35,46 +45,33 @@ class _RankGroup:
         self.rank_in_group = rank
         self.world_size = group.world_size
 
-    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+    def _exchange(self, x: torch.Tensor) -> list[torch.Tensor]:
         g = self._group
         g._slots[self.rank_in_group] = x
         g._barrier.wait()
-        total = torch.stack(g._slots).sum(0)
+        slots = list(g._slots)
         g._barrier.wait()
-        return total
+        return slots
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.stack(self._exchange(x)).sum(0)
+
+    def all_gather(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        return torch.cat(self._exchange(x), dim=dim)
 
 
-@pytest.mark.parametrize(
-    "tp_size, num_kv_heads",
-    [(2, 4), (4, 4), (4, 2), (8, 2)],  # the last two replicate KV heads
-)
-def test_sharded_logits_match(tp_size, num_kv_heads):
-    torch.manual_seed(0)
-    config = LlamaConfig(
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=8,
-        num_key_value_heads=num_kv_heads,
-        head_dim=8,
-        num_hidden_layers=2,
-        vocab_size=96,
-        attention_bias=True,
-        torch_dtype=torch.float32,
-    )
-    model = LlamaForCausalLM(config).eval()
-    input_ids = torch.arange(12).unsqueeze(0)
-    with torch.no_grad():
-        reference = model(input_ids).logits
-
+def _sharded_outputs(model, tp_size, run, hf_model=lambda m: m):
+    """``run(shard)`` on each rank's copy of ``model``, in threads, after
+    sharding the transformers model ``hf_model(copy)``."""
     group = _ThreadGroup(tp_size)
     outputs, errors = [None] * tp_size, []
 
     def rank_main(rank: int) -> None:
         try:
             shard = copy.deepcopy(model)
-            _shard_for_tensor_parallel(shard, group.rank_view(rank))
+            _shard_for_tensor_parallel(hf_model(shard), group.rank_view(rank))
             with torch.no_grad():
-                outputs[rank] = shard(input_ids).logits
+                outputs[rank] = run(shard)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
             group._barrier.abort()
@@ -85,8 +82,89 @@ def test_sharded_logits_match(tp_size, num_kv_heads):
     for t in threads:
         t.join(timeout=120)
     assert not errors, errors
-    for out in outputs:
+    return outputs
+
+
+@pytest.mark.parametrize(
+    "tp_size, num_kv_heads, tied",
+    [
+        (2, 4, False),
+        (4, 4, False),
+        (4, 2, False),  # this one and the next replicate KV heads
+        (8, 2, False),
+        (2, 4, True),
+    ],
+)
+def test_sharded_logits_match(tp_size, num_kv_heads, tied):
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=num_kv_heads,
+        head_dim=8,
+        num_hidden_layers=2,
+        vocab_size=96,
+        attention_bias=True,
+        tie_word_embeddings=tied,
+        torch_dtype=torch.float32,
+    )
+    if tied:
+        # What transformers 5.17 to 5.19 add to the plan of a tied model.
+        config.base_model_tp_plan = {
+            **config.base_model_tp_plan,
+            "embed_tokens": "embedding_rowwise",
+        }
+    model = LlamaForCausalLM(config).eval()
+    input_ids = torch.arange(12).unsqueeze(0)
+    with torch.no_grad():
+        reference = model(input_ids).logits
+    for out in _sharded_outputs(model, tp_size, lambda m: m(input_ids).logits):
         torch.testing.assert_close(out, reference, rtol=1e-4, atol=1e-4)
+
+
+# Plans with colwise_gather_output and rowwise_split_input: on the q/k/v
+# projections (OLMo-2), or on fused qkv_proj and gate_up_proj (Phi-3, GLM).
+@pytest.mark.parametrize("config_cls", [Olmo2Config, Phi3Config, GlmConfig])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_gathered_styles_logits_match(config_cls, tp_size):
+    torch.manual_seed(0)
+    config = config_cls(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_hidden_layers=2,
+        vocab_size=96,
+        pad_token_id=0,
+        torch_dtype=torch.float32,
+    )
+    assert "colwise_gather_output" in config.base_model_tp_plan.values()
+    model = AutoModelForCausalLM.from_config(config).eval()
+    input_ids = torch.arange(12).unsqueeze(0)
+    with torch.no_grad():
+        reference = model(input_ids).logits
+    for out in _sharded_outputs(model, tp_size, lambda m: m(input_ids).logits):
+        torch.testing.assert_close(out, reference, rtol=1e-4, atol=1e-4)
+
+
+def test_gathered_attention_caches_all_kv_heads():
+    """OLMo-2's attention runs all its heads on each rank: so does its cache."""
+    config = Olmo2Config(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=96,
+        pad_token_id=0,
+    )
+    backend = TransformersForCausalLM(config, None)
+    specs = _sharded_outputs(
+        backend, 2, lambda b: b.get_kv_spec().layers[0], hf_model=lambda b: b.model
+    )
+    assert all(spec.num_kv_heads == 2 for spec in specs)
 
 
 def test_refuses_an_uneven_split():
@@ -102,3 +180,4 @@ def test_refuses_an_uneven_split():
     model = LlamaForCausalLM(config).eval()
     with pytest.raises(NotImplementedError, match="not a multiple of"):
         _shard_for_tensor_parallel(model, _ThreadGroup(2).rank_view(0))
+
