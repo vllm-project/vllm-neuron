@@ -145,9 +145,9 @@ def neuron_paged_attention_forward(
     value [1, Hkv, T, D]. It writes key and value to the paged cache at the
     step's slots, then attends:
 
-    - prefill (one sequence, no prior cache): causal attention over the step's
-      own tokens; the padding the runner appends comes last, so no real token
-      sees it;
+    - prefill (one sequence, no prior cache): vLLM Neuron's flash attention
+      kernel, causal over the step's own tokens; the padding the runner
+      appends comes last, so no real token sees it;
     - segmented prefill (one sequence, a prompt chunk after those in the
       cache): vLLM Neuron's segmented attention kernel, which reads the cache
       in segments of ``kv_segment_size`` tokens;
@@ -186,6 +186,30 @@ def neuron_paged_attention_forward(
         )  # [Hq, T, D]
         return out.transpose(0, 1).unsqueeze(0), None
 
+    if not is_decode and not meta.get("kv_segment_size") and softcap is None:
+        # Prefill with no prior cache: one sequence. The runner pads after the
+        # real tokens, so a causal mask keeps the padding out of the real
+        # outputs.
+        q, k, v = query[0], key[0].to(query.dtype), value[0].to(query.dtype)
+        scale = scaling
+        if sliding_window is not None:
+            # The kernel needs scale=1.0 with a sliding window: scale Q first.
+            q, scale = q * scaling, 1.0
+        out = NF.flash_attention(
+            q,
+            k,
+            v,
+            scale=scale,
+            causal_mask=True,
+            sliding_window=sliding_window,
+            sink=None if s_aux is None else s_aux.view(-1, 1).to(query.dtype),
+            tp_q=True,
+            tp_k=True,
+            tp_out=False,  # q, k, v and out are all [H, T, D]
+            allow_vector_exp=False,
+        )  # [Hq, T, D]
+        return out.transpose(0, 1).unsqueeze(0), None
+
     if is_decode or meta.get("kv_segment_size"):
         block_table = meta["block_table_tensor"]
         if not is_decode:
@@ -199,6 +223,7 @@ def neuron_paged_attention_forward(
         q_pos = neuron_positions.view(num_seqs, seq_len, 1)
         k_pos = torch.arange(k.shape[2], device=query.device).view(1, 1, -1)
     else:
+        # Prefill with no prior cache and a softcap, which the kernel lacks.
         num_seqs, seq_len = 1, num_tokens
         q, k, v = query, key, value
         # Causal by token index: the runner pads after the real tokens, and
