@@ -86,15 +86,20 @@ def _layer_metadata(module: nn.Module, metadata: dict | None, kind: str) -> dict
 class _Probe:
     """The attention metadata of the startup probe forward
     (``TransformersForCausalLM._check_cache_layers``): each cache layer records
-    its call and the shapes of its key and value, instead of running."""
+    its call, the shapes of its key and value, and its sliding window, instead
+    of running."""
 
     def __init__(self):
         self.calls: list[tuple[int, str, tuple, tuple]] = []
+        self.sliding_windows: dict[int, int | None] = {}
 
-    def attention(self, module, query, key, value) -> tuple[torch.Tensor, None]:
+    def attention(
+        self, module, query, key, value, sliding_window
+    ) -> tuple[torch.Tensor, None]:
         self.calls.append(
             (module.layer_idx, "self_attn", tuple(key.shape), tuple(value.shape))
         )
+        self.sliding_windows[module.layer_idx] = sliding_window
         _, num_heads, num_tokens, _ = query.shape
         return query.new_zeros(1, num_tokens, num_heads, value.shape[-1]), None
 
@@ -203,7 +208,7 @@ def neuron_paged_attention_forward(
     Returns the attention output [1, T, Hq, D].
     """
     if isinstance(neuron_attn_metadata, _Probe):
-        return neuron_attn_metadata.attention(module, query, key, value)
+        return neuron_attn_metadata.attention(module, query, key, value, sliding_window)
     meta = _layer_metadata(module, neuron_attn_metadata, "self_attn")
     _, num_q_heads, num_tokens, head_dim = query.shape
     if scaling is None:
@@ -270,6 +275,10 @@ def neuron_paged_attention_forward(
         v = _gather_kv(v_cache, block_table).to(query.dtype)
         q_pos = neuron_positions.view(num_seqs, seq_len, 1)
         k_pos = torch.arange(k.shape[2], device=query.device).view(1, 1, -1)
+        if is_decode and meta.get("swa_kv_pos_offset") is not None:
+            # A sliding-window decode gets the block table trimmed to the
+            # window, which starts swa_kv_pos_offset tokens into the sequence.
+            k_pos = k_pos + meta["swa_kv_pos_offset"].view(-1, 1, 1)
     else:
         # Prefill with no prior cache and a softcap, which the kernel lacks.
         num_seqs, seq_len = 1, num_tokens
@@ -1042,6 +1051,7 @@ class TransformersForCausalLM(nn.Module):
         does not call it; an MLA's key and value have different head sizes.
         """
         probe = _Probe()
+        self._sliding_windows = probe.sliding_windows  # read by get_kv_spec
         device = self.model.get_input_embeddings().weight.device
         positions = torch.arange(2, device=device)
         with torch.no_grad():
@@ -1118,14 +1128,15 @@ class TransformersForCausalLM(nn.Module):
                 num_kv_heads = getattr(text_config, "num_key_value_heads", None) or (
                     text_config.num_attention_heads
                 )
-            # Sliding-window layers get a full-length cache: the attention
-            # applies the window itself.
             layers.append(
                 LayerSpec(
                     name=_layer_name(layer_idx),
                     num_kv_heads=num_kv_heads,
                     head_size=head_dim,
                     dtype=self.model.dtype,
+                    # A window-sized cache: the runner frees the blocks behind
+                    # the window, and trims the decode block table to it.
+                    sliding_window_size=self._sliding_windows.get(layer_idx),
                 )
             )
         return KVSpec(layers=layers)

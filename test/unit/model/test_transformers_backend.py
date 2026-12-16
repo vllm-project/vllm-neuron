@@ -143,6 +143,37 @@ def test_prefill_then_batched_decode(window):
         assert torch.isfinite(out[:, 2]).all()
 
 
+def test_decode_over_a_block_table_trimmed_to_the_window():
+    """The runner trims a sliding-window decode block table to the window and
+    passes the position of its first slot as swa_kv_pos_offset."""
+    torch.manual_seed(0)
+    module = make_module()
+    blocks, window, t = [3, 7, 9, 5], 3, 12
+    q, k, v = (torch.randn(h, t + 1, D) for h in (HQ, HKV, HKV))
+    for pos in range(t):
+        block = blocks[pos // BLOCK_SIZE]
+        module.k_cache[block, :, pos % BLOCK_SIZE] = k[:, pos]
+        module.v_cache[block, :, pos % BLOCK_SIZE] = v[:, pos]
+    module.k_cache[blocks[0]] = float("nan")  # freed behind the window, reused
+    md = meta(slots(blocks, t, 1), torch.tensor([blocks[2:]]), 1)
+    md["layers.0.self_attn"]["swa_kv_pos_offset"] = torch.tensor([2 * BLOCK_SIZE])
+    out = run(module, q[:, t:], k[:, t:], v[:, t:], md, torch.tensor([t]), window)
+    torch.testing.assert_close(out[:, 0], reference(q, k, v, window)[:, t])
+
+
+def test_declares_the_sliding_window_of_each_layer():
+    config = Gemma3TextConfig(
+        **TINY,
+        head_dim=16,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    with torch.device("meta"):
+        backend = TransformersForCausalLM(config, None)
+    windows = [layer.sliding_window_size for layer in backend.get_kv_spec().layers]
+    assert windows == [4, None]
+
+
 @pytest.mark.parametrize("window", [None, 4])
 def test_segmented_prefill(window):
     """A second prefill chunk attends over the first one through the cache."""
