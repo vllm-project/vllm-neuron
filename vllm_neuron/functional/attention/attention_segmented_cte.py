@@ -679,14 +679,20 @@ def _torch_segmented_attention_cp_impl(
     )  # [S_total, total_local_kv]
 
     # ── Compute local partial attention ──
+    # Zero K and V outside the filled slots. The mask gives those slots a
+    # weight of 0, but an unwritten slot can hold any bit pattern, and an FP8
+    # byte that decodes to NaN or Inf still gives NaN in 0 * value.
+    filled = valid_mask.view(1, -1, 1)
+    k_full_local = torch.where(filled, k_full_local.float(), 0.0)
+    v_full_local = torch.where(filled, v_full_local.float(), 0.0)
     q_f = q.float()
-    scores = torch.bmm(q_f, k_full_local.float().transpose(1, 2)) * scale
+    scores = torch.bmm(q_f, k_full_local.transpose(1, 2)) * scale
     scores = scores.masked_fill(~allowed.unsqueeze(0), float("-inf"))
 
     lse_local = torch.logsumexp(scores, dim=-1)  # [Nh_gathered, S_total]
     w = torch.nn.functional.softmax(scores, dim=-1)
     w = torch.nan_to_num(w, nan=0.0)
-    out_local = torch.bmm(w, v_full_local.float())  # [Nh_gathered, S_total, D]
+    out_local = torch.bmm(w, v_full_local)  # [Nh_gathered, S_total, D]
 
     # ── LSE correction across DCP ranks ──
     all_lse = cp_group.all_gather(lse_local.contiguous(), dim=0)
@@ -749,6 +755,7 @@ def _can_use_segmented_cp_kernel(
     fp8_packed: bool = False,
     k_scale: Optional[Tensor] = None,
     v_scale: Optional[Tensor] = None,
+    v_cache_dtype: Optional[torch.dtype] = None,
 ) -> bool:
     """Check if the segmented attention CP NKI kernel can be used."""
     if not can_run_kernel(q):
@@ -768,6 +775,14 @@ def _can_use_segmented_cp_kernel(
         _needs_packed_fp8_kvp_kernel(fp8_packed, k_scale, v_scale)
         and not _KVP_SEGMENTED_KERNEL_HAS_FP8_PACKED
     ):
+        return False
+    # The KV-parallel kernel stages the prior K and V blocks of a partial prior
+    # segment in bf16 SBUF tiles. With an FP8 KV cache, the packed FP8 K load
+    # writes each token pair as one bf16 lane, so the prior K tile holds the FP8
+    # bytes, not the keys, and the attention output is wrong; with a block of 16
+    # tokens the V copy also fails to compile. Send an FP8 KV cache to the torch
+    # fallback until the NKI Library keeps those tiles in the cache dtype.
+    if v_cache_dtype is not None and v_cache_dtype != torch.bfloat16:
         return False
     return True
 
@@ -857,6 +872,7 @@ def segmented_attention_cp(
         fp8_packed=fp8_packed,
         k_scale=k_scale,
         v_scale=v_scale,
+        v_cache_dtype=v_cache.dtype,
     ):
         return _nki_segmented_attention_cp_impl(
             q=q,
