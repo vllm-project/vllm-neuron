@@ -710,6 +710,23 @@ def _shard_for_tensor_parallel(model: nn.Module, tp_group) -> None:
             _shard_colwise(module, rank, tp_size)
 
 
+def _shard_lm_head(model: nn.Module, tp_group) -> bool:
+    """Shard the LM head over the vocabulary, as the native models do: each
+    rank computes the logits of its vocabulary shard, and the sampler works on
+    the shards (``Sampler(process_group=...)``). The logit transforms of the
+    transformers models after the head (``final_logit_softcapping``,
+    ``logit_scale``, ``logits_scaling``) are elementwise, so they apply to the
+    shards as they are. False, and the head stays whole, if the vocabulary
+    does not divide by the ranks.
+    """
+    head = model.get_output_embeddings()  # an nn.Linear
+    if head.out_features % tp_group.world_size:
+        return False
+    # A tied head gets its own shard of the embedding, which stays whole.
+    _shard_colwise(head, tp_group.rank_in_group, tp_group.world_size)
+    return True
+
+
 @contextlib.contextmanager
 def _weights_on_meta():
     """Builds modules on the CPU, but puts each parameter and persistent buffer
@@ -874,11 +891,21 @@ class TransformersForCausalLM(nn.Module):
         _use_paged_short_convs(self.model)
         self.model.eval()
         tp_group = _tp_group()
+        self._vocab_parallel = False
         if tp_group is not None and tp_group.world_size > 1:
             _shard_for_tensor_parallel(self.model, tp_group)
+            self._vocab_parallel = _shard_lm_head(self.model, tp_group)
+        self._tp = tp_group
 
         ods_config = neuron_config.on_device_sampling_config if neuron_config else None
-        self.sampler = Sampler(ods_config) if ods_config is not None else None
+        self.sampler = (
+            Sampler(
+                ods_config,
+                process_group=tp_group.device_group if self._vocab_parallel else None,
+            )
+            if ods_config is not None
+            else None
+        )
         self._gather_logits = neuron_config is not None and (
             neuron_config.max_logprobs != 0
             or neuron_config.debug_logits_dir is not None
@@ -1033,6 +1060,12 @@ class TransformersForCausalLM(nn.Module):
                 if converter is not None:
                     return None
                 keys[by_hf_name[hf_name]] = key
+        if self._vocab_parallel and self.config.get_text_config().tie_word_embeddings:
+            # The sharded head no longer shares the embedding parameter: it
+            # loads its shard of the embedding tensor.
+            head, embed = self._head_and_embedding_names()
+            if embed in keys:
+                keys.setdefault(head, keys[embed])
         missing = [n for n in names if n not in keys]
         if missing:
             logger.info("Weights not found in the checkpoint: %s", missing[:5])
@@ -1066,7 +1099,7 @@ class TransformersForCausalLM(nn.Module):
             else:
                 state[name] = checkpoint._get_slice(keys[name])[:].to(buffer.dtype)
         self.model.load_state_dict(state, strict=False, assign=True)
-        self.model.tie_weights()
+        self._tie_weights()
         return True
 
     def _load_from_full_model(self, full_model: nn.Module) -> None:
@@ -1084,7 +1117,24 @@ class TransformersForCausalLM(nn.Module):
             shard = getattr(tensor, _SHARD_ATTR, None)
             state[name] = value if shard is None else _take(value, *shard).contiguous()
         self.model.load_state_dict(state, assign=True)
-        self.model.tie_weights()
+        self._tie_weights()
+
+    def _head_and_embedding_names(self) -> tuple[str, str]:
+        """The names of the LM head and input embedding weights."""
+        head = self.model.get_output_embeddings()
+        embed = self.model.get_input_embeddings()
+        names = {id(m): n for n, m in self.model.named_modules()}
+        return f"{names[id(head)]}.weight", f"{names[id(embed)]}.weight"
+
+    def _tie_weights(self) -> None:
+        # A vocabulary-parallel head holds its shard of a tied embedding:
+        # tie_weights would put the whole embedding back in its place.
+        if not self._vocab_parallel:
+            self.model.tie_weights()
+
+    def _full_vocab(self, logits: torch.Tensor) -> torch.Tensor:
+        """The logits of the whole vocabulary, from those of this rank's shard."""
+        return self._tp.all_gather(logits, dim=-1) if self._vocab_parallel else logits
 
     @torch.no_grad()
     def forward(
@@ -1123,10 +1173,11 @@ class TransformersForCausalLM(nn.Module):
             neuron_attn_metadata=attn_metadata,
             neuron_positions=positions,
         )
-        logits = output.logits[0]  # [num_reqs, vocab_size]
+        # [num_reqs, vocab_size], or this rank's vocabulary shard.
+        logits = output.logits[0]
         if self.sampler is None:
-            return logits
+            return self._full_vocab(logits)
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
         )
-        return sampled_tokens, logits if self._gather_logits else None
+        return sampled_tokens, self._full_vocab(logits) if self._gather_logits else None

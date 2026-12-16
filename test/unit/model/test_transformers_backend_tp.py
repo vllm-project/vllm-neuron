@@ -14,7 +14,10 @@ import pytest
 import torch
 from transformers import (
     AutoModelForCausalLM,
+    CohereConfig,
+    Gemma2Config,
     GlmConfig,
+    GraniteConfig,
     LlamaConfig,
     LlamaForCausalLM,
     Olmo2Config,
@@ -25,6 +28,7 @@ from vllm_neuron.model.transformers.model import (
     TransformersForCausalLM,
     _shard_expert_param,
     _shard_for_tensor_parallel,
+    _shard_lm_head,
 )
 
 
@@ -61,9 +65,10 @@ class _RankGroup:
         return torch.cat(self._exchange(x), dim=dim)
 
 
-def _sharded_outputs(model, tp_size, run, hf_model=lambda m: m):
+def _sharded_outputs(model, tp_size, run, hf_model=lambda m: m, head=False):
     """``run(shard)`` on each rank's copy of ``model``, in threads, after
-    sharding the transformers model ``hf_model(copy)``."""
+    sharding the transformers model ``hf_model(copy)`` (and its LM head over
+    the vocabulary with ``head``)."""
     group = _ThreadGroup(tp_size)
     outputs, errors = [None] * tp_size, []
 
@@ -71,6 +76,8 @@ def _sharded_outputs(model, tp_size, run, hf_model=lambda m: m):
         try:
             shard = copy.deepcopy(model)
             _shard_for_tensor_parallel(hf_model(shard), group.rank_view(rank))
+            if head:
+                assert _shard_lm_head(hf_model(shard), group.rank_view(rank))
             with torch.no_grad():
                 outputs[rank] = run(shard)
         except Exception as e:  # noqa: BLE001
@@ -122,6 +129,57 @@ def test_sharded_logits_match(tp_size, num_kv_heads, tied):
         reference = model(input_ids).logits
     for out in _sharded_outputs(model, tp_size, lambda m: m(input_ids).logits):
         torch.testing.assert_close(out, reference, rtol=1e-4, atol=1e-4)
+
+
+# The logit transforms after the head: final_logit_softcapping (Gemma 2),
+# logit_scale (Cohere), logits_scaling (Granite).
+@pytest.mark.parametrize(
+    "config_cls, extra",
+    [
+        (LlamaConfig, {"tie_word_embeddings": False}),
+        (LlamaConfig, {"tie_word_embeddings": True}),
+        (Gemma2Config, {"final_logit_softcapping": 0.5}),
+        (CohereConfig, {"logit_scale": 0.25}),
+        (GraniteConfig, {"logits_scaling": 4.0}),
+    ],
+    ids=["llama", "llama_tied", "gemma2", "cohere", "granite"],
+)
+def test_vocab_parallel_head_logits_are_the_shards(config_cls, extra):
+    torch.manual_seed(0)
+    config = config_cls(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=8,
+        num_hidden_layers=2,
+        vocab_size=96,
+        pad_token_id=0,
+        torch_dtype=torch.float32,
+        **extra,
+    )
+    model = AutoModelForCausalLM.from_config(config).eval()
+    input_ids = torch.arange(12).unsqueeze(0)
+    with torch.no_grad():
+        reference = model(input_ids).logits
+    shards = _sharded_outputs(model, 2, lambda m: m(input_ids).logits, head=True)
+    assert shards[0].shape[-1] == 48
+    torch.testing.assert_close(
+        torch.cat(shards, dim=-1), reference, rtol=1e-4, atol=1e-4
+    )
+
+
+def test_vocab_parallel_head_needs_an_even_split():
+    config = LlamaConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=8,
+        num_hidden_layers=1,
+        vocab_size=97,
+    )
+    model = LlamaForCausalLM(config)
+    assert not _shard_lm_head(model, _ThreadGroup(2).rank_view(0))
+    assert model.lm_head.out_features == 97
 
 
 # Plans with colwise_gather_output and rowwise_split_input: on the q/k/v

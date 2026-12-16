@@ -27,6 +27,7 @@ from vllm_neuron.model.transformers.model import (
     MIN_TRANSFORMERS_FOR_SHORT_CONVS,
     TransformersForCausalLM,
     _shard_for_tensor_parallel,
+    _shard_lm_head,
 )
 
 COMMON = {
@@ -136,6 +137,7 @@ def test_loads_each_rank_into_the_structure_built_on_meta(
         expected = copy.deepcopy(reference)
         if tp_size > 1:
             _shard_for_tensor_parallel(expected, tp_group)
+            _shard_lm_head(expected, tp_group)
         expected_state = {
             n.replace(".module.", "."): t for n, t in expected.state_dict().items()
         }
@@ -150,4 +152,12 @@ def test_loads_each_rank_into_the_structure_built_on_meta(
         assert len(full_loads) == (0 if SHARDED[name] else rank + 1)
         if reference.config.tie_word_embeddings:
             model = backend.model
-            assert model.lm_head.weight is model.get_input_embeddings().weight
+            head, embed = model.lm_head.weight, model.get_input_embeddings().weight
+            if tp_size == 1:
+                assert head is embed
+            else:
+                # The vocabulary-parallel head holds its shard of the embedding.
+                shard = embed.shape[0] // tp_size
+                torch.testing.assert_close(
+                    head, embed[rank * shard : (rank + 1) * shard], rtol=0, atol=0
+                )
