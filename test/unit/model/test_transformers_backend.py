@@ -9,12 +9,33 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from transformers import LlamaConfig, LlamaForCausalLM
-from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+from transformers import (
+    DeepseekV3Config,
+    DiffLlamaConfig,
+    ElectraConfig,
+    Gemma3TextConfig,
+    GlmConfig,
+    GraniteConfig,
+    Llama4TextConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+    MiniMaxConfig,
+    NemotronConfig,
+    Phi3Config,
+    Qwen3MoeConfig,
+    RobertaConfig,
+)
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 
 import vllm_neuron.model.transformers.model as backend_module
 from vllm_neuron.model.transformers.model import (
     TransformersForCausalLM,
+    _check_layer_types,
     neuron_paged_attention_forward,
 )
 
@@ -201,6 +222,125 @@ def test_prompt_embeds_replace_the_token_embeddings():
     assert not torch.allclose(prefill(placeholders), expected)
 
 
+@torch.no_grad()
+def test_names_a_model_whose_layers_drop_the_attention_kwargs():
+    # Nemotron's decoder layers do not pass **kwargs on to their attention.
+    config = NemotronConfig(
+        vocab_size=96,
+        hidden_size=HQ * D,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=HQ,
+        num_key_value_heads=HKV,
+    )
+    # The startup probe forward finds it.
+    with pytest.raises(NotImplementedError, match="NemotronAttention .* no attention"):
+        TransformersForCausalLM(config, None)
+
+
+TINY = {
+    "vocab_size": 96,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": HQ,
+    "num_key_value_heads": HKV,
+    "pad_token_id": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        Gemma3TextConfig(**TINY, head_dim=16),
+        GlmConfig(**TINY),
+        GraniteConfig(**TINY),
+        Phi3Config(**TINY),
+        Qwen3MoeConfig(
+            **TINY, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=32
+        ),
+    ],
+    ids=lambda config: config.model_type,
+)
+def test_probe_passes_models_whose_layers_match_the_kv_spec(config):
+    with torch.device("meta"):  # as the runner builds it
+        TransformersForCausalLM(config, None)
+
+
+@pytest.mark.parametrize(
+    "config, match",
+    [
+        (
+            # MLA: key and value heads of different sizes.
+            DeepseekV3Config(
+                **TINY,
+                n_routed_experts=4,
+                num_experts_per_tok=2,
+                n_group=1,
+                topk_group=1,
+                moe_intermediate_size=32,
+                first_k_dense_replace=1,
+                kv_lora_rank=16,
+                q_lora_rank=16,
+                qk_rope_head_dim=8,
+                qk_nope_head_dim=16,
+                v_head_dim=16,
+            ),
+            r"layers\.0\.self_attn: key \(1, 4, 2, 24\) and value \(1, 4, 2, 16\)",
+        ),
+        (
+            # Differential attention: two attention maps per layer.
+            DiffLlamaConfig(**TINY),
+            r"layers\.0\.self_attn: runs the paged attention 2 times",
+        ),
+    ],
+    ids=["mla", "differential_attention"],
+)
+def test_probe_refuses_layers_that_do_not_match_the_kv_spec(config, match):
+    with torch.device("meta"), pytest.raises(NotImplementedError, match=match):
+        TransformersForCausalLM(config, None)
+
+
+def test_refuses_layer_types_without_a_paged_cache():
+    # A linear attention keeps its own state.
+    config = MiniMaxConfig(
+        **TINY,
+        num_local_experts=4,
+        head_dim=16,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    with pytest.raises(NotImplementedError, match=r"\['linear_attention'\]"):
+        TransformersForCausalLM(config, None)
+
+
+@pytest.mark.parametrize(
+    "max_model_len, refused", [(8, False), (9, True), (None, True)]
+)
+def test_serves_chunked_attention_only_within_a_chunk(max_model_len, refused):
+    config = Llama4TextConfig(**TINY, attention_chunk_size=8)
+    assert "chunked_attention" in config.layer_types
+    if refused:
+        with pytest.raises(NotImplementedError, match="attention_chunk_size"):
+            _check_layer_types(config, max_model_len)
+    else:
+        _check_layer_types(config, max_model_len)
+
+
+@pytest.mark.parametrize(
+    "config, match",
+    [
+        # An encoder run as a decoder.
+        (ElectraConfig(**TINY, is_decoder=True), r"is_decoder=True"),
+        # RobertaLMHead wraps the Linear.
+        (RobertaConfig(**TINY), "nn.Linear"),
+    ],
+    ids=["is_decoder", "lm_head_in_a_head_module"],
+)
+def test_refuses_bert_style_models(config, match):
+    with torch.device("meta"), pytest.raises(NotImplementedError, match=match):
+        TransformersForCausalLM(config, None)
+
+
 def test_rejects_decode_context_parallelism():
     vllm_config = VllmConfig(
         parallel_config=ParallelConfig(
@@ -210,6 +350,16 @@ def test_rejects_decode_context_parallelism():
     with (
         set_current_vllm_config(vllm_config),
         pytest.raises(NotImplementedError, match="decode context parallelism"),
+    ):
+        tiny_llama()
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "fp8_e4m3"])
+def test_rejects_an_fp8_kv_cache(cache_dtype):
+    vllm_config = VllmConfig(cache_config=CacheConfig(cache_dtype=cache_dtype))
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.raises(NotImplementedError, match="FP8 KV cache"),
     ):
         tiny_llama()
 
@@ -265,11 +415,12 @@ def test_passes_the_remote_code_options(monkeypatch):
             return backend.model
 
     model_config = SimpleNamespace(
-        trust_remote_code=True, code_revision="c1", revision=None
+        trust_remote_code=True, code_revision="c1", revision=None, max_model_len=64
     )
     vllm_config = SimpleNamespace(
         model_config=model_config,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     monkeypatch.setattr(backend_module, "AutoModelForCausalLM", FakeAutoModel)
     monkeypatch.setattr(
@@ -293,11 +444,12 @@ def test_builds_the_library_model_when_remote_code_is_not_trusted(monkeypatch):
     config = tiny_llama().config
     config.auto_map = {"AutoModelForCausalLM": "modeling_custom.CustomForCausalLM"}
     model_config = SimpleNamespace(
-        trust_remote_code=False, code_revision=None, revision="v1"
+        trust_remote_code=False, code_revision=None, revision="v1", max_model_len=64
     )
     vllm_config = SimpleNamespace(
         model_config=model_config,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
     monkeypatch.setattr(
         backend_module, "get_current_vllm_config_or_none", lambda: vllm_config

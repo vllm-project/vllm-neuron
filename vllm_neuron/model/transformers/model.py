@@ -68,6 +68,41 @@ def _layer_name(layer_idx: int, kind: str = "self_attn") -> str:
     return f"layers.{layer_idx}.{kind}"
 
 
+def _layer_metadata(module: nn.Module, metadata: dict | None, kind: str) -> dict:
+    """The attention metadata of the layer of ``module``.
+
+    It reaches the module through the kwargs of the model's forward, which some
+    decoder layers do not pass on (e.g. Nemotron's).
+    """
+    if metadata is None:
+        raise NotImplementedError(
+            f"{type(module).__name__} (layer {module.layer_idx}) received no "
+            "attention metadata: its decoder layer does not pass the attention "
+            "kwargs on, which the Transformers backend needs."
+        )
+    return metadata[_layer_name(module.layer_idx, kind)]
+
+
+class _Probe:
+    """The attention metadata of the startup probe forward
+    (``TransformersForCausalLM._check_cache_layers``): each cache layer records
+    its call and the shapes of its key and value, instead of running."""
+
+    def __init__(self):
+        self.calls: list[tuple[int, str, tuple, tuple]] = []
+
+    def attention(self, module, query, key, value) -> tuple[torch.Tensor, None]:
+        self.calls.append(
+            (module.layer_idx, "self_attn", tuple(key.shape), tuple(value.shape))
+        )
+        _, num_heads, num_tokens, _ = query.shape
+        return query.new_zeros(1, num_tokens, num_heads, value.shape[-1]), None
+
+    def conv(self, module, hidden_states) -> torch.Tensor:
+        self.calls.append((module.layer_idx, "conv", (), ()))
+        return hidden_states
+
+
 def _write_kv(
     cache: torch.Tensor,
     states: torch.Tensor,
@@ -167,7 +202,9 @@ def neuron_paged_attention_forward(
 
     Returns the attention output [1, T, Hq, D].
     """
-    meta = neuron_attn_metadata[_layer_name(module.layer_idx)]
+    if isinstance(neuron_attn_metadata, _Probe):
+        return neuron_attn_metadata.attention(module, query, key, value)
+    meta = _layer_metadata(module, neuron_attn_metadata, "self_attn")
     _, num_q_heads, num_tokens, head_dim = query.shape
     if scaling is None:
         scaling = head_dim**-0.5
@@ -319,7 +356,9 @@ class _PagedShortConv(nn.Module):
         neuron_positions: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        meta = neuron_attn_metadata[_layer_name(self.layer_idx, "conv")]
+        if isinstance(neuron_attn_metadata, _Probe):
+            return neuron_attn_metadata.conv(self, hidden_states)
+        meta = _layer_metadata(self, neuron_attn_metadata, "conv")
         b, c, x = self.in_proj(hidden_states[0]).chunk(3, dim=-1)  # [T, W] each
         bx = b * x
         num_tokens, width = bx.shape
@@ -719,7 +758,7 @@ def _shard_lm_head(model: nn.Module, tp_group) -> bool:
     shards as they are. False, and the head stays whole, if the vocabulary
     does not divide by the ranks.
     """
-    head = model.get_output_embeddings()  # an nn.Linear
+    head = model.get_output_embeddings()  # an nn.Linear (checked in __init__)
     if head.out_features % tp_group.world_size:
         return False
     # A tied head gets its own shard of the embedding, which stays whole.
@@ -832,6 +871,33 @@ def _remote_code_kwargs(hf_config: PretrainedConfig) -> dict:
     return {"trust_remote_code": True, "code_revision": code_revision}
 
 
+# The layer types the paged attention (and the paged short conv) serve.
+# Another type (linear attention, CCA, Mamba...) keeps a state that the
+# backend has no cache for.
+_LAYER_TYPES = frozenset({"full_attention", "sliding_attention", "conv"})
+
+
+def _check_layer_types(hf_config: PretrainedConfig, max_model_len: int | None):
+    """Refuse a config whose ``layer_types`` the backend would serve wrongly."""
+    layer_types = set(getattr(hf_config, "layer_types", None) or ())
+    unknown = layer_types - _LAYER_TYPES - {"chunked_attention"}
+    if unknown:
+        raise NotImplementedError(
+            "The Transformers backend cannot serve layer types "
+            f"{sorted(unknown)} of {hf_config.model_type}."
+        )
+    chunk = getattr(hf_config, "attention_chunk_size", None)
+    if "chunked_attention" in layer_types and (
+        max_model_len is None or chunk is None or max_model_len > chunk
+    ):
+        # The paged attention sees the whole context, not the current chunk.
+        raise NotImplementedError(
+            "The Transformers backend serves chunked attention only up to "
+            f"attention_chunk_size ({chunk}); set --max-model-len to at most "
+            f"that (max_model_len={max_model_len})."
+        )
+
+
 class TransformersForCausalLM(nn.Module):
     """A transformers ``*ForCausalLM`` behind the vLLM Neuron runner interface."""
 
@@ -852,6 +918,24 @@ class TransformersForCausalLM(nn.Module):
                     "The Transformers backend does not support decode context "
                     f"parallelism (decode_context_parallel_size={dcp_size})."
                 )
+            cache_dtype = str(vllm_config.cache_config.cache_dtype)
+            if cache_dtype.startswith("fp8"):
+                # The attention writes K/V with a plain cast, and applies no
+                # scale.
+                raise NotImplementedError(
+                    "The Transformers backend does not support an FP8 KV cache "
+                    f"(kv_cache_dtype={cache_dtype!r}); use --kv-cache-dtype auto."
+                )
+        max_model_len = vllm_config.model_config.max_model_len if vllm_config else None
+        _check_layer_types(hf_config, max_model_len)
+        if getattr(hf_config, "is_decoder", False):
+            # An encoder run as a decoder (BERT-style): its output is wrong on
+            # the backend, for example Roberta-style ones number their
+            # positions from pad_token_id + 1.
+            raise NotImplementedError(
+                f"The Transformers backend cannot serve {hf_config.model_type} "
+                "as a decoder (is_decoder=True)."
+            )
         self.config = hf_config
         self.neuron_config = neuron_config
         # Its block size lays out the short-convolution state. The platform
@@ -885,11 +969,22 @@ class TransformersForCausalLM(nn.Module):
                 f"{MIN_TRANSFORMERS_FOR_SHORT_CONVS} (installed: "
                 f"{transformers.__version__})."
             )
+        head = self.model.get_output_embeddings()
+        if not isinstance(head, nn.Linear) or not any(
+            child is head for child in self.model.children()
+        ):
+            # BERT-style models wrap it in a head module (see is_decoder above).
+            raise NotImplementedError(
+                f"The Transformers backend cannot serve {type(self.model).__name__}"
+                ": its output embeddings are not an nn.Linear on the model itself."
+            )
         # The module structure is final from here, before any weight loads:
         # the runner compiles it on the CPU without loading the weights
         # (VLLM_NEURON_CPU_COMPILE).
         _use_paged_short_convs(self.model)
         self.model.eval()
+        # Before the sharding, whose collectives the probe would run.
+        self._check_cache_layers()
         tp_group = _tp_group()
         self._vocab_parallel = False
         if tp_group is not None and tp_group.world_size > 1:
@@ -935,6 +1030,62 @@ class TransformersForCausalLM(nn.Module):
                 f"(0..{num_layers - 1})."
             )
         return layers
+
+    def _check_cache_layers(self) -> None:
+        """Refuse a model whose cache layers do not run as the KV spec says.
+
+        ``_cache_layers`` finds them by name, and ``get_kv_spec`` reads their
+        heads off ``k_proj``. One forward of two tokens, on the meta device
+        under the runner, checks that each calls the attention function (or is
+        a short convolution) once per step, with the KV heads and head size of
+        its ``LayerSpec``: e.g. a linear attention, which keeps its own state,
+        does not call it; an MLA's key and value have different head sizes.
+        """
+        probe = _Probe()
+        device = self.model.get_input_embeddings().weight.device
+        positions = torch.arange(2, device=device)
+        with torch.no_grad():
+            self.model(
+                input_ids=torch.zeros(1, 2, dtype=torch.long, device=device),
+                position_ids=positions.unsqueeze(0),
+                use_cache=False,
+                logits_to_keep=1,
+                neuron_attn_metadata=probe,
+                neuron_positions=positions,
+            )
+        specs = {spec.name: spec for spec in self.get_kv_spec().layers}
+        calls = {}
+        problems = []
+        for layer_idx, kind, key_shape, value_shape in probe.calls:
+            name = _layer_name(layer_idx, kind)
+            calls[name] = calls.get(name, 0) + 1
+            spec = specs.get(name)
+            if spec is None or kind == "conv":
+                continue
+            _, num_kv_heads, _, head_size = key_shape
+            if value_shape != key_shape:
+                problems.append(
+                    f"{name}: key {key_shape} and value {value_shape} differ in "
+                    "shape (e.g. MLA), which the paged KV cache does not support"
+                )
+            elif (num_kv_heads, head_size) != (spec.num_kv_heads, spec.head_size):
+                problems.append(
+                    f"{name}: {num_kv_heads} KV heads of size {head_size}, but "
+                    f"the KV spec has {spec.num_kv_heads} of size {spec.head_size}"
+                )
+        for name in specs:
+            if calls.get(name, 0) != 1:
+                problems.append(
+                    f"{name}: runs the paged attention {calls.get(name, 0)} times "
+                    "a step, not once (e.g. a linear attention, which keeps its "
+                    "own state)"
+                )
+        problems += [f"{name}: has no KV cache" for name in calls if name not in specs]
+        if problems:
+            raise NotImplementedError(
+                f"The Transformers backend cannot serve {type(self.model).__name__}: "
+                + "; ".join(problems)
+            )
 
     def get_kv_spec(self) -> KVSpec:
         text_config = self.config.get_text_config()
