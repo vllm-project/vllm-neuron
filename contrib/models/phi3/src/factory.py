@@ -41,6 +41,31 @@ def _use_llama3_backed(
     return fp8_kv or (num_kv % tp != 0 and tp % num_kv != 0)
 
 
+# The prefill QKV kernel of the SDK 2.34 NKI Library cannot compile a packed FP8
+# KV write once the hidden size reaches this value (Phi-4: 5120). Phi-4-mini
+# (3072) compiles.
+_FP8_KV_MAX_HIDDEN_SIZE = 4096
+
+
+def _check_fp8_kv_supported(config: Phi3Config, neuron_config: NeuronConfig | None) -> None:
+    """Reject an FP8 KV cache for hidden sizes the SDK 2.34 prefill QKV kernel cannot compile."""
+    packed = bool(neuron_config is not None and getattr(neuron_config, "fp8_packed_kv", False))
+    fp8_kv = packed
+    try:
+        from vllm.config import get_current_vllm_config
+
+        fp8_kv = fp8_kv or str(get_current_vllm_config().cache_config.cache_dtype).startswith("fp8")
+    except Exception:  # no vLLM config (tests that build the model directly)
+        pass
+    if fp8_kv and config.hidden_size > _FP8_KV_MAX_HIDDEN_SIZE:
+        raise ValueError(
+            f"An FP8 KV cache is not supported for hidden_size {config.hidden_size} "
+            f"(e.g. Phi-4) on this release: the NKI Library prefill QKV kernel does not "
+            f"compile it (NCC_IBIR229). Use the default BF16 KV cache (drop "
+            f"--kv-cache-dtype and \"fp8_packed_kv\")."
+        )
+
+
 class Phi3ForCausalLM(nn.Module):
     """Factory that validates the config and selects the Phi3 implementation.
 
@@ -142,6 +167,8 @@ class Phi3ForCausalLM(nn.Module):
                         f"{None if factor is None else len(factor)}. It must have "
                         f"rotary_dim / 2 = {half} entries."
                     )
+
+        _check_fp8_kv_supported(config, neuron_config)
 
         # The model has no sliding window attention path. A window that is not
         # smaller than the position range has no effect, so accept it.

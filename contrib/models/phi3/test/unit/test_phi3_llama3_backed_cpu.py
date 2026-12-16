@@ -212,3 +212,18 @@ def test_native_longrope_blend_is_opt_in(monkeypatch):
     cfg = native.Phi3Config.from_configs(hf, None)
     monkeypatch.delenv("PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN", raising=False)
     assert native._longrope_blend(cfg) == 1.0
+
+
+def test_fp8_kv_rejected_for_phi4_hidden_size():
+    """SDK 2.34: an FP8 KV cache is rejected for Phi-4's hidden size, accepted for Phi-4-mini's."""
+    factory = _load_local_src().load("factory")
+
+    class _NC:
+        fp8_packed_kv = True
+
+    phi4 = type("C", (), {"hidden_size": 5120})()
+    mini = type("C", (), {"hidden_size": 3072})()
+    with pytest.raises(ValueError, match="FP8 KV cache is not supported"):
+        factory._check_fp8_kv_supported(phi4, _NC())
+    factory._check_fp8_kv_supported(mini, _NC())
+    factory._check_fp8_kv_supported(phi4, None)

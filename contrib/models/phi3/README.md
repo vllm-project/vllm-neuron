@@ -11,7 +11,7 @@ and the per-feature limits.
 | Implementation | File | Used for |
 |---|---|---|
 | Native | `src/model.py` | Phi-4-mini (and any config whose KV heads divide TP) with a BF16 KV cache |
-| Llama 3-backed | `src/llama3_backed.py` | Phi-4 (10 KV heads at TP 4), any FP8 / packed FP8 KV cache. Reuses the plugin's Llama 3 model and kernels |
+| Llama 3-backed | `src/llama3_backed.py` | Phi-4 (10 KV heads at TP 4) with a BF16 KV cache, and Phi-4-mini with a packed FP8 KV cache. Reuses the plugin's Llama 3 model and kernels |
 
 The factory picks one automatically; `PHI3_IMPL=native` or `PHI3_IMPL=llama3`
 forces it.
@@ -52,20 +52,6 @@ vllm serve microsoft/Phi-4-mini-instruct --tensor-parallel-size 4 \
     --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
         "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [1024, 2048],
         "on_device_sampling_config": {"max_top_k": 32}}}'
-```
-
-Phi-4 with a packed FP8 KV cache and shared KV heads (Llama 3-backed). **Not
-reproducible on the public SDK 2.34 DLAMI yet**: it needs the NKI Library fix
-described under Options.
-
-```bash
-NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.5 PHI3_SHARED_KV=1 \
-vllm serve microsoft/phi-4 --tensor-parallel-size 4 \
-    --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 128 --no-enable-prefix-caching \
-    --kv-cache-dtype fp8_e4m3 \
-    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [128, 256, 512, 1024, 2048],
-        "num_seqs_buckets": [1, 4, 16, 32, 64, 128], "decode_context_length_buckets": [1024, 2048],
-        "fp8_packed_kv": true, "on_device_sampling_config": {"max_top_k": 32}}}'
 ```
 
 Phi-4-mini at 16k context with the LongRoPE scaling:
@@ -163,7 +149,7 @@ full list of `VLLM_NEURON_*` environment variables.
 | Environment variable | Default | Effect |
 |---|---|---|
 | `PHI3_IMPL` | auto | `native` or `llama3` forces the implementation |
-| `PHI3_SHARED_KV=1` | off | Llama 3-backed only. When KV heads do not divide TP (Phi-4 at TP 4), each rank keeps only the KV heads its Q heads use (3 per rank, adjacent ranks share one) instead of replicating 10 -> 20. Same weight bytes, 40 % less KV cache per token |
+| `PHI3_SHARED_KV=1` | off | Llama 3-backed only. When KV heads do not divide TP (Phi-4 at TP 4), each rank keeps only the KV heads its Q heads use (3 per rank, adjacent ranks share one) instead of replicating 10 -> 20. Same weight bytes, 40 % less KV cache per token (BF16 KV on SDK 2.34) |
 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` | off | LongRoPE checkpoints (Phi-4-mini) at `max_model_len` > 4096: scale the long RoPE factors to the served context, `f = 1 + a (long - 1)`, `a = (max_model_len / 4096 - 1) / 31`, instead of the full 128k set. Recovers most of the short-prompt accuracy (GSM8K) that the long factors cost |
 
 On trn2.3xlarge (no EFA) set `NEURON_SKIP_EFA_AFFINITY=1`; without it the
@@ -171,14 +157,10 @@ workers stop at start-up with `No EFA device found`. The TP 4 commands assume
 LNC 2 (`NEURON_LOGICAL_NC_CONFIG=2`); vLLM Neuron 0.32 defaults to LNC 1, where
 Phi-4 fails warmup with `Allocation Failure`.
 
-**Known limitation (SDK 2.34):** a packed FP8 KV cache (`--kv-cache-dtype
-fp8_e4m3`, `"fp8_packed_kv": true`) for **Phi-4** fails to compile with the NKI
-Library in the SDK 2.34 DLAMI (`NCC_IBIR229 State buffer allocation failed`).
-The prefill QKV kernel (`nkilib/core/qkv/qkv_cte.py`) does not count the
-scratch of its packed FP8 K/V write in its SBUF plan. A fix for the NKI Library
-has been submitted. The packed FP8 row in the validation table used the NKI
-Library with that fix. Phi-4 with a BF16 KV cache, and Phi-4-mini with any KV
-cache, do not need it.
+**Phi-4 KV cache:** on SDK 2.34, Phi-4 runs with a BF16 KV cache. The factory
+rejects an FP8 KV cache for Phi-4 with a clear error, because the SDK 2.34 NKI
+Library cannot compile its prefill QKV kernel for that configuration
+(`NCC_IBIR229`). Phi-4-mini supports the packed FP8 KV cache.
 
 ## Compatibility Matrix
 
@@ -318,13 +300,6 @@ GSM8K: first 400 test questions, chat template, greedy, 768 max new tokens,
 | Phi-4-mini | native | 16384 | BF16 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1` | **91.25 %** | 9/9 | | | |
 | Phi-4-mini | Llama 3-backed | 16384 | packed FP8 | `PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1`, 8k prefill segment | **93.0 %** | 9/9 | | | |
 | Phi-4 | Llama 3-backed | 4096 | BF16 | | 96.5 % | | 801 | 842 | 15.5 ms |
-| Phi-4 | Llama 3-backed | 4096 | packed FP8 (NKI Library fix\*) | `PHI3_SHARED_KV=1` | 97.0 % | | 1,389 | 1,868 | 14.4 ms |
-
-\* **Not reproducible on the public SDK 2.34 DLAMI yet.** This row used the NKI
-Library with a prefill QKV kernel fix that is not in a public release (see the
-known limitation under Options). On the public DLAMI, Phi-4 with a packed FP8 KV
-cache fails to compile with `NCC_IBIR229`; use a BF16 KV cache until the fix
-ships.
 
 At `max_model_len` > 4096 the LongRoPE long factors apply to every position
 (see `src/README.md`); that costs about 6 points of GSM8K on short prompts

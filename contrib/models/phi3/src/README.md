@@ -90,7 +90,9 @@ divide TP (Phi-4: 10 KV heads at TP 4), with an FP8 KV cache, or with
   at TP 4, adjacent ranks share one) and pads Q to 4 per KV head with zero Q
   rows and zero O columns.
 - Everything the Llama 3 path supports applies, including the packed FP8 KV
-  cache (`"fp8_packed_kv": true`).
+  cache (`"fp8_packed_kv": true`) for Phi-4-mini. On SDK 2.34 the factory
+  rejects an FP8 KV cache for Phi-4 (its prefill QKV kernel does not compile
+  for that shape with the SDK 2.34 NKI Library).
 
 ## Limits
 
