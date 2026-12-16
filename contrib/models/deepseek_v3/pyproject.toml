@@ -1,0 +1,24 @@
+# Installs this folder's src/ as the ``deepseek_v3_neuron`` package and
+# registers DeepseekV3ForCausalLM with vLLM in every process (front end,
+# engine core, Neuron workers) through a general-plugin entry point:
+#     pip install -e contrib/models/deepseek_v3
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-deepseek-v3"
+version = "0.1.0"
+description = "DeepseekV3ForCausalLM (DeepSeek-V3 architecture) contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name, so a clash silently drops one of them.
+[project.entry-points."vllm.general_plugins"]
+deepseek_v3_neuron = "deepseek_v3_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"deepseek_v3_neuron" = "src"}
+packages = ["deepseek_v3_neuron"]
