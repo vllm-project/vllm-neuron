@@ -209,6 +209,42 @@ def test_segmented_prefill():
     torch.testing.assert_close(logits[0], expected[10], rtol=1e-4, atol=1e-4)
 
 
+@torch.no_grad()
+def test_prefix_cached_blocks_hold_their_conv_state():
+    """A sequence that reuses another's full blocks (prefix caching) starts after
+    them, so it reads the conv state of their last positions."""
+    reference = reference_model(tiny_config())
+    backend = backend_model(reference)
+    torch.manual_seed(3)
+    shared, ids_a = 2 * BLOCK_SIZE, torch.randint(0, 96, (10,))
+    # A prefills in one step, ending mid-block, past the blocks B will share.
+    blocks_a = [4, 8, 1]
+    step(
+        backend,
+        ids_a,
+        torch.arange(10),
+        slots(blocks_a, 0, 10),
+        torch.tensor([blocks_a]),
+        10,
+        [9],
+    )
+    # B shares A's first two blocks and goes on with tokens of its own.
+    ids_b = torch.cat([ids_a[:shared], torch.randint(0, 96, (4,))])
+    expected = reference(ids_b[None]).logits[0]
+    blocks_b = [4, 8, 2]
+    logits = step(
+        backend,
+        ids_b[shared:],
+        torch.arange(shared, 12),
+        slots(blocks_b, shared, 4),
+        torch.tensor([blocks_b]),
+        4,
+        list(range(4)),
+        kv_segment_size=8,
+    )
+    torch.testing.assert_close(logits, expected[shared:], rtol=1e-4, atol=1e-4)
+
+
 def test_conv_cache_keeps_kernel_size_minus_one_inputs_per_block():
     backend = backend_model(reference_model(tiny_config()))
     conv_layers = [layer for layer in backend.get_kv_spec().layers if layer.key_only]

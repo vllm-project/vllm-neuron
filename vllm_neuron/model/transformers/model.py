@@ -284,12 +284,14 @@ class _PagedShortConv(nn.Module):
     that holds ``p``. That is ``(kernel_size - 1) / block_size`` of the memory
     of a cache with one entry per token.
 
-    A step writes the last ``kernel_size - 1`` tokens of each sequence. Each
-    token takes its window (its predecessors and itself) from the step's own
-    tokens, and reads from the cache only the positions before the step. Those
-    are the last positions the sequence wrote, so no later position of their
-    block has replaced them. Prefill, segmented prefill and batched decode all
-    take this one path.
+    A step writes the last ``kernel_size - 1`` tokens of each sequence, which
+    its next step reads, and the last ``kernel_size - 1`` positions of each
+    block, which a sequence that reuses the full block through the prefix cache
+    reads. Each token takes its window (its predecessors and itself) from the
+    step's own tokens, and reads from the cache only the positions before the
+    step. Those are the last positions written to their block, so no later
+    position has replaced them. Prefill, segmented prefill and batched decode
+    all take this one path.
     """
 
     def __init__(self, short_conv: nn.Module):
@@ -359,26 +361,26 @@ class _PagedShortConv(nn.Module):
         if self.conv.bias is not None:
             out = out + self.conv.bias.float()
 
-        # After the reads, write the last num_entries real tokens of each
-        # sequence, straight into the cache: a write through the view would
-        # copy the whole cache back. The runner pads after the real tokens,
-        # with the null block 0 (or slot -1); a sequence with fewer real tokens
-        # sends the missing writes to the null block.
+        # After the reads, write straight into the cache (a write through the
+        # view would copy the whole cache back) each real token that is among
+        # the last num_entries of its sequence or of its block. Where both
+        # are in one block, the block's are among the sequence's, so no two
+        # writes take one entry. One write per token keeps the shape static:
+        # the others, and the padding the runner appends after the real tokens
+        # (the null block 0, or slot -1), go to slot -1.
         num_seqs = num_tokens // seq_len
         real = (slot_mapping >= block_size) & (slot_mapping < num_blocks * block_size)
         num_real = real.view(num_seqs, seq_len).sum(-1, keepdim=True)
-        local = num_real - 1 - torch.arange(num_entries, device=bx.device)  # [S, E]
-        first = torch.arange(num_seqs, device=bx.device).unsqueeze(-1) * seq_len
-        tokens = (first + local.clamp(min=0)).reshape(-1)
-        slots = torch.where(
-            (local >= 0).reshape(-1), slot_mapping.index_select(0, tokens), -1
-        )
+        local = torch.arange(seq_len, device=bx.device)
+        last_of_seq = (local >= num_real - num_entries).reshape(-1)
+        last_of_block = positions % block_size >= block_size - num_entries
+        slots = torch.where(real & (last_of_seq | last_of_block), slot_mapping, -1)
         blocks, _ = paged_slot_indices(slots, block_size, num_blocks)
-        entry = positions.index_select(0, tokens) % num_entries
+        entry = positions % num_entries
         row_offsets = torch.arange(rows, device=bx.device)
         _write_kv(
             cache,
-            bx.index_select(0, tokens).reshape(1, 1, -1, row_width),
+            bx.reshape(1, 1, -1, row_width),
             blocks.to(torch.long).repeat_interleave(rows),
             ((entry * rows).unsqueeze(-1) + row_offsets).reshape(-1),
         )
