@@ -11,10 +11,12 @@ import copy
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 from test_transformers_backend_hybrid import SHORT_CONVS_SUPPORTED
 from test_transformers_backend_tp import _ThreadGroup
 from transformers import (
+    ApertusConfig,
     AutoModelForCausalLM,
     Lfm2MoeConfig,
     LlamaConfig,
@@ -29,6 +31,8 @@ from vllm_neuron.model.transformers.model import (
     _shard_for_tensor_parallel,
     _shard_lm_head,
 )
+from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
 
 COMMON = {
     "vocab_size": 96,
@@ -52,6 +56,7 @@ LFM2_MOE = {
 SHARDED = {
     "llama": True,
     "olmo2": True,
+    "apertus": True,
     "mixtral": False,
     "lfm2_moe": False,
     "lfm2_moe_fused": True,
@@ -61,6 +66,8 @@ CONFIGS = {
     "llama": lambda: LlamaConfig(**COMMON, tie_word_embeddings=True),
     # q/k/v gathered (colwise_gather_output), o_proj replicated.
     "olmo2": lambda: Olmo2Config(**COMMON),
+    # 0-dim persistent buffers (the xIELU activation's beta and eps).
+    "apertus": lambda: ApertusConfig(**COMMON),
     # Experts sharded and wrapped in an all-reduce; a checkpoint of per-expert
     # weights that transformers converts when it loads it.
     "mixtral": lambda: MixtralConfig(
@@ -161,3 +168,14 @@ def test_loads_each_rank_into_the_structure_built_on_meta(
                 torch.testing.assert_close(
                     head, embed[rank * shard : (rank + 1) * shard], rtol=0, atol=0
                 )
+
+
+def test_reads_0_dim_tensors(tmp_path):
+    scalar = torch.tensor(1.5, dtype=torch.bfloat16)
+    save_file({"scalar": scalar}, tmp_path / "model.safetensors")
+    # A persistent buffer, read whole.
+    assert SafetensorsCheckpoint(str(tmp_path)).get_tensor("scalar").equal(scalar)
+    # A parameter with no sharding, read by the default weight loader.
+    with safe_open(tmp_path / "model.safetensors", framework="pt") as f:
+        loaded = SafetensorsWeightLoader().load([f.get_slice("scalar")], rank=0)
+    assert loaded.equal(scalar)

@@ -1259,7 +1259,7 @@ class TransformersForCausalLM(nn.Module):
             if checkpoint.is_dummy:
                 state[name] = torch.zeros_like(buffer, device="cpu")
             else:
-                state[name] = checkpoint._get_slice(keys[name])[:].to(buffer.dtype)
+                state[name] = checkpoint.get_tensor(keys[name]).to(buffer.dtype)
         self.model.load_state_dict(state, strict=False, assign=True)
         self._tie_weights()
         return True
