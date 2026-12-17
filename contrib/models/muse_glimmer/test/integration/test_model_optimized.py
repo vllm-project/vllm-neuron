@@ -165,7 +165,8 @@ def llm():
             },
             "encoder_neuron_config": {
                 "encoder_attention_block_size": 4096,
-                "num_encoder_input_buckets": [4096],
+                # Up to 2048 merged tokens per item: the 16-frame test video needs 1152.
+                "num_encoder_input_buckets": [4096, 8192],
                 "encoder_cache_num_blocks": 8193,
                 "tp_size": 4,
             },

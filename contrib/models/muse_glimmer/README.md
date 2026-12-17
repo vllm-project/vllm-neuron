@@ -156,17 +156,17 @@ The first start compiles about 45 minutes of graphs (cold cache). Results with t
 
 | Metric | Result |
 |---|---|
-| Single-stream TPOT | 18.5 ms |
-| TTFT at 1k / 4k / 8k prompt tokens | 116 / 425 / 844 ms |
-| 128 in / 128 out, output tok/s at concurrency 32 / 64 | 747 / **766** |
-| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 | 941 / **951** |
-| GSM8K (200 questions, chat, greedy) | 92.0 % |
+| Single-stream TPOT | 18.6 ms |
+| TTFT at 1k / 4k / 8k prompt tokens | 126 / 462 / 913 ms |
+| 128 in / 128 out, output tok/s at concurrency 32 / 64 / 128 | 761 / **772** / 754 |
+| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 / 128 | 938 / **949** / 929 |
+| GSM8K (200 questions, chat, greedy) | 92.5 % |
 
 No request failed in any run.
 
 **`--disable-hybrid-kv-cache-manager`** gives every layer one full-attention KV group, so the sliding-window and global layers no longer share pooled buffers with operands of different shapes. That makes each decode step faster and lets the in-kernel KV write update the cache in place. It does not reduce KV memory for the sliding-window layers, which vLLM Neuron 0.32 does not do for this model anyway.
 
-**Accuracy against HF transformers BF16** (66 prompts: 43 text, 17 image, 6 video; 16 greedy tokens each): the first generated token is equal on all 66 prompts, and all 16 tokens are equal on 61. The divergences are near-ties (HF's top two logits within the FP8 noise). FP8 is close to BF16 but not identical; run a task-level eval before relying on it.
+**Accuracy against HF transformers BF16** (66 prompts: 43 text, 17 image, 6 video; 16 greedy tokens each): the first generated token is equal on all 66 prompts, and all 16 tokens are equal on 58. All 8 divergences are near-ties (HF's top two logits within the FP8 noise). FP8 is close to BF16 but not identical; run a task-level eval before relying on it.
 
 **FP8 KV cache.** K is stored after the weight-less Q/K norm, so it is bounded by `sqrt(head_dim)` and uses an analytic scale. V needs per-layer scales: a JSON with `{"head_dim": 128, "layers": [{"v_absmax": ...}, ...]}`, one entry per layer, measured from a calibration run of the BF16 model. With `--kv-cache-dtype fp8`:
 
@@ -190,7 +190,11 @@ python contrib/models/muse_glimmer/tools/calibrate_kv_scales.py \
 
 ### Video
 
-The optimized processor and vision encoder support video. The command above sets `"video": 0`; set `"video": 1` in `--limit-mm-per-prompt` to accept videos. Video was checked on CPU with a tiny model (matches HF) and on Trn2 in the 66-prompt comparison above (6 video prompts).
+The optimized processor and vision encoder support video. The command above sets `"video": 0`. To accept videos:
+- set `"video": 1` in `--limit-mm-per-prompt`;
+- make the largest `num_encoder_input_buckets` entry hold the largest video, in patches. The processor samples 2 frames per second (at most 96 frames, `num_frames`), pairs them into temporal groups of 2, and each group is up to 144 merged tokens (576 patches). An 8-second clip is 8 groups = 1152 merged tokens = 4608 patches. Add 8192 (up to 14 groups, 28 frames) to the bucket list, as the integration test does, and keep the video's tokens within `--max-model-len`. To cap longer videos, pass `--mm-processor-kwargs '{"max_image_tokens": 1024, "num_frames": 28}'`.
+
+Video was checked on CPU with a tiny model (matches HF) and on Trn2 in the 66-prompt comparison above (6 video prompts).
 
 ### Switches
 
