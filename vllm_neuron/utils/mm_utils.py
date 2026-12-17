@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
+    from vllm.config import ModelConfig
     from vllm.multimodal.inputs import MultiModalKwargsItem
 
     from vllm_neuron.model.neuron_config import EncoderNeuronConfig
@@ -319,3 +320,70 @@ def get_placeholder_is_embed(
             hf_config, modality, placeholder_token_ids
         )
     return None
+
+
+def resolve_pixel_norm(
+    model_config: ModelConfig | None,
+) -> tuple[list[float], list[float]] | None:
+    """Return the per-channel scale and shift of the on-device pixel normalization.
+
+    With ``mm_device_do_normalize`` on, the processor skips rescale and normalize
+    and sends raw ``uint8`` pixels. The vision encoder then computes
+    ``pixels * scale[c] + shift[c]``, with ``scale = rescale_factor / image_std``
+    and ``shift = -image_mean / image_std``. The upstream helper reads these
+    values from the processor config, so the device result agrees with the
+    host result of upstream vLLM. A processor that has no rescale and no
+    normalize gives scale 1 and shift 0: the encoder still casts the raw pixels.
+
+    Args:
+        model_config: The vLLM model config, or None.
+
+    Returns:
+        ``(scale, shift)``, one value for each image channel. None when
+        ``mm_device_do_normalize`` is off: the processor normalizes on the host.
+
+    Example:
+        >>> resolve_pixel_norm(None) is None
+        True
+    """
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if not getattr(mm_config, "mm_device_do_normalize", False):
+        return None
+    # A private upstream helper. It is the source that upstream FusedMMInputNorm
+    # uses, so the two paths read the same processor fields.
+    from vllm.model_executor.layers.fusion.mm_input_norm import _load_norm_params
+
+    import torch
+
+    params = _load_norm_params(model_config)
+    # Compute in fp32, as FusedMMInputNorm does, so the values match bit for bit.
+    mean = torch.tensor(params.image_mean, dtype=torch.float32, device="cpu")
+    std = torch.tensor(params.image_std, dtype=torch.float32, device="cpu")
+    scale = (params.rescale_factor / std).tolist()
+    shift = (-mean / std).tolist()
+    return scale, shift
+
+
+def set_pixel_norm(
+    encoder_neuron_config: EncoderNeuronConfig, model_config: ModelConfig | None
+) -> None:
+    """Set the on-device pixel normalization fields of an encoder config.
+
+    Call this on each runner after ``set_construction_role``. The vision encoder
+    reads ``pixel_norm_scale`` and ``pixel_norm_shift`` when the model builds.
+
+    Args:
+        encoder_neuron_config: The encoder config to update.
+        model_config: The vLLM model config, or None.
+
+    Example:
+        >>> from vllm_neuron.model.neuron_config import EncoderNeuronConfig
+        >>> cfg = EncoderNeuronConfig()
+        >>> set_pixel_norm(cfg, None)
+        >>> cfg.pixel_norm_scale is None
+        True
+    """
+    norm = resolve_pixel_norm(model_config)
+    scale, shift = norm if norm is not None else (None, None)
+    encoder_neuron_config.pixel_norm_scale = scale
+    encoder_neuron_config.pixel_norm_shift = shift

@@ -144,6 +144,12 @@ def _init_backend():
     if envs.VLLM_NEURON_CPU_MODE:
         if os.environ.get("NKI_SIMULATOR") == "1":
             os.environ.setdefault("NKI_PRECISE_FP", "1")
+        # Runs at plugin import, so it reaches every process: pytest, forked and spawned workers, vllm serve.
+        # TODO: remove with VLLM_NEURON_CPU_DISABLE_ONEDNN when the image moves to torch 2.14.
+        if envs.VLLM_NEURON_CPU_DISABLE_ONEDNN:
+            import torch
+
+            torch.backends.mkldnn.enabled = False
 
     if envs.VLLM_NEURON_CPU_MODE and _is_cpu_compile():
         raise RuntimeError(

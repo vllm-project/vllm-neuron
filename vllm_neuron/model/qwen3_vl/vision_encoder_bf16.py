@@ -692,11 +692,42 @@ class Qwen3VLVisionModel(nn.Module):
             patch_size, temporal_patch_size, in_channels,
             spatial_merge_size, deepstack_visual_indexes.
         dtype: Weight dtype. Default: torch.bfloat16.
+        pixel_norm: Optional per-channel ``(scale, shift)`` of the on-device
+            pixel normalization. None (default): ``pixel_values`` holds
+            normalized pixels in ``dtype``. A pair: ``pixel_values`` holds raw
+            ``uint8`` pixels, and the forward computes
+            ``pixels * scale[c] + shift[c]`` in fp32 before the patch embedding.
     """
 
-    def __init__(self, config, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        config,
+        dtype: torch.dtype = torch.bfloat16,
+        pixel_norm: tuple[list[float], list[float]] | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
+        self.dtype = dtype
+        # On-device pixel normalization. Make the buffers on the CPU, because
+        # the model builds on the meta device. The model moves them to the
+        # device with the weights. A None buffer turns the normalization off.
+        scale = shift = None
+        if pixel_norm is not None:
+            scale_values, shift_values = pixel_norm
+            if (
+                len(scale_values) != config.in_channels
+                or len(shift_values) != config.in_channels
+            ):
+                raise ValueError(
+                    f"The pixel normalization has {len(scale_values)} scale values "
+                    f"and {len(shift_values)} shift values. The vision encoder has "
+                    f"{config.in_channels} input channels. Use one value for "
+                    f"each channel."
+                )
+            scale = torch.tensor(scale_values, dtype=torch.float32, device="cpu")
+            shift = torch.tensor(shift_values, dtype=torch.float32, device="cpu")
+        self.register_buffer("pixel_norm_scale", scale, persistent=False)
+        self.register_buffer("pixel_norm_shift", shift, persistent=False)
         self.deepstack_visual_indexes = (
             getattr(config, "deepstack_visual_indexes", None) or []
         )
@@ -754,6 +785,31 @@ class Qwen3VLVisionModel(nn.Module):
             ]
         )
 
+    def normalize_pixels(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Apply the on-device pixel normalization, or return the input unchanged.
+
+        Each row of ``patch_dim`` values is channel-major: ``C`` runs of
+        ``temporal_patch_size * patch_size**2`` values. This is the processor
+        layout and the Conv3d input layout of the patch embedding.
+
+        Args:
+            pixel_values: ``[..., patch_dim]``. Raw ``uint8`` pixels when the
+                normalization is on, else normalized pixels.
+
+        Returns:
+            Normalized pixels in the weight dtype, same shape as the input.
+        """
+        if self.pixel_norm_scale is None:
+            return pixel_values
+        channels = self.pixel_norm_scale.shape[0]
+        *lead, patch_dim = pixel_values.shape
+        x = pixel_values.reshape(*lead, channels, patch_dim // channels)
+        # The fp32 buffers promote the uint8 input, so the math runs in fp32.
+        x = x * self.pixel_norm_scale.unsqueeze(-1) + self.pixel_norm_shift.unsqueeze(
+            -1
+        )
+        return x.reshape(*lead, patch_dim).to(self.dtype)
+
     def forward(
         self,
         pixel_values: torch.Tensor,
@@ -776,7 +832,8 @@ class Qwen3VLVisionModel(nn.Module):
         buffer at positions specified by write_indices via index_put_.
 
         Args:
-            pixel_values: ``[num_blocks, block_size, patch_dim]``
+            pixel_values: ``[num_blocks, block_size, patch_dim]``. Raw
+                ``uint8`` pixels with on-device normalization, else bf16.
             pos_emb_idx: ``[4, num_blocks, block_size]`` int32
             pos_emb_weight: ``[4, num_blocks, block_size]`` bf16
             cos: ``[num_blocks, block_size, head_dim]``
@@ -818,6 +875,10 @@ class Qwen3VLVisionModel(nn.Module):
             sin = sin.index_select(0, dp_indices)
             bound_min = bound_min.index_select(0, dp_indices)
             bound_max = bound_max.index_select(0, dp_indices)
+
+        # Normalize raw uint8 pixels on the device, before the sequence pad.
+        # The pad rows then stay zero, as with host-normalized pixels.
+        pixel_values = self.normalize_pixels(pixel_values)
 
         # Pad the attention sequence dim up to a multiple of _ATTN_SEQ_ALIGN (see
         # the constant for why). Pad rows carry bound_min == bound_max == 0 so

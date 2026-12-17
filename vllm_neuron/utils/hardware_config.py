@@ -94,6 +94,16 @@ _INSTANCE_CONFIGS: dict[str, InstanceConfig] = {
             "0000:8d:00.0",  # ND 15
         ),
     ),
+    "trn3e": InstanceConfig(
+        instance_family="trn3e",
+        max_neuron_devices=4,
+        efa_bdf_mapping=(
+            "0000:61:00.0",  # ND 0
+            "0000:48:00.0",  # ND 1
+            "0000:58:00.0",  # ND 2
+            "0000:50:00.0",  # ND 3
+        ),
+    ),
 }
 
 
@@ -105,13 +115,23 @@ def get_instance_family() -> str:
       1. If ``VLLM_NEURON_EFA_INSTANCE_FAMILY`` is set, its value is returned.
       2. Otherwise the family is read from
          ``/sys/devices/virtual/dmi/id/product_name`` and mapped by prefix:
-         any ``trn3*`` resolves to ``"trn3pds"`` and any ``trn2*`` to ``"trn2"``.
+         ``trn3e*`` resolves to ``"trn3e"``, each other ``trn3*``
+         (for example ``trn3.48xlarge``) to ``"trn3pds"``, and any ``trn2*``
+         to ``"trn2"``.
 
     Returns:
-        str: Instance family (e.g., "trn2", "trn3pd", "trn3pds")
+        str: Instance family (e.g., "trn2", "trn3pd", "trn3pds", "trn3e")
 
     Raises:
         RuntimeError: If the instance family cannot be determined
+
+    Examples:
+        >>> # On a host with the product name "trn3en.24xlarge":
+        >>> get_instance_family()  # doctest: +SKIP
+        'trn3e'
+        >>> # On a host with the product name "trn3.48xlarge":
+        >>> get_instance_family()  # doctest: +SKIP
+        'trn3pds'
     """
     # Env var access goes through envs (see vllm_neuron/envs.py); imported
     # lazily so hardware_config stays importable without the full package.
@@ -130,6 +150,9 @@ def get_instance_family() -> str:
 
     # Extract family from "trn2.48xlarge" -> "trn2", then default by prefix.
     family = product_name.split(".")[0]
+    # Check trn3e before trn3, because each trn3e* name also starts with "trn3".
+    if family.startswith("trn3e"):
+        return "trn3e"
     if family.startswith("trn3"):
         return "trn3pds"
     if family.startswith("trn2"):

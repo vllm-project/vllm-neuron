@@ -19,11 +19,7 @@ fastapi[standard]>=0.115.0,<0.137
 # Ceiling only: the floor comes transitively from vllm's own requirement.
 # Majors break silently (v4->v5 moved rope config keys -> garbage logits,
 # see #2164), so block the next one from being resolved in unreviewed.
-# Pinned below 5.18.0: 5.18.0 and later make the HF image processor about 20%
-# slower on the host (huggingface/transformers#50100, caused by #48897).
-# Remove the pin when an upstream release fixes it. transformers 5.17 needs
-# huggingface_hub<2.0, so pip also installs a 1.x huggingface_hub.
-transformers<5.18.0
+transformers<6.0.0
 
 # Prometheus metrics
 prometheus_client

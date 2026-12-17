@@ -5,6 +5,7 @@ import threading
 import torch
 import concurrent
 import queue
+import socket
 import time
 from abc import ABC, abstractmethod
 from typing import NamedTuple, TYPE_CHECKING
@@ -190,7 +191,7 @@ class SafetensorsCheckpoint:
     This class supports both local and HuggingFace-backed checkpoints.
 
     Provides efficient pipelined weight loading in a multi-process environment:
-        1. Load checkpoint into OS page cache (each rank loads a portion of files)
+        1. Load checkpoint into OS page cache (the ranks on each host share the files)
         2. Apply weight transformations (sharding, fusion, etc.) via SafetensorsWeightLoader
         3. Transfer processed tensors from CPU to device
 
@@ -217,6 +218,9 @@ class SafetensorsCheckpoint:
         # Populated lazily as files from checkpoint are loaded into OS page cache
         self._tensor_name_to_file = {}
         self._open_safetensor_files = {}
+        # Names the page cache keys in the store, so that each checkpoint has
+        # its own keys.
+        self._checkpoint_id = model_name_or_path
 
         self.is_dummy = _dummy_load_format_selected()
         if self.is_dummy:
@@ -448,7 +452,7 @@ class SafetensorsCheckpoint:
                 for file_name in self._safetensor_file_names:
                     if file_name in processed_files:
                         continue
-                    if cached_files_store.check([file_name]):
+                    if cached_files_store.check([self._page_cache_done_key(file_name)]):
                         processed_files.add(file_name)
 
                         # Update tensor-to-file mapping for this file
@@ -586,6 +590,47 @@ class SafetensorsCheckpoint:
         )
         return CheckpointLoadResult(state_dict, [], [])
 
+    def _page_cache_key(self, kind: str, file_name: str) -> str:
+        """Return the store key of one checkpoint file on this host.
+
+        The page cache belongs to one host, so the key contains the host name.
+        A rank on another host, or another checkpoint, has other keys. Each
+        rank of the world uses the same store, so the key does not depend on
+        the rank.
+
+        Args:
+            kind: ``"claim"`` for the key that selects the rank that reads the
+                file, or ``"done"`` for the key that tells that the file is in
+                the page cache of this host.
+            file_name: The name of the checkpoint file.
+
+        Returns:
+            The store key.
+
+        Example:
+            >>> ckpt._page_cache_key("done", "model.safetensors")  # doctest: +SKIP
+            'vllm_neuron/page_cache/host-a//path/to/model/done/model.safetensors'
+        """
+        return (
+            f"vllm_neuron/page_cache/{socket.gethostname()}/"
+            f"{self._checkpoint_id}/{kind}/{file_name}"
+        )
+
+    def _page_cache_done_key(self, file_name: str) -> str:
+        """Return the store key that tells that a file is in the page cache.
+
+        Args:
+            file_name: The name of the checkpoint file.
+
+        Returns:
+            The ``"done"`` key of the file on this host.
+
+        Example:
+            >>> ckpt._page_cache_done_key("model.safetensors")  # doctest: +SKIP
+            'vllm_neuron/page_cache/host-a//path/to/model/done/model.safetensors'
+        """
+        return self._page_cache_key("done", file_name)
+
     def _load_to_page_cache(
         self,
         rank: int,
@@ -594,21 +639,30 @@ class SafetensorsCheckpoint:
         shutdown_event: threading.Event,
     ) -> None:
         """
-        Loads this rank's portion of checkpoint files into the OS page cache.
+        Loads checkpoint files into the OS page cache of this host.
 
         Preloading into the page cache significantly reduces latency when reading non-contiguous
         tensor shards, as the data is already in RAM rather than requiring strided disk I/O which
-        is very slow. Files are distributed across ranks using round-robin (idx % world_size == rank).
+        is very slow.
+
+        The page cache belongs to one host. The ranks on one host share the
+        files: for each file, the first rank that claims it in the store reads
+        it and then marks it as done for this host. Each host reads each file
+        one time. A TP group that spans hosts thus warms the page cache of each
+        host, not only of the host of the low ranks. Each rank starts at file
+        ``rank % num_files``, so that the ranks claim different files first.
 
         Args:
-            rank: Current process rank in distributed setup (0-indexed). Determines which
-                subset of files this process will cache.
-            world_size: Total number of processes in the distributed job. Files are
-                distributed across ranks via round-robin.
+            rank: Current process rank in distributed setup (0-indexed). Sets the
+                first file that this rank tries to claim.
+            world_size: Total number of processes in the distributed job.
             cached_files_store: Distributed key-value store (e.g., torch.distributed.Store)
-                to track which files have been successfully cached. Keys are file names,
-                values are local file paths.
+                to claim the files and to track which files are in the page
+                cache of each host.
             shutdown_event: Event to signal early termination if an error occurs elsewhere.
+
+        Example:
+            >>> ckpt._load_to_page_cache(0, 8, store, threading.Event())  # doctest: +SKIP
         """
         import time
 
@@ -618,24 +672,30 @@ class SafetensorsCheckpoint:
         cached_files = []
 
         try:
-            # Load all files into OS page cache
-            for idx, file_name in enumerate(self._source.get_file_names()):
+            file_names = self._source.get_file_names()
+            num_files = len(file_names)
+            for i in range(num_files):
                 if shutdown_event.is_set():
                     return
 
-                if idx % world_size == rank:
-                    # Download the file if needed, then get the local path.
-                    self._source.download_file(file_name)
-                    file_path = self._source.get_file_path(file_name)
+                file_name = file_names[(rank + i) % num_files]
+                # The first rank of this host that claims the file reads it.
+                claim_key = self._page_cache_key("claim", file_name)
+                if cached_files_store.add(claim_key, 1) != 1:
+                    continue
 
-                    # Read the file into the OS page cache with retries.
-                    # A shutdown signal during a retry stops this rank early.
-                    if not self._read_file_into_page_cache(file_path, shutdown_event):
-                        return
+                # Download the file if needed, then get the local path.
+                self._source.download_file(file_name)
+                file_path = self._source.get_file_path(file_name)
 
-                    # Add to distributed store so other threads/processes know this file is ready
-                    cached_files_store.add(file_name, 1)
-                    cached_files.append(file_name)
+                # Read the file into the OS page cache with retries.
+                # A shutdown signal during a retry stops this rank early.
+                if not self._read_file_into_page_cache(file_path, shutdown_event):
+                    return
+
+                # Mark the file as done on this host, for the ranks that wait.
+                cached_files_store.add(self._page_cache_done_key(file_name), 1)
+                cached_files.append(file_name)
 
         except Exception as e:
             logger.error(f"Error in _load_to_page_cache(): {e}")

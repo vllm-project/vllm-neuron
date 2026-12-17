@@ -1,6 +1,6 @@
 torch
 numpy
-transformers>=5.5.1,<5.18.0
+transformers>=5.5.1,<6.0.0
 sentence-transformers
 sentencepiece
 pytest<8

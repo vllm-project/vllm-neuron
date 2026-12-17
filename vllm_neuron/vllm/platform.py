@@ -383,6 +383,12 @@ class NeuronPlatform(Platform):
     # checkpoint format, so pointing at an MXFP8 checkpoint WITHOUT selecting
     # this path still fails loud.
     _cpu_dequant_quantizations: frozenset[str] = frozenset({"mxfp8"})
+    # The vision encoders of these architectures normalize the pixels on the
+    # device, so they keep mm_device_do_normalize on. The processor then sends
+    # raw uint8 pixels. Other architectures turn the flag off.
+    _device_normalize_architectures: frozenset[str] = frozenset(
+        {"Qwen3VLForConditionalGeneration"}
+    )
     device_control_env_var: str = "NEURON_VISIBLE_DEVICES"
     _device_count: int = -1
     _termination_timeout_patched: bool = False
@@ -1740,14 +1746,24 @@ class NeuronPlatform(Platform):
 
         # ModelConfig resolves mm_device_do_normalize from the upstream model class,
         # because the Neuron classes register only in the worker. When it is on, the
-        # processor skips rescale and normalize and leaves both to the model's vision
-        # tower. Neuron vision encoders take normalized pixels, so the processor must
-        # keep doing both.
+        # processor skips rescale and normalize and sends raw uint8 pixels to the
+        # vision tower. The Neuron Qwen3-VL vision encoder normalizes on the device.
+        # Other Neuron encoders take normalized pixels, so turn the flag off for them.
         mm_config = model_config.multimodal_config
-        if mm_config is not None and mm_config.mm_device_do_normalize:
+        model_architectures = (
+            getattr(model_config.hf_config, "architectures", None) or []
+        )
+        if (
+            mm_config is not None
+            and mm_config.mm_device_do_normalize
+            and not cls._device_normalize_architectures.intersection(
+                model_architectures
+            )
+        ):
             logger.info(
-                "Neuron encoders take host-normalized pixels; "
-                "setting mm_device_do_normalize=False."
+                "The Neuron encoder of %s takes host-normalized pixels. "
+                "Setting mm_device_do_normalize=False.",
+                model_architectures[0] if model_architectures else "this model",
             )
             mm_config.mm_device_do_normalize = False
 

@@ -1322,6 +1322,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 vllm_config.model_config.multimodal_config,
                 vllm_config.additional_config,
             )
+            from vllm_neuron.utils.mm_utils import set_pixel_norm
+
+            set_pixel_norm(self.encoder_neuron_config, vllm_config.model_config)
             self.mm_encoder_only = self.encoder_neuron_config.mm_encoder_only
             self.mm_language_model_only = (
                 self.encoder_neuron_config.mm_language_model_only

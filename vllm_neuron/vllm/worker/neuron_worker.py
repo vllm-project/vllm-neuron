@@ -444,7 +444,54 @@ def _offset_comm_id_port(addr: str, data_parallel_index: int) -> str:
     return f"{host}:{int(port) + data_parallel_index}"
 
 
-def rendezvous_ccom_bootstrap(data_parallel_index: int = 0):
+def cross_node_ccom_root_host(
+    data_parallel_size: int,
+    data_parallel_size_local: int,
+    data_parallel_master_ip: str | None,
+    world_size: int,
+    gloo_world_size: int,
+) -> str | None:
+    """Return a routable CCOM root host when the CCOM world spans servers.
+
+    A multi-node DP launch (``--data-parallel-size-local`` smaller than
+    ``--data-parallel-size``, with ``--headless`` on the other servers) keeps
+    ``nnodes`` at 1, so ``MASTER_ADDR`` is often not set. With expert
+    parallelism, the gloo world spans all DP replicas
+    (``gloo_world_size > world_size``), so the world spans servers. Then the
+    CCOM root must be an address that the other servers can reach. Use the
+    DP master address (``--data-parallel-address``).
+
+    Args:
+        data_parallel_size: The total DP size.
+        data_parallel_size_local: The DP size on this server.
+        data_parallel_master_ip: The DP master address.
+        world_size: The TP x PP world size of one DP replica.
+        gloo_world_size: The size of the gloo world of this worker.
+
+    Returns:
+        str | None: The DP master address when the world spans servers, else
+            ``None``.
+
+    Examples:
+        >>> cross_node_ccom_root_host(4, 2, "10.0.0.1", 8, 32)
+        '10.0.0.1'
+        >>> cross_node_ccom_root_host(4, 4, "10.0.0.1", 8, 32) is None
+        True
+        >>> cross_node_ccom_root_host(4, 2, "10.0.0.1", 8, 8) is None
+        True
+    """
+    if data_parallel_size_local >= data_parallel_size:
+        return None
+    if gloo_world_size <= world_size:
+        return None
+    if not data_parallel_master_ip or data_parallel_master_ip in _LOOPBACK_ADDRS:
+        return None
+    return data_parallel_master_ip
+
+
+def rendezvous_ccom_bootstrap(
+    data_parallel_index: int = 0, root_host: str | None = None
+):
     """Broadcast NEURON_RT_ROOT_COMM_ID from rank 0 via gloo.
 
     Must be called after ``init_distributed_environment()`` (gloo is up) and
@@ -486,6 +533,12 @@ def rendezvous_ccom_bootstrap(data_parallel_index: int = 0):
     ``data_parallel_index`` always reflects the true DP rank for both dense and
     MoE engines.
 
+    ``root_host`` is the host of the CCOM root when no routable
+    ``MASTER_ADDR`` is set. The caller sets it when the world spans servers
+    (see :func:`cross_node_ccom_root_host`). Without it, the root is
+    ``localhost``, and the ranks on the other servers cannot reach it. With
+    ``root_host``, a loopback ``MASTER_ADDR`` does not win over it.
+
     No-op in CPU mode (no CCOM needed).
     """
     import torch.distributed as dist
@@ -494,7 +547,14 @@ def rendezvous_ccom_bootstrap(data_parallel_index: int = 0):
         return
 
     if dist.get_rank() == 0:
-        master_addr = os.environ.get("MASTER_ADDR", "localhost")
+        # A routable MASTER_ADDR wins. Otherwise use ``root_host`` (set when
+        # the world spans servers), then localhost. When ``root_host`` is set,
+        # a loopback MASTER_ADDR does not win, because the other servers
+        # cannot reach it.
+        env_master_addr = os.environ.get("MASTER_ADDR")
+        if root_host and env_master_addr in _LOOPBACK_ADDRS:
+            env_master_addr = None
+        master_addr = env_master_addr or root_host or "localhost"
         # Precedence:
         #   1. NEURON_VISIBLE_DEVICES-derived per-engine port (DI mode). This
         #      MUST win over any inherited NEURON_RT_ROOT_COMM_ID: the runtime
@@ -1169,7 +1229,14 @@ class NeuronWorker(WorkerBase):
         # treated as independent DP=1 servers), whereas data_parallel_index
         # always reflects the true DP rank for both dense and MoE engines.
         rendezvous_ccom_bootstrap(
-            data_parallel_index=parallel_config.data_parallel_index
+            data_parallel_index=parallel_config.data_parallel_index,
+            root_host=cross_node_ccom_root_host(
+                data_parallel_size=parallel_config.data_parallel_size,
+                data_parallel_size_local=parallel_config.data_parallel_size_local,
+                data_parallel_master_ip=parallel_config.data_parallel_master_ip,
+                world_size=parallel_config.world_size,
+                gloo_world_size=torch.distributed.get_world_size(),
+            ),
         )
 
         # Initialize the Neuron runtime NOW — after rendezvous has set the

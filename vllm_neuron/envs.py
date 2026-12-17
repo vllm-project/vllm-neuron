@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     # Core System Variables
     VLLM_NEURON_CPU_MODE: bool = False
     VLLM_NEURON_CPU_COMPILE: bool = False
+    VLLM_NEURON_CPU_DISABLE_ONEDNN: bool = False
     VLLM_NEURON_LOG_LEVEL: str = "INFO"
     VLLM_NEURON_DEBUG_MODE: bool = False
     # Experimental: allow MoE / expert parallelism with data_parallel_size > 1
@@ -287,6 +288,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable CPU graph capture and compilation
     "VLLM_NEURON_CPU_COMPILE": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_CPU_COMPILE")) or False
+    ),
+    # CPU mode only: turn oneDNN off, so CPU matmuls use PyTorch's other CPU paths.
+    # On Arm, oneDNN's bf16 matmul rounds its partial sums to bf16 many times.
+    # So CPU results drift from x86. The arm64 CI lane sets this variable.
+    # TODO: remove this variable when the image moves to torch 2.14 (its Arm Compute Library rounds once).
+    "VLLM_NEURON_CPU_DISABLE_ONEDNN": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_CPU_DISABLE_ONEDNN")) or False
     ),
     # Logging level for vLLM Neuron components
     "VLLM_NEURON_LOG_LEVEL": lambda: os.getenv("VLLM_NEURON_LOG_LEVEL", "INFO").upper(),
@@ -562,7 +570,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Explicit instance-family override. When set, get_instance_family()
     # returns this verbatim instead of resolving from the sysfs product_name
-    # (which defaults any trn3* to trn3pds and any trn2* to trn2).
+    # (which maps trn3e* to trn3e, each other trn3* to trn3pds, and any trn2*
+    # to trn2).
     "VLLM_NEURON_EFA_INSTANCE_FAMILY": lambda: os.getenv(
         "VLLM_NEURON_EFA_INSTANCE_FAMILY", ""
     ),

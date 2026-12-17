@@ -55,6 +55,9 @@ def build_encoder_neuron_config(vllm_config: Any) -> Any | None:
     encoder_neuron_config.set_construction_role(
         getattr(vllm_config.model_config, "multimodal_config", None), additional
     )
+    from vllm_neuron.utils.mm_utils import set_pixel_norm
+
+    set_pixel_norm(encoder_neuron_config, vllm_config.model_config)
     return encoder_neuron_config
 
 
