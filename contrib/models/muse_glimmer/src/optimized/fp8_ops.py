@@ -2,12 +2,12 @@
 """FP8 ROW MLP and quantize-only calls for the optimized Muse-Glimmer path.
 
 The model needs three things that ``vllm_neuron.functional.mlp`` /
-``rmsnorm_quant`` on a released vllm-neuron may not expose:
+``rmsnorm_quant`` in vllm-neuron 0.32 do not expose:
 
 * ``rmsnorm_quant`` with ``NormType.NO_NORM`` (quantize only), used to quantize
   the SP rows before the all-gather and to feed the ROW CTE MLP kernel;
 * ``mlp`` with an explicit ``computation_mode`` (``DECODE`` for 97-128-row
-  decode batches);
+  decode batches) and with a pre-quantized ``[T, H + 4]`` input;
 * a CPU fallback for ROW FP8 weights that applies the per-channel scales.
 
 Each function uses the vllm-neuron API when that API already does the right
@@ -18,7 +18,6 @@ fallbacks dequantize to fp32, the same way the NKI kernels read the scales.
 
 from __future__ import annotations
 
-import inspect
 import math
 
 import torch
@@ -50,17 +49,6 @@ _WRAPPED_MLP = wrap_nki(_nkilib_mlp)
 _WRAPPED_RMSNORM_QUANT = wrap_nki(_torch_compatible_rmsnorm_quant_kernel)
 
 
-def _mlp_kernel():
-    return _WRAPPED_MLP
-
-
-def _api_has(fn, name: str) -> bool:
-    try:
-        return name in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 # ---------------------------------------------------------------------------
 # quantize only (ROW)
 # ---------------------------------------------------------------------------
@@ -85,17 +73,9 @@ def _torch_row_quant(x: torch.Tensor) -> torch.Tensor:
 
 def row_quant(x: torch.Tensor) -> torch.Tensor:
     """Quantize ``x`` [T, H] per row to ROW-packed fp8 [T, H + 4] (no norm)."""
-    ones = torch.ones((1, x.shape[-1]), dtype=x.dtype, device=x.device)
-    if _api_has(NF.rmsnorm_quant, "norm_type"):
-        return NF.rmsnorm_quant(
-            x,
-            ones,
-            None,
-            quantization_type=QuantizationType.ROW,
-            norm_type=NormType.NO_NORM,
-        )
     if not can_run_kernel(x):
         return _torch_row_quant(x)
+    ones = torch.ones((1, x.shape[-1]), dtype=x.dtype, device=x.device)
     out = _WRAPPED_RMSNORM_QUANT[get_logical_nc_config()](
         hidden=x.unsqueeze(0),
         ln_w=ones,
@@ -213,10 +193,7 @@ def row_mlp(
     H = down_w.shape[-1]
     T = x.shape[0]
     packed = x.shape[-1] == H + _ROW_SCALE_BYTES
-    api_ok = (
-        not packed and computation_mode is None and _api_has(NF.mlp, "gate_w_scale")
-    )
-    if api_ok and _cte_psum_ok(T, gate_w.shape[-1]):
+    if not packed and computation_mode is None and _cte_psum_ok(T, gate_w.shape[-1]):
         return NF.mlp(
             x,
             gate_w,
@@ -237,7 +214,7 @@ def row_mlp(
 
     if norm_type != NormType.NO_NORM and ln_w is None:
         ln_w = torch.ones((1, H), dtype=torch.bfloat16, device=x.device)
-    result = _mlp_kernel()[get_logical_nc_config()](
+    result = _WRAPPED_MLP[get_logical_nc_config()](
         hidden_tensor=x.unsqueeze(0),
         gate_proj_weights_tensor=gate_w,
         up_proj_weights_tensor=up_w,

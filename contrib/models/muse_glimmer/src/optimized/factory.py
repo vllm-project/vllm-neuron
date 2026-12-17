@@ -9,7 +9,7 @@ The same class is registered in two places:
   where ``ModelConfig`` only inspects the class. For that it must look like a
   vLLM model (``__init__(*, vllm_config, prefix)``, ``forward(input_ids,
   positions)``, ``embed_input_ids``, ``compute_logits``) and carry the
-  multimodal processor. Without this, vLLM 0.24 resolves the architecture to
+  multimodal processor. Without this, vLLM resolves the architecture to
   ``TransformersMultiModalForCausalLM`` and the plugin model is never used.
 """
 
@@ -46,9 +46,9 @@ ARCHITECTURE = "MuseGlimmerForConditionalGeneration"
 # vllm-neuron 0.32 rejects a request whose image or video frame does not fill whole
 # cache blocks (platform request validation), and Muse-Glimmer frames are 144 tokens
 # while images can be any size. The default is therefore 1 (every item packs with no
-# padding; the cache holds exactly the scheduler's token budget). The older 128-token
-# blocks can still be selected with MUSE_GLIMMER_ENC_CACHE_BLOCK=128 for image-only
-# serving with image sizes whose token count is a multiple of 128.
+# padding; the cache holds exactly the scheduler's token budget). Larger blocks (for
+# example MUSE_GLIMMER_ENC_CACHE_BLOCK=128) only work for image-only serving with image
+# sizes whose token count is a multiple of the block.
 ENC_CACHE_BLOCK_ENV = "MUSE_GLIMMER_ENC_CACHE_BLOCK"
 DEFAULT_ENC_CACHE_BLOCK = 1
 
@@ -81,7 +81,7 @@ def encoder_cache_block_size(encoder_neuron_config, merge_factor: int) -> int:
     """Merged tokens per encoder-cache block for this model.
 
     An explicit ``encoder_cache_block_size`` in the encoder config wins; otherwise
-    ``resolve_encoder_cache_block_size`` (env override, then the 128-token default).
+    ``resolve_encoder_cache_block_size`` (env override, then the default of 1 token).
     """
     attn = encoder_neuron_config.encoder_attention_block_size
     explicit = getattr(encoder_neuron_config, "encoder_cache_block_size", None)
@@ -115,10 +115,6 @@ class MuseGlimmerForConditionalGeneration(
     supports_encoder_tp_data: ClassVar[bool] = False
     requires_raw_input_tokens: ClassVar[bool] = False
     is_text_generation_model: ClassVar[bool] = True
-    # Several whole prompts per prefill step. The model reads the per-token segment
-    # bounds when the runner sends them; a vllm-neuron without packed prefill never
-    # sends them, and every prefill step holds one prompt.
-    supports_packed_prefill: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config=None, prefix: str = "", **kwargs) -> None:
         raise RuntimeError(
@@ -156,14 +152,7 @@ class MuseGlimmerForConditionalGeneration(
         encoder_neuron_config: EncoderNeuronConfig | None = None,
     ) -> nn.Module:
         cls._validate_config(hf_config, text_neuron_config)
-        from . import kv_fp8
         from .model_bf16 import MuseGlimmerForConditionalGeneration as Model
-
-        # MUSE_GLIMMER_KV_PACKED=1 asks the runner for the packed FP8 K cache layout. The
-        # runner reads neuron_config.fp8_packed_kv when it allocates the KV cache, after
-        # the model is built; the layout only applies with --kv-cache-dtype fp8.
-        if kv_fp8.packed_requested() and text_neuron_config is not None:
-            text_neuron_config.fp8_packed_kv = True
 
         return Model.from_configs(
             hf_config,
@@ -172,23 +161,10 @@ class MuseGlimmerForConditionalGeneration(
         )
 
     @classmethod
-    def supports_fp8_kv_chunked_prefill(cls, hf_config: PretrainedConfig) -> bool:
-        """Chunked prefill reads the unpacked FP8 KV cache in the model (``MUSE_GLIMMER_KV_FP8_CHUNKED``).
-
-        A vllm-neuron runner that does not ask the model this question forces full
-        prefill for an unpacked FP8 cache, so ``max_num_batched_tokens`` must then be
-        at least ``max_model_len``. With the packed FP8 K layout
-        (``MUSE_GLIMMER_KV_PACKED=1``) the runner's own segmented prefill is used.
-        """
-        from .kv_fp8 import fp8_chunked_enabled
-
-        return fp8_chunked_enabled()
-
-    @classmethod
     def get_vision_token_merge_factor(cls, hf_config: PretrainedConfig) -> int:
         return hf_config.vision_config.merge_size**2
 
-    # -- encoder budget (vllm-neuron 0.29 contract) ------------------------
+    # -- encoder budget (vllm_neuron SupportsEncoderBudget) ------------------
     # Buckets are raw pre-merge patches; merge_size**2 patches -> one embed.
     @classmethod
     def get_max_encoder_embed_budget(
@@ -218,7 +194,7 @@ class MuseGlimmerForConditionalGeneration(
         )
 
     # -- encoder-cache layout (vllm_neuron SupportsEncoderCacheLayout) -------
-    # The cache stores merged tokens in blocks of ENC_CACHE_BLOCK_ENV rows (default 128,
+    # The cache stores merged tokens in blocks of ENC_CACHE_BLOCK_ENV rows (default 1,
     # see DEFAULT_ENC_CACHE_BLOCK). A smaller block lets one item take
     # ceil(tokens / block) blocks instead of one whole attention block, so the device cache
     # matches the scheduler's token-based admission. The VE graph splits each of its

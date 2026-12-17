@@ -20,4 +20,5 @@ packages = [
     "muse_glimmer_neuron",
     "muse_glimmer_neuron.optimized",
     "muse_glimmer_neuron.optimized.utils",
+    "muse_glimmer_neuron.optimized.kernels",
 ]

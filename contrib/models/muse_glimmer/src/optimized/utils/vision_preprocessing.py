@@ -23,8 +23,7 @@ Pack order
 Inside its block, each frame of an item is laid out
 ``window (row-major) -> 2x2 merge block (row-major) -> in-block (row-major)``.
 Window edges are multiples of 32 (even), so every 2x2 block lies inside one
-window. Consequences (verified against the HF helpers in
-the module tests):
+window. Consequences (checked against the HF helpers on CPU):
 
 1. every HF attention window is a contiguous run -> window attention is a
    plain ``[start, end)`` bound per token;
@@ -42,7 +41,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import BlockAssignment
+from vllm_neuron.utils.ffd_packing import BlockAssignment
 
 WINDOW_PATCHES = 32  # pos_emb_height * patch_size / patch_size (448 px)
 
@@ -226,16 +225,6 @@ def ffd_chunks(sizes: list[int], chunk: int) -> list[list[int]]:
     return bins
 
 
-def window_chunks_needed(
-    grid_rows: list[tuple[int, int, int]], chunk: int, win: int = WINDOW_PATCHES
-) -> int:
-    """Chunks one block needs for these items (all frames of all rows in the block)."""
-    sizes: list[int] = []
-    for t, h, w in grid_rows:
-        sizes += frame_window_sizes(h, w, win) * t
-    return len(ffd_chunks(sizes, chunk))
-
-
 _MAX_CHUNKS: dict[tuple[int, int, int, int], int] = {}
 
 
@@ -245,7 +234,7 @@ def max_window_chunks(
     """Worst-case chunks for any content one block of ``rows`` can hold.
 
     A block holds one image, or ``k`` same-size temporal groups of one video
-    (``one_item_per_block``), so this enumerates every even ``h x w`` grid with
+    (``pack_items_per_block``), so this enumerates every even ``h x w`` grid with
     ``h*w <= rows`` and every ``k <= rows // (h*w)``. Cached per geometry.
     """
     key = (rows, chunk, win, merge)
@@ -462,8 +451,8 @@ def plan_video_items(
     same position taps / RoPE / pack order, concatenated in time order.
 
     Returns ``(grid_items [sum t, 3], group_ids, tokens_per_block)``:
-    ``group_ids`` keeps a video's groups in their own block run (``ffd_pack_images``
-    with ``one_item_per_block=True``), and ``tokens_per_block[v]`` lists the real
+    ``group_ids`` keeps a video's groups in their own block run
+    (``vision_packing.pack_items_per_block``), and ``tokens_per_block[v]`` lists the real
     merged tokens per cache block of video ``v`` (whole groups per block; a non-last
     block may end in a pad tail when groups do not tile the block).
     """

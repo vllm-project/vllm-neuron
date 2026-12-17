@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load-time FP8 self-quantization for MuseGlimmer.
 
-``MUSE_GLIMMER_FP8`` selects which linears are stored in FP8 (comma list):
+``MUSE_GLIMMER_FP8`` selects which linears are stored in FP8:
 
     ""      -> BF16 everywhere (default)
     "mlp"   -> gate/up/down of every decoder MLP in FP8
-    "attn"  -> qkv, output-gate and o_proj of every decoder attention in FP8
 
 Scheme: nkilib ``QuantizationType.ROW`` on trn2.
 
@@ -46,7 +45,7 @@ FP8_MAX = 240.0  # trn2 nl.float8_e4m3
 PMAX = 128
 FP8_I_ALIGN = 256
 _MIN_SCALE = 1e-12
-_VALID = {"mlp", "attn"}
+_VALID = {"mlp"}
 
 
 def fp8_modules() -> frozenset[str]:

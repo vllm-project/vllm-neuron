@@ -5,7 +5,7 @@ MuseGlimmer Text Decoder (BF16)
 
 Text decoder of ``MuseGlimmerForConditionalGeneration`` for vLLM-Neuron.
 
-Architecture (per layer, see ``reference/modeling_muse_glimmer.py``):
+Architecture (per layer, as HF ``modeling_muse_glimmer.py``):
 
     residual = x
     x = input_layernorm(x)                        # centered RMSNorm, (1 + w), eps 1e-5
@@ -46,11 +46,10 @@ import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.model_executor.models.interfaces import SupportsEagle3
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
-from nkilib.core.utils.common_types import ComputationMode, NormType, QuantizationType
+from nkilib.core.utils.common_types import ComputationMode, NormType
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.model.kv_cache import build_per_head_block_table
@@ -61,14 +60,9 @@ from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.neuron_utils import can_run_kernel
-from vllm_neuron.functional.attention.attention_decode import (
-    _unswizzle_packed_k,
-    packed_fp8_viable_for_bucket,
-)
 from vllm_neuron.functional.attention.attention_decode_mask import (
     maybe_transpose_mask_for_qk_swap,
 )
-from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
@@ -78,7 +72,7 @@ from vllm_neuron.utils.weight_loader import (
 
 from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import select_vision_bucket
 
-from .vision_packing import ffd_pack_images
+from .vision_packing import pack_items_per_block
 
 from . import decode_fusions as _df
 from . import fp8_ops as _fp8_ops
@@ -105,25 +99,23 @@ def _decode_torch_forced() -> bool:
     return os.environ.get(DECODE_TORCH_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
-# decode KV-write mode.
-#   0 = per-layer index_put_ inside the layer loop (old behaviour);
-#   1 = defer: the same per-layer index_put_ calls, issued after the layer loop;
-#   2 = defer + coalesce: one index_put_ per physical (k, v) buffer (default).
-# Why: layers share hybrid KV buffers (``kv_cache_tensors[*].shared_by``). The
-# FX pass rewrites in-place index_put_ to functional form, and with N layers on
-# one buffer only the last result of the chain is aliasable, so the N-1
-# intermediates become full-buffer HBM copies when other ops sit between the
-# writes (1.31 GB per step measured at batch 13).
-KV_DEFER_ENV = "MUSE_GLIMMER_KV_DEFER"
+# Decode KV writes (when not written inside the kernel) are deferred past the layer
+# loop and coalesced: one index_put_ per physical (k, v) buffer. Why: with the hybrid
+# KV cache manager, layers share KV buffers (``kv_cache_tensors[*].shared_by``). The
+# FX pass rewrites in-place index_put_ to functional form, and with N layers on one
+# buffer only the last result of the chain is aliasable, so the N-1 intermediates
+# become full-buffer HBM copies when other ops sit between the writes (1.31 GB per
+# step measured at batch 13). Without shared buffers every group has one member and
+# the writes are plain per-layer index_put_ calls.
 
 
 # neuronx-cc -O level for the plain decode graph only (runner per-graph policy,
 # ``compiler_args_for``). Default 3: -O3 disables neuronx-cc modular flow (as Qwen3-VL's
-# decode policy) and on trn2 / SDK 2.33 cuts the decode step 10-13 % at BS >= 32 (FP8 MLP,
-# BF16 and FP8 KV), is neutral at BS <= 16, and gives the same greedy tokens and logits
-# as -O2. "off" (or "0") keeps the engine level for every graph (0.29 native
-# route: -O2). Prefill, the encoder and spec-verify graphs keep the engine level. An
-# explicit --optimization-level disables per-graph policies in the runner.
+# decode policy) and on trn2 cuts the decode step 10-13 % at BS >= 32 (FP8 MLP, BF16 and
+# FP8 KV), is neutral at BS <= 16, and gives the same greedy tokens and logits as -O2.
+# "off" (or "0") keeps the engine level for every graph. Prefill and the encoder graphs
+# keep the engine level. An explicit --optimization-level disables per-graph policies
+# in the runner.
 DECODE_OPT_ENV = "MUSE_GLIMMER_DECODE_OPT"
 
 
@@ -138,18 +130,6 @@ def _decode_opt_level() -> int | None:
 
 # vision encoder graph shape knobs (see vision_encoder_bf16.py for the module knobs).
 VIS_SMALL_BLOCK_ENV = "MUSE_GLIMMER_VIS_SMALL_BLOCK"
-_VIS_TIMING_FILE = os.environ.get("MUSE_GLIMMER_VIS_TIMING_FILE", "")
-
-
-def _vis_timing() -> bool:
-    """host/device split of each VE call (adds two device syncs; off by default).
-
-    On when ``MUSE_GLIMMER_VIS_TIMING=1``, or when ``$MUSE_GLIMMER_VIS_TIMING_FILE.on``
-    exists (toggle at run time without restarting a server).
-    """
-    if os.environ.get("MUSE_GLIMMER_VIS_TIMING", "0") == "1":
-        return True
-    return bool(_VIS_TIMING_FILE) and os.path.exists(_VIS_TIMING_FILE + ".on")
 
 
 def _vis_small_block(vnc) -> bool:
@@ -224,21 +204,6 @@ def _pad_swa_decode_table(table: torch.Tensor, block_size: int) -> torch.Tensor:
     return torch.nn.functional.pad(table, (0, want - n), value=_PAD_BLOCK)
 
 
-def _swa_ring_on() -> bool:
-    # The SWA ring is a runner/scheduler feature that a released vllm-neuron may
-    # not have yet; without it the model uses the trimmed SWA frame.
-    from vllm_neuron import envs
-
-    return bool(getattr(envs, "VLLM_NEURON_SWA_RING", False))
-
-
-def _kv_defer_mode() -> int:
-    v = os.environ.get(KV_DEFER_ENV, "2").strip()
-    if v not in ("0", "1", "2"):
-        raise ValueError(f"{KV_DEFER_ENV}={v!r} not in (0, 1, 2)")
-    return int(v)
-
-
 def _resolve_kv_ptr_groups(layers) -> list[int] | None:
     """``layer_idx -> group id`` keyed on the (k, v) ``data_ptr()`` pair.
 
@@ -287,8 +252,8 @@ def _issue_decode_kv_writes(writeback: list, group_of: list[int] | None) -> None
     same buffer reads only its own KV group's blocks, so moving the writes after
     the loop leaves every attention input unchanged.
 
-    ``group_of is None`` -> the same per-layer index_put_ calls (mode 1).
-    Otherwise -> one index_put_ per physical buffer (mode 2). Concatenation is
+    ``group_of is None`` -> per-layer index_put_ calls.
+    Otherwise -> one index_put_ per physical buffer. Concatenation is
     valid only for disjoint slots. The members of one buffer come from different
     KV groups (``shared_by`` takes one layer per group), each with its own
     ``slot_mapping`` and its own blocks, so real slots never collide. The
@@ -296,7 +261,7 @@ def _issue_decode_kv_writes(writeback: list, group_of: list[int] | None) -> None
     layers of one KV group out of the same concatenation. Decode padding rows
     use NULL_BLOCK_ID (0) -> slot 0 in the reserved null block, which is never
     attended unmasked; duplicate pad writes there are harmless, as they already
-    are within one layer in mode 0.
+    are within one layer.
     """
     if group_of is None:
         for _li, attn, k, v, slot, bsz in writeback:
@@ -343,33 +308,12 @@ def _issue_decode_kv_writes(writeback: list, group_of: list[int] | None) -> None
                 [_kv_fp8.to_cache(it[1], it[3].reshape(-1, d), "v", vc) for it in items]
             ),
         )
-        # K: the members own disjoint blocks of the buffer, and the layout is per layer
-        # (MUSE_GLIMMER_KV_PACKED=global packs only the full-attention layers): unpacked
-        # members in one scatter, packed members in one pair write.
-        for packed in (False, True):
-            sel = [i for i in allr if items[i][1].kv_packed == packed]
-            if not sel:
-                continue
-            k_rows = torch.cat(
-                [
-                    _kv_fp8.to_cache(items[i][1], items[i][2].reshape(-1, d), "k", kc)
-                    for i in sel
-                ]
-            )
-            b, h, p = cat(sel, 0), cat(sel, 1), cat(sel, 2)
-            if packed:
-                # decode with one token per request: rows never share a packed pair. Multi-token
-                # decode rows are consecutive positions of one request, found at offset 1.
-                _kv_fp8.write_packed_k(
-                    kc,
-                    k_rows,
-                    b,
-                    h,
-                    p,
-                    unique_pairs=all(items[i][1]._decode_s1 for i in sel),
-                )
-            else:
-                kc.index_put_((b, h, p), k_rows)
+        kc.index_put_(
+            (cat(allr, 0), cat(allr, 1), cat(allr, 2)),
+            torch.cat(
+                [_kv_fp8.to_cache(it[1], it[2].reshape(-1, d), "k", kc) for it in items]
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -532,40 +476,12 @@ class MuseGlimmerAttention(nn.Module):
             torch.empty(q_size, self.hidden_size, dtype=self.dtype)
         )
 
-        # FP8 ROW (per-output-channel weight scales, dynamic per-token activations).
-        self.fp8 = "attn" in _fp8.fp8_modules()
-        if self.fp8:
-            f8 = _fp8.FP8_DTYPE
-            for name, (k, n) in (
-                ("qkv_proj", (self.hidden_size, q_size + 2 * kv_size)),
-                ("gate_proj", (self.hidden_size, q_size)),
-                ("o_proj", (q_size, self.hidden_size)),
-            ):
-                setattr(
-                    self,
-                    f"{name}_weight",
-                    nn.Parameter(torch.empty(k, n, dtype=f8), requires_grad=False),
-                )
-                setattr(
-                    self,
-                    f"{name}_w_scale",
-                    nn.Parameter(
-                        torch.empty(_fp8.PMAX, n, dtype=torch.float32),
-                        requires_grad=False,
-                    ),
-                )
-
         # decode fusion flags (read once; MUSE_GLIMMER_DECODE_FUSE).
         self.fuse = _df.decode_fuse_flags()
         self.k_cache = None
         self.v_cache = None
         # FP8 KV state, set in bind_kv_cache by kv_fp8.setup (outside the trace).
         self.kv_fp8 = False
-        # Packed FP8 K layout [blocks, nkh, block // 2, d, 2] (MUSE_GLIMMER_KV_PACKED), set in kv_fp8.setup;
-        # k_cache is then bound as the 4-D [blocks, nkh, block, d] view of the same bytes.
-        self.kv_packed = False
-        # decode step with one token per request (trace-time bool, set in forward_decode).
-        self._decode_s1 = False
         # Decode K/V written inside the megakernel (MUSE_GLIMMER_KV_INKERNEL), set in kv_fp8.setup.
         self.kv_inkernel = False
         self.k_dq = 1.0
@@ -597,67 +513,11 @@ class MuseGlimmerAttention(nn.Module):
             ),
         }
         for name, ld in loaders.items():
-            if self.fp8:
-                set_weight_loader(
-                    getattr(self, f"{name}_weight"), _fp8.wrap_fp8(ld, "q")
-                )
-                set_weight_loader(
-                    getattr(self, f"{name}_w_scale"), _fp8.wrap_fp8(ld, "s")
-                )
-            else:
-                set_weight_loader(getattr(self, f"{name}_weight"), ld)
-
-    # ── FP8 helpers ──────────────────────────────────────────
-
-    def _qkv_args(self, on_kernel: bool) -> tuple[torch.Tensor, dict]:
-        """QKV weight + quant kwargs for NF.qkv_proj (CPU: dequantized BF16 weight)."""
-        if not self.fp8:
-            return self.qkv_proj_weight, {}
-        if not on_kernel:
-            return _fp8.dequant(
-                self.qkv_proj_weight, self.qkv_proj_w_scale, self.dtype
-            ), {}
-        return self.qkv_proj_weight, dict(
-            quantization_type=QuantizationType.ROW, qkv_w_scale=self.qkv_proj_w_scale
-        )
+            set_weight_loader(getattr(self, f"{name}_weight"), ld)
 
     def _gate(self, x: torch.Tensor) -> torch.Tensor:
         """sigmoid(x @ Wgate), x [T, H] -> [T, q_size]."""
-        if not self.fp8:
-            return torch.sigmoid(x @ self.gate_proj_weight)
-        if not can_run_kernel(x):
-            return torch.sigmoid(
-                x
-                @ _fp8.dequant(
-                    self.gate_proj_weight, self.gate_proj_w_scale, self.dtype
-                )
-            )
-        g = NF.qkv_proj(
-            hidden=x.unsqueeze(0),
-            qkv_weights=self.gate_proj_weight,
-            quantization_type=QuantizationType.ROW,
-            qkv_w_scale=self.gate_proj_w_scale,
-        ).squeeze(0)
-        return torch.sigmoid(g)
-
-    def _o_proj_tokens(self, attn: torch.Tensor) -> torch.Tensor:
-        """attn [T, Nq*d] (gated) -> [T, H]."""
-        if not self.fp8:
-            return attn @ self.o_proj_weight
-        if not can_run_kernel(attn):
-            return attn @ _fp8.dequant(
-                self.o_proj_weight, self.o_proj_w_scale, self.dtype
-            )
-        T = attn.shape[0]
-        active = attn.view(
-            1, T, self.num_attention_heads_per_rank, self.head_dim
-        )  # [B, S, N, D]
-        return NF.o_proj(
-            active,
-            self.o_proj_weight,
-            quantization_type=QuantizationType.ROW,
-            weight_scales=self.o_proj_w_scale,
-        ).squeeze(0)
+        return torch.sigmoid(x @ self.gate_proj_weight)
 
     # ── dispatch ────────────────────────────────────────────────────────
 
@@ -699,78 +559,13 @@ class MuseGlimmerAttention(nn.Module):
         )
         return block_idx, head_idx, pos_idx
 
-    def _prefill_block_write_ok(
-        self, tokens: int, block_size: int, kv_segment_size
-    ) -> bool:
-        """Trace-time choice of the whole-block prefill KV write (``kv_fp8.write_kv_blocks``).
-
-        Needs a single-shot prefill (no ``kv_segment_size``, tokens from position 0)
-        and a whole number of blocks. SWA ring layers map position p to ring slot
-        p % R (R = ring slots - 1), which stays linear only while every position is
-        below R, so they take it only for buckets of <= R tokens.
-        """
-        mode = _kv_fp8.block_write_mode()
-        if (
-            mode == "off"
-            or (mode == "packed" and not self.kv_packed)
-            or kv_segment_size
-        ):
-            return False
-        if (
-            block_size <= 0
-            or tokens % block_size
-            or (self.kv_packed and block_size % 2)
-        ):
-            return False
-        if self.sliding_window is not None and _swa_ring_on():
-            from vllm_neuron.vllm.core import swa_ring
-
-            if tokens > swa_ring.ring_modulus(self.sliding_window, block_size):
-                return False
-        return True
-
-    def _ring_modulus(self, block_size: int) -> int | None:
-        if self.sliding_window is None or not _swa_ring_on():
-            return None
-        from vllm_neuron.vllm.core import swa_ring
-
-        return swa_ring.ring_modulus(self.sliding_window, block_size)
-
-    def _write_paged_kv(
-        self,
-        k,
-        v,
-        slot_mapping,
-        block_size,
-        block_write: bool = False,
-        decode: bool = False,
-    ):
-        """k, v: [nkh, T, d] -> 4D paged cache [blocks, nkh, block, d] (packed K: pair writes into the 4-D view)."""
+    def _write_paged_kv(self, k, v, slot_mapping, block_size):
+        """k, v: [nkh, T, d] -> 4D paged cache [blocks, nkh, block, d]."""
         # fp8 caches quantize (scale + clamp) here; already-fp8 values pass through.
         k_q = _kv_fp8.to_cache(self, k.reshape(-1, self.head_dim), "k", self.k_cache)
         v_q = _kv_fp8.to_cache(self, v.reshape(-1, self.head_dim), "v", self.v_cache)
-        if block_write:
-            _kv_fp8.write_kv_blocks(
-                self.k_cache,
-                self.v_cache,
-                k_q,
-                v_q,
-                slot_mapping,
-                block_size,
-                self.kv_packed,
-            )
-            return
         idx = self._paged_kv_indices(slot_mapping, block_size, k.device)
-        if self.kv_packed:
-            _kv_fp8.write_packed_k(
-                self.k_cache,
-                k_q,
-                *idx,
-                unique_pairs=decode,
-                ring_modulus=self._ring_modulus(block_size),
-            )
-        else:
-            self.k_cache.index_put_(idx, k_q)
+        self.k_cache.index_put_(idx, k_q)
         self.v_cache.index_put_(idx, v_q)
 
     def _fp8_decode_mask(
@@ -783,7 +578,6 @@ class MuseGlimmerAttention(nn.Module):
         s_prior,
         block_size,
         kernel_layout=False,
-        fp8_packed=False,
     ):
         """full [s_prior, B, q_heads, S] decode mask for the FP8 path, cached per step.
 
@@ -792,13 +586,13 @@ class MuseGlimmerAttention(nn.Module):
         block size), so one mask serves all sliding layers and one all full layers.
 
         ``kernel_layout``: the gated kernel reads a pre-generated mask in the QK-swap
-        layout [B, q_heads, S, s_prior] when nkilib selects that path for the shape
-        (packed FP8 K, or bf16 KV); the transposed copy is cached too, so it is built
-        once per step instead of once per layer.
+        layout [B, q_heads, S, s_prior] when nkilib selects that path for the shape;
+        the transposed copy is cached too, so it is built once per step instead of
+        once per layer.
         """
         key = f"_mg_kvfp8_mask_{int(self.is_sliding)}_{s_prior}"
         if kernel_layout:
-            tkey = key + f"_k{int(fp8_packed)}"
+            tkey = key + "_k"
             m = attn_metadata.get(tkey)
             if m is None:
                 m = maybe_transpose_mask_for_qk_swap(
@@ -807,7 +601,6 @@ class MuseGlimmerAttention(nn.Module):
                     ),
                     d_head=self.head_dim,
                     is_fp8_kv=True,
-                    fp8_packed=fp8_packed,
                 )
                 attn_metadata[tkey] = m
             return m
@@ -828,60 +621,6 @@ class MuseGlimmerAttention(nn.Module):
 
     # ── prefill ─────────────────────────────────────────────────────────
 
-    def _fp8_chunked_prefill(self, q, k, v, meta, kv_segment_size, tokens):
-        """Chunked prefill over an unpacked FP8 KV cache (the segmented kernel cannot read it).
-
-        q: [N, T, D]; k, v: [nkh, T, D] for this chunk (bf16, already written to the cache).
-        The prior tokens are read back from the paged cache: the blocks just before this chunk
-        (the sliding window for sliding layers, the whole table for global layers), gathered by
-        block with a static shape and dequantized to the compute dtype. They are passed to flash
-        attention as the prefix, left-aligned: slot j of the prefix is token first*block + j, and
-        ``prior_used_len`` = the number of real prior tokens in the window, so slots past it
-        (unwritten, or this chunk's own tokens) are ignored and the relative positions of prefix
-        and chunk tokens are exact. Returns [N, D, T].
-        """
-        bsz = meta["block_size"]
-        prior = meta["cached_seq_len"].reshape(-1)[0].to(torch.int64)
-        table = meta["block_table_tensor"][0]  # prefill is one request per step
-        span_blocks = table.shape[0]
-        if self.sliding_window:
-            # Queries see at most W-1 prior tokens: whole blocks, plus one for an unaligned prior.
-            nblk = min(-(-(self.sliding_window - 1) // bsz) + 1, span_blocks)
-        else:
-            nblk = span_blocks
-        end_blk = torch.div(
-            prior + bsz - 1, bsz, rounding_mode="floor"
-        )  # blocks holding [0, prior)
-        first = torch.clamp(end_blk - nblk, min=0)
-        idx = torch.clamp(
-            first + torch.arange(nblk, device=table.device, dtype=torch.int64),
-            max=span_blocks - 1,
-        )
-        blocks = table.index_select(0, idx).clamp_min(0).to(torch.int64)
-        kc = self.k_cache.index_select(0, blocks)  # [nblk, nkh, bsz, D] fp8
-        vc = self.v_cache.index_select(0, blocks)
-        nkh, D = kc.shape[1], kc.shape[-1]
-        L = nblk * bsz
-        kp = kc.permute(1, 0, 2, 3).reshape(nkh, L, D)
-        vp = vc.permute(1, 0, 2, 3).reshape(nkh, L, D)
-        kp = (kp.to(torch.float32) * self.k_dq).to(self.dtype)
-        vp = (vp.to(torch.float32) * self.kv_v_dq.reshape(1, 1, 1)).to(self.dtype)
-        valid = (
-            torch.clamp(prior - first * bsz, min=0, max=L).to(torch.int32).reshape(1)
-        )
-        return NF.flash_attention(
-            q.transpose(1, 2),  # [N, D, T]
-            k.transpose(1, 2),  # [nkh, D, T]
-            v,  # [nkh, T, D]
-            scale=self.scaling,
-            sliding_window=self.sliding_window,
-            tp_q=False,
-            tp_out=True,
-            k_prior=kp.transpose(1, 2).contiguous(),  # [nkh, D, L]
-            v_prior=vp.contiguous(),  # [nkh, L, D]
-            prior_used_len=valid,
-        )  # [N, D, T]
-
     def forward_prefill(
         self,
         hidden_states: torch.Tensor,
@@ -900,11 +639,9 @@ class MuseGlimmerAttention(nn.Module):
             sin_cache = torch.cat((sin, sin), dim=-1).unsqueeze(0).to(self.dtype)
 
         # <-- MODEL-SPECIFIC: weightless QK RMSNorm (gamma=None) before RoPE.
-        qkv_w, qkv_q = self._qkv_args(can_run_kernel(hidden_states))
         qkv = NF.qkv_proj(
             hidden=hidden_states.unsqueeze(0),
-            qkv_weights=qkv_w,
-            **qkv_q,
+            qkv_weights=self.qkv_proj_weight,
             d_head=self.head_dim,
             cos_cache=cos_cache,
             sin_cache=sin_cache,
@@ -928,68 +665,27 @@ class MuseGlimmerAttention(nn.Module):
         ).transpose(0, 1)
 
         kv_segment_size = meta.get("kv_segment_size")
-        # Packed prefill (several prompts back to back): per-token [start, end) of the
-        # token's prompt. Attention is block-diagonal; the whole-block KV write needs one
-        # prompt from position 0, so packed steps use the per-token write.
-        bmin = meta.get("packed_bound_min")
-        bmax = meta.get("packed_bound_max")
-        packed = bmin is not None and not kv_segment_size
-        self._write_paged_kv(
-            k,
-            v,
-            meta["slot_mapping"],
-            meta["block_size"],
-            block_write=not packed
-            and self._prefill_block_write_ok(
-                tokens, meta["block_size"], kv_segment_size
-            ),
-        )
+        self._write_paged_kv(k, v, meta["slot_mapping"], meta["block_size"])
 
-        if kv_segment_size and self.kv_fp8 and not self.kv_packed:
-            # Chunked prefill over an unpacked FP8 cache (MUSE_GLIMMER_KV_FP8_CHUNKED): the
-            # segmented kernel cannot read it, so gather the prior chunks' K/V from the cache,
-            # dequantize to the compute dtype and run flash attention with them as the prefix.
-            # This chunk's K/V come straight from the projection (bf16), as in single-shot prefill.
-            attn_output = self._fp8_chunked_prefill(
-                q, k, v, meta, kv_segment_size, tokens
-            )
-        elif kv_segment_size:
-            # Chunked (segmented) prefill: attend over the paged cache, which
+        if kv_segment_size:
+            # Chunked (segmented) prefill (BF16 KV; FP8 KV requires single-shot prefill,
+            # see kv_fp8._check_single_shot_prefill): attend over the paged cache, which
             # now holds prior chunks plus this chunk.
             attn_output = NF.segmented_attention(
                 q,
-                k_cache=_kv_fp8.packed_view(self.k_cache)
-                if self.kv_packed
-                else self.k_cache,
+                k_cache=self.k_cache,
                 v_cache=self.v_cache,
                 block_tables=meta["block_table_tensor"],
                 prior_tokens=meta.get("cached_seq_len"),
                 block_size=meta["block_size"],
                 kv_segment_size=kv_segment_size,
-                # FP8 cache read -> K dequant folded into the scale.
-                scale=self.scaling * self.k_dq if self.kv_fp8 else self.scaling,
-                fp8_packed=self.kv_packed,
+                scale=self.scaling,
                 sliding_window=self.sliding_window,
                 tp_q=True,
                 tp_out=True,
             )  # [N, D, T]
-            if self.kv_fp8:
-                attn_output = (attn_output * self.kv_v_dq).to(
-                    self.dtype
-                )  # V dequant, before the gate
         else:
             # attention_cte handles GQA natively (q batch N, kv batch N/groups): no K/V replication.
-            bounds = {}
-            if packed:
-                nq = self.num_attention_heads_per_rank
-                bounds = dict(
-                    bound_min=bmin.view(1, tokens, 1)
-                    .expand(nq, tokens, 1)
-                    .contiguous(),
-                    bound_max=bmax.view(1, tokens, 1)
-                    .expand(nq, tokens, 1)
-                    .contiguous(),
-                )
             attn_output = NF.flash_attention(
                 q.transpose(1, 2),  # [N, D, T]
                 k.transpose(1, 2),  # [N, D, T]
@@ -998,25 +694,17 @@ class MuseGlimmerAttention(nn.Module):
                 sliding_window=self.sliding_window,
                 tp_q=False,
                 tp_out=True,
-                **bounds,
             )  # [N, D, T]
 
         # <-- MODEL-SPECIFIC: sigmoid output gate before o_proj.
         gate = self._gate(hidden_states)  # [T, N*D]
-        if self.fp8:
-            # ROW o_proj takes [B, S, N, D]: gate in token-major layout.
-            attn_tok = attn_output.permute(2, 0, 1).reshape(
-                tokens, self.q_size
-            )  # [T, N*D]
-            out = self._o_proj_tokens((attn_tok * gate).to(self.dtype))  # [T, H]
-        else:
-            gate = gate.view(
-                tokens, self.num_attention_heads_per_rank, self.head_dim
-            ).permute(1, 2, 0)
-            attn_output = (attn_output * gate).to(self.dtype)
-            out = NF.o_proj(attn_output.unsqueeze(0), self.o_proj_weight).squeeze(
-                0
-            )  # [T, H]
+        gate = gate.view(
+            tokens, self.num_attention_heads_per_rank, self.head_dim
+        ).permute(1, 2, 0)
+        attn_output = (attn_output * gate).to(self.dtype)
+        out = NF.o_proj(attn_output.unsqueeze(0), self.o_proj_weight).squeeze(
+            0
+        )  # [T, H]
 
         # >>> PARALLELISM: reduce-scatter back to SP layout <<<
         if self.world_size > 1:
@@ -1071,25 +759,15 @@ class MuseGlimmerAttention(nn.Module):
 
         k_cache, v_cache = self.k_cache, self.v_cache
         table = block_table
-        packed = self.kv_packed
-        if packed:
-            k_cache = _kv_fp8.packed_view(k_cache)
-        self._decode_s1 = S == 1
         ik_max = _kv_fp8.inkernel_max_bs()
         kv_inkernel = self.kv_inkernel and (ik_max == 0 or B <= ik_max)
-        if kv_inkernel and nkh == 1:
-            # In-kernel K/V write: hand the kernel the runner's cache tensors themselves (4-D with the
-            # kv-head dim, packed K 5-D) so its aliased in-place update lands on the bound buffer
-            # without a view in between.
-            k_cache = getattr(self, "k_cache_packed", None) if packed else self.k_cache
-            if k_cache is None:
-                k_cache = _kv_fp8.packed_view(self.k_cache)
-        elif nkh == 1:
-            # 3D [blocks, block, d] cache (packed K: 4D [blocks, block/2, d, 2]) + 2D table: kernel-eligible.
-            k_cache = (
-                k_cache.squeeze(1) if k_cache.dim() == (5 if packed else 4) else k_cache
-            )
-            v_cache = v_cache.squeeze(1) if v_cache.dim() == 4 else v_cache
+        if nkh == 1:
+            # 3D [blocks, block, d] cache + 2D table: kernel-eligible. The in-kernel K/V write
+            # instead gets the runner's 4-D cache tensors themselves (with the kv-head dim), so
+            # its aliased in-place update lands on the bound buffer without a view in between.
+            if not kv_inkernel:
+                k_cache = k_cache.squeeze(1) if k_cache.dim() == 4 else k_cache
+                v_cache = v_cache.squeeze(1) if v_cache.dim() == 4 else v_cache
         elif can_run_kernel(X) and not _decode_torch_forced():
             # GQA reaches the kernel only with a per-head 3D table.
             table = build_per_head_block_table(block_table, nkh)
@@ -1097,14 +775,11 @@ class MuseGlimmerAttention(nn.Module):
         on_kernel = can_run_kernel(X) and not _decode_torch_forced()
         # gate + o_proj inside the megakernel (bf16 attention weights, single B*S tile).
         # Only for decode batch buckets >= MUSE_GLIMMER_DECODE_FUSE_GATE_MIN_BS (slower at B=1 on trn2).
-        # FP8 ROW attention weights (MUSE_GLIMMER_FP8=..,attn) take the in-kernel gate at every bucket from
-        # _df.gate_min_bs(fp8_attn=True) (MUSE_GLIMMER_DECODE_FUSE_GATE_MIN_BS_FP8, default 1): qkv, gate and
-        # o_proj all stream fp8 weights inside one kernel and dequantize on PSUM eviction.
         use_gate = (
             "gate" in self.fuse
             and tokens <= 128
             and not _decode_torch_forced()
-            and B >= _df.gate_min_bs(fp8_attn=self.fp8)
+            and B >= _df.gate_min_bs()
             and (nkh == 1 or on_kernel)
         )
         # fold the input norm into the kernel (gamma = 1 + w in fp32). Without the in-kernel
@@ -1125,7 +800,6 @@ class MuseGlimmerAttention(nn.Module):
         if "early_gate" in self.fuse and not use_gate:
             # Cheap variant: issue the gate projection before the megakernel (weight DMA overlap).
             early_gate = self._gate(hidden_states)
-        qkv_w, qkv_q = self._qkv_args(on_kernel)
         # FP8 KV. The kernel quantizes the active K/V with k_scale / v_scale
         # (returns them in fp8) and reads the fp8 cache; the K dequant folds into the
         # softmax scale, the V dequant multiplies the output before the gate.
@@ -1134,20 +808,9 @@ class MuseGlimmerAttention(nn.Module):
         if self.kv_fp8:
             softmax_scale = self.scaling * self.k_dq
             kv_q = dict(k_scale=self.kv_k_qscale, v_scale=self.kv_v_qscale)
-        if packed:
-            # The packed decode kernel needs the kernel-resized block to keep >= 2 tokens. A bucket
-            # that resizes it to 1 (static per NEFF) reads an unswizzled copy with the unpacked kernel;
-            # the cache write stays outside the kernel, so the copy is read-only.
-            s_prior = table.shape[-1] * block_size
-            if on_kernel and not packed_fp8_viable_for_bucket(
-                block_size, B, self.num_attention_heads_per_rank, S, s_prior
-            ):
-                k_cache = _unswizzle_packed_k(k_cache)
-            else:
-                kv_q["fp8_packed"] = True
         decode_kwargs = dict(
             X=X,
-            W_qkv=qkv_w,
+            W_qkv=self.qkv_proj_weight,
             rmsnorm_X_enabled=False,  # input norm applied by the decoder layer (unless folded, norm_kw)
             rmsnorm_QK_pre_rope_enabled=True,
             rmsnorm_QK_pre_rope_eps=self.qk_norm_eps,
@@ -1166,11 +829,8 @@ class MuseGlimmerAttention(nn.Module):
         )
         decode_kwargs.update(norm_kw)
         # In-kernel K/V write: the kernel stores this step's K/V at slot_mapping (update_cache=True) and
-        # the deferred scatter is skipped for this layer. The cache it updates must be the bound cache
-        # (or a view of it): the unswizzled copy of a non-viable packed bucket would drop the write.
-        inkernel = kv_inkernel and not (
-            packed and "fp8_packed" not in kv_q and on_kernel
-        )
+        # the deferred scatter is skipped for this layer.
+        inkernel = kv_inkernel
         if inkernel:
             decode_kwargs["update_cache"] = True
             decode_kwargs["kv_cache_update_idx"] = slot_mapping.view(B, S).to(
@@ -1179,7 +839,6 @@ class MuseGlimmerAttention(nn.Module):
         if use_gate:
             return self._forward_decode_gated(
                 decode_kwargs,
-                qkv_q,
                 attn_metadata,
                 pos,
                 swa_start,
@@ -1210,32 +869,23 @@ class MuseGlimmerAttention(nn.Module):
             res = _torch_attention_decode_impl(attention_mask=mask, **decode_kwargs)
             output, K_new, V_new = (res, None, None) if inkernel else res
         else:
-            if qkv_q:
-                qkv_q = dict(
-                    quantization_type_qkv=qkv_q["quantization_type"],
-                    weight_dequant_scale_qkv=qkv_q["qkv_w_scale"],
-                )
             mask_kw = dict(pos_ids=pos, swa_start_pos_ids=swa_start)
             if self.kv_fp8:
-                if _kv_fp8.fused_mask_allowed():
-                    mask_kw["fp8_fused_mask_allowed"] = True
-                else:
-                    # FP8 + fused mask is not validated per bucket: use the external
-                    # mask (what attention_decode would build), generated once per step
-                    # per (sliding, window offset, context) instead of once per layer.
-                    mask_kw = dict(
-                        attention_mask=self._fp8_decode_mask(
-                            attn_metadata,
-                            pos,
-                            swa_start,
-                            B,
-                            S,
-                            table.shape[-1] * block_size,
-                            block_size,
-                        )
+                # FP8 + fused mask is not validated per bucket: use the external
+                # mask (what attention_decode would build), generated once per step
+                # per (sliding, window offset, context) instead of once per layer.
+                mask_kw = dict(
+                    attention_mask=self._fp8_decode_mask(
+                        attn_metadata,
+                        pos,
+                        swa_start,
+                        B,
+                        S,
+                        table.shape[-1] * block_size,
+                        block_size,
                     )
+                )
             res = NF.attention_decode(
-                **qkv_q,
                 K_cache_transposed=False,
                 transposed_out=False,
                 out_in_sb=False,
@@ -1252,7 +902,7 @@ class MuseGlimmerAttention(nn.Module):
                 gate * self.kv_v_dq
             )  # V dequant before the gate (cannot fold into W_out)
         attn = (attn * gate).to(self.dtype)
-        out = self._o_proj_tokens(attn)  # [B*S, H]
+        out = attn @ self.o_proj_weight  # [B*S, H]
 
         if inkernel:  # the kernel wrote this step's K/V into the cache
             if self.world_size > 1:
@@ -1268,9 +918,7 @@ class MuseGlimmerAttention(nn.Module):
                 (self.layer_idx, self, k_new, v_new, slot_mapping, block_size)
             )
         else:
-            self._write_paged_kv(
-                k_new, v_new, slot_mapping, block_size, decode=self._decode_s1
-            )
+            self._write_paged_kv(k_new, v_new, slot_mapping, block_size)
 
         # >>> PARALLELISM: TP all-reduce of o_proj partials <<<
         if self.world_size > 1:
@@ -1280,7 +928,6 @@ class MuseGlimmerAttention(nn.Module):
     def _forward_decode_gated(
         self,
         kw,
-        qkv_q,
         attn_metadata,
         pos,
         swa_start,
@@ -1295,7 +942,7 @@ class MuseGlimmerAttention(nn.Module):
         from .gate_decode import gated_attention_decode
 
         mask_kw = dict(pos_ids=pos, swa_start_pos_ids=swa_start)
-        if self.kv_fp8 and not _kv_fp8.fused_mask_allowed():
+        if self.kv_fp8:
             mask_kw = dict(
                 attention_mask=self._fp8_decode_mask(
                     attn_metadata,
@@ -1307,22 +954,13 @@ class MuseGlimmerAttention(nn.Module):
                     block_size,
                     kernel_layout=can_run_kernel(kw["X"])
                     and not _decode_torch_forced(),
-                    fp8_packed=bool(kw.get("fp8_packed", False)),
                 )
             )
-        # FP8 ROW attention weights: gate and o_proj dequantize inside the kernel (qkv via qkv_q; on CPU
-        # kw["W_qkv"] is already dequantized and gate_decode dequantizes gate / o_proj itself).
-        fp8_w = (
-            dict(W_gate_scale=self.gate_proj_w_scale, W_out_scale=self.o_proj_w_scale)
-            if self.fp8
-            else {}
-        )
         out, K_new, V_new = gated_attention_decode(
             X=kw["X"],
             W_qkv=kw["W_qkv"],
             W_gate=self.gate_proj_weight,
             W_out=self.o_proj_weight,
-            **fp8_w,
             K_cache=kw["K_cache"],
             V_cache=kw["V_cache"],
             active_blocks_table=table,
@@ -1336,20 +974,11 @@ class MuseGlimmerAttention(nn.Module):
             k_scale=kw.get("k_scale"),
             v_scale=kw.get("v_scale"),
             # FP8 KV: V dequant folded into the gate (compile-time float; the NEFF then depends on the
-            # calibration, unlike the shipping path that reads the kv_v_dq buffer).
+            # calibration, unlike the unfused path that reads the kv_v_dq buffer).
             gate_dq=self.v_dq if self.kv_fp8 else 1.0,
-            fp8_packed=bool(kw.get("fp8_packed", False)),
             force_torch=_decode_torch_forced(),
             kv_cache_update_idx=kw.get("kv_cache_update_idx"),
             **mask_kw,
-            **(
-                dict(
-                    quantization_type_qkv=qkv_q["quantization_type"],
-                    weight_dequant_scale_qkv=qkv_q["qkv_w_scale"],
-                )
-                if qkv_q
-                else {}
-            ),
         )
         out = out.reshape(B * S, self.hidden_size)
         if kw.get("update_cache"):  # in-kernel K/V write (MUSE_GLIMMER_KV_INKERNEL)
@@ -1364,9 +993,7 @@ class MuseGlimmerAttention(nn.Module):
                 (self.layer_idx, self, k_new, v_new, slot_mapping, block_size)
             )
         else:
-            self._write_paged_kv(
-                k_new, v_new, slot_mapping, block_size, decode=self._decode_s1
-            )
+            self._write_paged_kv(k_new, v_new, slot_mapping, block_size)
         if self.world_size > 1:
             self.tp_group.all_reduce(out)
         return out
@@ -1378,7 +1005,7 @@ class MuseGlimmerAttention(nn.Module):
 
 # nkilib mlp picks TKG for B*S <= 96 (TKG_BS_SEQLEN_THRESHOLD); TKG ROW takes bf16 input.
 _MLP_TKG_MAX_T = 96
-# MUSE_GLIMMER_MLP_TKG_MAX_T (default 128; 96 = old path): FP8 decode batches of 97..N rows also take the TKG
+# MUSE_GLIMMER_MLP_TKG_MAX_T (default 128; 96 = nkilib default threshold): FP8 decode batches of 97..N rows also take the TKG
 # ROW kernel (ComputationMode.DECODE: bf16 activations x fp8 weights, one 128-row BxS tile, the same kernel as
 # <= 96 rows) instead of rmsnorm_quant(ROW) + CTE ROW (dynamic per-row fp8 activations). trn2, 128-row decode
 # graph: MLP 474 -> 360 us/layer, step 58.4 -> 52.9 ms; greedy-agreement and gsm8k checks unchanged. Prefill is unchanged.
@@ -1386,67 +1013,12 @@ _MLP_TKG_FORCE_MAX_T = max(
     _MLP_TKG_MAX_T,
     min(128, int(os.environ.get("MUSE_GLIMMER_MLP_TKG_MAX_T", "128") or 128)),
 )
-# nkilib 2.33 (SDK 2.33) mlp CTE ROW fails kernel validation ("Stack out of memory",
+# The nkilib mlp CTE ROW kernel fails kernel validation ("Stack out of memory",
 # NCC_INKI016, allocate_intermediate_tensor_tile in row quantization) for T >= 1024 at
 # H=6656 / I=5120 per rank; 512 passes. Rows are independent (per-row activation
-# scales), so prefill is split into row chunks; the result is bit-exact with the
-# un-chunked nkilib 2.32 kernel (simulator, T=1024). 0 disables chunking.
+# scales), so prefill is split into row chunks of MUSE_GLIMMER_FP8_CTE_CHUNK rows
+# (default 512) when T is a multiple of it. 0 disables chunking.
 _MLP_CTE_ROW_CHUNK = int(os.environ.get("MUSE_GLIMMER_FP8_CTE_CHUNK", "512") or 0)
-# root cause of the stack failure above. For T > 512 nkilib picks a 1024-row BxS
-# tile (8 subtiles of 128) and allocates one [128, I] fp32 |x| scratch per subtile on the stack
-# (``row_quant_reduction_res``); at I=2560 per core that is 8 x 10 KB and the stack is 1.3 KB
-# short. The |x| output is a discarded destination of tensor_scalar_reduce (only its
-# reduce_res, the row absmax, is used), so one scratch shared by all subtiles is exact.
-# MUSE_GLIMMER_FP8_CTE_SHARED_ABS (default 1) installs that allocation (kernel output torch.equal to
-# chunk 512: simulator T=1024/1536/2048, trn2 T=1024/2048/4096) so the kernel validates
-# without row chunking, and MUSE_GLIMMER_FP8_CTE_CHUNK is then ignored.
-_FP8_CTE_SHARED_ABS_ENV = "MUSE_GLIMMER_FP8_CTE_SHARED_ABS"
-_CTE_SHARED_ABS = [False]  # set once the patched allocation is installed
-
-
-def _install_cte_shared_abs() -> bool:
-    # Default on: same output as 512-row chunking, 7-9 % lower TTFT and +0-6 % peak throughput at
-    # 1k-6k-token prompts on trn2, 0 allocation errors over a full bucket sweep. 0 restores chunking.
-    if os.environ.get(_FP8_CTE_SHARED_ABS_ENV, "1") != "1":
-        return False
-    from nkilib.core.mlp.mlp_cte.basic import mlp_cte_basic_quantization as _q
-    from nkilib.core.mlp.mlp_cte.basic.mlp_cte_basic_tile_info import (
-        get_intermediate_tile_tensor_info,
-    )
-
-    orig = _q.allocate_intermediate_tensor_tile
-    if getattr(orig, "_mg_shared_abs", False):
-        _CTE_SHARED_ABS[0] = True
-        return True
-
-    def alloc(
-        mlp_params, tile_info, constants, indices, name, dtype, out_list, alloc_fn
-    ):
-        if name != "row_quant_reduction_res":
-            return orig(
-                mlp_params,
-                tile_info,
-                constants,
-                indices,
-                name,
-                dtype,
-                out_list,
-                alloc_fn,
-            )
-        shape, _ = get_intermediate_tile_tensor_info(
-            mlp_params, constants, tile_info.bxs_dim_tile
-        )
-        t = alloc_fn(shape, dtype=dtype, name=indices.get_tensor_name(name, "shared"))
-        out_list.extend([t] * tile_info.bxs_dim_tile.subtile_dim_info.tile_count)
-
-    alloc._mg_shared_abs = True
-    _q.allocate_intermediate_tensor_tile = alloc
-    _CTE_SHARED_ABS[0] = True
-    logger.info(
-        "MuseGlimmer: nkilib CTE ROW shares one row-quant |x| scratch (%s=1)",
-        _FP8_CTE_SHARED_ABS_ENV,
-    )
-    return True
 
 
 # MUSE_GLIMMER_PREFILL_FUSED_ADD_NORM (default 0): in prefill, fuse each residual add with the following centered
@@ -1455,11 +1027,6 @@ def _install_cte_shared_abs() -> bool:
 _PREFILL_FUSED_ADD_NORM = (
     os.environ.get("MUSE_GLIMMER_PREFILL_FUSED_ADD_NORM", "0") == "1"
 )
-# MUSE_GLIMMER_PREFILL_CC_CHUNKS (default 1 = off): split the SP prefill MLP into N token chunks so the all-gather
-# of one chunk and the reduce-scatter of another could overlap the other chunks' MLP compute. Exact, but on SDK 2.33
-# neuronx-cc still serializes every collective with the surrounding compute (0.4 ms of 48 ms hidden at 2 chunks,
-# 4k prefill +0.8 %), so it stays off; kept for later compilers.
-_PREFILL_CC_CHUNKS = int(os.environ.get("MUSE_GLIMMER_PREFILL_CC_CHUNKS", "1") or 1)
 # MUSE_GLIMMER_PREFILL_QUANT_BEFORE_AG (default 1): in the SP prefill MLP, row-quantize this rank's rows to FP8
 # before the all-gather (gather fp8 instead of bf16, quant on T/tp rows instead of T). Bit-exact on the CPU path; on
 # trn2 61/66 eq prompts give bit-identical step-0 logits, and the long-prompt differences stay inside the existing
@@ -1484,7 +1051,6 @@ class MuseGlimmerMLP(nn.Module):
         # FP8 (ROW: per-output-channel weight scales, dynamic per-token activations).
         self.fp8 = "mlp" in _fp8.fp8_modules()
         if self.fp8:
-            _install_cte_shared_abs()
             ip = _fp8.round_up(
                 inter, _fp8.FP8_I_ALIGN
             )  # zero-padded intermediate (see fp8.py)
@@ -1549,15 +1115,15 @@ class MuseGlimmerMLP(nn.Module):
             # CTE (prefill / large T): the ROW CTE kernel needs a pre-quantized input,
             # [T, H+4] fp8 with the per-token fp32 dequant scale in the tail.
             # ln_w is unused by NO_NORM; it is only shape-checked by the API.
-            x = _fp8_ops.row_quant(x)
-            # with the shared |x| scratch the kernel validates at any T, so no chunking
-            # (one 1024-row BxS tile instead of 512-row chunks: -15 % MLP time on one core).
-            C = 0 if _CTE_SHARED_ABS[0] else _MLP_CTE_ROW_CHUNK
-            if C and x.shape[0] > C and x.shape[0] % C == 0:
-                return torch.cat(
-                    [self._mlp_fp8_call(c) for c in torch.split(x, C)], dim=0
-                )
+            return self._mlp_fp8_cte(_fp8_ops.row_quant(x))
         return self._mlp_fp8_call(x)
+
+    def _mlp_fp8_cte(self, xq: torch.Tensor) -> torch.Tensor:
+        """CTE ROW MLP on pre-quantized rows, in ``MUSE_GLIMMER_FP8_CTE_CHUNK``-row chunks."""
+        C = _MLP_CTE_ROW_CHUNK
+        if C and xq.shape[0] > C and xq.shape[0] % C == 0:
+            return torch.cat([self._mlp_fp8_call(c) for c in torch.split(xq, C)], dim=0)
+        return self._mlp_fp8_call(xq)
 
     def _mlp_fp8_call(self, x: torch.Tensor, **kw) -> torch.Tensor:
         return _fp8_ops.row_mlp(
@@ -1608,30 +1174,6 @@ class MuseGlimmerMLP(nn.Module):
             self.tp_group.all_reduce(out)
         return out, hsum.to(residual.dtype)
 
-    def _forward_prefill_pipelined(
-        self, hidden_states: torch.Tensor, nchunk: int
-    ) -> torch.Tensor:
-        """SP prefill MLP in ``nchunk`` token chunks (MUSE_GLIMMER_PREFILL_CC_CHUNKS): chunk k's all-gather and
-        chunk k-1's reduce-scatter are independent of chunk k-1's / k's MLP, so the compiler may overlap them.
-
-        Each rank splits its own SP rows into ``nchunk`` slices; slice k of every rank is all-gathered into one
-        [ws * t/nchunk, H] block, run through the MLP (rows are independent: per-row FP8 activation scales), and
-        reduce-scattered back to [t/nchunk, H]. Concatenating the chunk results restores this rank's rows in order,
-        so the output equals the un-chunked path row for row."""
-        parts = torch.chunk(hidden_states, nchunk, dim=0)
-        gathered = [self.tp_group.all_gather(p.contiguous(), dim=0) for p in parts]
-        outs = []
-        for g in gathered:
-            o = (
-                self._mlp_fp8(g, True)
-                if self.fp8
-                else NF.mlp(
-                    g, self.gate_proj_weight, self.up_proj_weight, self.down_proj_weight
-                )
-            )
-            outs.append(self.tp_group.reduce_scatter(o, dim=0))
-        return torch.cat(outs, dim=0)
-
     def _forward_prefill_quant_then_gather(
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -1643,7 +1185,7 @@ class MuseGlimmerMLP(nn.Module):
         xq = _fp8_ops.row_quant(hidden_states)
         # all-gather as raw bytes (fp8 payload + packed fp32 scale): byte-exact, dtype-agnostic
         xg = self.tp_group.all_gather(xq.view(torch.uint8), dim=0).view(xq.dtype)
-        out = self._mlp_fp8_call(xg)
+        out = self._mlp_fp8_cte(xg)
         return self.tp_group.reduce_scatter(out, dim=0)
 
     def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
@@ -1655,13 +1197,6 @@ class MuseGlimmerMLP(nn.Module):
             and hidden_states.shape[0] * self.world_size > _MLP_TKG_MAX_T
         ):
             return self._forward_prefill_quant_then_gather(hidden_states)
-        if (
-            is_prefill
-            and self.world_size > 1
-            and _PREFILL_CC_CHUNKS > 1
-            and hidden_states.shape[0] % (_PREFILL_CC_CHUNKS * 128) == 0
-        ):
-            return self._forward_prefill_pipelined(hidden_states, _PREFILL_CC_CHUNKS)
         if is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
         if self.fp8:
@@ -1824,13 +1359,9 @@ class MuseGlimmerTextModel(nn.Module):
             config.hidden_size, config.rms_norm_eps, config.torch_dtype, with_scale=True
         )
         self.rotary_emb = MuseGlimmerRotaryEmbedding(config)
-        # read once (static Python int; no env read inside the trace).
-        self.kv_defer_mode = _kv_defer_mode()
         # layer_idx -> physical (k_ptr, v_ptr) group id, resolved in bind_kv_cache
         # (outside the trace). None -> per-layer deferred writes.
         self.kv_ptr_group_of: list[int] | None = None
-        # Spec decode: pre-layer capture indices, set by the runner (outside the trace).
-        self.aux_hidden_state_layers: list[int] = []
 
     def forward(
         self,
@@ -1840,7 +1371,7 @@ class MuseGlimmerTextModel(nn.Module):
         rank: torch.Tensor | None = None,
         encoder_embedding_buffer: torch.Tensor | None = None,
         encoder_slot_mapping: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    ) -> torch.Tensor:
         meta0 = attn_metadata["layers.0.self_attn"]
         is_prefill = meta0["max_query_len"] > meta0["decode_token_threshold"]
 
@@ -1866,27 +1397,15 @@ class MuseGlimmerTextModel(nn.Module):
 
         position_embeddings = self.rotary_emb(positions)
 
-        # decode KV writes are deferred past the layer loop (mode >= 1).
-        kv_writeback = [] if (not is_prefill and self.kv_defer_mode >= 1) else None
-        # Spec decode (EAGLE3 / DFlash): capture the residual stream entering each
-        # requested layer (= HF output_hidden_states of layer idx - 1).
-        aux = []
+        # decode KV writes are deferred past the layer loop (see _issue_decode_kv_writes).
+        kv_writeback = [] if not is_prefill else None
         # MUSE_GLIMMER_PREFILL_FUSED_ADD_NORM: in prefill each layer's end-of-layer residual add is fused into
-        # the next layer's input norm (one nkilib rmsnorm_residual_prefill per boundary). Spec-decode aux capture
-        # needs the summed stream, so that layer boundary falls back to the plain add.
+        # the next layer's input norm (one nkilib rmsnorm_residual_prefill per boundary).
         fuse_bound = is_prefill and _PREFILL_FUSED_ADD_NORM and h.shape[0] >= 128
         pending = None
         n = len(self.layers)
         for idx, layer in enumerate(self.layers):
-            if idx in self.aux_hidden_state_layers:
-                if pending is not None:
-                    h, pending = h + pending, None
-                aux.append(h)
-            layer.return_pending = (
-                fuse_bound
-                and idx + 1 < n
-                and (idx + 1) not in self.aux_hidden_state_layers
-            )
+            layer.return_pending = fuse_bound and idx + 1 < n
             out = layer(
                 h,
                 positions,
@@ -1903,15 +1422,12 @@ class MuseGlimmerTextModel(nn.Module):
         if pending is not None:
             h = h + pending
         if kv_writeback:
-            _issue_decode_kv_writes(
-                kv_writeback, self.kv_ptr_group_of if self.kv_defer_mode >= 2 else None
-            )
+            _issue_decode_kv_writes(kv_writeback, self.kv_ptr_group_of)
 
         h = self.norm(h)
         if is_prefill and self.world_size > 1:
             h = self.tp_group.all_gather(h, dim=0)
-            aux = [self.tp_group.all_gather(a, dim=0) for a in aux]
-        return h, aux
+        return h
 
 
 # ---------------------------------------------------------------------------
@@ -1921,12 +1437,8 @@ class MuseGlimmerTextModel(nn.Module):
 HF_TEXT_PREFIX = "model.language_model"
 
 
-@async_speculative_decoding
-class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
+class MuseGlimmerForConditionalGeneration(nn.Module):
     """MuseGlimmer multimodal model: text decoder + perception encoder."""
-
-    # Prefill attention honours per-token segment bounds when the runner packs prompts.
-    supports_packed_prefill = True
 
     def __init__(self, config: MuseGlimmerConfig):
         super().__init__()
@@ -2041,8 +1553,8 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
     ):
         if kwargs.get("encoder_block_ids") is not None:
             raise ValueError(
-                "This vllm-neuron passes the 0.29 encoder merge inputs "
-                "(encoder_block_ids); the optimized Muse-Glimmer needs vllm-neuron >= 0.32."
+                "This vllm-neuron passes encoder_block_ids encoder merge inputs; the "
+                "optimized Muse-Glimmer needs vllm-neuron >= 0.32 (encoder_slot_mapping)."
             )
         positions = positions.to(torch.int32)
         meta0 = attn_metadata["layers.0.self_attn"]
@@ -2053,7 +1565,12 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
                 f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
             )
 
-        h, aux = self.language_model(
+        if spec_decode_metadata is not None:
+            raise NotImplementedError(
+                "speculative decoding is not supported for the optimized Muse-Glimmer"
+            )
+
+        h = self.language_model(
             input_ids,
             positions,
             attn_metadata=attn_metadata,
@@ -2063,44 +1580,18 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
         )
         h = torch.index_select(h, dim=0, index=sampling_positions)
         logits = self._softcap(self.lm_head(h))
-        # Spec decode (DFlash / EAGLE3): one [T, n_aux * H] tensor, cat inside the NEFF.
-        aux_cat = torch.cat(aux, dim=-1) if aux else None
 
         gathered_logits = None
         if self._gather_logits:
             gathered_logits = self.tp_group.all_gather(logits, dim=1)
 
         if self.on_device_sampling_config is None:
-            return (logits, aux_cat) if aux_cat is not None else logits
+            return logits
 
         sampled = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
         )
-        if spec_decode_metadata is not None:
-            from vllm_neuron.nn.rejection_sampler import rejection_sampler
-
-            rejected = rejection_sampler(spec_decode_metadata, sampled)
-            if aux_cat is not None:
-                # @async_speculative_decoding appends last_accepted_token.
-                return rejected, aux_cat, gathered_logits
-            return rejected
-        if aux_cat is not None:
-            return sampled, aux_cat, gathered_logits
         return sampled, gathered_logits
-
-    # ── speculative decoding (SupportsEagle3 target interface) ──────────
-
-    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        if layers is not None:
-            n = len(self.language_model.layers)
-            assert all(0 <= i < n for i in layers), (layers, n)
-            self.language_model.aux_hidden_state_layers = list(layers)
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        if self.language_model.aux_hidden_state_layers:
-            return tuple(self.language_model.aux_hidden_state_layers)
-        n = len(self.language_model.layers)
-        return (2, n // 2, n - 3)
 
     # ── multimodal ──────────────────────────────────────────────────────
 
@@ -2209,9 +1700,7 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
         if required_blocks == 1 and _vis_small_block(vnc):
             _bucket = min(b for b in vnc.num_encoder_input_buckets if b >= sum(tokens))
             blk_rows, num_blocks = _graph_block_rows(_bucket, vnc)
-        assignment = ffd_pack_images(
-            tokens, blk_rows, num_blocks, one_item_per_block=True, group_ids=group_ids
-        )
+        assignment = pack_items_per_block(tokens, blk_rows, num_blocks, group_ids)
         packed = pack_vision_inputs(
             pixel_values.reshape(-1, vc.patch_dim),
             grid_ve,
@@ -2253,49 +1742,10 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
             kw["cache_write_ids"] = cache_write_ids
         kw = {k: v.to(device) for k, v in kw.items()}
         write_dev = write_ids.to(device)
-        timing = _vis_timing()
-        sync = (
-            (lambda: torch.neuron.synchronize())
-            if device.type == "neuron"
-            else (lambda: None)
-        )
-        if timing:  # host / H2D / device split (synchronize so each part is real)
-            sync()
-            t_h2d = _time.perf_counter()
         with self._scoped_encoder_args():
             self.visual(
                 **kw, encoder_cache_buffer=cache.buffer, write_block_ids=write_dev
             )
-        if timing:
-            sync()
-            t2 = _time.perf_counter()
-            # synchronize() can return before the native-backend graph finishes (observed on trn2:
-            # 3 ms for a 50-layer encode); a host read of the written cache row waits for it.
-            try:
-                cache.buffer[int(flat[0] if flat else block_map[0][0])][:1].cpu()
-            except Exception as e:  # noqa: BLE001
-                logger.warning("VIS_TIMING readback failed: %r", e)
-            t3 = _time.perf_counter()
-            rec = dict(
-                pid=os.getpid(),
-                items=len(grid_thw),
-                video=int(is_video),
-                patches=sum(tokens),
-                bucket=_bucket,
-                rows=blk_rows,
-                blocks=num_blocks,
-                cpu_ms=(t1 - t0) * 1e3,
-                h2d_ms=(t_h2d - t1) * 1e3,
-                device_ms=(t2 - t_h2d) * 1e3,
-                readback_ms=(t3 - t_h2d) * 1e3,
-                t=_time.time(),
-            )
-            logger.warning("VIS_TIMING %s", rec)
-            if _VIS_TIMING_FILE:
-                import json as _json
-
-                with open(_VIS_TIMING_FILE, "a") as fh:
-                    fh.write(_json.dumps(rec) + "\n")
         logger.debug(
             "[embed_multimodal] %d %s, %d patches, %d blocks: cpu=%.1fms device=%.1fms",
             len(grid_thw),
@@ -2312,7 +1762,7 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
 
         base = getattr(self, "_neuron_base_compiler_args", None)
         policy = self.compiler_args_for
-        # Unset knob: no scope, exactly the pre-020 call (same graph hash as warmup).
+        # Unset knob: no scope, the plain call (same graph hash as warmup).
         if base is None or policy is None or vision_opt_level() is None:
             return nullcontext()
         from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
@@ -2423,18 +1873,13 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
         # resolve physical-buffer groups here, never inside the trace.
         lm = self.language_model
         _kv_fp8.setup(lm.layers)  # FP8 KV scales (no-op for a bf16 cache)
-        _kv_fp8.bind_packed_views(
-            lm.layers
-        )  # packed K: bind the 4-D view (writes stay in place)
         lm.kv_ptr_group_of = _resolve_kv_ptr_groups(lm.layers)
         if lm.kv_ptr_group_of is not None:
             groups: dict[int, list[int]] = {}
             for i, g in enumerate(lm.kv_ptr_group_of):
                 groups.setdefault(g, []).append(i)
             logger.info(
-                "MuseGlimmer KV: %s=%d, %d layers -> %d physical (k,v) buffers: %s",
-                KV_DEFER_ENV,
-                lm.kv_defer_mode,
+                "MuseGlimmer KV: %d layers -> %d physical (k,v) buffers: %s",
                 len(lm.layers),
                 len(groups),
                 list(groups.values()),
@@ -2454,12 +1899,6 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
             ]
             m[f"{ours}.self_attn.gate_proj_weight"] = f"{hf}.self_attn.gate_proj.weight"
             m[f"{ours}.self_attn.o_proj_weight"] = f"{hf}.self_attn.o_proj.weight"
-            if self.language_model.layers[i].self_attn.fp8:
-                # scales are derived from the same BF16 tensors at load time.
-                for p in ("qkv_proj", "gate_proj", "o_proj"):
-                    m[f"{ours}.self_attn.{p}_w_scale"] = m[
-                        f"{ours}.self_attn.{p}_weight"
-                    ]
             for n in (
                 "input_layernorm",
                 "post_attention_layernorm",
@@ -2517,13 +1956,3 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsEagle3):
         # vision TP group (DP: full copy per rank).
         if self.visual is not None:
             self.visual.load_weights(checkpoint_path, device="cpu", cache_dir=cache_dir)
-
-
-def per_tower_param_bytes(model) -> dict[str, int]:
-    def _bytes(module) -> int:
-        return 0 if module is None else sum(p.nbytes for p in module.parameters())
-
-    return {
-        "visual_param_bytes": _bytes(getattr(model, "visual", None)),
-        "language_model_param_bytes": _bytes(getattr(model, "language_model", None)),
-    }

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Front-end (vLLM) multimodal processor registration for MuseGlimmer.
 
-vLLM 0.24 has no native MuseGlimmer model. Registering the plugin factory
+vLLM has no Neuron MuseGlimmer model. Registering the plugin factory
 class with this processor in the front-end process (see
 ``NeuronPlatform.pre_register_and_update``) makes ``ModelConfig`` resolve the
 architecture to the plugin class (``supports_multimodal=True``) instead of the
@@ -182,8 +182,8 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
 
 
 def _hf_mm_data(mm_items: MultiModalDataItems):
-    """Processor data and passthrough data of the items (vLLM 0.29 ``_get_hf_mm_data``,
-    which vLLM 0.32 removed)."""
+    """Processor data and passthrough data of the items (the split that vLLM's removed
+    ``_get_hf_mm_data`` helper made)."""
     processor_data: dict[str, object] = {}
     passthrough_data: dict[str, object] = {}
     for items in mm_items.values():
@@ -197,14 +197,14 @@ def _hf_mm_data(mm_items: MultiModalDataItems):
 class MuseGlimmerMultiModalProcessor(
     BaseMultiModalProcessor[MuseGlimmerProcessingInfo]
 ):
-    # vLLM 0.29 contract: the renderer tokenizes the prompt; ``_apply_hf_processor_main``
+    # vLLM contract: the renderer tokenizes the prompt; ``_apply_hf_processor_main``
     # only sees the media (no prompt text), and ``_postprocess_prompt`` sees the ids.
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        # vLLM 0.32 names the second argument ``hf_kwargs`` (0.29: hf_processor_mm_kwargs).
+        # vLLM 0.32 names the second argument ``hf_kwargs``.
         hf_processor_mm_kwargs = hf_kwargs
         valid = mm_items.select(
             {k for k, c in mm_items.get_all_counts().items() if c > 0}
