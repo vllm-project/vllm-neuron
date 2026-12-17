@@ -447,6 +447,16 @@ class EncoderNeuronConfig:
             disaggregated-encoder consumer loads the full model (encoder tower
             built but unused), so this is a plugin flag from ``additional_config``;
             set by the model runner. Mutually exclusive with ``mm_encoder_only``.
+        pixel_norm_scale: Per-channel scale of the on-device pixel
+            normalization, ``rescale_factor / image_std``. None (default): the
+            processor normalizes the pixels on the host, and the encoder takes
+            normalized pixels. A list: the processor sends raw ``uint8`` pixels,
+            and the encoder computes ``pixels * scale[c] + shift[c]``. The model
+            runner sets it from ``mm_device_do_normalize``. It is not parsed from
+            the encoder config dict.
+        pixel_norm_shift: Per-channel shift of the on-device pixel
+            normalization, ``-image_mean / image_std``. Set together with
+            ``pixel_norm_scale``.
         encoder_cache_num_blocks: On-device encoder cache block count, in
             blocks of ``encoder_cache_block_size`` tokens, including one
             scratch block. None (default): NeuronModelRunner derives it from the
@@ -518,6 +528,11 @@ class EncoderNeuronConfig:
     # EPD construction-role flags (both False -> monolith: build both towers).
     mm_encoder_only: bool = False
     mm_language_model_only: bool = False
+
+    # On-device pixel normalization (Qwen3-VL). Set by the model runner. See
+    # class docstring.
+    pixel_norm_scale: list[float] | None = None
+    pixel_norm_shift: list[float] | None = None
 
     # Derived fields — set by resolve_tp_dp
     num_total_encoder_attention_blocks: list[int] | None = None

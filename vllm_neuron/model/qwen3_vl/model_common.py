@@ -410,7 +410,17 @@ class Qwen3VLGenerationMixin:
 
         # Vision encoder (skipped on a language-only PD pool)
         if not self.mm_language_model_only:
-            self.visual = Qwen3VLVisionModel(config.vision_config, dtype=torch.bfloat16)
+            pixel_norm = None
+            if encoder_neuron_config is not None and (
+                encoder_neuron_config.pixel_norm_scale is not None
+            ):
+                pixel_norm = (
+                    encoder_neuron_config.pixel_norm_scale,
+                    encoder_neuron_config.pixel_norm_shift,
+                )
+            self.visual = Qwen3VLVisionModel(
+                config.vision_config, dtype=torch.bfloat16, pixel_norm=pixel_norm
+            )
         else:
             self.visual = None
 
@@ -862,12 +872,21 @@ class Qwen3VLGenerationMixin:
         merge_factor = spatial_merge_size**2
         merged_bs = block_size // merge_factor
 
+        # With on-device normalization, the encoder takes raw uint8 pixels. The
+        # warmup input must have the dtype of the real input, or the warmup
+        # compiles a graph that no request uses.
+        pixel_dtype = (
+            torch.uint8
+            if encoder_neuron_config.pixel_norm_scale is not None
+            else torch.bfloat16
+        )
+
         return {
             "pixel_values": torch.zeros(
                 num_encoder_attention_blocks,
                 block_size,
                 patch_dim,
-                dtype=torch.bfloat16,
+                dtype=pixel_dtype,
                 device=device,
             ),
             "pos_emb_idx": torch.zeros(
