@@ -22,8 +22,10 @@ def apply_patches():
 
     # MultiConnector rebuilds its children's stats in the API server by class name.
     from vllm_neuron.vllm.kv_connector import register_neuron_connectors
+    from vllm_neuron.vllm.weight_transfer import register_weight_transfer_engines
 
     register_neuron_connectors()
+    register_weight_transfer_engines()
 
     from vllm_neuron.vllm.patches.qwen3_vl_processor_patch import (
         apply_qwen3_vl_processor_patch,

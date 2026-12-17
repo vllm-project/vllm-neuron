@@ -658,6 +658,7 @@ class NeuronWorker(WorkerBase):
         # Following GPU/TPU worker pattern
         self.model_runner = None
         self.device = None
+        self.weight_transfer_engine = None
 
         # Register models with ModelRegistry
         # Put it in the worker as vLLM's model registry overwrites vllm_neuron model registry
@@ -1206,6 +1207,45 @@ class NeuronWorker(WorkerBase):
             self.model_runner.load_model()
             self.model_runner.init_tensor_capture()
             self.model_runner.init_tensor_replacement()
+
+        config = self.vllm_config.weight_transfer_config
+        if config is not None:
+            from vllm.distributed.weight_transfer.factory import (
+                WeightTransferEngineFactory,
+            )
+
+            if config.backend != "nixl":
+                raise ValueError("Neuron weight transfer requires the nixl backend")
+            model = self.get_model()
+            # torch.compile wraps the module and prefixes its parameter names.
+            model = getattr(model, "_orig_mod", model)
+            engine = WeightTransferEngineFactory.create_engine(
+                config, self.vllm_config, self.device, model
+            )
+            engine.neuron_config = self.model_runner.neuron_config
+            self.weight_transfer_engine = engine
+
+    def _get_weight_transfer_engine(self):
+        if self.weight_transfer_engine is None:
+            raise RuntimeError("Enable weight transfer with --weight-transfer-config")
+        return self.weight_transfer_engine
+
+    def init_weight_transfer_engine(self, init_info: dict) -> None:
+        engine = self._get_weight_transfer_engine()
+        engine.init_transfer_engine(engine.parse_init_info(init_info))
+
+    def start_weight_update(self) -> None:
+        self._get_weight_transfer_engine().start_weight_update()
+
+    def update_weights(self, update_info: dict) -> None:
+        self._get_weight_transfer_engine().update_weights(update_info)
+
+    def finish_weight_update(self) -> None:
+        self._get_weight_transfer_engine().finish_weight_update()
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        if self.weight_transfer_engine is not None:
+            self.weight_transfer_engine.shutdown()
 
     def _configure_trace_kernels(self) -> None:
         """Set the kernel rules of this process before the first trace.
@@ -3506,6 +3546,7 @@ class NeuronWorker(WorkerBase):
 
     def shutdown(self) -> None:
         """Clean up resources held by the worker."""
+        self.shutdown_weight_transfer_engine()
         if self._profiler is not None:
             self._profiler.shutdown()
 
