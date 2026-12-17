@@ -52,13 +52,13 @@ LFM2_MOE = {
     "layer_types": ["conv", "full_attention"],
 }
 # Whether the checkpoint loads per rank (load_sharded_pipelined), or through
-# transformers (a weight conversion).
+# transformers (a weight conversion other than stacking experts).
 SHARDED = {
     "llama": True,
     "olmo2": True,
     "apertus": True,
-    "mixtral": False,
-    "lfm2_moe": False,
+    "mixtral": True,
+    "lfm2_moe": True,
     "lfm2_moe_fused": True,
 }
 CONFIGS = {
@@ -69,7 +69,7 @@ CONFIGS = {
     # 0-dim persistent buffers (the xIELU activation's beta and eps).
     "apertus": lambda: ApertusConfig(**COMMON),
     # Experts sharded and wrapped in an all-reduce; a checkpoint of per-expert
-    # weights that transformers converts when it loads it.
+    # weights, stacked when they load.
     "mixtral": lambda: MixtralConfig(
         **COMMON, num_local_experts=4, num_experts_per_tok=2
     ),

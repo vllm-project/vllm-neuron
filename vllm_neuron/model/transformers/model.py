@@ -35,7 +35,12 @@ from packaging.version import Version
 from torch import nn
 from transformers import AttentionInterface, AutoModelForCausalLM, PretrainedConfig
 from transformers.conversion_mapping import get_model_conversion_mapping
-from transformers.core_model_loading import WeightConverter, rename_source_key
+from transformers.core_model_loading import (
+    Concatenate,
+    MergeModulelist,
+    WeightConverter,
+    rename_source_key,
+)
 from transformers.integrations.moe import ExpertsInterface, batched_mm_experts_forward
 from vllm.config import (
     CacheConfig,
@@ -548,6 +553,69 @@ def _shard_param(
         ),
     )
     return param
+
+
+def _merged_expert_place(converter: WeightConverter, key: str) -> tuple | None:
+    """The (source pattern, expert) of checkpoint ``key`` under ``converter``,
+    if it only stacks per-expert tensors (``MergeModulelist(dim=0)``), then
+    concatenates the stacks of its source patterns (``Concatenate(dim=1)``),
+    as for the experts of Mixtral or Qwen3-MoE; None otherwise."""
+    ops = converter.operations
+    patterns = converter.source_patterns
+    if not ops or not isinstance(ops[0], MergeModulelist) or ops[0].dim != 0:
+        return None
+    if len(ops) == 1:
+        if len(patterns) != 1:
+            return None
+    elif len(ops) != 2 or not isinstance(ops[1], Concatenate) or ops[1].dim != 1:
+        return None
+    for i, pattern in enumerate(patterns):
+        match = re.search(re.escape(pattern).replace(r"\*", r"(\d+)") + "$", key)
+        if match and len(match.groups()) == 1:
+            return i, int(match.group(1))
+    return None
+
+
+class _MergedExperts:
+    """The tensor that ``_merged_expert_place``'s conversions make of
+    per-expert checkpoint slices, ordered by pattern then expert: indexing it
+    reads only the parts it selects of each slice."""
+
+    def __init__(self, slices: list, num_patterns: int):
+        num_experts = len(slices) // num_patterns
+        self._stacks = [
+            slices[i * num_experts : (i + 1) * num_experts] for i in range(num_patterns)
+        ]
+
+    def __getitem__(self, index: tuple[slice, ...]) -> torch.Tensor:
+        experts, rows, *rest = index
+        sizes = [stack[0].get_shape()[0] for stack in self._stacks]
+        start, stop, step = rows.indices(sum(sizes))
+        assert step == 1, index
+        pieces, offset = [], 0
+        for stack, size in zip(self._stacks, sizes):
+            lo, hi = max(start, offset), min(stop, offset + size)
+            if lo < hi:
+                rows_of_stack = (slice(lo - offset, hi - offset), *rest)
+                pieces.append(torch.stack([s[rows_of_stack] for s in stack[experts]]))
+            offset += size
+        return torch.cat(pieces, dim=1)
+
+
+def _load_merged_experts(param: nn.Parameter, num_patterns: int) -> None:
+    """Give ``param`` the weight loader that stacks its per-expert checkpoint
+    tensors (see ``_MergedExperts``), reading its shard only."""
+    indices, dim = getattr(
+        param, _SHARD_ATTR, ([tuple(slice(None) for _ in param.shape)], 0)
+    )
+    set_weight_loader(
+        param,
+        SafetensorsWeightLoader(
+            transform=lambda slices, rank: _take(
+                _MergedExperts(slices, num_patterns), indices, dim
+            )
+        ),
+    )
 
 
 class _RowParallelLinear(nn.Module):
@@ -1162,7 +1230,9 @@ class TransformersForCausalLM(nn.Module):
         renames of transformers, the ranks read the safetensors files through
         the OS page cache, each file once per host, and each rank takes its
         shards only (``load_sharded_pipelined``), as the native models do.
-        Otherwise (a weight conversion, a pinned revision, remote code),
+        Per-expert checkpoint tensors that transformers stacks are stacked
+        the same way, from each rank's shards. Otherwise (another weight
+        conversion, a pinned revision, remote code),
         transformers loads the whole checkpoint on each rank, which keeps its
         shards.
         """
@@ -1194,8 +1264,10 @@ class TransformersForCausalLM(nn.Module):
 
     def _checkpoint_keys(self, checkpoint: SafetensorsCheckpoint) -> dict | None:
         """The checkpoint key of each parameter and persistent buffer of
-        ``self.model``, under the key renames of transformers; None if one is
-        not a checkpoint tensor, or takes more than a rename (a conversion)."""
+        ``self.model``, under the key renames of transformers, or the list of
+        per-expert keys that it stacks (with the weight loader that does, see
+        ``_load_merged_experts``); None if one is not a checkpoint tensor, or
+        takes another conversion."""
         wrapped = [
             path
             for path, module in self.model.named_modules()
@@ -1210,18 +1282,36 @@ class TransformersForCausalLM(nn.Module):
         converters = [t for t in transforms if isinstance(t, WeightConverter)]
         renamings = [t for t in transforms if not isinstance(t, WeightConverter)]
         keys = {}
+        merged = {}  # name -> (number of source patterns, {(pattern, expert): key})
         for key in checkpoint.get_tensor_names():
-            hf_name, converter = rename_source_key(
+            hf_name, source_pattern = rename_source_key(
                 key,
                 renamings,
                 converters,
                 self.model.base_model_prefix,
                 dict.fromkeys(by_hf_name, True),
             )
-            if hf_name in by_hf_name:
-                if converter is not None:
-                    return None
-                keys[by_hf_name[hf_name]] = key
+            if hf_name not in by_hf_name:
+                continue
+            name = by_hf_name[hf_name]
+            if source_pattern is None:
+                keys[name] = key
+                continue
+            converter = next(
+                c for c in converters if source_pattern in c.source_patterns
+            )
+            place = _merged_expert_place(converter, key)
+            if place is None or name not in all_params:
+                return None
+            _, parts = merged.setdefault(name, (len(converter.source_patterns), {}))
+            parts[place] = key
+        for name, (num_patterns, parts) in merged.items():
+            num_experts = len(parts) // num_patterns
+            order = [(p, e) for p in range(num_patterns) for e in range(num_experts)]
+            if sorted(parts) != order:
+                return None  # an expert missing
+            keys[name] = [parts[place] for place in order]
+            _load_merged_experts(all_params[name], num_patterns)
         if self._vocab_parallel and self.config.get_text_config().tie_word_embeddings:
             # The sharded head no longer shares the embedding parameter: it
             # loads its shard of the embedding tensor.
