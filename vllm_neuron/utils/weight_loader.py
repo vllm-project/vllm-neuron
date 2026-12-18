@@ -1121,6 +1121,9 @@ class NamedWeightLoader:
         self._unsupported: dict[str, str] = {}
         self._shapes: dict[str, tuple[int, ...]] = {}
 
+    def __contains__(self, name: str) -> bool:
+        return name in self._shapes
+
     def register(
         self, target: str, sources: list[str], shapes: list[tuple[int, ...]]
     ) -> None:

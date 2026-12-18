@@ -1219,11 +1219,9 @@ class NeuronWorker(WorkerBase):
             model = self.get_model()
             # torch.compile wraps the module and prefixes its parameter names.
             model = getattr(model, "_orig_mod", model)
-            engine = WeightTransferEngineFactory.create_engine(
+            self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
                 config, self.vllm_config, self.device, model
             )
-            engine.neuron_config = self.model_runner.neuron_config
-            self.weight_transfer_engine = engine
 
     def _get_weight_transfer_engine(self):
         if self.weight_transfer_engine is None:

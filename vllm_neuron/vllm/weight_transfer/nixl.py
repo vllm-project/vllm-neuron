@@ -13,16 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Full-model weight transfer via NIXL LIBFABRIC on Neuron."""
+"""Stream named Hugging Face weights via NIXL LIBFABRIC on Neuron."""
 
 import base64
-import copy
-import json
 import math
-import os
-import struct
-import tempfile
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -36,10 +32,10 @@ from vllm.distributed.weight_transfer.base import (
     VLLMWeightSyncClient,
 )
 
-_SAFETENSORS_DTYPES = {
-    torch.float32: "F32",
-    torch.bfloat16: "BF16",
-    torch.float16: "F16",
+_DTYPES = {
+    "float32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
 }
 
 
@@ -50,8 +46,16 @@ class NixlTrainerInitInfo(TrainerInitInfo):
 @dataclass
 class NixlInitInfo(WeightTransferInitInfo):
     agent_metadata: str
+    buffer_size: int
+    tied_embeddings: bool
+
+
+@dataclass
+class NixlUpdateInfo(WeightTransferUpdateInfo):
+    name: str
+    dtype: str
+    shape: list[int]
     descs: str
-    header: dict
 
 
 def _new_agent():
@@ -62,10 +66,32 @@ def _new_agent():
     )
 
 
+class _StagingBuffer:
+    """One reusable host registration per process, sized for the largest tensor."""
+
+    def __init__(self, size: int):
+        self.data = torch.empty(size, dtype=torch.uint8, device="cpu")
+        self.agent = _new_agent()
+        self.registration = self.agent.register_memory(self.data)
+
+    def view(self, dtype: str, shape: list[int]) -> torch.Tensor:
+        if dtype not in _DTYPES:
+            raise ValueError(f"Unsupported NIXL weight dtype: {dtype}")
+        size = math.prod(shape) * _DTYPES[dtype].itemsize
+        if size > self.data.numel() or any(dim < 0 for dim in shape):
+            raise ValueError(f"Invalid NIXL weight shape: {shape}")
+        return self.data[:size].view(_DTYPES[dtype]).view(shape)
+
+    def close(self):
+        self.agent.deregister_memory(self.registration)
+
+
 class NixlTrainerWeightTransferEngine(TrainerWeightTransferEngine[NixlTrainerInitInfo]):
-    """Stage a complete checkpoint on rank zero for all workers to read."""
+    """Rank zero stages each tensor until all inference workers have read it."""
 
     init_info_cls = NixlTrainerInitInfo
+    _buffer = None
+    _active = False
 
     @classmethod
     def trainer_init(
@@ -76,166 +102,151 @@ class NixlTrainerWeightTransferEngine(TrainerWeightTransferEngine[NixlTrainerIni
         source: WeightSource | None = None,
     ):
         if source is None:
-            raise ValueError("NIXL requires a full-model weight source")
+            raise ValueError("NIXL requires a weight source")
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
-        metadata = source.metadata()
+        engine._params = {param.name: param for param in source.metadata()}
+        for param in engine._params.values():
+            if param.dtype not in _DTYPES.values():
+                raise ValueError(
+                    f"Unsupported NIXL weight dtype for {param.name}: {param.dtype}"
+                )
         if engine.is_sender:
-            engine._register_buffer(metadata)
+            size = max(
+                math.prod(p.shape) * p.dtype.itemsize for p in engine._params.values()
+            )
+            engine._buffer = _StagingBuffer(size)
+            try:
+                client.init_weight_transfer_engine(
+                    {
+                        "agent_metadata": base64.b64encode(
+                            engine._buffer.agent.get_agent_metadata()
+                        ).decode(),
+                        "buffer_size": size,
+                        "tied_embeddings": "model.embed_tokens.weight" in engine._params
+                        and "lm_head.weight" not in engine._params,
+                    }
+                )
+            except Exception:
+                engine.shutdown()
+                raise
         return engine
 
-    def _register_buffer(self, metadata):
-        # Align each tensor to its element size by placing wider dtypes first.
-        header = {}
-        self._slots = {}
-        offset = 0
-        for param in sorted(metadata, key=lambda p: -p.dtype.itemsize):
-            name, dtype, shape = param.name, param.dtype, param.shape
-            if dtype not in _SAFETENSORS_DTYPES:
-                raise ValueError(f"Unsupported NIXL weight dtype for {name}: {dtype}")
-            end = offset + math.prod(shape) * dtype.itemsize
-            header[name] = {
-                "dtype": _SAFETENSORS_DTYPES[dtype],
-                "shape": shape,
-                "data_offsets": [offset, end],
-            }
-            self._slots[name] = (offset, end, dtype, shape)
-            offset = end
-        self.buffer = torch.empty(offset, dtype=torch.uint8, device="cpu")
-        self.agent = _new_agent()
-        self.agent.register_memory(self.agent.get_reg_descs(self.buffer))
-        descs = self.agent.get_xfer_descs(self.buffer)
-        self.client.init_weight_transfer_engine(
-            {
-                "agent_metadata": base64.b64encode(
-                    self.agent.get_agent_metadata()
-                ).decode(),
-                "descs": base64.b64encode(
-                    self.agent.get_serialized_descs(descs)
-                ).decode(),
-                "header": header,
-            }
-        )
+    @contextmanager
+    def weight_update(self):
+        """Group multiple named updates into one worker update session."""
+        if self._active:
+            raise RuntimeError("A weight update is already active")
+        if self.is_sender:
+            self.client.start_weight_update()
+        self._active = True
+        try:
+            yield
+        finally:
+            self._active = False
+            if self.is_sender:
+                self.client.finish_weight_update()
 
     @torch.no_grad()
-    def send_weights(self) -> None:
-        # All ranks participate in sharded sources' collectives.
-        assert self.source is not None
+    def update_named_param(self, name: str, weight: torch.Tensor) -> None:
+        """Send a single full HF tensor, optionally inside weight_update()."""
         if not self.is_sender:
-            for _ in self.source:
-                pass
             return
-        pending = set(self._slots)
-        for name, tensor in self.source:
-            pending.remove(name)
-            begin, end, dtype, shape = self._slots[name]
-            if tensor.shape != shape:
-                raise ValueError(
-                    f"Unexpected shape for {name}: {tensor.shape}, expected {shape}"
-                )
-            self.buffer[begin:end].view(dtype).view(shape).copy_(tensor)
-        if pending:
+        param = self._params[name]
+        if weight.shape != tuple(param.shape):
             raise ValueError(
-                f"Incomplete NIXL update, missing weights: {sorted(pending)}"
+                f"{name}: expected shape {param.shape}, got {weight.shape}"
             )
-        self.client.start_weight_update()
-        self.client.update_weights({})
-        self.client.finish_weight_update()
+        dtype = str(param.dtype).removeprefix("torch.")
+        shape = list(weight.shape)
+        with nullcontext() if self._active else self.weight_update():
+            view = self._buffer.view(dtype, shape)
+            view.copy_(weight)
+            agent = self._buffer.agent
+            descs = agent.get_serialized_descs(agent.get_xfer_descs(view.reshape(-1)))
+            # The RPC returns only after every worker has consumed this buffer.
+            self.client.update_weights(
+                {
+                    "name": name,
+                    "dtype": dtype,
+                    "shape": shape,
+                    "descs": base64.b64encode(descs).decode(),
+                }
+            )
+
+    def send_weights(self) -> None:
+        """All ranks iterate the source to participate in FSDP gathers."""
+        assert self.source is not None
+        pending = set(self._params)
+        with self.weight_update():
+            for name, tensor in self.source:
+                pending.remove(name)
+                self.update_named_param(name, tensor)
+            if pending:
+                raise ValueError(
+                    f"Incomplete NIXL update, missing weights: {sorted(pending)}"
+                )
 
     def shutdown(self) -> None:
-        self.agent = None
-        self.buffer = None
+        if self._buffer is not None:
+            self._buffer.close()
+            self._buffer = None
 
 
-class NixlWeightTransferEngine(
-    WeightTransferEngine[NixlInitInfo, WeightTransferUpdateInfo]
-):
-    """Read a full checkpoint into shared memory and load this rank's shard."""
+class NixlWeightTransferEngine(WeightTransferEngine[NixlInitInfo, NixlUpdateInfo]):
+    """Read one tensor per request and apply the checkpoint loader for this rank."""
 
     init_info_cls = NixlInitInfo
-    update_info_cls = WeightTransferUpdateInfo
-    _weights_dir = None
+    update_info_cls = NixlUpdateInfo
+    _buffer = None
     _active = False
 
     def init_transfer_engine(self, init_info: NixlInitInfo) -> None:
         self.shutdown()
-        header = json.dumps(init_info.header).encode()
-        # Align the safetensors data section to eight bytes.
-        header += b" " * (-len(header) % 8)
-        data_size = max(entry["data_offsets"][1] for entry in init_info.header.values())
-        file_size = 8 + len(header) + data_size
-        # Deleted when a new trainer connects, which replaces it, or when the worker exits
-        self._weights_dir = tempfile.TemporaryDirectory(
-            prefix="neuron-weights-", dir="/dev/shm"
-        )
-        path = os.path.join(self._weights_dir.name, "model.safetensors")
-        with open(path, "wb") as f:
-            f.write(struct.pack("<Q", len(header)) + header)
-            f.truncate(file_size)
-        # The NIXL READ lands in the file itself, which `load_weights` then reads from the page cache
-        weights = torch.from_file(path, shared=True, size=file_size, dtype=torch.uint8)[
-            8 + len(header) :
-        ]
-
-        self._nixl = _new_agent()
-        self._nixl.register_memory(self._nixl.get_reg_descs(weights))
-        self._local_descs = self._nixl.get_xfer_descs(weights)
-        self._remote_descs = self._nixl.deserialize_descs(
-            base64.b64decode(init_info.descs)
-        )
-        self._remote_agent = self._nixl.add_remote_agent(
-            base64.b64decode(init_info.agent_metadata)
-        )
-        self._weights = weights  # keep the registered mapping alive
-        self._tied = "lm_head.weight" not in init_info.header
+        if not hasattr(self.model, "named_weight_loader"):
+            raise RuntimeError(
+                "NIXL requires a model loaded with named weight updates enabled"
+            )
+        self._buffer = _StagingBuffer(init_info.buffer_size)
+        try:
+            self._remote_agent = self._buffer.agent.add_remote_agent(
+                base64.b64decode(init_info.agent_metadata)
+            )
+        except Exception:
+            self.shutdown()
+            raise
+        self._tied = init_info.tied_embeddings
 
     def start_weight_update(self) -> None:
-        if self._weights_dir is None or self._active:
+        if self._buffer is None or self._active:
             raise RuntimeError("NIXL requires an initialized, idle transfer engine")
         self._active = True
 
-    def receive_weights(self, update_info: WeightTransferUpdateInfo) -> None:
+    def receive_weights(self, update_info: NixlUpdateInfo) -> None:
         if not self._active:
             raise RuntimeError("Call start_weight_update before update_weights")
+        weight = self._buffer.view(update_info.dtype, update_info.shape)
+        agent = self._buffer.agent
+        local = agent.get_xfer_descs(weight.reshape(-1))
+        remote = agent.deserialize_descs(base64.b64decode(update_info.descs))
+        handle = agent.initialize_xfer("READ", local, remote, self._remote_agent)
         try:
-            self._read_checkpoint()
-        except Exception:
-            self._active = False
-            raise
-
-    def _read_checkpoint(self) -> None:
-        from vllm.config import set_current_vllm_config
-
-        handle = self._nixl.initialize_xfer(
-            "READ", self._local_descs, self._remote_descs, self._remote_agent
-        )
-        try:
-            state = self._nixl.transfer(handle)
+            state = agent.transfer(handle)
             while state == "PROC":
-                state = self._nixl.check_xfer_state(handle)
+                state = agent.check_xfer_state(handle)
         finally:
             handle.release()
         if state != "DONE":
-            raise RuntimeError(
-                f"NIXL READ of the trainer's weights failed (state {state})."
-            )
+            raise RuntimeError(f"NIXL READ failed (state {state}).")
 
-        # The live parameters lost their weight loaders in `load_state_dict(assign=True)`, so the file is loaded into
-        # a fresh replica, built on `meta` like the original, and copied over: in place, so the compiled graphs keep
-        # pointing at the same tensors.
-        model = self.model
-        hf_config = copy.copy(self.vllm_config.model_config.hf_config)
-        if self._tied:
-            # vLLM unties the embeddings when the checkpoint on disk has an `lm_head` (e.g. Qwen3-0.6B), but the trainer
-            # sends tied weights once. Tying them again loads the `lm_head` from the embeddings.
-            hf_config.tie_word_embeddings = True
-        with set_current_vllm_config(self.vllm_config):
-            with torch.device("meta"):
-                staged = type(model).from_configs(hf_config, self.neuron_config)
-            staged.load_weights(self._weights_dir.name, torch.device("cpu"), None)
-        params = dict(model.named_parameters())
-        with torch.no_grad():
-            for name, tensor in staged.named_parameters():
-                params[name].copy_(tensor)
+        loader = self.model.named_weight_loader
+        loader.load_named_weight(update_info.name, weight)
+        # Some checkpoints store a separate head even when the trainer ties it.
+        if (
+            self._tied
+            and update_info.name == "model.embed_tokens.weight"
+            and "lm_head.weight" in loader
+        ):
+            loader.load_named_weight("lm_head.weight", weight)
 
     def finish_weight_update(self) -> None:
         if not self._active:
@@ -244,8 +255,6 @@ class NixlWeightTransferEngine(
 
     def shutdown(self) -> None:
         self._active = False
-        if self._weights_dir is not None:
-            self._nixl = None
-            self._weights = None
-            self._weights_dir.cleanup()
-            self._weights_dir = None
+        if self._buffer is not None:
+            self._buffer.close()
+            self._buffer = None
