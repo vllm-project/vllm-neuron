@@ -141,6 +141,46 @@ def apply_rotary_pos_emb(
     return q, k
 
 
+def _use_long_rope(config: Phi3Config) -> bool | None:
+    """Long factors iff ``max_model_len`` > ``original_max_position_embeddings``.
+
+    ``None`` when there is no vLLM config (unit tests), which keeps the HF
+    per-step selection.
+    """
+    try:
+        from vllm.config import get_current_vllm_config
+
+        mml = get_current_vllm_config().model_config.max_model_len
+    except Exception:
+        return None
+    return mml > config.original_max_position_embeddings
+
+
+def _longrope_blend(config: Phi3Config) -> float:
+    """Long-factor blend for ``PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN=1`` (1.0 otherwise).
+
+    The long factors become ``1 + a * (long - 1)`` with
+    ``a = (max_model_len / original - 1) / (max_position / original - 1)``, LongRoPE's
+    dynamic rescaling fixed once from ``max_model_len``. Short prompts keep most of
+    their short-factor accuracy at 16k-64k ``max_model_len``.
+    """
+    import os
+
+    if os.environ.get("PHI3_LONGROPE_SCALE_TO_MAX_MODEL_LEN") != "1":
+        return 1.0
+    try:
+        from vllm.config import get_current_vllm_config
+
+        mml = get_current_vllm_config().model_config.max_model_len
+    except Exception:  # no vLLM config (unit tests)
+        return 1.0
+    orig = config.original_max_position_embeddings
+    maxp = config.max_position_embeddings
+    if mml <= orig or maxp <= orig:
+        return 1.0
+    return min(1.0, (mml / orig - 1.0) / (maxp / orig - 1.0))
+
+
 class Phi3RotaryEmbedding(nn.Module):
     """Partial RoPE with LongRoPE scaling.
 
@@ -148,10 +188,15 @@ class Phi3RotaryEmbedding(nn.Module):
     holds ``rotary_dim / 2`` scaled cos (or sin) values and then
     ``(head_dim - rotary_dim) / 2`` entries of 1 (or 0).
 
-    LongRoPE selection follows HF ``longrope_frequency_update``: the long factor
-    applies when the largest position in the forward pass is not smaller than
-    ``original_max_position_embeddings``. Otherwise the short factor applies.
-    The attention factor scales the rotated part in both cases.
+    LongRoPE selection follows upstream vLLM (``Phi3LongRoPEScaledRotaryEmbedding``):
+    the factor set is chosen once from ``max_model_len``, long factors for every
+    position when ``max_model_len`` exceeds ``original_max_position_embeddings``,
+    short factors otherwise. Choosing per forward pass (HF
+    ``longrope_frequency_update``) would cache the K of early prefill chunks and
+    decode steps under short factors and later ones under long factors, which
+    breaks retrieval past ``original_max_position_embeddings``. With no vLLM
+    config (unit tests) the per-step HF selection applies. The attention factor
+    scales the rotated part in both cases.
     """
 
     def __init__(self, config: Phi3Config):
@@ -191,6 +236,12 @@ class Phi3RotaryEmbedding(nn.Module):
         # that comes from a Python list.
         cpu = torch.device("cpu")
         if self.rope_type == "longrope":
+            long_factor = self.long_factor
+            blend = _longrope_blend(config)
+            if blend < 1.0:
+                long_factor = [1.0 + blend * (f - 1.0) for f in long_factor]
+            self.long_factor_blend = blend
+            self.use_long_rope = _use_long_rope(config)
             self.register_buffer(
                 "short_inv_freq",
                 self._inv_freq(self.short_factor, cpu),
@@ -198,7 +249,7 @@ class Phi3RotaryEmbedding(nn.Module):
             )
             self.register_buffer(
                 "long_inv_freq",
-                self._inv_freq(self.long_factor, cpu),
+                self._inv_freq(long_factor, cpu),
                 persistent=False,
             )
         else:
@@ -224,8 +275,11 @@ class Phi3RotaryEmbedding(nn.Module):
         self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.rope_type == "longrope":
-            use_long = (position_ids >= self.original_max_position_embeddings).any()
-            inv_freq = torch.where(use_long, self.long_inv_freq, self.short_inv_freq)
+            if self.use_long_rope is None:  # no vLLM config: HF per-step rule
+                use_long = (position_ids >= self.original_max_position_embeddings).any()
+                inv_freq = torch.where(use_long, self.long_inv_freq, self.short_inv_freq)
+            else:
+                inv_freq = self.long_inv_freq if self.use_long_rope else self.short_inv_freq
         else:
             inv_freq = self.inv_freq
 
