@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import weakref
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable
 
@@ -1098,3 +1099,98 @@ def pad_to_shape(tensor: torch.Tensor, target_shape: tuple[int, ...]) -> torch.T
         pad.extend([0, target - actual])
 
     return torch.nn.functional.pad(tensor, pad)
+
+
+@dataclass(frozen=True)
+class _WeightTarget:
+    name: str
+    loader: SafetensorsWeightLoader
+    rank: int
+    # (dimension, start, length) within a fused parameter.
+    region: tuple[int, int, int] | None = None
+
+
+class NamedWeightLoader:
+    """Apply individual checkpoint tensors to a live model without replacing parameters."""
+
+    def __init__(self, model: nn.Module, rank: int):
+        # The model owns this loader. Resolve parameters by name after assign=True.
+        self._model = weakref.proxy(model)
+        self._rank = rank
+        self._targets: dict[str, list[_WeightTarget]] = {}
+        self._unsupported: dict[str, str] = {}
+        self._shapes: dict[str, tuple[int, ...]] = {}
+
+    def register(
+        self, target: str, sources: list[str], shapes: list[tuple[int, ...]]
+    ) -> None:
+        """Invert checkpoint mappings, including tied weights and fused projections."""
+        loader = get_weight_loader(self._model.get_parameter(target))
+        spec = loader.spec
+        unsupported = (
+            (spec is None and loader.transform is not None)
+            or (
+                spec is not None and (spec.experts or spec.logical_shape or spec.groups)
+            )
+            or (len(sources) > 1 and (spec is None or len(spec.parts) != len(sources)))
+        )
+        offset = 0
+        for index, (source, shape) in enumerate(zip(sources, shapes, strict=True)):
+            self._shapes[source] = shape
+            if unsupported:
+                self._unsupported[source] = target
+                continue
+            if len(sources) == 1:
+                entry = _WeightTarget(target, loader, self._rank)
+            else:
+                # The parts of a fused projection occupy consecutive slices.
+                # Replicated KV heads share a source shard.
+                assert spec is not None
+                size, replicas = spec.parts[index]
+                rank = (
+                    spec.rank_override if spec.rank_override is not None else self._rank
+                )
+                part_loader = sharding_weight_loader(
+                    spec.shard_dim,
+                    size,
+                    spec.num_shards // replicas,
+                    spec.is_storage_transposed,
+                )
+                entry = _WeightTarget(
+                    target,
+                    part_loader,
+                    (rank % spec.num_shards) // replicas,
+                    (spec.shard_dim, offset, size),
+                )
+                offset += size
+            self._targets.setdefault(source, []).append(entry)
+
+    @torch.no_grad()
+    def load_named_weight(self, name: str, weight: torch.Tensor) -> None:
+        """Load a full HF tensor on this rank. Other fused projections stay unchanged."""
+        expected = self._shapes[name]
+        if weight.shape != expected:
+            raise ValueError(
+                f"{name}: expected shape {expected}, got {tuple(weight.shape)}"
+            )
+
+        if name in self._unsupported:
+            raise NotImplementedError(
+                f"Unsupported weight transformation for {self._unsupported[name]}"
+            )
+
+        updates = []
+        for target in self._targets[name]:
+            dst = self._model.get_parameter(target.name)
+            if target.region is not None:
+                dst = dst.narrow(*target.region)
+            shard = target.loader.load([SliceView(weight)], target.rank)
+            if shard.shape != dst.shape:
+                raise ValueError(
+                    f"{target.name}: shard shape {shard.shape} does not match {dst.shape}"
+                )
+            updates.append((dst, shard))
+
+        # Validate all destinations before touching either side of a tied weight.
+        for dst, shard in updates:
+            dst.copy_(shard)
