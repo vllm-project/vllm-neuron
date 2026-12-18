@@ -1,4 +1,4 @@
-# Vendored NKI kernels (head_dim 256 decode)
+# Vendored NKI kernels (head_dim 256 / 512 decode attention, MoE prefill)
 
 ## What is here
 
@@ -10,6 +10,9 @@
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
 | `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
 | `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
+| `nkilib_moe_gelu/moe_cte_utils.py` | Patched copy of nkilib `core/moe/moe_cte/moe_cte_utils.py`: `compute_intermediate_states` gets a GELU / GELU-tanh gate |
+| `nkilib_moe_gelu/bwmm_shard_on_block.py` | Patched copy of nkilib `core/moe/moe_cte/bwmm_shard_on_block.py`: absolute imports, so it calls the patched `compute_intermediate_states`, and an `output_dtype` argument (float32 running sum over a token's experts) |
+| `moe_prefill.py` | `@nki.jit` entry point and `wrap_nki` call of the vendored `bwmm_shard_on_block` (Gemma 4 26B-A4B prefill experts, `moe.py`) |
 
 The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
 must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry point. Every helper the two files do not change
@@ -30,7 +33,8 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
   the K and V block pools inside the kernel. The block table goes through the kernel OR-ed with `token & 0`, so the reads
   are ordered after the write. No torch op reads the cache.
 - Mask: once, in the kernel, from frame coordinates (`pos - swa_kv_pos_offset`, window start `max(0, pos - W + 1)`).
-- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4). The gemma4 kernel gets
+- Frame: the runner's trimmed SWA table (36 blocks x 32 = 1152 tokens for Gemma 4 31B and 26B-A4B; 640 tokens for E2B / E4B,
+  window 512, padded to 768 at LNC2 when the folded batch is odd). The gemma4 kernel gets
   `batch_shard_sprior_max`, so the folded batch (B x KV heads, always even) batch-shards on LNC2 and the frame is used as is.
   The vendored kernel splits the prior across the LNC2 cores for small batches, and needs a multiple of 256 tokens there:
   the table is padded with null blocks to 1280 (`plan_frame`). Both kernels put the active K/V in the last frame slot;
@@ -61,6 +65,44 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
   DGE descriptor limits, so this is the only check before a compile. Verdicts were checked against neuronx-cc 2.29 compiles
   (`test/unit/test_dma_descriptor_guard.py`).
 
+## MoE prefill (Gemma 4 26B-A4B)
+
+nkilib 2.34 `moe_cte` has branches for SquaredReLU, SiLU and Swish only in `compute_intermediate_states`. With GELU or
+GELU-tanh no branch runs, the intermediate tile is never written, and every bf16 `moe_cte` path returns **NaN with no error**
+(shard_on_block, shard_on_I and their variants; mainline is not fixed either). The 26B-A4B experts use `gelu_pytorch_tanh`.
+
+- The fix takes the gate op from the library's own `get_nl_act_fn_from_type` (the helper `moe_tkg` and `mlp` use), so SiLU,
+  GELU, GELU-tanh, Swish and ReLU all work; SquaredReLU keeps its two-instruction branch, anything else hits the helper's
+  `kernel_assert`. SiLU and Swish trace the same instructions as before (the SiLU output is bitwise equal to the stock kernel in
+  the simulator). The kernel diff is `nkilib_moe_gelu/patches/moe_cte_utils.gelu.on-2.34.patch`.
+- The plugin's `NF.moe_cte` binds the installed kernel (and its CPU fallback raises for GELU-tanh), so `moe_prefill.py` calls the
+  vendored `bwmm_shard_on_block` directly through `wrap_nki`; nothing is monkeypatched. Only shard_on_block is vendored.
+- Contract: LNC 2 (the kernel strides blocks over two cores and reduces both shards), bf16, `gate_up [E, H_p, 2, I_p]`,
+  `down [E, I_p, H_p]` with `H_p % 512 == 0` (the kernel reads whole 512-column tiles; H 2816 unpadded is out of bounds in the
+  simulator, so `moe.py` pads to 3072), `I_p >= 128` and `I_p % 16 == 0`, block size 128 (up to 1024 tokens) or 256. Output
+  `[T, 2, H_p + E]`; shard 0 holds the sum.
+- **Float32 sum over the routed experts** (second change, `bwmm_shard_on_block(output_dtype=...)`). With top-k > 1 the stock
+  kernel keeps each token's running sum in the output buffer, allocated in the dtype of `hidden_states`: every expert block
+  reads the sum back, adds its contribution and stores it, so a bf16 model rounds each token's sum to bf16 up to top-k times,
+  plus once in the two-core reduction. `output_dtype=nl.float32` allocates the accumulating output, the zero tiles of
+  `bwmm_output_initialization`, the loaded and zero-initialized `block_old` tiles and the block outputs of
+  `compute_block_output` in float32, so the sum, the skipped-token (`skip_token`) loads and stores and the final two-shard
+  reduction (`reduce_outputs`, whose staging tile and zero tile follow `output.dtype`) all stay in float32. Expert compute
+  (matmuls, activation, the bf16 `compute_dtype` tiles) is unchanged. The default `None` keeps the stock behaviour; the
+  non-accumulating output (top-1) is not affected. `moe_prefill.py` passes float32 by default (`GEMMA4_MOE_CTE_ACC=fp32`;
+  `bf16` restores the stock rounding for comparison) and returns float32 `[T, H_p]`; `model.py` casts the experts' partial
+  sum to the model dtype before the reduce-scatter / all-reduce that combines it with the dense MLP (one bf16 rounding per
+  rank instead of one per expert). On the 26B-A4B this is what makes the strict accuracy gate pass (top-level README,
+  Accuracy) at unchanged throughput. In the simulator at the 26B-A4B rank shape it lowers the relative L2 error against
+  float32 from 4.3e-3 to 2.7e-3 (`test_moe_kernels_sim.py::test_prefill_fp32_accumulation`). The same change is proposed
+  upstream.
+- Decode uses the stock `moe_tkg` (`NF.moe_tkg`), which already maps GELU-tanh through `get_nl_act_fn_from_type`.
+- Hardware: compiled and ran unchanged on Trn2 (`trn2.3xlarge`) and Trn3 (`trn3-dev1.48xlarge`) with neuronx-cc 2.29, inside the
+  26B-A4B model (accuracy and throughput in the top-level README). Standalone on Trn2 it is bitwise deterministic and within
+  4.3e-3 relative L2 of an FP32 reference at the 26B-A4B rank shape.
+- Padding rows of a prefill bucket must reach the kernel with zero routing weights; `moe.py` masks them (see
+  [src/README.md](../README.md#gemma-4-26b-a4b-mixture-of-experts)).
+
 ## Provenance
 
 - Base: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.34**, the version bundled with nki 0.8.0 / Neuron
@@ -88,16 +130,31 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
 
   Callers with `d_head <= 128` take the stock code paths.
 - Delete these copies once a released nkilib carries the changes. Check for the markers above in the installed module.
+- `nkilib_moe_gelu/`: same base (tag 2.34). md5 of the unmodified 2.34 files (equal to the installed copies):
+  `core/moe/moe_cte/moe_cte_utils.py` `5b261d4678c04b8b5241d270ba8ce075`, `core/moe/moe_cte/bwmm_shard_on_block.py`
+  `0debadc6717a645fc84a26099afe096d`. After only the kernel patch, `moe_cte_utils.py` is `7a25ec594318404bce13390ea3c25833`.
+  Vendored files (patch plus relative imports rewritten to absolute `nkilib.*`, and `bwmm_shard_on_block` importing
+  `compute_intermediate_states` from the sibling): `moe_cte_utils.py` `4eefae66d7dde00b83a4e2ff06ce8a9f`,
+  `bwmm_shard_on_block.py` `c675e2caa25769e7943a1c9beee2a45d` before the float32-sum change,
+  `5984a03fba09e655160294dc6dc1cf78` after it (the `output_dtype` argument, its docstring, the output allocation and the
+  three `block_old` tiles that now follow `output.dtype`). Delete the directory once an SDK ships an nkilib whose
+  `compute_intermediate_states` calls `get_nl_act_fn_from_type` (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu`
+  then fails) and whose `bwmm_shard_on_block` can accumulate in float32; until the second change is released, keep at least
+  the `bwmm_shard_on_block` copy.
 
 ## Licence
 
-nki-library is Apache-2.0. The two kernel files keep its copyright and licence header unchanged at the top. The contrib itself
+nki-library is Apache-2.0. The vendored kernel files keep its copyright and licence header unchanged at the top. The contrib itself
 is Apache-2.0 (`SPDX-License-Identifier` in each new file).
 
 ## Tests
 
 `test/unit/test_swa_decode_sim.py` checks `swa_decode.py` against `decode_torch.py` (the model's own decode math) on the
 flat buffer, at LNC1/LNC2, batch 1/3/4, both kernels, trimmed frame with nonzero `swa_kv_pos_offset`.
+`test/unit/test_e_variants_decode_sim.py` runs both decode attention paths at the E2B / E4B per-rank shapes (window 512 on a
+640-token frame, 1 or 2 KV heads, head_dim 512 with V != K) and the DMA guard over their serving buckets.
+`test/unit/test_moe_kernels_sim.py` runs the vendored MoE prefill kernel and the stock `moe_tkg` with GELU-tanh at the 26B-A4B
+TP=4 rank shape (H 3072, 128 experts, top-8, I 176) against NumPy, and checks the SiLU output against the stock kernel.
 `test/unit/test_d256_kernels_sim.py` runs on the NKI CPU simulator (`NKI_SIMULATOR=1`, target trn2) and skips otherwise. It needs
 `nki` and `nkilib` but not vLLM (`pytest --noconftest`). Simulator results are development evidence only; correctness and
 performance still have to be shown on trn2 hardware.

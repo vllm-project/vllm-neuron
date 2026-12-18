@@ -2,18 +2,21 @@
 
 How the model is built, and why decode time grew with the size of the KV cache before it was fixed. The second half is a checklist for
 porting other models that mix layer shapes. Later sections cover the NKI decode attention path and a decode profile at 1 and 8
-sequences. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16). The debugging story used vLLM Neuron 0.29.0.1.2.0; the NKI decode
-path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
+sequences, and the Gemma 4 E2B / E4B and 26B-A4B additions. All numbers are from a `trn2.3xlarge` (TP=4, LNC=2, BF16). The
+debugging story used vLLM Neuron 0.29.0.1.2.0; the NKI decode path, the profile and the E2B / E4B / 26B-A4B sections use vLLM
+Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 
 ## Files
 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: registers the factory with vLLM's `ModelRegistry` and adds it to vLLM Neuron's model list |
-| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 variants other than the dense 31B layout (MoE, KV sharing, per-layer input embeddings, double-width MLP) |
+| `factory.py` | Registry entry for `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` and `Gemma3ForConditionalGeneration`; rejects non-BF16 quantization, Gemma 3 options that are not implemented, and Gemma 4 MoE configurations outside the implemented one (top-k <= 8, GELU-tanh experts) |
 | `config.py` | `Gemma4Config`, parsed from the HF `text_config` (and the global-layer fields that transformers 5.17 drops), or from a Gemma 3 config through transformers' `Gemma3TextConfig`; `LayerGeometry` per layer |
 | `torch_ops.py` | RMSNorm, V-norm, RoPE, prefill attention, checkpoint mapping and the Gemma 3 `1 + w` fold, with no vLLM imports (the CPU tests run them against Hugging Face) |
 | `model.py` | Text decoder, KV-cache spec and binding, weight loading |
+| `moe.py` | Gemma 4 26B-A4B router and routed experts (decode `NF.moe_tkg`, prefill `kernels/moe_prefill.py`, torch fallback) |
+| `kernels/moe_prefill.py`, `kernels/nkilib_moe_gelu/` | MoE prefill through a patched copy of the nki-library 2.34 `moe_cte` shard_on_block kernel with a GELU-tanh gate (stock 2.34 returns NaN for GELU); provenance in `kernels/README.md` |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
 | `kernels/swa_decode.py` | NKI decode attention on precomputed Q/K/V for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, opt-in, the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), plus the DMA-descriptor guard, the frame planner and the torch-side input/output layout |
 | `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
@@ -37,9 +40,119 @@ path and the profile use vLLM Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says 
   (`vllm_neuron.functional.mlp._can_use_kernel`), or `torch_ops.mlp_kernel_fits` if that is not importable.
 - transformers 5.17 drops `global_head_dim` and `num_global_key_value_heads` while parsing the Gemma 4 config. `config.py` reads them back
   from `config.json`.
-- `model.py` also contains a per-layer input embedding path (PLE) that the 31B checkpoint does not use (`hidden_size_per_layer_input` is 0).
-  It is not tested, and the factory rejects checkpoints that set it (gemma-4-E2B/E4B, which also share KV across their last layers;
-  on hardware gemma-4-E4B loaded and produced wrong output before the check was added). Gemma 4 MoE (gemma-4-26B-A4B) is rejected too.
+- Gemma 4 E2B / E4B and MoE (gemma-4-26B-A4B): see [Gemma 4 E2B / E4B](#gemma-4-e2b--e4b) and
+  [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts). Before these were implemented, the checkpoints loaded and produced
+  meaningless output, so the base contrib rejected them at load. `factory.py` now rejects only MoE configurations outside the
+  implemented one (more than 8 experts per token, an expert activation other than GELU-tanh).
+
+## Gemma 4 E2B / E4B
+
+Three additions, all off for the 31B and for Gemma 3 (their configs set none of the fields, so their graphs do not change: a
+test compares prefill, chunked prefill and decode logits bit for bit against the previous code).
+
+**KV sharing.** The last `num_kv_shared_layers` layers (E4B: 18 of 42, from layer 24; E2B: 20 of 35, from layer 15) project Q
+only. Each reads the K/V of the last earlier layer of its own type (E4B: sliding layers read layer 22, full-attention layers
+layer 23; E2B: 13 and 14), the layer transformers marks `store_full_length_kv`. vLLM's own mechanism
+(`kv_sharing_target_layer_name`) is not read by the Neuron runner, which builds the cache from `get_kv_spec()` and binds it with
+`bind_kv_cache()`, so the model does it itself:
+
+- `config.py`: `is_kv_shared_layer`, `kv_source_layer`, `stores_shared_kv`; `LayerGeometry.kv_shared` / `kv_source_layer`.
+- `get_kv_spec()` lists only the layers that compute K/V (E4B 24, E2B 15), which also leaves the shared layers' KV memory unused.
+- `bind_kv_cache()` gives a shared layer its source's flat tensor (the same object) and geometry.
+- A shared layer holds `q_proj_weight`, `q_norm` and `o_proj`, no K/V weights, and looks up its attention metadata under the
+  source's layer name (the runner builds metadata only for spec layers). It writes nothing.
+- `Gemma4Model.forward` keeps a per-forward dict keyed by layer type. The source puts this step's post-norm, post-RoPE K/V and
+  the token returned by its `write_kv` there. Single-shot prefill attends over those K/V directly (as transformers does). A
+  segmented prefill chunk reads the source's cache, which the source wrote earlier in the same graph, through the same flat
+  tensor (the ordering the source's own segmented read relies on). Decode passes the source's token as `after=` to `gather_kv`
+  or to the NKI decode kernel, so the shared layer's reads are ordered after the source's write of this step.
+- The checkpoint still ships k_proj / v_proj / k_norm for the shared layers; they are not mapped (transformers ignores them too).
+- With `attention_k_eq_v` false (E2B / E4B), the global layers keep `num_key_value_heads` (transformers applies
+  `num_global_key_value_heads` only with K=V): 2 KV heads on E4B, 1 on E2B, so TP=4 replicates them x2 / x4.
+
+**Per-layer input embeddings (PLE).** `embed_tokens_per_layer` (`[262144, L * 256]`, 5.25 GiB on E4B) is a
+`VocabDimShardedEmbedding`, sharded and token-scattered like the main embedding. `per_layer_model_projection`, its norm and the
+per-layer `per_layer_input_gate` / `per_layer_projection` / `post_per_layer_input_norm` are replicated (about 0.15 GiB on E4B), so
+the PLE path needs no collective and works on the token-sharded prefill residual. The per-layer term is added after the MLP
+residual and before `layer_scalar`, with the tanh GELU written out. `GEMMA4_NUM_LAYERS` keeps PLE: the loaders take the first
+`num_hidden_layers` slices of the packed PLE tensors.
+
+**Double-width MLP (E2B).** `use_double_wide_mlp` doubles the MLP width on the KV-shared layers (12288 instead of 6144);
+`Gemma4MLP` takes its width from `config.get_layer_intermediate_size(layer_idx)`. At TP=4 that is 1536 / 3072 per rank, one CTE
+chunk each.
+
+The checkpoints also carry an audio tower and the vision / audio embedders; those tensors are not mapped. Serve text only
+(`--limit-mm-per-prompt '{"image":0,"audio":0}'`).
+
+**Decode attention at the E-variant shapes.** At TP=4 every rank holds 2 query heads and 1 KV head per layer (E4B replicates its
+2 KV heads x2, E2B its 1 x4; the replication happens in the QKV loader, so the kernel sees one head). The sliding window is 512:
+the runner's trimmed table is 17 blocks rounded up to 128 tokens, a 640-token frame (20 x 32 or 10 x 64). At LNC=2 with an odd
+folded batch (1 sequence x 1 KV head) the `gemma4` kernel splits the prior across the two cores and pads the frame to 768 with
+null blocks; even folded batches are split by batch at 640. Every serving bucket stays under the 64 KiB DMA-descriptor limit.
+No kernel or planner change was needed.
+
+**On hardware (Trn2 and Trn3).** E4B and E2B match Hugging Face at the 31B level (569 to 574 of 576 argmax, every disagreement a
+near-tie; [README](../README.md#gemma-4-e2b--e4b-accuracy)), including prompts of 7k tokens, whose chunked prefill reads the
+source layers' segmented cache from the shared layers. At E4B size the NKI and PyTorch decode attention give the same TPOT.
+
+## Gemma 4 26B-A4B (mixture of experts)
+
+Every layer runs the dense GeGLU MLP (I 2112) and 128 routed experts (top-8, GeGLU, I 704) side by side, with three more
+norms (transformers `Gemma4TextDecoderLayer`):
+
+```
+m = mlp(pre_feedforward_layernorm(r))
+e = experts(pre_feedforward_layernorm_2(r), router(r))          # router reads the raw residual r
+h = r + post_feedforward_layernorm(post_feedforward_layernorm_1(m) + post_feedforward_layernorm_2(e)); h *= layer_scalar
+```
+
+- Router (`moe.py`, torch, float32): RMSNorm without a weight, `* router.scale * H**-0.5`, projection, softmax, top-k by K
+  rounds of max (highest index among equal maxima, indices clamped into range for the kernels' indirect loads), renormalize
+  over the top-k, then `* per_expert_scale` of the selected experts. The router tensors are bf16 in the checkpoint and held
+  in float32. `GEMMA4_MOE_ROUTER=hf` reproduces transformers' bf16 roundings instead.
+- Experts: TP shards the intermediate dimension (176 per rank at TP=4; all 128 experts on every rank). One weight layout for
+  every path: `gate_up [E, H_p, 2, I_p]`, `down [E, I_p, H_p]`, H padded to 3072 (the prefill kernel reads whole 512-column
+  tiles), I to at least 128 (TP=8: 88 -> 128). The loader splits the checkpoint's fused `gate_up_proj [E, 2I, H]` into gate
+  and up rows, then slices I. Zero padding adds exactly zero.
+- Decode: `NF.moe_tkg`, GELU-tanh, POST_SCALE; only the routed experts while `T * 8 / 128 < 1` (up to 15 tokens), every
+  expert above.
+- Prefill: `NF.build_blockwise_mapping`, then the vendored GELU-tanh `moe_cte` shard_on_block kernel (`kernels/moe_prefill.py`;
+  LNC=2 only). The plugin's own `NF.moe_cte` cannot be used: nki-library 2.34 has no GELU branch there (NaN output), and its
+  torch fallback raises for GELU-tanh.
+  The kernel keeps each token's running sum over its 8 experts in float32 (`output_dtype`, a second change to the vendored
+  copy; `GEMMA4_MOE_CTE_ACC=bf16` restores the stock BF16 sum). Its float32 `[T, H]` partial sum is cast to the model dtype in
+  `model.py` just before the reduce-scatter / all-reduce with the dense MLP, so each rank rounds once instead of once per
+  expert.
+- Torch path (`torch_ops.geglu_experts_torch`, every expert on every token, traceable): CPU mode without the simulator, LNC=1
+  prefill, or `GEMMA4_MOE_PREFILL` / `GEMMA4_MOE_DECODE=torch`.
+- Collectives: prefill gathers the sequence-parallel shard once for both branches; the dense MLP and the experts each leave a
+  partial sum per rank, and one reduce-scatter (prefill) or all-reduce (decode) over `[T, 2H]` combines them before the
+  per-branch norms. The post-FFN norm is not fused into the MLP kernel on these layers.
+- Attention: the global layers have 2 KV heads with K = V, so TP=4 replicates them x2 (`num_kv_replicas`); the sliding layers
+  have 8 KV heads (2 per rank) and the 1024 window, the same per-rank geometry as the 31B, so the head_dim 256 decode kernel
+  applies unchanged.
+- Prefill token count: the blockwise mapping kernel needs the token count to be a multiple of `min(128, T // 16)` and the expert
+  kernel works on 128-row tiles, so `moe.py` pads the expert input to the next power of two (up to 2048) or multiple of 128 with
+  zero-weight rows. The serving buckets (512, 1024, ...) are already such sizes.
+- **Bucket padding rows get zero routing weights** (`torch_ops.prefill_padding_mask`). The runner pads a prefill step to its
+  bucket with token 0 at the position of the last real token, so a short prompt carries hundreds of identical padding rows. On
+  Trn2, letting them through the router into the blockwise mapping and `moe_cte` made greedy output nondeterministic (the same
+  request returned different first-token log-probabilities, -0.40 to -1.14). The torch and `moe_tkg` paths were deterministic,
+  and the standalone kernels were deterministic even with 492 duplicated rows, so the in-graph interaction is not fully
+  explained; giving the padding rows zero weights (as the plugin's own MoE models do with their padding mask) fixed it. A row is
+  padding when its position repeats the previous row's, which needs no `argmax` and no host-side count. Only the `moe_cte`
+  path applies the mask; the torch and `moe_tkg` graphs are unchanged.
+
+**On hardware.** The vendored `moe_cte`, the stock `moe_tkg` and the head_dim 256 decode kernel compiled and ran on Trn2 and Trn3
+with no change. Real weights on CPU (`model.py` at TP=1 against Hugging Face FP32, all 30 layers) agree on every argmax, with
+per-layer hidden-state relative error about 5e-7, so the remaining differences on device are BF16 rounding. This model is very
+sensitive to it. With the BF16 expert sum of the stock kernel, the strict gate (Hugging Face argmax on 9 chat-templated prompts x
+48 greedy tokens) gave 416/432; the float32 expert sum gives 427/432, max margin 0.50 (424/432, max 0.33 against Hugging Face
+FP32), better than the all-PyTorch path (419/432), at the same throughput ([README](../README.md#gemma-4-26b-a4b-accuracy)).
+The gate uses chat-templated prompts because raw completion prompts send this instruction-tuned model into repetition loops,
+where the BF16 reference itself moves by up to 9 logits with the CPU thread count; teacher-forcing on the FP32 greedy output is
+kept as a secondary diagnostic. With the kernels, 1024 / 128 at one client runs at 41.7 tok/s (TPOT 18.1 ms) on Trn2, against
+5.2 tok/s with every expert on the PyTorch path.
 
 ## Gemma 3 on the same definition
 
