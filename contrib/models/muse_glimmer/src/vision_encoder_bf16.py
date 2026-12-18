@@ -49,8 +49,12 @@ def precompute_vision_kwargs(tower, grid_thw):
         window_size=tower.window_size,
         patch_size=tower.patch_size,
     )
+    # The position table is resampled at (h, w) in 1.5+ (`use_ij_pos_encoding=True`) and at
+    # (w, h) in 1.0, as in HF MuseGlimmerVisionPatchEmbedder.forward.
+    use_ij = bool(getattr(tower.config, "use_ij_pos_encoding", False))
+    pos_grid_thw = grid_thw if use_ij else grid_thw[:, [0, 2, 1]]
     interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-        grid_thw,
+        pos_grid_thw,
         num_grid_per_side=pe.num_grid_per_side,
         mode=pe.interpolation_mode,
         align_corners=pe.interpolation_align_corners,

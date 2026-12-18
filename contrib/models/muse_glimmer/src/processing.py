@@ -67,7 +67,14 @@ class _TransformersProcessor:
         ).convert("RGB")
         out = self._hf(
             text=self._hf.image_token,
-            images=[img.resize(pick_image_shape(*img.size))],
+            # resample with the image processor's own filter (LANCZOS in the checkpoint), so
+            # the processor's smart_resize is then a no-op, as in the HF reference
+            images=[
+                img.resize(
+                    pick_image_shape(*img.size),
+                    Image.Resampling(int(getattr(self._hf.image_processor, "resample", 3))),
+                )
+            ],
             add_special_tokens=False,
             return_tensors="pt",
         )
