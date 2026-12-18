@@ -72,6 +72,24 @@ def precompute_vision_kwargs(tower, grid_thw):
     )
 
 
+def _gelu_exact(x: torch.Tensor) -> torch.Tensor:
+    """Exact (erf) GELU, the same math as ``F.gelu(approximate="none")``.
+
+    Some Neuron environments (libtorch-neuronx-lite with torch-xla installed) wrap
+    ``torch.nn.functional.gelu`` in a Python hook that Dynamo cannot trace under
+    ``fullgraph=True``; the erf form traces everywhere.
+    """
+    return 0.5 * x * (1.0 + torch.erf(x * 0.7071067811865476))
+
+
+def _use_traceable_gelu(module: nn.Module) -> None:
+    from transformers.activations import GELUActivation
+
+    for m in module.modules():
+        if isinstance(m, GELUActivation):
+            m.act = _gelu_exact
+
+
 def _block_diag_mask(cu_seqlens, seq_len, device):
     pos = torch.arange(seq_len, device=device)
     seg = (pos[:, None] >= cu_seqlens[None, 1:].to(device)).sum(-1)
@@ -123,6 +141,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
             eps=hf_config.text_config.rms_norm_eps, with_scale=False
         )
         self.merge_factor = vcfg.merge_size**2
+        _use_traceable_gelu(self)
 
     def forward(
         self,
