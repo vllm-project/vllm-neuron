@@ -52,10 +52,14 @@ export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.10
 vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
   --tensor-parallel-size 8 --max-model-len 16384 --max-num-seqs 2 --max-num-batched-tokens 256 \
   --block-size 256 --gpu-memory-utilization 0.90 --no-enable-prefix-caching --optimization-level 3 \
-  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [256], "num_seqs_buckets": [2],
-                        "on_device_sampling_config": {"all_greedy": true}}}'
+  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [256], "kv_segment_size_buckets": [512],
+                        "num_seqs_buckets": [2], "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
+- `kv_segment_size_buckets: [512]` turns segmented prefill on, so a prompt longer than the 256-token step budget
+  prefills in chunks that read the earlier chunks' KV. The model runs its own attention and does not use the
+  segment size. A 256-token budget is not a segment size the plugin picks by default; without this key, newer plugin
+  releases refuse prompts longer than 256 tokens.
 - `--no-enable-prefix-caching` is required (`factory.py` refuses the launch otherwise): the convolution windows live
   in the request's first KV block, which two requests sharing a cached prefix would share.
 - `--optimization-level 3` compiles both graphs at `-O3` (without the flag, `Inkling2ForCausalLM.compiler_args_for`

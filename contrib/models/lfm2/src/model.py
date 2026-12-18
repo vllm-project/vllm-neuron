@@ -59,7 +59,6 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 import vllm_neuron.nn as neuron_nn
-from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import ATTENTION_LAYER, CONV_LAYER, Lfm2Config
 from .short_conv import short_conv
@@ -1061,7 +1060,6 @@ class Lfm2Model(nn.Module):
 # =============================================================================
 
 
-@async_speculative_decoding
 class Lfm2ForCausalLM(nn.Module):
     """LFM2 model with LM head.
 
@@ -1130,7 +1128,7 @@ class Lfm2ForCausalLM(nn.Module):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
-        **kwargs,  # @async_speculative_decoding injects async-spec args
+        **kwargs,  # the other arguments of forward
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         positions = positions.to(torch.int32)
 

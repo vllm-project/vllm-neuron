@@ -74,7 +74,6 @@ from vllm_neuron.utils.weight_loader import (
     set_weight_loader,
     sharding_weight_loader,
 )
-from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import OlmoeConfig
 from .router import softmax_topk_router
@@ -1159,7 +1158,6 @@ def check_tp_degree(config: OlmoeConfig, world_size: int) -> None:
 # =============================================================================
 
 
-@async_speculative_decoding
 class OlmoeForCausalLM(nn.Module):
     """OLMoE model with LM head.
 
@@ -1228,7 +1226,7 @@ class OlmoeForCausalLM(nn.Module):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
-        **kwargs,  # @async_speculative_decoding injects async-spec args
+        **kwargs,  # the other arguments of forward
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         positions = positions.to(torch.int32)
 
