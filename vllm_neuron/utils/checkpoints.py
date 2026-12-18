@@ -865,6 +865,14 @@ class SafetensorsCheckpoint:
         self._ensure_indexed()
         return set(self._tensor_name_to_file.keys())
 
+    def get_tensor(self, name: str) -> torch.Tensor:
+        """Read the whole tensor ``name`` (0-dim tensors included) from the
+        checkpoint, on the CPU."""
+        self._ensure_indexed()
+        return self._open_safetensor_files[self._tensor_name_to_file[name]].get_tensor(
+            name
+        )
+
     def get_num_files(self) -> int:
         """
         Returns the total number of safetensor files found in the checkpoint when initialized.

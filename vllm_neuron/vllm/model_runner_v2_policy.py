@@ -561,6 +561,11 @@ def get_neuron_model_runner_v2_policy(
     # architectures, and elsewhere only behind the experimental
     # VLLM_NEURON_ALLOW_V2_WIDE_EP gate.
     allow_wide_ep = v2_default_moe or neuron_envs.VLLM_NEURON_ALLOW_V2_WIDE_EP
+    # The Transformers modeling backend serves Mixture-of-Experts and
+    # sliding-window models on V2 by default too (not wide EP: see above).
+    v2_default = v2_default_moe or (
+        getattr(model_config, "model_impl", None) == "transformers"
+    )
     if model_config is None:
         unsupported.append("missing model configuration")
     else:
@@ -575,7 +580,7 @@ def get_neuron_model_runner_v2_policy(
             # MoE defaults to V1 outside _V2_DEFAULT_MOE_ARCHITECTURES, but is
             # not recorded unsupported, so an explicit VLLM_USE_V2_MODEL_RUNNER=1
             # request is honored. MoE with data parallelism: see allow_wide_ep.
-            if not v2_default_moe:
+            if not v2_default:
                 dense_generate = False
             if (
                 _parallel_degree(parallel_config, "data_parallel_size") > 1
@@ -830,7 +835,7 @@ def get_neuron_model_runner_v2_policy(
         # recorded unsupported: the V2 runner expresses windowed layers
         # (SlidingWindowSpec groups + host-trimmed block rows), so an explicit
         # VLLM_USE_V2_MODEL_RUNNER=1 request is honored.
-        if _has_sliding_window(model_config) and not v2_default_moe:
+        if _has_sliding_window(model_config) and not v2_default:
             dense_generate = False
         if _is_hybrid(model_config):
             # Model Runner V1 has no recurrent cache, so V2 is the default

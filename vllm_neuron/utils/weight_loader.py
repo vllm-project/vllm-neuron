@@ -147,7 +147,7 @@ class SafetensorsWeightLoader:
             assert len(slices) == 1, (
                 f"SafetensorsWeightLoader without transform should only take in a single slice but got {len(slices)}"
             )
-            result = slices[0][:]
+            result = slices[0][...]  # [:] fails on a 0-dim tensor
 
         return result.contiguous()
 
