@@ -17,6 +17,24 @@ from .processing import (
 )
 
 
+def _encoder_cache_block_size(hf_config, encoder_neuron_config) -> int:
+    """Merged tokens per encoder-cache block, across vLLM Neuron releases.
+
+    vLLM Neuron 0.29.0.1.2.0 takes the raw ``encoder_attention_block_size`` (an int);
+    later releases take the whole ``EncoderNeuronConfig``.
+    """
+    import inspect
+
+    from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
+
+    params = list(inspect.signature(get_encoder_cache_block_size).parameters)
+    if len(params) > 1 and params[1] == "encoder_attention_block_size":
+        return get_encoder_cache_block_size(
+            hf_config, encoder_neuron_config.encoder_attention_block_size
+        )
+    return get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     MuseGlimmerNeuronProcessor,
     info=MuseGlimmerNeuronProcessingInfo,
@@ -95,13 +113,11 @@ class MuseGlimmerForConditionalGeneration(nn.Module):
     def get_max_encoder_blocks_per_request(
         cls, hf_config, encoder_neuron_config
     ) -> int:
-        from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
-
         buckets = encoder_neuron_config.num_encoder_input_buckets
         if not buckets:
             return 0
         embeds = max(buckets) // cls.get_vision_token_merge_factor(hf_config)
-        block = get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+        block = _encoder_cache_block_size(hf_config, encoder_neuron_config)
         return math.ceil(embeds / block)
 
     @classmethod
