@@ -15,6 +15,7 @@ from safetensors import safe_open
 
 from vllm_neuron.utils.weight_loader import (
     get_weight_loader,
+    NamedWeightLoader,
     SafetensorsWeightLoader,
 )
 
@@ -333,6 +334,7 @@ class SafetensorsCheckpoint:
             k for k in self._tensor_name_to_file if k not in referenced_checkpoint_keys
         ]
 
+        self._attach_named_weight_loader(model, rank, mappings, state_dict)
         return CheckpointLoadResult(state_dict, missing_keys, unexpected_keys)
 
     def load_sharded_pipelined(
@@ -546,7 +548,31 @@ class SafetensorsCheckpoint:
             k for k in self._tensor_name_to_file if k not in referenced_checkpoint_keys
         ]
 
+        self._attach_named_weight_loader(model, rank, mappings, state_dict)
         return CheckpointLoadResult(state_dict, missing_keys, unexpected_keys)
+
+    def _attach_named_weight_loader(
+        self,
+        model: torch.nn.Module,
+        rank: int,
+        mappings: dict,
+        state_dict: dict[str, torch.Tensor],
+    ) -> None:
+        """Keep the original loaders before the caller replaces parameters with assign=True."""
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+        if config is None or config.weight_transfer_config is None:
+            return
+
+        loader = NamedWeightLoader(model, rank)
+        for target in state_dict:
+            sources = mappings.get(target, target)
+            if isinstance(sources, str):
+                sources = [sources]
+            shapes = [tuple(self._get_slice(key).get_shape()) for key in sources]
+            loader.register(target, sources, shapes)
+        model.named_weight_loader = loader
 
     def _load_dummy(
         self,
