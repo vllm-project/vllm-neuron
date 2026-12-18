@@ -65,7 +65,6 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 import vllm_neuron.nn as neuron_nn
-from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import Glm4MoeConfig
 
@@ -1123,7 +1122,6 @@ def validate_loaded_weights(
     logger.debug("TP rank %d: all %d loaded weights are finite.", rank, len(state_dict))
 
 
-@async_speculative_decoding
 class Glm4MoeForCausalLM(nn.Module):
     """GLM-4.5 MoE model with a column-parallel LM head (untied)."""
 
@@ -1186,7 +1184,7 @@ class Glm4MoeForCausalLM(nn.Module):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
-        **kwargs,  # @async_speculative_decoding injects async-spec args
+        **kwargs,  # the other arguments of forward
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         positions = positions.to(torch.int32)
 

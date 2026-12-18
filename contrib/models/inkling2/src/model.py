@@ -340,7 +340,8 @@ class Inkling2ForCausalLM(nn.Module):
             block_table = block_table[:1]
             # the chunk's real tokens: the runner pads a chunk with slot 0 (the null block's first slot)
             valid = (md0["slot_mapping"] > 0).sum().to(torch.int64).view(1)
-            reset = (md0["cached_seq_len"].reshape(-1)[:1] > 0).view(1, 1)
+            # keep the convolution state of earlier chunks only when this chunk starts past position 0
+            reset = (positions.reshape(-1)[:1] > 0).view(1, 1)
         else:
             B, S = T, 1
             block_table = block_table[:T]

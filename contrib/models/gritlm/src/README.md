@@ -47,9 +47,8 @@ classes renamed and these changes:
 
 The folder imports no other model package. It imports vLLM and the plugin's
 shared modules (`vllm_neuron.functional`, `vllm_neuron.nn`,
-`vllm_neuron.parallel`, `vllm_neuron.utils`, `vllm_neuron.model.kv_cache`,
-`vllm_neuron.model.neuron_config` and the speculative-decoding decorator in
-`vllm_neuron.vllm.spec_decode`).
+`vllm_neuron.parallel`, `vllm_neuron.utils`, `vllm_neuron.model.kv_cache` and
+`vllm_neuron.model.neuron_config`).
 
 ## Files
 

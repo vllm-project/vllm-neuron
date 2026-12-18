@@ -71,7 +71,6 @@ from vllm_neuron.nn.sampler import Sampler
 
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
-from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 
 from .config import IQuestCoderConfig
 
@@ -1396,9 +1395,8 @@ class IQuestCoderModel(nn.Module):
         # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
         # Pass `rank` so vocab-shard offsets stay as runtime tensor ops; the
         # Python-int fallback would bake per-rank literals into each NEFF and
-        # defeat cache reuse across ranks. In production, `rank` is always
-        # supplied by the runner (see `neuron_model_runner.py`'s `rank=
-        # self.rank_tensor` callsites); the `None` fallback exists only for
+        # defeat cache reuse across ranks. In production, the forward adapter of
+        # the runner always supplies `rank`; the `None` fallback exists only for
         # CPU-mode unit tests that drive this forward directly.
         emb_rank = rank
         if rank is not None and self.embedding_dp_size > 1:
@@ -1466,7 +1464,6 @@ class IQuestCoderModel(nn.Module):
 # =============================================================================
 
 
-@async_speculative_decoding
 class IQuestCoderForCausalLM(nn.Module, SupportsEagle3):
     """IQuestCoder model with language modeling head.
 
@@ -1569,7 +1566,7 @@ class IQuestCoderForCausalLM(nn.Module, SupportsEagle3):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
-        **kwargs,  # @async_speculative_decoding injects async-spec args
+        **kwargs,  # the other arguments of forward
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         positions = positions.to(torch.int32)
 

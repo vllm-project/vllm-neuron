@@ -130,9 +130,10 @@ def _register_model() -> None:
 class _ModelVocabLLM:
     """Give ``create_offline_vllm_generate_fn`` the model's vocab size.
 
-    ``generate_fn`` reads only ``get_tokenizer().vocab_size`` and
-    ``generate(...)``. Reporting the model's vocabulary makes it request the
-    logit of every id, so each row has the HF width.
+    ``generate_fn`` reads ``generate(...)`` and the vocabulary size, from
+    ``get_tokenizer().vocab_size`` or, in newer plugin releases, from the model
+    configuration of ``llm_engine``. Reporting the model's vocabulary makes it
+    request the logit of every id, so each row has the HF width.
     """
 
     def __init__(self, llm, vocab_size: int):
@@ -144,6 +145,12 @@ class _ModelVocabLLM:
 
     def get_tokenizer(self):
         return SimpleNamespace(vocab_size=self._vocab_size)
+
+    @property
+    def llm_engine(self):
+        # Newer plugin releases size the rows from the model configuration of
+        # the engine instead of the tokenizer.
+        return self._llm.llm_engine
 
 
 # Batch 1 and batch 4 (four copies of each prompt) at a 2,048-token model
