@@ -4,7 +4,12 @@
 
 [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) has the same text decoder (the `text_config` differs only in `max_position_embeddings` and `pad_token_id`). Its vision encoder reads the position table in row-major `(h, w)` order (`use_ij_pos_encoding`), which this folder follows, and it pools video patch grids (`video_compression_ratio: 4`), which this folder does not support yet (see the feature table).
 
-This folder serves it with vLLM on AWS Trainium3 through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache (no NKI kernels); see [src/README.md](src/README.md) for the architecture and feature status.
+> **Muse-Glimmer-30B (1.0) changes too:** the 1.0 position table is now read at `(w, h)`, the
+> order the model was trained with and the one HF transformers uses since PR #50847. Earlier
+> revisions of this folder followed transformers 5.17, which reads it at `(h, w)`; the POPE
+> numbers below were measured with that earlier order (square images are not affected).
+
+This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache (no NKI kernels); see [src/README.md](src/README.md) for the architecture and feature status.
 
 > **Note:** Contrib models are community contributions and may have limited
 > testing or performance optimization compared to the officially-supported
@@ -122,11 +127,12 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2) | Working | Not tested |
-| Trn2 (`trn2.48xlarge`, LNC=2, TP=4 / 8 / 16), Muse-Glimmer-1.5-30B text and image | Working | Not tested |
-| Trn2, vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0), Muse-Glimmer-1.5-30B text, TP=4 | Working | — |
+| Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
+| ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
+| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working | Not tested | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text; image: see below) | Not tested |
+| Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
+| Trn2, Muse-Glimmer-30B | Not tested | Not tested | Not tested |
 
 Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0 with the `muse_glimmer` model), with only this folder installed.
 
@@ -138,7 +144,7 @@ Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py
 | Multi-image + text | ❌ |
 | BF16 | ✅ |
 | MXFP8 | ❌ |
-| Tensor parallelism | ✅ TP=2 on Trn3; TP=4, 8, 16 on Trn2 (TP above 2 replicates the 2 KV heads) |
+| Tensor parallelism | ✅ TP=2 on Trn3; TP=4 on Trn2 (logit-validated); TP=8, 16 on Trn2 run, logits not validated (TP above 2 replicates the 2 KV heads) |
 | Encoder parallelism, EPD, segmented prefill, speculative decoding | ❌ |
 | On-device greedy sampling | ✅ |
 | Prefix caching | ❌ on vLLM Neuron 0.29.0.1.2.0 (see Usage) |
@@ -238,7 +244,9 @@ NEURON_LOGICAL_NC_CONFIG=2 pytest contrib/models/muse_glimmer/test/integration/t
 The logit test serves Muse-Glimmer-1.5-30B on Trn2 at TP=4 and compares 32 greedy steps of four
 prompts with a HuggingFace CPU reference (see [Accuracy](#muse-glimmer-15-30b-on-trn2)). The
 reference is computed on the host CPU on the first run (FP32 + BF16, about 2 hours) and cached;
-`MUSE_GLIMMER_GOLDENS` can point at a precomputed file with the same layout:
+`MUSE_GLIMMER_GOLDENS` can point at a precomputed file with the same layout (`torch.save` of
+`input_ids`, `fp32_logits`, `dtype_logits`, as `vllm_neuron.accuracy.get_cached_reference_goldens`
+returns):
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B \
@@ -246,9 +254,26 @@ NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B
 ```
 
 `test_image_logits` in the same file also runs when `MUSE_GLIMMER_VISION_GOLDENS` points at
-precomputed HF goldens for image prompts (chat-template text, image path, expanded ids, FP32 and
-BF16 logits); it checks the processor's token expansion against HF and bounds the logit error
-until the first greedy split at 2x the BF16 HF reference's.
+HF goldens for image prompts, made on the host CPU with
+`test/integration/make_image_goldens.py` (about an hour on 96 cores). It checks that the
+pixel values and the expanded prompt ids equal HF's, and bounds the logit error until the
+first greedy split at 2x the BF16 HF reference's:
+
+```bash
+python contrib/models/muse_glimmer/test/integration/make_image_goldens.py \
+    --model /path/to/Muse-Glimmer-1.5-30B --out /path/to/vision_goldens
+NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B \
+    MUSE_GLIMMER_VISION_GOLDENS=/path/to/vision_goldens/goldens.pt \
+    pytest contrib/models/muse_glimmer/test/integration/test_logits.py -v -s --timeout=14400
+```
+
+The vision position-encoding unit test needs no device and no vLLM; it compares the host-side
+metadata with the HF patch embedder of the installed transformers (the 1.5 cases need
+transformers with PR #52262):
+
+```bash
+pytest --noconftest contrib/models/muse_glimmer/test/unit/test_vision_pos_encoding.py
+```
 
 ### Trn2 example (Muse-Glimmer-1.5-30B, text)
 
@@ -262,7 +287,7 @@ llm = LLM(
     max_num_seqs=1,
     max_num_batched_tokens=1024,
     num_gpu_blocks_override=1024,
-    limit_mm_per_prompt={"image": 1, "video": 1},
+    limit_mm_per_prompt={"image": 1, "video": 0},
     enable_prefix_caching=False,
     additional_config={
         "neuron_config": {"num_batched_tokens_buckets": [1024], "num_seqs_buckets": [1]},

@@ -64,8 +64,14 @@ Same text decoder as 1.0. Vision differences, from the HF `MuseGlimmerVisionConf
 | `use_ij_pos_encoding` | `False`: the position table is resampled at `(w, h)` | `True`: at `(h, w)` | `precompute_vision_kwargs` picks the order from the config |
 | `video_compression_ratio` | 1 | 4: video grids are average-pooled 2x2 after `ln_post` | not supported; video prompts are rejected |
 
-Images are pre-resized to the fixed shapes with the image processor's own filter (LANCZOS in
-the checkpoint), so the processor's `smart_resize` is a no-op, as in the HF reference.
+An image that the HF image processor already resizes to one of the fixed shapes (a 448x448 or
+640x480 photo, for example) is given to the processor unchanged, so its pixel values equal the
+HF reference's. Other images are first resized to the fixed shape closest in aspect ratio with
+the processor's own filter (LANCZOS in the checkpoint), since the vision graph exists only for
+the fixed patch counts.
+
+The 1.0 position table is read at `(w, h)` (transformers PR #50847, the trained order); before
+this change the folder read it at `(h, w)`, as transformers 5.17 does.
 
 ## Validated configuration
 
