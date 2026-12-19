@@ -14,7 +14,7 @@
 > on main; HF BF16: 0.138), and the greedy sequence follows FP32
 > for 28 steps instead of 21. Text output is the same with both.
 
-This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache, except decode attention, which runs in the NKI `attention_decode` kernel; see [src/README.md](src/README.md) for the architecture and feature status.
+This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache, except decode attention at TP ≥ 2, which runs in the NKI `attention_decode` kernel (validated on Trn2 only); see [src/README.md](src/README.md) for the architecture and feature status.
 
 > **Note:** Contrib models are community contributions and may have limited
 > testing or performance optimization compared to the officially-supported
@@ -134,8 +134,8 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 
 | Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
 | ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
-| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image) | Not tested |
+| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working with the plain-PyTorch decode attention; the NKI decode attention (TP ≥ 2) is not validated on Trn3 | Not tested | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image) with the plain-PyTorch decode attention; the NKI decode attention is validated on 0.29.0.1.2.0 only | Not tested |
 | Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
 | Trn2 (TP=4), Muse-Glimmer-30B text and image | Not tested | Working (image prompts compared with HF; see the note at the top) | Not tested |
 
@@ -225,22 +225,31 @@ on pink couch blanket" vs "two tabby cats sleeping on pink blanket on couch").
 
 Throughput (vLLM Neuron 0.29.0.1.2.0, Trn2, LNC=2, 105-token prompt, 128 output tokens,
 `ignore_eos`, no logprobs). Decode attention runs in the NKI `attention_decode` kernel
-(paged K/V read by DMA, causal / sliding-window mask on chip, K/V written in the kernel):
+(paged K/V read by DMA, causal / sliding-window mask on chip, K/V written in the kernel) when
+each rank holds one KV head, that is at TP ≥ 2; at TP=1 decode keeps the plain-PyTorch path:
 
-| TP | Devices | Batch | Decode tok/s (inter-token latency) | Output tok/s (wall, incl. prefill) | Time to first token |
+| TP | Devices | Batch | Decode tok/s, all sequences (inter-token latency, computed ¹) | Output tok/s, all sequences (wall, incl. prefill) | Time to first token |
 |---|---|---|---|---|---|
 | 4 | 1 | 1 | 39.7 (25.2 ms) | 36.8 | 280 ms |
 | 8 | 2 | 1 | 65.9 (15.2 ms) | 60.9 | 175 ms |
 | 16 | 4 | 1 | 91.8 (10.9 ms) | 85.6 | 111 ms |
 | 8 | 2 | 4 | 208.4 (19.2 ms) | 163.5 | 693 ms |
 
+¹ Inter-token latency = (wall time of the 128-token run − time of a 1-token run) / 127; decode
+tok/s = batch / inter-token latency.
+
 Before the kernel (plain-PyTorch attention gathering each layer's whole paged block table),
 the decode step was ~100 ms at every TP size (9.1 / 10.0 / 10.1 output tok/s at TP=4 / 8 /
-16). A device profile of one TP=8 rank now spends 7.5 of the 16.7 ms step in the weight
+16). A device profile of one TP=8 rank (taken before the K/V write moved into the kernel,
+16.6 ms per step then) spends 7.5 of the 16.7 ms step in the weight
 matmuls, about the HBM floor for its 6.8 GB of weights; the rest is per-op synchronization,
 idle time around the all-reduces, and the attention kernel's fixed cost (52 calls of ~66 us).
-The logits are unchanged within the BF16 range (the accuracy table above is from this code:
-same greedy agreement, and errors within the same range).
+The accuracy table above was measured with the plain-PyTorch decode attention. With the
+kernel (same test, same setup; `test_logits.py` 2 passed) the results stay in the same range:
+en_short 32/32, max / mean 0.198 / 0.024; ja_short splits at step 7; chat_en splits at step 19
+(as on vLLM Neuron main); passkey_3k 32/32 and answers the key, 2.04 / 0.138; img_shapes splits
+at step 24, 1.220 / 0.059; img_coco_cats at step 18, 4.122 / 0.111; aggregate sigma ratio
+1.17 (1.12 with the plain attention).
 
 ## Example Checkpoints
 

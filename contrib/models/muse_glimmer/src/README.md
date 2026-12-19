@@ -1,7 +1,7 @@
 # Muse-Glimmer
 
 BF16 text decoder and vision encoder for Muse-Glimmer-30B and Muse-Glimmer-1.5-30B
-(text, images, and video; 1.5: text and images), on Model Runner V1. Plain PyTorch except decode attention (NKI `attention_decode`, one KV head per rank): the math is the same
+(text, images, and video; 1.5: text and images), on Model Runner V1. Plain PyTorch except decode attention at TP ≥ 2 (NKI `attention_decode`, one KV head per rank; validated on Trn2 only): the math is the same
 as the HF transformers reference under `torch.compile(fullgraph=True)`, and the
 only change is the paged KV cache.
 
