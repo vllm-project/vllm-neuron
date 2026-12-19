@@ -130,7 +130,7 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 | Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
 | ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
 | Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Text: working, logit-validated. Image: not yet working (the runner passes `encoder_slot_mapping`) | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image) | Not tested |
 | Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
 | Trn2, Muse-Glimmer-30B | Not tested | Not tested | Not tested |
 
@@ -193,6 +193,11 @@ K50 0.05 / K1000 0.08 / all 0.09); the errors are taken up to the first greedy s
 | passkey_3k (3013) | 32/32, answers the key | 2.367 / 0.133 | 3.002 / 0.125 | FAIL (0.055 / 0.055 / 0.087 / 0.099) ² | FAIL (0.095 / 0.130 / 0.131 / 0.154) |
 | img_shapes (424, 448x448 image) | split at step 24 | 1.235 / 0.058 | 1.840 / 0.086 | — ³ | — |
 | img_coco_cats (558, 640x480 image) | split at step 18 | 4.247 / 0.110 | 3.030 / 0.108 | — ³ | — |
+
+On vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0; same TP and lengths) `test_text_logits`
+passes, and the errors of text and image prompts are within the same range (passkey_3k: max / mean 2.52 / 0.141; img_shapes 1.109 /
+0.053; img_coco_cats 5.051 / 0.151, 1.67x HF BF16's), and the greedy sequences split at the
+same steps except chat_en (step 19).
 
 ¹ The greedy sequence splits where FP32's top-1 and top-2 are a near tie: ja_short step 7 (gap
 0.014), chat_en steps 19 / 20 (gaps 0.021 / 0.019; vLLM Neuron main splits at step 19); HF

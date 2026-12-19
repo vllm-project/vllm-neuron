@@ -484,6 +484,7 @@ class MuseGlimmerTextModel(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
     ):
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
@@ -509,6 +510,25 @@ class MuseGlimmerTextModel(nn.Module):
                 encoder_positions,
                 rank if rank is not None else 0,
             )
+        elif (
+            is_prefill
+            and encoder_embedding_buffer is not None
+            and encoder_slot_mapping is not None
+        ):
+            # vLLM Neuron main passes one flat cache slot per batch position
+            # (block_id * block_size + offset; a text position holds num_blocks * block_size)
+            # instead of encoder_block_ids / encoder_positions.
+            num_blocks, block_size, fat_dim = encoder_embedding_buffer.shape
+            num_slots = num_blocks * block_size
+            local_len = h.shape[0]
+            if rank is None:
+                rank = 0
+            offsets = torch.arange(local_len, dtype=torch.int32, device=h.device)
+            slots = encoder_slot_mapping.index_select(0, offsets + rank * local_len)
+            is_encoder = slots < num_slots
+            slots = torch.where(is_encoder, slots, torch.full_like(slots, num_slots - 1))
+            embeds = encoder_embedding_buffer.reshape(-1, fat_dim).index_select(0, slots)
+            h = torch.where(is_encoder.unsqueeze(-1), embeds[:, : h.shape[-1]].to(h.dtype), h)
         pos_emb = self.rotary_emb(positions, device=h.device, dtype=h.dtype)
         for layer in self.layers:
             h = layer(h, positions, pos_emb, attn_metadata, is_prefill)
@@ -595,6 +615,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
         **kwargs,
     ):
         if spec_decode_metadata is not None:
@@ -619,6 +640,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             encoder_embedding_buffer=encoder_embedding_buffer,
             encoder_block_ids=encoder_block_ids,
             encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
         if (
             not is_prefill
