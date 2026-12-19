@@ -130,7 +130,7 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 | Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
 | ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
 | Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text; image: see below) | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Text: working, logit-validated. Image: not yet working (the runner passes `encoder_slot_mapping`) | Not tested |
 | Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
 | Trn2, Muse-Glimmer-30B | Not tested | Not tested | Not tested |
 
@@ -179,47 +179,54 @@ With `--max-num-seqs 1`, the 5,000 questions take about 9 hours.
 
 ### Muse-Glimmer-1.5-30B on Trn2
 
-Logit validation against a HuggingFace CPU reference (FP32 and BF16, `transformers` with the
-Muse-Glimmer 1.5 changes), 32 greedy steps per prompt, `multi_prompt_logit_validation` with the
-contrib tolerances (rtol K5 0.03 / K50 0.05 / K1000 0.08 / all 0.09). Trn2, TP=4, LNC=2,
-vLLM Neuron 0.29.0.1.2.0, `max_model_len` 4096, prefill chunk 1024.
+Logit validation against a HuggingFace CPU reference (FP32 and BF16, transformers with the
+Muse-Glimmer 1.5 changes, PR #52262), 32 greedy steps per prompt (`test/integration/test_logits.py`).
+Trn2, TP=4, LNC=2, vLLM Neuron 0.29.0.1.2.0, `max_model_len` 4096, prefill chunk 1024. The
+two-way check is `multi_prompt_logit_validation` with the contrib tolerances (rtol K5 0.03 /
+K50 0.05 / K1000 0.08 / all 0.09); the errors are taken up to the first greedy split from FP32.
 
 | Prompt (tokens) | Greedy = FP32 | max / mean \|Neuron − FP32\| | max / mean \|HF BF16 − FP32\| | Two-way check (K5 / K50 / K1000 / all) | HF BF16 on the same check |
 |---|---|---|---|---|---|
-| en_short (6) | 32/32 | 0.19 / 0.021 | 0.20 / 0.026 | PASS (0.009 / 0.009 / 0.012 / 0.016) | PASS (0.009 / 0.009 / 0.009 / 0.011) |
-| ja_short (7) | 7/32 ¹ | 0.19 / 0.025 | 0.38 / 0.033 | PASS (0.012 / 0.013 / 0.019 / 0.023) | PASS (0.011 / 0.011 / 0.019 / 0.022) |
-| chat_en (162) | 20/32 ¹ | 0.27 / 0.031 | 0.35 / 0.039 | PASS (0.013 / 0.023 / 0.024 / 0.028) | PASS (0.026 / 0.026 / 0.044 / 0.039) |
-| passkey_3k (3013) | 32/32, answers the key | 2.37 / 0.132 | 3.00 / 0.125 | FAIL (0.055 / 0.055 / 0.087 / 0.099) ² | FAIL (0.095 / 0.130 / 0.131 / 0.154) |
+| en_short (6) | 32/32 | 0.185 / 0.021 | 0.201 / 0.026 | PASS (0.009 / 0.009 / 0.012 / 0.016) | PASS (0.009 / 0.009 / 0.009 / 0.011) |
+| ja_short (7) | split at step 7 ¹ | 0.188 / 0.025 | 0.384 / 0.033 | PASS (0.012 / 0.013 / 0.019 / 0.023) | PASS (0.011 / 0.011 / 0.019 / 0.022) |
+| chat_en (162) | split at step 20 ¹ | 0.273 / 0.031 | 0.349 / 0.039 | PASS (0.013 / 0.023 / 0.024 / 0.028) | PASS (0.026 / 0.026 / 0.044 / 0.039) |
+| passkey_3k (3013) | 32/32, answers the key | 2.367 / 0.133 | 3.002 / 0.125 | FAIL (0.055 / 0.055 / 0.087 / 0.099) ² | FAIL (0.095 / 0.130 / 0.131 / 0.154) |
+| img_shapes (424, 448x448 image) | split at step 24 | 1.235 / 0.058 | 1.840 / 0.086 | — ³ | — |
+| img_coco_cats (558, 640x480 image) | split at step 18 | 4.247 / 0.110 | 3.030 / 0.108 | — ³ | — |
 
-¹ Greedy splits where FP32's top-1 and top-2 are a near tie: ja_short step 7 (gap 0.014),
-chat_en step 19 / 20 (gaps 0.021 / 0.019); HF BF16 itself has them tied (gap 0). The validation
-counts these as acceptable divergences and continues teacher-forced.
-² Over a 3k-token context HF BF16 itself exceeds the short-prompt tolerances, by more than
-Neuron does. The test holds every prompt to the BF16-relative checks (largest L-inf ≤ 1.5x and
-L2 ≤ 2x of HF BF16's) and the short prompts to the absolute tolerances. The pass key sits
-~2980 tokens before the question, outside the 2048-token sliding window, so the answer also
-checks the global (NoPE) layers.
+¹ The greedy sequence splits where FP32's top-1 and top-2 are a near tie: ja_short step 7 (gap
+0.014), chat_en steps 19 / 20 (gaps 0.021 / 0.019; vLLM Neuron main splits at step 19); HF
+BF16 itself has them tied (gap 0). The validation counts these as acceptable divergences and
+continues teacher-forced.
 
-Images (same setup, rendered chat template with one image, 32 greedy steps): a 448x448 drawing
-of shapes (1024 patches, 256 image tokens) matches FP32 for 24 steps then splits ("square," vs
-"square."), max / mean |Neuron − FP32| 1.63 / 0.053 against HF BF16's 1.84 / 0.085; a 640x480
-COCO photo (val2017 39769, two cats; 1564 patches) splits at step 18 with the same meaning
-("two cats tabby sleeping on pink couch" vs "two tabby cats sleeping on pink blanket"), 4.77 /
-0.132 against HF BF16's 3.03 / 0.108.
+² Over the 3k-token context HF BF16 itself exceeds the short-prompt tolerances, by more than
+Neuron does. Relative to FP32 (the three-way metrics), the largest per-step L-inf error is
+0.149 for Neuron and 0.155 for HF BF16, and the largest L2 error 0.078 and 0.067. The test
+therefore holds every prompt to the BF16-relative checks (largest L-inf ≤ 1.5x and L2 ≤ 2x
+of HF BF16's) and only the short prompts to the absolute tolerances. The pass key sits ~2980
+tokens before the question, outside the 2048-token sliding window, so the answer also checks
+the global (NoPE) layers.
+
+³ Image prompts: the processor gives the HF reference's pixel values and prompt ids exactly;
+the test bounds the largest error before the first split at 2x HF BF16's (img_coco_cats is
+1.4x). Both answers keep the meaning of the FP32 one (img_coco_cats: "two cats tabby sleeping
+on pink couch blanket" vs "two tabby cats sleeping on pink blanket on couch").
 
 Throughput (vLLM Neuron 0.29.0.1.2.0, Trn2, LNC=2, batch 1, 105-token prompt, 128 output
-tokens, `ignore_eos`):
+tokens, `ignore_eos`, no logprobs):
 
 | TP | Devices | Output tok/s (wall, incl. prefill) | Time to first token | Inter-token latency |
 |---|---|---|---|---|
-| 4 | 1 | 9.05 | — | — |
-| 8 | 2 | 10.00 | 175 ms | 99.4 ms (10.1 tok/s) |
-| 16 | 4 | 10.08 | — | — |
+| 4 | 1 | 9.06 | 280 ms | 109.1 ms |
+| 8 | 2 | 10.00 | 176 ms | 99.4 ms |
+| 16 | 4 | 10.08 | 111 ms | 99.1 ms |
 
-The decode step is about 100 ms at every TP size: the plain-PyTorch layers (no NKI kernels)
-compile into many small instructions, so the step is bound by instruction count rather than by
-HBM bandwidth (a device profile of one TP=8 rank reads ~6 GB per step at ~10 % of HBM
-bandwidth). Fusing the decode path into NKI kernels is follow-up work.
+The decode step is about 100 ms at every TP size, far above what the weights need (a TP=8 rank
+reads 6.8 GB of weights per step, about 9 ms at its HBM bandwidth). A device profile of one
+TP=8 rank attributes ~85 ms of the 100 ms step to reading the past K/V: the plain-PyTorch
+attention gathers each layer's whole paged block table (`k_cache[block_table]`), which compiles
+into ~2.6 M small instructions per step. Replacing the decode attention with the NKI
+`attention_decode` kernel is follow-up work.
 
 ## Example Checkpoints
 
