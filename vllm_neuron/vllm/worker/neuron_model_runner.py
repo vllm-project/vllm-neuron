@@ -10290,7 +10290,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             req_state = self.requests[req_id]
             num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
             num_scheduled = num_scheduled_tokens.get(req_id, 0)
-            if num_computed + num_scheduled < req_state.num_prompt_tokens:
+            if num_computed + num_scheduled < req_state.num_tokens:
                 partial_prefill_req_ids.add(req_id)
 
         return partial_prefill_req_ids
