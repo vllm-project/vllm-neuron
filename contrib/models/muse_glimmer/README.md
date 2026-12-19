@@ -245,6 +245,11 @@ NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B
     pytest contrib/models/muse_glimmer/test/integration/test_logits.py -v -s --timeout=14400
 ```
 
+`test_image_logits` in the same file also runs when `MUSE_GLIMMER_VISION_GOLDENS` points at
+precomputed HF goldens for image prompts (chat-template text, image path, expanded ids, FP32 and
+BF16 logits); it checks the processor's token expansion against HF and bounds the logit error
+until the first greedy split at 2x the BF16 HF reference's.
+
 ### Trn2 example (Muse-Glimmer-1.5-30B, text)
 
 ```python

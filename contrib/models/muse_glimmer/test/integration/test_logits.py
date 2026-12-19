@@ -34,6 +34,9 @@ cached by ``get_cached_reference_goldens``. ``MUSE_GLIMMER_GOLDENS`` can point a
     pip install -e contrib/models/muse_glimmer
     NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B \\
         pytest contrib/models/muse_glimmer/test/integration/test_logits.py -v -s --timeout=14400
+
+``test_image_logits`` runs when ``MUSE_GLIMMER_VISION_GOLDENS`` points at precomputed image
+goldens (see its docstring); there is no on-the-fly reference for image prompts.
 """
 
 import glob
@@ -45,6 +48,8 @@ import torch
 MODEL_ID = "meta-models/Muse-Glimmer-1.5-30B"
 MODEL_PATH = os.environ.get("MUSE_GLIMMER_MODEL_PATH", MODEL_ID)
 GOLDENS_PATH = os.environ.get("MUSE_GLIMMER_GOLDENS")
+VISION_GOLDENS_PATH = os.environ.get("MUSE_GLIMMER_VISION_GOLDENS")
+IMAGE_LINF_RATIO = 2.0
 
 TENSOR_PARALLEL_SIZE = 4
 MAX_MODEL_LEN = 4096
@@ -154,24 +159,8 @@ def load_goldens(model_config, tokenizer, prompts):
     )
 
 
-@pytest.mark.integration
-def test_text_logits():
-    from transformers import AutoConfig, AutoTokenizer
-    from vllm import LLM
-
-    from vllm_neuron.accuracy import multi_prompt_logit_validation
-
-    model_config = AutoConfig.from_pretrained(MODEL_PATH)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
-    prompts = build_prompts(tokenizer)
-    names = [name for name, _ in prompts]
-    goldens = load_goldens(model_config, tokenizer, prompts)
-    prompts_input_ids = [[list(ids) for ids in p] for p in goldens["input_ids"]]
-    for (name, text), ids in zip(prompts, prompts_input_ids):
-        assert ids[0] == tokenizer(text)["input_ids"], f"{name}: golden ids differ"
-    vocab_size = goldens["fp32_logits"][0].shape[-1]
-
-    llm = LLM(
+def _engine_args() -> dict:
+    return dict(
         model=MODEL_PATH,
         tensor_parallel_size=TENSOR_PARALLEL_SIZE,
         dtype="bfloat16",
@@ -185,6 +174,7 @@ def test_text_logits():
         enable_chunked_prefill=True,
         async_scheduling=False,
         limit_mm_per_prompt={"image": 1, "video": 1},
+        allowed_local_media_path="/",
         additional_config={
             "neuron_config": {
                 "on_device_sampling_config": {"all_greedy": True},
@@ -199,27 +189,111 @@ def test_text_logits():
             },
         },
     )
-    try:
-        generate_fn = make_generate_fn(llm, OUTPUT_LENGTH, vocab_size)
-        answer = tokenizer.decode(
-            generate_fn([prompts_input_ids[names.index("passkey_3k")][0]])[1][0]
-        )
-        assert PASS_KEY in answer, f"passkey_3k answered {answer!r}"
 
-        result = multi_prompt_logit_validation(
-            prompts_input_ids=prompts_input_ids,
-            generate_fn=generate_fn,
-            prompts_expected_logits=goldens["dtype_logits"],
-            prompts_baseline_logits=goldens["fp32_logits"],
-            colorize=False,
-            tol_map=TOL_MAP,
+
+@pytest.fixture(scope="module")
+def llm():
+    from vllm import LLM
+
+    engine = LLM(**_engine_args())
+    yield engine
+    engine.llm_engine.engine_core.shutdown()
+
+
+@pytest.mark.integration
+def test_text_logits(llm):
+    from transformers import AutoConfig, AutoTokenizer
+
+    from vllm_neuron.accuracy import multi_prompt_logit_validation
+
+    model_config = AutoConfig.from_pretrained(MODEL_PATH)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    prompts = build_prompts(tokenizer)
+    names = [name for name, _ in prompts]
+    goldens = load_goldens(model_config, tokenizer, prompts)
+    prompts_input_ids = [[list(ids) for ids in p] for p in goldens["input_ids"]]
+    for (name, text), ids in zip(prompts, prompts_input_ids):
+        assert ids[0] == tokenizer(text)["input_ids"], f"{name}: golden ids differ"
+    vocab_size = goldens["fp32_logits"][0].shape[-1]
+
+    generate_fn = make_generate_fn(llm, OUTPUT_LENGTH, vocab_size)
+    answer = tokenizer.decode(
+        generate_fn([prompts_input_ids[names.index("passkey_3k")][0]])[1][0]
+    )
+    assert PASS_KEY in answer, f"passkey_3k answered {answer!r}"
+
+    result = multi_prompt_logit_validation(
+        prompts_input_ids=prompts_input_ids,
+        generate_fn=generate_fn,
+        prompts_expected_logits=goldens["dtype_logits"],
+        prompts_baseline_logits=goldens["fp32_logits"],
+        colorize=False,
+        tol_map=TOL_MAP,
+    )
+    for name, (passed, _) in zip(names, result.per_prompt_results):
+        if name in SHORT_PROMPTS:
+            assert passed, f"{name} failed the two-way logit validation"
+    n = len(names)
+    for check in PER_PROMPT_CHECKS:
+        value = result.aggregate_metrics.get(check)
+        assert value == f"{n}/{n}", f"{check} is {value}"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not VISION_GOLDENS_PATH, reason="set MUSE_GLIMMER_VISION_GOLDENS to run"
+)
+def test_image_logits(llm):
+    """Image prompts against precomputed HF goldens (``MUSE_GLIMMER_VISION_GOLDENS``).
+
+    The goldens file holds, per prompt: the rendered chat-template text with one image
+    placeholder (``prompts``), the image path (``images``, relative to the file), the
+    expanded token ids (``input_ids``) and the FP32 / BF16 logits of 32 greedy steps.
+    The check: the processor expands the prompt to the same ids as HF, and until the
+    first greedy split from FP32 the largest |Neuron - FP32| stays within
+    ``IMAGE_LINF_RATIO`` x the BF16 HF reference's (the 50-layer BF16 vision tower has a
+    few sensitive tokens, so the bound is looser than for text).
+    """
+    from PIL import Image
+    from vllm import SamplingParams
+
+    goldens = torch.load(VISION_GOLDENS_PATH, weights_only=False)
+    root = os.path.dirname(VISION_GOLDENS_PATH)
+    vocab_size = goldens["fp32_logits"][0].shape[-1]
+    for i, name in enumerate(goldens["names"]):
+        path = goldens["images"][i]
+        image = Image.open(path if os.path.isabs(path) else os.path.join(root, path))
+        params = SamplingParams(
+            temperature=0, max_tokens=OUTPUT_LENGTH, logprobs=vocab_size, ignore_eos=True
         )
-        for name, (passed, _) in zip(names, result.per_prompt_results):
-            if name in SHORT_PROMPTS:
-                assert passed, f"{name} failed the two-way logit validation"
-        n = len(names)
-        for check in PER_PROMPT_CHECKS:
-            value = result.aggregate_metrics.get(check)
-            assert value == f"{n}/{n}", f"{check} is {value}"
-    finally:
-        llm.llm_engine.engine_core.shutdown()
+        out = llm.generate(
+            [
+                {
+                    "prompt": goldens["prompts"][i],
+                    "multi_modal_data": {"image": image.convert("RGB")},
+                }
+            ],
+            params,
+        )[0]
+        assert list(out.prompt_token_ids) == list(goldens["input_ids"][i][0]), (
+            f"{name}: prompt ids differ from HF"
+        )
+        rows = []
+        for step in out.outputs[0].logprobs:
+            row = torch.full((vocab_size,), -float("inf"))
+            ids = [t for t in step if t < vocab_size]
+            row[torch.tensor(ids)] = torch.tensor([step[t].logprob for t in ids])
+            rows.append(row)
+        neuron = torch.stack(rows)
+        fp32 = goldens["fp32_logits"][i][:, 0].float()
+        bf16 = goldens["dtype_logits"][i][:, 0].float()
+        tokens = torch.tensor(out.outputs[0].token_ids)
+        split = next(
+            (k for k in range(len(tokens)) if tokens[k] != fp32[k].argmax()), len(tokens)
+        )
+        assert split >= 1, f"{name}: the first token differs from FP32"
+        err = (neuron[:split] - fp32[:split]).abs().max()
+        ref = (bf16[:split] - fp32[:split]).abs().max()
+        assert err <= IMAGE_LINF_RATIO * ref, (
+            f"{name}: max |Neuron - FP32| {err:.3f} > {IMAGE_LINF_RATIO} x HF BF16 {ref:.3f}"
+        )
