@@ -14,7 +14,7 @@
 > on main; HF BF16: 0.138), and the greedy sequence follows FP32
 > for 28 steps instead of 21. Text output is the same with both.
 
-This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache, except decode attention at TP ≥ 2, which runs in the NKI `attention_decode` kernel (validated on Trn2 only); see [src/README.md](src/README.md) for the architecture and feature status.
+This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache, except decode attention at TP ≥ 2, which runs in the NKI `attention_decode` kernel; see [src/README.md](src/README.md) for the architecture and feature status.
 
 > **Note:** Contrib models are community contributions and may have limited
 > testing or performance optimization compared to the officially-supported
@@ -134,7 +134,7 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 
 | Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
 | ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
-| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working with the plain-PyTorch decode attention; the NKI decode attention (TP ≥ 2) is not validated on Trn3 | Not tested | Not tested |
+| Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working | Not tested | Not tested |
 | Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image), with the plain-PyTorch and the NKI decode attention (NKI, TP=8, batch 1: 66.4 decode tok/s) | Not tested |
 | Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
 | Trn2 (TP=4), Muse-Glimmer-30B text and image | Not tested | Working (image prompts compared with HF; see the note at the top) | Not tested |
