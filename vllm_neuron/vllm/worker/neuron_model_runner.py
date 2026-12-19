@@ -4660,9 +4660,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # We cannot use "num_computed_tokens == 0" because prefix caching may have
         # already set num_computed_tokens to a non-zero value for cached tokens.
         has_prefill = any(
-            req_id in self.requests
-            and self.requests[req_id].num_computed_tokens
-            < self.requests[req_id].num_prompt_tokens
+            (
+                req_id in self.requests
+                and self.requests[req_id].num_computed_tokens
+                < self.requests[req_id].num_prompt_tokens
+            )
+            or (
+                scheduler_output.num_scheduled_tokens_padded.get(req_id, 0)
+                > scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            )
             for req_id in req_ids
         )
 
@@ -8481,7 +8487,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Unknown request — be conservative, treat as prefill
             return False
         num_computed = self.input_batch.num_computed_tokens_cpu[i]
-        return num_computed >= req_state.num_prompt_tokens
+        return (
+            num_computed >= req_state.num_prompt_tokens
+            and num_computed >= req_state.num_tokens - 1
+        )
 
     def _is_decode(self) -> bool:
         """Check if current batch is decode-only (no prefill requests).
