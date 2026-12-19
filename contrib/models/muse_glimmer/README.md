@@ -135,7 +135,7 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 | Instance / model | 2.33 (vLLM Neuron 0.29.0.1.2.0, vLLM 0.29.0) | vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0) | 2.32 and earlier |
 | ---------------- | --------------------------------------------- | ---------------------------------------------- | ---------------- |
 | Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2), Muse-Glimmer-30B text, image, video | Working with the plain-PyTorch decode attention; the NKI decode attention (TP ≥ 2) is not validated on Trn3 | Not tested | Not tested |
-| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image) with the plain-PyTorch decode attention; the NKI decode attention is validated on 0.29.0.1.2.0 only | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4), Muse-Glimmer-1.5-30B text and image | Working, logit-validated | Working, logit-validated (text and image), with the plain-PyTorch and the NKI decode attention (NKI, TP=8, batch 1: 66.4 decode tok/s) | Not tested |
 | Trn2, Muse-Glimmer-1.5-30B text, TP=8 and TP=16 | Working (throughput measured; logits not validated) | Not tested | Not tested |
 | Trn2 (TP=4), Muse-Glimmer-30B text and image | Not tested | Working (image prompts compared with HF; see the note at the top) | Not tested |
 

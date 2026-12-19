@@ -273,13 +273,13 @@ class MuseGlimmerAttention(nn.Module):
 
         # The kernel shards the prior sequence over the LNC cores and needs each shard to be
         # a multiple of 128 positions; a sliding layer's trimmed table (e.g. 68 blocks of 32)
-        # is not. Pad it with block 0: the padded slots lie past every position, so the
-        # on-chip mask never reads them.
+        # is not. Pad it with -1 (the kernel's inactive block): the padded slots also lie
+        # past every position, so the on-chip mask never reads them.
         table = block_table.to(torch.int32)
         blocks_multiple = max(1, 128 * get_logical_nc_config() // block_size)
         pad = -table.shape[1] % blocks_multiple
         if pad:
-            table = torch.cat([table, table.new_zeros((B, pad))], dim=1)
+            table = torch.cat([table, table.new_full((B, pad), -1)], dim=1)
 
         ones = torch.ones((1, D), dtype=self.dtype, device=hidden_states.device)
         # The kernel writes this step's K / V into the cache in place (update_cache): the
