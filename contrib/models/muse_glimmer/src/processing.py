@@ -186,6 +186,14 @@ class MuseGlimmerNeuronProcessor(vmg.MuseGlimmerMultiModalProcessor):
             img_pix.append(pix)
             img_sizes.append(ids.count(cfg.image_token_id))
         vid_blocks, vid_pix, vid_sizes, vid_ts = [], [], [], []
+        ratio = int(getattr(cfg.vision_config, "video_compression_ratio", 1) or 1)
+        if videos and ratio > 1:
+            # Muse-Glimmer 1.5 pools each video patch grid sqrt(ratio) x sqrt(ratio) inside the
+            # vision encoder; the fixed video graph here is the 1.0 (unpooled) one.
+            raise ValueError(
+                f"video input with vision_config.video_compression_ratio={ratio} "
+                "(Muse-Glimmer 1.5) is not supported on vLLM Neuron yet; use text and images"
+            )
         for v in videos:
             frames, meta = v if isinstance(v, tuple) else (v, {})
             if not meta.get("fps"):

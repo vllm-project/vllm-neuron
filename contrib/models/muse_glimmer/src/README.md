@@ -1,7 +1,7 @@
 # Muse-Glimmer
 
-BF16 text decoder and vision encoder for Muse-Glimmer-30B (text, images, and
-video), on Model Runner V1. Plain PyTorch, no NKI kernels: the math is the same
+BF16 text decoder and vision encoder for Muse-Glimmer-30B and Muse-Glimmer-1.5-30B
+(text, images, and video; 1.5: text and images), on Model Runner V1. Plain PyTorch, no NKI kernels: the math is the same
 as the HF transformers reference under `torch.compile(fullgraph=True)`, and the
 only change is the paged KV cache.
 
@@ -55,8 +55,21 @@ encoder is replicated on every rank. The embeddings fill the item's
 encoder-cache blocks in order (`write_block_ids`); blocks hold 256 tokens, so an
 item pads its last block, which `encoder_cache_num_blocks` absorbs.
 
+## Muse-Glimmer 1.5
+
+Same text decoder as 1.0. Vision differences, from the HF `MuseGlimmerVisionConfig`:
+
+| Field | 1.0 | 1.5 | Here |
+|---|---|---|---|
+| `use_ij_pos_encoding` | `False`: the position table is resampled at `(w, h)` | `True`: at `(h, w)` | `precompute_vision_kwargs` picks the order from the config |
+| `video_compression_ratio` | 1 | 4: video grids are average-pooled 2x2 after `ln_post` | not supported; video prompts are rejected |
+
+Images are pre-resized to the fixed shapes with the image processor's own filter (LANCZOS in
+the checkpoint), so the processor's `smart_resize` is a no-op, as in the HF reference.
+
 ## Validated configuration
 
+Trn2, TP=4 / 8 / 16 (Muse-Glimmer-1.5-30B, text and images; logit-validated at TP=4).
 Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
 `max_num_seqs` 1, `num_batched_tokens_buckets` [1024],
 `encoder_attention_block_size` 1024, `num_encoder_input_buckets` [1024, 1564, 1632, 2080], `encoder_cache_num_blocks` 16, prefix caching off. Serve with
@@ -65,4 +78,4 @@ Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
 ## Not supported yet
 
 Multi-image prompts, MXFP8, encoder parallelism, EPD, segmented prefill,
-speculative decoding, Model Runner V2, TP above 2 (not validated).
+speculative decoding, Model Runner V2, Muse-Glimmer 1.5 video.

@@ -1,6 +1,8 @@
-# Contrib Model: Muse-Glimmer-30B (text, image, video)
+# Contrib Model: Muse-Glimmer-30B and Muse-Glimmer-1.5-30B (text, image, video)
 
 [Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) is a multimodal language model that accepts text, images, and video. The text decoder has 52 layers in a repeating pattern of three sliding-window layers (window 2048, RoPE) and one global layer (no positional encoding), with gated attention and 2 KV heads. The vision encoder is a windowed-attention ViT that merges 2x2 patches into one embedding. The model writes its reasoning in a separate `to=self` channel before the answer.
+
+[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) has the same text decoder (the `text_config` differs only in `max_position_embeddings` and `pad_token_id`). Its vision encoder reads the position table in row-major `(h, w)` order (`use_ij_pos_encoding`), which this folder follows, and it pools video patch grids (`video_compression_ratio: 4`), which this folder does not support yet (see the feature table).
 
 This folder serves it with vLLM on AWS Trainium3 through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache (no NKI kernels); see [src/README.md](src/README.md) for the architecture and feature status.
 
@@ -123,17 +125,20 @@ Without `pip install`, call `muse_glimmer_neuron.register()` before `LLM(...)` (
 | Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
 | Trn3 (`trn3-dev1.48xlarge`, 2 devices at LNC=2, TP=2) | Working | Not tested |
-| Trn2 | Not tested | Not tested |
+| Trn2 (`trn2.48xlarge`, LNC=2, TP=4 / 8 / 16), Muse-Glimmer-1.5-30B text and image | Working | Not tested |
+| Trn2, vLLM Neuron main (0.32.0.1.4.0, vLLM 0.32.0), Muse-Glimmer-1.5-30B text, TP=4 | Working | — |
 
 Tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0 with the `muse_glimmer` model), with only this folder installed.
 
 | Feature | Status |
 |---|---|
-| Text; single image + text; video + text; image + video + text in one prompt | ✅ |
+| Text; single image + text; video + text; image + video + text in one prompt | ✅ (Muse-Glimmer-30B) |
+| Muse-Glimmer-1.5: text; single image + text | ✅ |
+| Muse-Glimmer-1.5: video (`video_compression_ratio` > 1) | ❌ (rejected by the processor) |
 | Multi-image + text | ❌ |
 | BF16 | ✅ |
 | MXFP8 | ❌ |
-| Tensor parallelism | ✅ TP=2 (TP above 2 replicates the 2 KV heads; not validated) |
+| Tensor parallelism | ✅ TP=2 on Trn3; TP=4, 8, 16 on Trn2 (TP above 2 replicates the 2 KV heads) |
 | Encoder parallelism, EPD, segmented prefill, speculative decoding | ❌ |
 | On-device greedy sampling | ✅ |
 | Prefix caching | ❌ on vLLM Neuron 0.29.0.1.2.0 (see Usage) |
@@ -166,9 +171,54 @@ python VLMEvalKit/run.py --data POPE --model Muse-Glimmer-30B \
 
 With `--max-num-seqs 1`, the 5,000 questions take about 9 hours.
 
+### Muse-Glimmer-1.5-30B on Trn2
+
+Logit validation against a HuggingFace CPU reference (FP32 and BF16, `transformers` with the
+Muse-Glimmer 1.5 changes), 32 greedy steps per prompt, `multi_prompt_logit_validation` with the
+contrib tolerances (rtol K5 0.03 / K50 0.05 / K1000 0.08 / all 0.09). Trn2, TP=4, LNC=2,
+vLLM Neuron 0.29.0.1.2.0, `max_model_len` 4096, prefill chunk 1024.
+
+| Prompt (tokens) | Greedy = FP32 | max / mean \|Neuron − FP32\| | max / mean \|HF BF16 − FP32\| | Two-way check (K5 / K50 / K1000 / all) | HF BF16 on the same check |
+|---|---|---|---|---|---|
+| en_short (6) | 32/32 | 0.19 / 0.021 | 0.20 / 0.026 | PASS (0.009 / 0.009 / 0.012 / 0.016) | PASS (0.009 / 0.009 / 0.009 / 0.011) |
+| ja_short (7) | 7/32 ¹ | 0.19 / 0.025 | 0.38 / 0.033 | PASS (0.012 / 0.013 / 0.019 / 0.023) | PASS (0.011 / 0.011 / 0.019 / 0.022) |
+| chat_en (162) | 20/32 ¹ | 0.27 / 0.031 | 0.35 / 0.039 | PASS (0.013 / 0.023 / 0.024 / 0.028) | PASS (0.026 / 0.026 / 0.044 / 0.039) |
+| passkey_3k (3013) | 32/32, answers the key | 2.37 / 0.132 | 3.00 / 0.125 | FAIL (0.055 / 0.055 / 0.087 / 0.099) ² | FAIL (0.095 / 0.130 / 0.131 / 0.154) |
+
+¹ Greedy splits where FP32's top-1 and top-2 are a near tie: ja_short step 7 (gap 0.014),
+chat_en step 19 / 20 (gaps 0.021 / 0.019); HF BF16 itself has them tied (gap 0). The validation
+counts these as acceptable divergences and continues teacher-forced.
+² Over a 3k-token context HF BF16 itself exceeds the short-prompt tolerances, by more than
+Neuron does. The test holds every prompt to the BF16-relative checks (largest L-inf ≤ 1.5x and
+L2 ≤ 2x of HF BF16's) and the short prompts to the absolute tolerances. The pass key sits
+~2980 tokens before the question, outside the 2048-token sliding window, so the answer also
+checks the global (NoPE) layers.
+
+Images (same setup, rendered chat template with one image, 32 greedy steps): a 448x448 drawing
+of shapes (1024 patches, 256 image tokens) matches FP32 for 24 steps then splits ("square," vs
+"square."), max / mean |Neuron − FP32| 1.63 / 0.053 against HF BF16's 1.84 / 0.085; a 640x480
+COCO photo (val2017 39769, two cats; 1564 patches) splits at step 18 with the same meaning
+("two cats tabby sleeping on pink couch" vs "two tabby cats sleeping on pink blanket"), 4.77 /
+0.132 against HF BF16's 3.03 / 0.108.
+
+Throughput (vLLM Neuron 0.29.0.1.2.0, Trn2, LNC=2, batch 1, 105-token prompt, 128 output
+tokens, `ignore_eos`):
+
+| TP | Devices | Output tok/s (wall, incl. prefill) | Time to first token | Inter-token latency |
+|---|---|---|---|---|
+| 4 | 1 | 9.05 | — | — |
+| 8 | 2 | 10.00 | 175 ms | 99.4 ms (10.1 tok/s) |
+| 16 | 4 | 10.08 | — | — |
+
+The decode step is about 100 ms at every TP size: the plain-PyTorch layers (no NKI kernels)
+compile into many small instructions, so the step is bound by instruction count rather than by
+HBM bandwidth (a device profile of one TP=8 rank reads ~6 GB per step at ~10 % of HBM
+bandwidth). Fusing the decode path into NKI kernels is follow-up work.
+
 ## Example Checkpoints
 
 - <https://huggingface.co/meta-models/Muse-Glimmer-30B> (gated; set `HF_TOKEN`)
+- <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B> (BF16, Apache-2.0)
 
 ## Testing
 
@@ -184,6 +234,48 @@ The integration test serves the checkpoint on Trn3 and checks text, image, and v
 NEURON_LOGICAL_NC_CONFIG=2 pytest contrib/models/muse_glimmer/test/integration/test_model.py \
     -v -s --timeout=3600
 ```
+
+The logit test serves Muse-Glimmer-1.5-30B on Trn2 at TP=4 and compares 32 greedy steps of four
+prompts with a HuggingFace CPU reference (see [Accuracy](#muse-glimmer-15-30b-on-trn2)). The
+reference is computed on the host CPU on the first run (FP32 + BF16, about 2 hours) and cached;
+`MUSE_GLIMMER_GOLDENS` can point at a precomputed file with the same layout:
+
+```bash
+NEURON_LOGICAL_NC_CONFIG=2 MUSE_GLIMMER_MODEL_PATH=/path/to/Muse-Glimmer-1.5-30B \
+    pytest contrib/models/muse_glimmer/test/integration/test_logits.py -v -s --timeout=14400
+```
+
+### Trn2 example (Muse-Glimmer-1.5-30B, text)
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="meta-models/Muse-Glimmer-1.5-30B",
+    tensor_parallel_size=4,  # one Trn2 device at LNC=2
+    max_model_len=4096,
+    max_num_seqs=1,
+    max_num_batched_tokens=1024,
+    num_gpu_blocks_override=1024,
+    limit_mm_per_prompt={"image": 1, "video": 1},
+    enable_prefix_caching=False,
+    additional_config={
+        "neuron_config": {"num_batched_tokens_buckets": [1024], "num_seqs_buckets": [1]},
+        # the vision graphs are compiled with the model, also for text-only use
+        "encoder_neuron_config": {
+            "encoder_attention_block_size": 1024,
+            "num_encoder_input_buckets": [1024, 1564, 1632, 2080],
+            "encoder_cache_num_blocks": 16,
+        },
+    },
+)
+out = llm.generate(["The capital of France is"], SamplingParams(temperature=0.0, max_tokens=32))
+print(out[0].outputs[0].text)  # " Paris. The capital of Italy is Rome. ..."
+```
+
+With several vLLM processes on one host, pick the cores with `NEURON_VISIBLE_DEVICES` (logical
+core ids, e.g. `0-3` for the first device at LNC=2); `NEURON_RT_VISIBLE_CORES` is rejected with
+multi-process execution.
 
 ### Unit tests
 
