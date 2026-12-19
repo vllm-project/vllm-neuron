@@ -20,7 +20,9 @@ the default model is the unchanged BF16 path.
 
 Decode MLP column tiling is turned off above 7,168 intermediate per rank (TP=1
 at Mistral-7B), where nkilib's TKG kernel with column tiling fails validation
-(``NCC_INKI016 Stack out of memory``).
+(``NCC_INKI016 Stack out of memory``). The FP8 ROW decode MLP keeps it up to
+8,192 (Mistral-Small-24B at TP=4), where the untiled ROW kernel is numerically
+wrong at decode batch 32-64.
 
 The nkilib prefill MLP kernel (``mlp_cte_basic``) sizes its token tile from
 ``calc_peak_footprint``, which leaves out the ROW gate/up weight scales. At an
@@ -44,6 +46,10 @@ FP8_MLP_TKG_MAX_T = 96
 # nkilib mlp_tkg with column tiling fails validation above this intermediate
 # size per rank (Mistral-7B at TP=1: 14,336). 7,168 (TP=2) compiles.
 MLP_TKG_COLUMN_TILING_MAX_I = 7168
+# The FP8 ROW decode MLP keeps column tiling up to 8,192 per rank
+# (Mistral-Small-24B at TP=4). Without tiling the ROW kernel at 8,192 moves
+# decode logprobs by 0.2-0.8 nats at decode batch 32-64.
+MLP_TKG_FP8_COLUMN_TILING_MAX_I = 8192
 
 
 def fuse_decode_norms() -> bool:
@@ -76,17 +82,23 @@ def fp8_mlp_cte() -> bool:
     return os.environ.get("MISTRAL_FP8_MLP_CTE", "1") != "0"
 
 
-def decode_column_tiling(intermediate_size_per_rank: int) -> bool | None:
+def decode_column_tiling(
+    intermediate_size_per_rank: int, fp8: bool = False
+) -> bool | None:
     """The ``column_tiling`` argument for the decode MLP kernel.
 
-    Returns False above :data:`MLP_TKG_COLUMN_TILING_MAX_I`, else None (keep the
-    plugin default).
+    Returns False above :data:`MLP_TKG_COLUMN_TILING_MAX_I` (BF16) or
+    :data:`MLP_TKG_FP8_COLUMN_TILING_MAX_I` (FP8 ROW), else None (keep the
+    plugin default, which tiles).
 
     Example:
         >>> decode_column_tiling(14336), decode_column_tiling(3584)
         (False, None)
+        >>> decode_column_tiling(8192), decode_column_tiling(8192, fp8=True)
+        (False, None)
     """
-    return False if intermediate_size_per_rank > MLP_TKG_COLUMN_TILING_MAX_I else None
+    limit = MLP_TKG_FP8_COLUMN_TILING_MAX_I if fp8 else MLP_TKG_COLUMN_TILING_MAX_I
+    return False if intermediate_size_per_rank > limit else None
 
 
 def quantize_per_output_channel(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -261,7 +273,7 @@ def fp8_row_mlp(
             (ln_w.view(1, -1) if ln_w is not None else None),
             ComputationMode.DECODE,
         )
-        column_tiling = decode_column_tiling(gate_w.shape[1]) is None
+        column_tiling = decode_column_tiling(gate_w.shape[1], fp8=True) is None
 
     out = _wrapped_nkilib_mlp(get_logical_nc_config())(
         hidden_tensor=hidden.unsqueeze(0),
