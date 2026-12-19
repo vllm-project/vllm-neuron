@@ -18,9 +18,33 @@ entry point, so vLLM calls ``register()`` in every process (``vllm serve`` and
 """
 
 import logging
+import os
 
 ARCH = "MuseGlimmerForConditionalGeneration"
 IMPL = "muse_glimmer_neuron.factory:MuseGlimmerForConditionalGeneration"
+# MUSE_GLIMMER_IMPL=optimized selects the optimized implementation (src/optimized/):
+# NKI decode kernels, FP8 MLP and FP8 KV paths, bucketed vision. It has its own
+# multimodal processor, so the choice is made here, before vLLM inspects the class.
+# Set the same value in every process (API server and engine).
+IMPL_ENV = "MUSE_GLIMMER_IMPL"
+OPTIMIZED_IMPL = (
+    "muse_glimmer_neuron.optimized.factory:MuseGlimmerForConditionalGeneration"
+)
+
+
+def _use_optimized() -> bool:
+    value = os.environ.get(IMPL_ENV, "reference").strip().lower()
+    if value not in ("reference", "optimized"):
+        raise ValueError(f"{IMPL_ENV}={value!r}: expected 'reference' or 'optimized'")
+    return value == "optimized"
+
+
+def _factory_class():
+    if _use_optimized():
+        from .optimized.factory import MuseGlimmerForConditionalGeneration
+    else:
+        from .factory import MuseGlimmerForConditionalGeneration
+    return MuseGlimmerForConditionalGeneration
 
 
 class _DropOverwriteWarning(logging.Filter):
@@ -36,10 +60,8 @@ def _extend_neuron_model_list() -> None:
     original = registry.get_models
 
     def get_models():
-        from .factory import MuseGlimmerForConditionalGeneration
-
         models = [m for m in original() if m[0] != ARCH]
-        return models + [(ARCH, MuseGlimmerForConditionalGeneration)]
+        return models + [(ARCH, _factory_class())]
 
     get_models._muse_glimmer = True  # type: ignore[attr-defined]
     registry.get_models = get_models
@@ -54,11 +76,11 @@ def register() -> None:
     log.addFilter(quiet)
     try:
         ModelRegistry.register_model(
-            ARCH, IMPL
+            ARCH, OPTIMIZED_IMPL if _use_optimized() else IMPL
         )  # intentional override of vLLM's GPU class
     finally:
         log.removeFilter(quiet)
     _extend_neuron_model_list()
 
 
-__all__ = ["ARCH", "register"]
+__all__ = ["ARCH", "IMPL_ENV", "register"]

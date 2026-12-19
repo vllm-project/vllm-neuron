@@ -57,7 +57,7 @@ item pads its last block, which `encoder_cache_num_blocks` absorbs.
 
 ## Validated configuration
 
-Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
+Reference: Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
 `max_num_seqs` 1, `num_batched_tokens_buckets` [1024],
 `encoder_attention_block_size` 1024, `num_encoder_input_buckets` [1024, 1564, 1632, 2080], `encoder_cache_num_blocks` 16, prefix caching off. Serve with
 `--reasoning-parser muse_glimmer`.
@@ -66,3 +66,27 @@ Trn3, TP=2, logical NeuronCore config 2, `max_model_len` 2048,
 
 Multi-image prompts, MXFP8, encoder parallelism, EPD, segmented prefill,
 speculative decoding, Model Runner V2, TP above 2 (not validated).
+
+## Optimized implementation (`optimized/`, opt-in)
+
+A second implementation for trn2 throughput: FP8 MLP, FP8 KV cache, NKI decode
+kernels and bucketed vision. Select it with `MUSE_GLIMMER_IMPL=optimized` in every
+process (API server and engine); `register()` then registers
+`optimized.factory.MuseGlimmerForConditionalGeneration` and its own multimodal
+processor. The reference implementation above is unchanged.
+
+| File | What it holds |
+|---|---|
+| `optimized/factory.py` | Registry class, encoder sizing and encoder-cache layout hooks |
+| `optimized/config.py` | Text and vision configs parsed from the HF config |
+| `optimized/model_bf16.py` | Text decoder (NKI decode path, FP8 MLP, FP8 KV writes, SWA table alignment), LM head, `embed_multimodal` |
+| `optimized/decode_fusions.py` | Decode fusion switches (`MUSE_GLIMMER_DECODE_FUSE`) |
+| `optimized/fp8.py`, `optimized/fp8_ops.py` | Load-time FP8 ROW weight quantization; ROW MLP and quantize-only calls into nkilib |
+| `optimized/kv_fp8.py` | FP8 KV cache: analytic K scale, per-layer V scales, cache writes, startup checks |
+| `optimized/kernels/attn_gate_tkg.py` (see `optimized/kernels/README.md`), `optimized/gate_decode.py` | Copy of nkilib's `attention_block_tkg` with the sigmoid output gate fused into the decode kernel, and its call site |
+| `optimized/vision_encoder_bf16.py`, `optimized/vision_packing.py`, `optimized/weight_loaders.py`, `optimized/utils/` | Bucketed vision encoder with optional NKI MLP / fused LayerNorm, block packing, CPU preprocessing |
+| `optimized/processing.py` | Multimodal processor (any image size up to `max_image_tokens`, videos) |
+
+The knobs are environment variables read at startup (`MUSE_GLIMMER_*`); all of
+them are listed under "Serving the optimized implementation" in
+[../README.md](../README.md).
