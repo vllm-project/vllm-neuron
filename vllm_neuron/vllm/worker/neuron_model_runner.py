@@ -49,6 +49,7 @@ from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
+    LogprobsTensors,
     ModelRunnerOutput,
     SamplerOutput,
     make_empty_encoder_model_runner_output,
@@ -406,10 +407,16 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
         model_runner_output: ModelRunnerOutput,
         model_runner: "NeuronModelRunner",
         partial_prefill_req_ids: set[str] | None = None,
+        on_device_logits: torch.Tensor | None = None,
+        max_num_logprobs: int | None = None,
     ):
         self.model_runner_output = model_runner_output
         self._model_runner = model_runner
         self._partial_prefill_req_ids = partial_prefill_req_ids or set()
+        self._on_device_logits = (
+            on_device_logits if max_num_logprobs is not None else None
+        )
+        self._max_num_logprobs = max_num_logprobs
         # Per-object lock: prevents double-materialization when both the async
         # output thread and the main thread call get_output() on the same object.
         self._lock = threading.Lock()
@@ -445,6 +452,47 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
             self._partial_prefill_req_ids
         ) >= len(self.model_runner_output.req_ids)
 
+    def _materialize_logprobs(
+        self, raw_sampled_token_ids: list[list[int]]
+    ) -> None:
+        """Compute logprobs from deferred on-device logits using the actual
+        sampled token IDs."""
+        if (
+            self._on_device_logits is None
+            or self._max_num_logprobs is None
+            or self._skip_emit
+        ):
+            self._on_device_logits = None
+            return
+        logits_cpu = self._on_device_logits.to("cpu")
+        self._on_device_logits = None
+        num_reqs = len(self.model_runner_output.req_ids)
+        if num_reqs == 0:
+            return
+        if logits_cpu.ndim == 3 and logits_cpu.shape[1] == 1:
+            logits_cpu = logits_cpu.squeeze(1)
+        logits_cpu = logits_cpu[:num_reqs]
+        token_ids = torch.tensor(
+            [row[0] if row else 0 for row in raw_sampled_token_ids[:num_reqs]],
+            dtype=torch.int64,
+        )
+        sampler = self._model_runner.sampler
+        logprobs_mode = getattr(sampler, "logprobs_mode", "raw_logprobs")
+        with torch.compiler.set_stance("force_eager"):
+            if logprobs_mode == "raw_logits":
+                raw_logprobs = logits_cpu.to(torch.float32)
+            else:
+                raw_logprobs = sampler.compute_logprobs(logits_cpu)
+            if self._max_num_logprobs == -1:
+                logprobs_tensors = LogprobsTensors(
+                    torch.empty(0), raw_logprobs, torch.empty(0)
+                )
+            else:
+                logprobs_tensors = sampler.gather_logprobs(
+                    raw_logprobs, self._max_num_logprobs, token_ids=token_ids
+                )
+            self.model_runner_output.logprobs = logprobs_tensors.tolists()
+
     def get_output(self) -> ModelRunnerOutput:
         """
         Get the ModelRunnerOutput for this async output.
@@ -469,6 +517,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                     # longer than kv_segment_size * NRT_queue_cap overflows it
                     # ("Execution queue full").
                     sampled_token_ids.cpu()
+                    self._on_device_logits = None
                     sampled_token_ids = [
                         [] for _ in range(len(self.model_runner_output.req_ids))
                     ]
@@ -478,6 +527,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
 
                 # First call: materialize device future to CPU.
                 if sampled_token_ids.ndim == 2 and sampled_token_ids.shape[1] > 1:
+                    self._on_device_logits = None
                     # Spec decode: rejection sampler output [bs, num_spec+1]
                     # with -1 padding for rejected positions. Strip -1s to
                     # produce variable-length list[list[int]].
@@ -503,6 +553,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                 else:
                     # Non-spec: [bs] of sampled tokens.
                     sampled_token_ids = [[x] for x in sampled_token_ids.cpu().tolist()]
+                    self._materialize_logprobs(sampled_token_ids)
                 self._discard_partial_prefill_samples(sampled_token_ids)
                 # If this output was marked for skip-emit (e.g. the last
                 # spec step's bonus will be re-emitted by the following
@@ -536,7 +587,7 @@ class AsyncNeuronModelRunnerOutput(AsyncModelRunnerOutput):
                 )
             self._note_readback()
 
-        # Logprobs are computed in _sample() when on-device logits are available
+        # Logprobs (if requested) were materialized above from on-device logits.
         return self.model_runner_output
 
     def _note_readback(self) -> None:
@@ -7944,12 +7995,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             logger.debug(f"Model runner output: {output}")
             return output
 
+        sampling_metadata = self.input_batch.sampling_metadata
+        max_num_logprobs = (
+            sampling_metadata.max_num_logprobs
+            if sampling_metadata is not None and spec_decode_metadata is None
+            else None
+        )
         async_output = AsyncNeuronModelRunnerOutput(
             model_runner_output=output,
             model_runner=self,
             partial_prefill_req_ids=getattr(
                 self, "_async_partial_prefill_req_ids", set()
             ),
+            on_device_logits=(
+                self._on_device_logits if max_num_logprobs is not None else None
+            ),
+            max_num_logprobs=max_num_logprobs,
         )
         self.async_execution_buffer["async_output"] = async_output
         return async_output
@@ -10445,7 +10506,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 logprobs = None
                 if (
                     self._on_device_logits is not None
-                    and (sampling_metadata.max_num_logprobs or 0) > 0
+                    and sampling_metadata.max_num_logprobs is not None
                 ):
                     logits_cpu = self._on_device_logits.to("cpu")
                     logprobs_output = self.sampler(
