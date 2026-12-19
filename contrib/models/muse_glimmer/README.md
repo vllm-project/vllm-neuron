@@ -14,7 +14,7 @@
 > on main; HF BF16: 0.138), and the greedy sequence follows FP32
 > for 28 steps instead of 21. Text output is the same with both.
 
-This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache (no NKI kernels); see [src/README.md](src/README.md) for the architecture and feature status.
+This folder serves both models with vLLM on AWS Trainium3 (1.0) and Trainium2 (1.5) through the `vllm-neuron` plugin, in BF16 on Model Runner V1. The model is plain PyTorch over the paged KV cache, except decode attention, which runs in the NKI `attention_decode` kernel; see [src/README.md](src/README.md) for the architecture and feature status.
 
 > **Note:** Contrib models are community contributions and may have limited
 > testing or performance optimization compared to the officially-supported
@@ -223,21 +223,24 @@ the test bounds the largest error before the first split at 2x HF BF16's (img_co
 1.4x). Both answers keep the meaning of the FP32 one (img_coco_cats: "two cats tabby sleeping
 on pink couch blanket" vs "two tabby cats sleeping on pink blanket on couch").
 
-Throughput (vLLM Neuron 0.29.0.1.2.0, Trn2, LNC=2, batch 1, 105-token prompt, 128 output
-tokens, `ignore_eos`, no logprobs):
+Throughput (vLLM Neuron 0.29.0.1.2.0, Trn2, LNC=2, 105-token prompt, 128 output tokens,
+`ignore_eos`, no logprobs). Decode attention runs in the NKI `attention_decode` kernel
+(paged K/V read by DMA, causal / sliding-window mask on chip, K/V written in the kernel):
 
-| TP | Devices | Output tok/s (wall, incl. prefill) | Time to first token | Inter-token latency |
-|---|---|---|---|---|
-| 4 | 1 | 9.06 | 280 ms | 109.1 ms |
-| 8 | 2 | 10.00 | 176 ms | 99.4 ms |
-| 16 | 4 | 10.08 | 111 ms | 99.1 ms |
+| TP | Devices | Batch | Decode tok/s (inter-token latency) | Output tok/s (wall, incl. prefill) | Time to first token |
+|---|---|---|---|---|---|
+| 4 | 1 | 1 | 39.7 (25.2 ms) | 36.8 | 280 ms |
+| 8 | 2 | 1 | 65.9 (15.2 ms) | 60.9 | 175 ms |
+| 16 | 4 | 1 | 91.8 (10.9 ms) | 85.6 | 111 ms |
+| 8 | 2 | 4 | 208.4 (19.2 ms) | 163.5 | 693 ms |
 
-The decode step is about 100 ms at every TP size, far above what the weights need (a TP=8 rank
-reads 6.8 GB of weights per step, about 9 ms at its HBM bandwidth). A device profile of one
-TP=8 rank attributes ~85 ms of the 100 ms step to reading the past K/V: the plain-PyTorch
-attention gathers each layer's whole paged block table (`k_cache[block_table]`), which compiles
-into ~2.6 M small instructions per step. Replacing the decode attention with the NKI
-`attention_decode` kernel is follow-up work.
+Before the kernel (plain-PyTorch attention gathering each layer's whole paged block table),
+the decode step was ~100 ms at every TP size (9.1 / 10.0 / 10.1 output tok/s at TP=4 / 8 /
+16). A device profile of one TP=8 rank now spends 7.5 of the 16.7 ms step in the weight
+matmuls, about the HBM floor for its 6.8 GB of weights; the rest is per-op synchronization,
+idle time around the all-reduces, and the attention kernel's fixed cost (52 calls of ~66 us).
+The logits are unchanged within the BF16 range (the accuracy table above is from this code:
+same greedy agreement, and errors within the same range).
 
 ## Example Checkpoints
 
