@@ -192,6 +192,65 @@ def _swa_table_tokens() -> int:
 _SWA_TABLE_TOKENS = _swa_table_tokens()
 
 
+# With --disable-hybrid-kv-cache-manager every layer is in one full-attention KV group,
+# so the runner does not trim the sliding-window layers' block table to the window and
+# they read the whole context bucket. MUSE_GLIMMER_SWA_MODEL_TRIM=<tokens> makes the model
+# trim it to the window itself (the runner's rule, _compute_swa_decode_tensors: the
+# window's blocks ending at the block of the newest token), padded with the DMA-skip
+# sentinel to <tokens>. The width sets the decode kernel's block-length resize, so it
+# must be a width the kernel handles well (3072 or 4096 at block 32; 2304 resizes the
+# block length to 1-2 and is slower). 0 (default) = off.
+SWA_MODEL_TRIM_ENV = "MUSE_GLIMMER_SWA_MODEL_TRIM"
+
+
+def _swa_model_trim_tokens() -> int:
+    v = int(os.environ.get(SWA_MODEL_TRIM_ENV, "0"))
+    if v % 256:
+        raise ValueError(f"{SWA_MODEL_TRIM_ENV}={v} must be a multiple of 256")
+    return v
+
+
+def _trim_swa_decode_table(
+    attn_metadata: dict,
+    table: torch.Tensor,
+    positions: torch.Tensor,
+    B: int,
+    S: int,
+    block_size: int,
+    sliding_window: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Trim an untrimmed sliding-window decode table to the window (see SWA_MODEL_TRIM_ENV).
+
+    Returns ``(table, swa_kv_pos_offset)``. The table has ``trim_tokens // block_size``
+    columns: the window's blocks, then the DMA-skip sentinel. The offset is None (no
+    trim) when the trim is off or the table is not wider than that. One result per step
+    and block size, cached in ``attn_metadata``, serves every sliding layer.
+    """
+    width = _swa_model_trim_tokens() // block_size
+    n = -(-(sliding_window // block_size + 1) // max(1, 128 // block_size)) * max(
+        1, 128 // block_size
+    )
+    if width == 0 or table.shape[-1] <= width or n > width:
+        return table, None
+    key = f"_mg_swa_trim_{block_size}_{width}"
+    hit = attn_metadata.get(key)
+    if hit is not None:
+        return hit
+    # The newest token of each row sets the window end (the runner uses the context length
+    # plus the active tail); padded rows have position 0 and start at block 0.
+    last = positions.view(B, S)[:, -1].to(torch.int64)
+    start = torch.clamp(last // block_size - (n - 1), min=0)
+    idx = start.view(B, 1) + torch.arange(
+        n, device=table.device, dtype=torch.int64
+    ).view(1, n)
+    win = torch.gather(table, 1, idx)
+    if width > n:
+        win = torch.nn.functional.pad(win, (0, width - n), value=_PAD_BLOCK)
+    res = (win, (start * block_size).to(torch.int32))
+    attn_metadata[key] = res
+    return res
+
+
 def _pad_swa_decode_table(table: torch.Tensor, block_size: int) -> torch.Tensor:
     """Pad a trimmed sliding-window block table to a multiple of 256 tokens (and at
     least _SWA_TABLE_TOKENS). Shapes only: no Python state keyed on the tensor, so
@@ -726,13 +785,24 @@ class MuseGlimmerAttention(nn.Module):
         slot_mapping = meta["slot_mapping"]
         block_size = meta["block_size"]
         block_table = meta["block_table_tensor"]
-        if self.sliding_window is not None:
-            block_table = _pad_swa_decode_table(block_table, block_size)
-
         B = block_table.shape[0]
         tokens, hidden = hidden_states.shape
         S = tokens // B
         assert tokens == B * S
+        swa_off = meta.get("swa_kv_pos_offset")
+        if self.sliding_window is not None:
+            block_table, model_off = _trim_swa_decode_table(
+                attn_metadata,
+                block_table,
+                positions,
+                B,
+                S,
+                block_size,
+                self.sliding_window,
+            )
+            if model_off is not None:
+                swa_off = model_off
+            block_table = _pad_swa_decode_table(block_table, block_size)
         nkh = self.num_key_value_heads_per_rank
         d = self.head_dim
 
@@ -749,11 +819,11 @@ class MuseGlimmerAttention(nn.Module):
         pos = positions.view(B, S).to(torch.float32)
         swa_start = None
         if self.sliding_window is not None:
-            # Runner trims the SWA block table to the window and reports the
-            # trimmed-frame offset (= start_block * block_size).
-            off = meta.get("swa_kv_pos_offset")
-            if off is not None:
-                pos = torch.clamp(pos - off.view(B, 1).to(torch.float32), min=0.0)
+            # The runner (hybrid KV cache manager) or the model (_trim_swa_decode_table)
+            # trims the SWA block table to the window; the offset is the trimmed-frame
+            # start (= start_block * block_size).
+            if swa_off is not None:
+                pos = torch.clamp(pos - swa_off.view(B, 1).to(torch.float32), min=0.0)
             # HF window: kv > q - W, i.e. start = pos - W + 1 (inclusive).
             swa_start = torch.clamp(pos - (self.sliding_window - 1), min=0.0)
 

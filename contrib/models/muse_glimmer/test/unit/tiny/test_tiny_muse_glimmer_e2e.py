@@ -55,7 +55,7 @@ def tiny_muse_glimmer_dir(tmp_path_factory):
             head_dim=128,
             vocab_size=4096,
             sliding_window=16,
-            max_position_embeddings=256,
+            max_position_embeddings=512,
             bos_token_id=1,
             eos_token_id=2,
         ),
@@ -160,4 +160,53 @@ def test_greedy_matches_hf(
     assert max(margins) <= MARGIN, (
         f"TP={tp_size}: a vLLM token is {max(margins):.3f} below HF's best logit "
         f"(margins {[round(m, 3) for m in margins]})"
+    )
+
+
+LONG_PROMPT = [5 + (i * 37) % 3900 for i in range(380)]
+
+
+@pytest.mark.parametrize("trim", ["0", "256"])
+def test_optimized_hybrid_off_window_trim(tiny_muse_glimmer_dir, trim, monkeypatch):
+    """With --disable-hybrid-kv-cache-manager the runner does not trim the sliding-window
+    table; ``MUSE_GLIMMER_SWA_MODEL_TRIM`` makes the optimized model trim it.
+
+    max_model_len 512 at block 16 is a 32-block table. The window table is 8 blocks
+    padded to 16 (256 tokens), so a 380-token prompt decodes with a trimmed table that
+    starts at a non-zero block. Both settings must give HF's greedy tokens.
+    """
+    monkeypatch.setenv("MUSE_GLIMMER_IMPL", "optimized")
+    monkeypatch.setenv("NKI_SIMULATOR", "0")
+    monkeypatch.setenv("MUSE_GLIMMER_SWA_MODEL_TRIM", trim)
+    import muse_glimmer_neuron
+
+    muse_glimmer_neuron.register()
+    model_dir, hf = tiny_muse_glimmer_dir
+    llm = LLM(
+        model=model_dir,
+        max_num_seqs=1,
+        max_model_len=512,
+        block_size=16,
+        tensor_parallel_size=1,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        skip_tokenizer_init=True,
+        disable_hybrid_kv_cache_manager=True,
+        num_gpu_blocks_override=64,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        additional_config={"neuron_config": {"num_batched_tokens_buckets": [128, 512]}},
+    )
+    out = llm.generate(
+        [{"prompt_token_ids": LONG_PROMPT}],
+        SamplingParams(temperature=0.0, max_tokens=NEW_TOKENS, ignore_eos=True),
+    )
+    got = list(out[0].outputs[0].token_ids)
+    with torch.no_grad():
+        logits = hf(input_ids=torch.tensor([LONG_PROMPT + got])).logits[0].float()
+    steps = logits[len(LONG_PROMPT) - 1 : len(LONG_PROMPT) - 1 + len(got)]
+    picked = steps[torch.arange(len(got)), torch.tensor(got)]
+    margins = (steps.max(dim=-1).values - picked).tolist()
+    print(f"trim={trim}: tokens {got}, HF margins {[round(m, 4) for m in margins]}")
+    assert max(margins) <= MARGIN, (
+        f"trim={trim}: margins {[round(m, 3) for m in margins]}"
     )

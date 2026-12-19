@@ -156,3 +156,28 @@ def test_encoder_cache_block_override(monkeypatch):
 def test_merge_factor_and_embed_budget():
     assert OptFactory.get_vision_token_merge_factor(_hf_config()) == 4
     assert OptFactory.get_max_encoder_embed_budget(_hf_config(), _enc()) == 1024
+
+
+def test_swa_model_trim_gathers_the_window(monkeypatch):
+    import torch
+
+    from muse_glimmer_neuron.optimized import model_bf16 as mb
+
+    monkeypatch.setenv(mb.SWA_MODEL_TRIM_ENV, "3072")
+    table = torch.arange(2 * 128, dtype=torch.int32).view(
+        2, 128
+    )  # 4096 tokens at block 32
+    pos = torch.tensor([[100.0], [4000.0]])
+    meta = {}
+    out, off = mb._trim_swa_decode_table(meta, table, pos, 2, 1, 32, 2048)
+    assert out.shape == (2, 96)
+    # 68 window blocks (2048 / 32 + 1, rounded up to 4), then the DMA-skip sentinel.
+    assert out[0, :68].tolist() == list(range(68)) and out[0, 68:].eq(-1).all()
+    start = 4000 // 32 - 67
+    assert out[1, :68].tolist() == list(range(128 + start, 128 + start + 68))
+    assert off.tolist() == [0, start * 32]
+    assert (
+        mb._trim_swa_decode_table(meta, table, pos, 2, 1, 32, 2048)[0] is out
+    )  # cached per step
+    monkeypatch.setenv(mb.SWA_MODEL_TRIM_ENV, "0")
+    assert mb._trim_swa_decode_table({}, table, pos, 2, 1, 32, 2048)[1] is None

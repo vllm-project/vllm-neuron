@@ -135,6 +135,7 @@ export MUSE_GLIMMER_FP8=mlp                          # FP8 (ROW) MLP weights, qu
 export MUSE_GLIMMER_KV_SCALES=/path/to/kv_scales.json # per-layer V scales, required for the FP8 KV cache
 export MUSE_GLIMMER_VIS_SMALL_BLOCK=1 MUSE_GLIMMER_VIS_MLP=nki MUSE_GLIMMER_VIS_LN=fused
 export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.21
+export MUSE_GLIMMER_SWA_MODEL_TRIM=3072              # sliding-window decode table trimmed to the window (see below)
 export VLLM_NEURON_BARRIER_TIMEOUT=28800             # FP8 graphs compile slowly
 
 vllm serve meta-models/Muse-Glimmer-30B --served-model-name muse \
@@ -156,15 +157,17 @@ The first start compiles about 45 minutes of graphs (cold cache). Results with t
 
 | Metric | Result |
 |---|---|
-| Single-stream TPOT | 18.6 ms |
+| Single-stream TPOT | 18.8 ms |
 | TTFT at 1k / 4k / 8k prompt tokens | 126 / 462 / 913 ms |
-| 128 in / 128 out, output tok/s at concurrency 32 / 64 / 128 | 761 / **772** / 754 |
-| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 / 128 | 938 / **949** / 929 |
-| GSM8K (200 questions, chat, greedy) | 92.5 % |
+| 128 in / 128 out, output tok/s at concurrency 32 / 64 / 128 | 770 / **796** / 777 |
+| 1024 in / 1024 out, output tok/s at concurrency 32 / 64 / 128 | 963 / **994** / 975 |
+| GSM8K (200 questions, chat, greedy) | 93.5 % |
 
 No request failed in any run.
 
 **`--disable-hybrid-kv-cache-manager`** gives every layer one full-attention KV group, so the sliding-window and global layers no longer share pooled buffers with operands of different shapes. That makes each decode step faster and lets the in-kernel KV write update the cache in place. It does not reduce KV memory for the sliding-window layers, which vLLM Neuron 0.32 does not do for this model anyway.
+
+**`MUSE_GLIMMER_SWA_MODEL_TRIM=3072`.** With one KV group the runner no longer trims the sliding-window layers' decode block table to the 2048-token window, so each of those layers reads the whole 4096-token context bucket. The model trims the table itself: the window's blocks, ending at the newest token, padded with the DMA-skip sentinel to 3072 tokens. It cuts the decode step by about 1 ms at 32 concurrent requests and 2.3 ms at 64 (median inter-token latency 30.3 to 29.4 ms and 41.7 to 39.4 ms) and raises output throughput by 3-5 % (same instance, A/B against the setting off: 128/128 at concurrency 64 760 to 796 tok/s, 1024/1024 at concurrency 64 946 to 994 tok/s). The width matters: the decode kernel splits the KV blocks when the table width does not divide well into its tiles. 2304 tokens (the window rounded up) was 11 % slower than no trim, and 4096 is the same as no trim. The setting has no effect when the runner already trims the table (hybrid KV cache manager on).
 
 **Accuracy against HF transformers BF16** (66 prompts: 43 text, 17 image, 6 video; 16 greedy tokens each): the first generated token is equal on all 66 prompts, and all 16 tokens are equal on 58. All 8 divergences are near-ties (HF's top two logits within the FP8 noise). FP8 is close to BF16 but not identical; run a task-level eval before relying on it.
 
@@ -216,6 +219,7 @@ Environment variables, read at startup:
 | `MUSE_GLIMMER_FP8_CTE_CHUNK` | `512` | The FP8 prefill MLP runs in row chunks of this size when the row count is a multiple of it (the CTE kernel does not validate at 1024 or more rows); `0` disables chunking |
 | `MUSE_GLIMMER_PREFILL_QUANT_BEFORE_AG` | `1` | With FP8 MLP and TP > 1: quantize each rank's prefill rows to FP8 before the MLP all-gather |
 | `MUSE_GLIMMER_PREFILL_FUSED_ADD_NORM` | `0` | `1`: fuse each prefill residual add with the following norm (nkilib `rmsnorm_residual_prefill`) |
+| `MUSE_GLIMMER_SWA_MODEL_TRIM` | `0` | With the hybrid KV cache manager off: trim the sliding-window decode block table to the window in the model, padded to this many tokens (multiple of 256; `3072` in the recipe). `0` = off |
 | `MUSE_GLIMMER_SWA_TABLE_TOKENS` | `256` | Pad the trimmed sliding-window decode block table to at least this many tokens (multiple of 256) |
 | `MUSE_GLIMMER_ENC_CACHE_BLOCK` | `1` | Tokens per encoder-cache block. vLLM Neuron 0.32 needs each image / video frame to fill whole blocks |
 | `MUSE_GLIMMER_VIS_SMALL_BLOCK` | `0` | `1`: a one-block vision request runs the smallest bucket that holds it |
