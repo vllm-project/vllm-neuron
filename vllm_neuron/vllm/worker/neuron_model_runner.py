@@ -8487,9 +8487,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Unknown request — be conservative, treat as prefill
             return False
         num_computed = self.input_batch.num_computed_tokens_cpu[i]
+        num_tokens = getattr(req_state, "num_tokens", req_state.num_prompt_tokens)
         return (
             num_computed >= req_state.num_prompt_tokens
-            and num_computed >= req_state.num_tokens - 1
+            and num_computed >= num_tokens - 1
         )
 
     def _is_decode(self) -> bool:
@@ -10299,7 +10300,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             req_state = self.requests[req_id]
             num_computed = self.input_batch.num_computed_tokens_cpu[req_index]
             num_scheduled = num_scheduled_tokens.get(req_id, 0)
-            if num_computed + num_scheduled < req_state.num_tokens:
+            num_tokens = getattr(req_state, "num_tokens", req_state.num_prompt_tokens)
+            if num_computed + num_scheduled < num_tokens:
                 partial_prefill_req_ids.add(req_id)
 
         return partial_prefill_req_ids
