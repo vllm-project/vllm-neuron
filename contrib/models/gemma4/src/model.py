@@ -18,8 +18,9 @@ Other features of the architecture:
   - four norms per layer (input, post_attn, pre_ffn, post_ffn)
   - final_logit_softcapping = 30.0, tie_word_embeddings = True
 
-Both head dims exceed the 128 limit of the NKI attention kernels, so attention is PyTorch over the
-gathered paged blocks. The KV cache is accessed through the kernels in kv_write.py, on one flat tensor
+Both head dims exceed the 128 limit of the plugin's NKI attention wrappers. Decode attention uses the kernels in
+kernels/swa_decode.py, prefill attention nkilib attention_cte called directly (kernels/prefill_attention.py), with
+PyTorch over the gathered paged blocks as the fallback. The KV cache is accessed through the kernels in kv_write.py, on one flat tensor
 per shared buffer (see README.md in this folder for why).
 
 Validated on one trn2.3xlarge with TP=4. Prefill uses sequence parallelism (all-gather before and
@@ -120,6 +121,24 @@ _D512_DECODE = os.environ.get("GEMMA4_D512_DECODE", "0").strip().lower() in (
 # Decode tokens (B * S) per step above which the global layers stay on PyTorch: the kernel allocator's SBUF estimate at a
 # 12288-token table is ~204 KB of 213 KB per partition at 16 (LNC1, simulator), so larger batches are not assumed to fit.
 _D512_MAX_TOKENS = int(os.environ.get("GEMMA4_D512_MAX_TOKENS", "16"))
+# Prefill attention through nkilib attention_cte (src/kernels/prefill_attention.py) for head_dim 256 and 512: native GQA,
+# causal / sliding-window mask in the kernel, and on later chunks of a segmented prefill the earlier tokens as the
+# kernel's prior (sliding layers: only the trailing window of blocks). "1" (default): dense Gemma 4 without KV sharing
+# (31B); "all": every model (E2B / E4B, 26B-A4B, Gemma 3; CPU/simulator-tested only); "0": the PyTorch prefill.
+# Approach from Armin Agha-Ebrahim's Gemma 4 31B implementation (see README.md, Attribution).
+_PREFILL_KERNEL = os.environ.get("GEMMA4_PREFILL_KERNEL", "1").strip().lower()
+if _PREFILL_KERNEL in ("true", "yes", "on"):
+    _PREFILL_KERNEL = "1"
+if _PREFILL_KERNEL in ("false", "no", "off"):
+    _PREFILL_KERNEL = "0"
+if _PREFILL_KERNEL not in ("0", "1", "all"):
+    raise ValueError(f"GEMMA4_PREFILL_KERNEL={_PREFILL_KERNEL!r}: use 0, 1 or all")
+# Sliding layers on a segmented chunk read only the trailing window of the prior (default on); 0 reads the whole table.
+_PREFILL_SWA_WINDOW = os.environ.get("GEMMA4_PREFILL_SWA_WINDOW", "1").strip() != "0"
+# Prefill QKV through NF.qkv_proj (matmul + pre-RoPE QK RMSNorm + RoPE fused; V-norm stays in torch) on the layers whose
+# fused width fits the kernel, and prefill o_proj through NF.o_proj. See the README for the measured effect.
+_PREFILL_QKV = os.environ.get("GEMMA4_PREFILL_QKV", "0").strip() == "1"
+_PREFILL_OPROJ = os.environ.get("GEMMA4_PREFILL_OPROJ", "0").strip() == "1"
 
 
 # =============================================================================
@@ -285,6 +304,43 @@ class Gemma4Attention(nn.Module):
                     "Gemma 4: head_dim 512 global decode attention uses the NKI kernel (shard=%s)",
                     self._global_shard,
                 )
+        # Optional NKI prefill attention (attention_cte, head_dim 256 / 512): GEMMA4_PREFILL_KERNEL.
+        from .kernels.prefill_attention import prefill_kernel_supported
+
+        # Default ("1"): the dense Gemma 4 checkpoints without KV sharing (31B), where it is validated on trn2; the
+        # E2B / E4B (KV sharing), 26B-A4B (MoE) and Gemma 3 prefill stay on PyTorch unless GEMMA4_PREFILL_KERNEL=all.
+        validated = not (
+            self.is_gemma3
+            or config.enable_moe_block
+            or (config.num_kv_shared_layers or 0)
+        )
+        self.use_prefill_kernel = (
+            _PREFILL_KERNEL == "all" or (_PREFILL_KERNEL == "1" and validated)
+        ) and prefill_kernel_supported(
+            self.head_dim,
+            self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank,
+            None,
+        )
+        # Fused QKV (NF.qkv_proj) and NKI o_proj on prefill (GEMMA4_PREFILL_QKV / GEMMA4_PREFILL_OPROJ): Gemma 4
+        # layers that project their own K/V, where the fused width fits qkv_cte ((q + 2 kv) * d <= 4096).
+        fused_dim = self.q_size + 2 * self.kv_size
+        self.use_fused_qkv = (
+            _PREFILL_QKV
+            and validated
+            and not self.kv_shared
+            and fused_dim <= 4096
+            and 512 % self.head_dim == 0
+        )
+        self.use_oproj_kernel = _PREFILL_OPROJ and validated
+        if layer_idx == 0 and _PREFILL_KERNEL != "0":
+            logger.info(
+                "Gemma: prefill attention uses nkilib attention_cte where it applies (GEMMA4_PREFILL_KERNEL=%s, "
+                "sliding-window prior trimmed: %s)",
+                _PREFILL_KERNEL,
+                _PREFILL_SWA_WINDOW,
+            )
+
         if self.use_swa_decode_kernel and layer_idx == 0:
             from .kernels.swa_decode import env_kernel_choice
 
@@ -395,9 +451,13 @@ class Gemma4Attention(nn.Module):
         """
         return manual_sdpa(q, k, v, attn_mask, self.scaling)
 
-    def _project_qkv(self, hidden_states: torch.Tensor, positions: torch.Tensor):
+    def _project_qkv(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, prefill=False
+    ):
         """Q, K, V ``[heads, T, Dh]`` after QK norm, V norm and RoPE. K and V are None on a KV-shared layer."""
         tokens = hidden_states.shape[0]
+        if prefill and self.use_fused_qkv and can_run_kernel(hidden_states):
+            return self._project_qkv_fused(hidden_states, positions)
         if self.kv_shared:
             q = torch.matmul(hidden_states, self.q_proj_weight)
             k = v = None
@@ -428,6 +488,41 @@ class Gemma4Attention(nn.Module):
         else:
             q, k = self._apply_partial_rotary(q, k, cos, sin)
         return q, k, v
+
+    def _project_qkv_fused(self, hidden_states, positions):
+        """Prefill QKV through ``NF.qkv_proj`` (nkilib qkv_cte): matmul, pre-RoPE RMS QK-norm and RoPE in one kernel.
+
+        The kernel norms and rotates Q and K only; the scale-free V-norm stays in torch. Partial RoPE (global layers)
+        needs nothing special: cos / sin already span head_dim with cos 1 / sin 0 on the unrotated dims. Eligible only
+        where the fused width fits the kernel (``(q + 2 kv) * d <= 4096``: the sliding layers at TP4, every layer at
+        TP >= 8); ``NF.qkv_proj`` falls back to its torch path otherwise.
+        """
+        tokens = hidden_states.shape[0]
+        cos, sin = self.rotary_emb(
+            positions, device=hidden_states.device, dtype=hidden_states.dtype
+        )
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            d_head=self.head_dim,
+            cos_cache=cos.unsqueeze(0),
+            sin_cache=sin.unsqueeze(0),
+            num_q_heads=self.num_attention_heads_per_rank,
+            num_kv_heads=self.num_key_value_heads_per_rank,
+            qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_eps=self.q_norm.variance_epsilon,
+            qk_norm_pre_rope_q_gamma=self.q_norm.weight.reshape(1, self.head_dim),
+            qk_norm_pre_rope_k_gamma=self.k_norm.weight.reshape(1, self.head_dim),
+        ).squeeze(0)
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        q = q.reshape(tokens, self.num_attention_heads_per_rank, self.head_dim)
+        k = k.reshape(tokens, self.num_key_value_heads_per_rank, self.head_dim)
+        v = v.reshape(tokens, self.num_key_value_heads_per_rank, self.head_dim)
+        v = v.transpose(0, 1)
+        if self.v_norm is not None:
+            v = self.v_norm(v)
+        return q.transpose(0, 1), k.transpose(0, 1), v
 
     def _publish_shared_kv(self, shared_kv, k, v, token):
         """Source layer: hand this step's K/V and the cache-write token to the KV-shared layers of its type."""
@@ -535,7 +630,7 @@ class Gemma4Attention(nn.Module):
         tokens, hidden = hidden_states.shape
 
         # Steps 1-4: QKV projection, QK norm, V norm, RoPE (Q only on a KV-shared layer)
-        q, k, v = self._project_qkv(hidden_states, positions)
+        q, k, v = self._project_qkv(hidden_states, positions, prefill=True)
 
         layer_name = self.attn_layer_name
         block_size = attn_metadata[layer_name]["block_size"]
@@ -547,21 +642,26 @@ class Gemma4Attention(nn.Module):
             # This chunk's K/V from the source layer. The segmented path reads the source's cache, which the source
             # wrote earlier in this graph: the read is of the same flat tensor after that in-place write, the same
             # ordering the source's own segmented read relies on.
-            k, v, _ = self._source_kv(shared_kv)
+            k, v, token = self._source_kv(shared_kv)
         else:
-            self._write_prefill_kv(k, v, attn_metadata[layer_name], block_size)
-            self._publish_shared_kv(shared_kv, k, v, None)
-
-        k_cache_r, v_cache_r = self._kv_views()
+            token = self._write_prefill_kv(k, v, attn_metadata[layer_name], block_size)
+            self._publish_shared_kv(shared_kv, k, v, token)
 
         # Step 6: Attention
         # Segmented (chunked) prefill: gate on the INT kv_segment_size ONLY
         # (compile-time constant per NEFF bucket). cached_seq_len is a TENSOR and
         # must NOT appear in the Python branch (Dynamo data-dependent branching,
-        # which is what blocked chunked prefill >16K). NF.segmented_attention
-        # routes head_dim>128 (gemma4 is 256/512) to its trace-safe static-shape
-        # path, handling GQA + sliding window + causal over the paged KV cache.
-        if kv_segment_size:
+        # which is what blocked chunked prefill >16K).
+        if self._prefill_kernel_ok(q, block_table, kv_segment_size):
+            # NKI attention_cte (head_dim 256 / 512): this chunk's K/V as the active part; on a segmented chunk the
+            # earlier tokens, gathered from the cache after this step's write, as the kernel's prior.
+            attn_output = self._prefill_kernel(
+                q, k, v, block_table, block_size, cached_seq_len, kv_segment_size, token
+            )
+        elif kv_segment_size:
+            # NF.segmented_attention routes head_dim > 128 to its trace-safe static-shape PyTorch path (GQA + sliding
+            # window + causal over the full padded block table).
+            k_cache_r, v_cache_r = self._kv_views()
             attn_output = NF.segmented_attention(
                 q,
                 k_cache=k_cache_r,
@@ -598,12 +698,72 @@ class Gemma4Attention(nn.Module):
         )
 
         # Step 7: Output Projection
-        attn_output = torch.matmul(attn_output, self.o_proj_weight)
+        if self.use_oproj_kernel and can_run_kernel(attn_output):
+            # NF.o_proj (nkilib output_projection_cte): [1, T, Nh * Dh] is folded to 128-wide heads in the wrapper;
+            # the wrapper keeps its torch path where the folded head count exceeds the kernel's (global layers at TP4).
+            attn_output = NF.o_proj(
+                attn_output.unsqueeze(0), self.o_proj_weight
+            ).squeeze(0)
+        else:
+            attn_output = torch.matmul(attn_output, self.o_proj_weight)
 
         if self.world_size > 1:
             attn_output = self.tp_group.reduce_scatter(attn_output, dim=0)
 
         return attn_output
+
+    def _prefill_kernel_ok(self, q, block_table, kv_segment_size) -> bool:
+        """Static choice of the attention_cte prefill path (``GEMMA4_PREFILL_KERNEL``); False keeps PyTorch."""
+        if not self.use_prefill_kernel or not can_run_kernel(q):
+            return False
+        if kv_segment_size and self.cache_dtype not in (None, torch.bfloat16):
+            return False  # FP8 cache: the prior would need dequantizing; keep the PyTorch path
+        # The kernel takes one prior length: one request per prefill step (the vLLM-Neuron scheduler default).
+        return not kv_segment_size or block_table.shape[0] == 1
+
+    def _prefill_kernel(
+        self, q, k, v, block_table, block_size, cached_seq_len, kv_segment_size, token
+    ):
+        """Prefill attention through nkilib attention_cte (``kernels/prefill_attention.py``); returns ``[Nh, T, Dh]``.
+
+        Segmented chunk: the prior is gathered from the flat cache with ``gather_kv`` after ``token`` (this step's
+        write, or the source layer's on a KV-shared layer). Sliding layers gather only the trailing window
+        (``prior_block_ids``), full-attention layers the whole block table; ``prior_used_len`` masks the rest. The
+        gathered prior includes this chunk's own rows (written above); they sit at or after ``prior_used_len`` and
+        are masked, the chunk itself is the kernel's active K/V.
+        """
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.prefill_attention import (
+            attention_cte_kernel,
+            prefill_attention,
+            prior_block_ids,
+        )
+
+        lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
+        k_prior = v_prior = used = None
+        if kv_segment_size:
+            window = self.sliding_window if _PREFILL_SWA_WINDOW else None
+            ids, used = prior_block_ids(
+                block_table[0], cached_seq_len, block_size, window
+            )
+            k_blocks, v_blocks = gather_kv(self.kv_flat, ids, self.kv_dims, after=token)
+            nkh = self.num_key_value_heads_per_rank
+            span = ids.shape[0] * block_size
+            # [n, heads, block, d] -> [heads, n * block, d]
+            k_prior = k_blocks.permute(1, 0, 2, 3).reshape(nkh, span, self.head_dim)
+            v_prior = v_blocks.permute(1, 0, 2, 3).reshape(nkh, span, self.head_dim)
+        return prefill_attention(
+            wrap_nki(attention_cte_kernel)[lnc],
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            self.scaling,
+            self.sliding_window,
+            k_prior,
+            v_prior,
+            used,
+        )
 
     # -- Decode path --
 

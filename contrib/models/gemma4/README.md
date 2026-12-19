@@ -54,6 +54,14 @@ Later additions, on top of that work and without changing its structure:
 - Gemma 4 26B-A4B: the mixture-of-experts block (`src/moe.py`): float32 router, decode through the plugin's `moe_tkg`, prefill
   through a vendored nki-library `moe_cte` copy with a GELU-tanh gate (`src/kernels/nkilib_moe_gelu/`), and a PyTorch path;
   tested on Trn2 and Trn3.
+- NKI prefill attention for Gemma 4 31B (`src/kernels/prefill_attention.py`, on by default): nki-library `attention_cte` at head_dim
+  256 and 512, with the sliding-window layers reading only the trailing window of the prompt's earlier chunks. **The approach is
+  Armin Agha-Ebrahim's** (GitHub: `arminagha1234`): his later Gemma 4 31B vLLM Neuron implementation, which serves 31B at TP16 and
+  TP32 on `trn2.48xlarge`, showed that the installed nki-library `attention_cte` kernel already takes head_dim 512 and that a
+  windowed prior makes long-prompt prefill fast. That design is re-implemented here on this folder's paged-cache layout, without
+  the plugin patch his version needs (see [Prefill attention](#prefill-attention-environment-flags)). His design also motivated
+  the larger prefill buckets in [Prompt-length recipes](#prompt-length-recipes-gemma-4-31b) and the two optional projection
+  kernels (`GEMMA4_PREFILL_QKV`, `GEMMA4_PREFILL_OPROJ`).
 
 ## Usage
 
@@ -295,7 +303,7 @@ vllm serve google/gemma-4-26B-A4B-it \
 ### NKI decode attention (environment flags)
 
 Decode attention of the head_dim 256 layers runs through an NKI kernel by default; the head_dim 512 global layers of Gemma 4 stay
-on PyTorch by default. Prefill attention is PyTorch in every case. These environment variables are read once when the model is
+on PyTorch by default. Prefill attention: see [Prefill attention](#prefill-attention-environment-flags). These environment variables are read once when the model is
 built, so set them before `vllm serve` or `LLM(...)`. Each flag accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; the
 **Default** column matches the `os.environ.get(...)` default in `src/model.py`.
 
@@ -320,6 +328,70 @@ descriptors would exceed the 64 KiB hardware limit (logged once as `decode atten
 
 > **The compile cache does not key on these flags or on kernel source.** When you change a flag, point `VLLM_CACHE_ROOT` at a new
 > directory (or clear the old one), otherwise the engine may load graphs compiled for the other setting.
+
+### Prefill attention (environment flags)
+
+Prefill (prompt) attention of Gemma 4 31B runs through nki-library `attention_cte` by default (`src/kernels/prefill_attention.py`,
+the approach of Armin Agha-Ebrahim's implementation, see [Attribution](#attribution)). The installed nki-library 2.34 kernel takes
+head_dim up to 512; the plugin's `NF.flash_attention` wrapper stops at 128, so the model calls the kernel directly, the same way
+the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal mask and the 1024-token sliding window itself.
+
+- **Single-shot prefill** (the whole prompt in one step, `--max-num-batched-tokens` >= the prompt): the chunk's Q, K and V only.
+- **Segmented prefill** (a later chunk of a longer prompt): the earlier tokens are read back from the paged KV cache and passed as
+  the kernel's prior, with the valid length as a runtime tensor. Sliding-window layers read only the last `ceil(1024 / block) + 1`
+  blocks of the prompt (33 blocks of 32 tokens), at any prompt position, so a chunk at token 60,000 reads about 1,100 tokens on 50 of
+  the 60 layers. The global layers read the whole block table.
+- V-norm, QK-norm, RoPE and the cache write are unchanged; decode is unchanged.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GEMMA4_PREFILL_KERNEL` | `1` | `1`: Gemma 4 31B (dense, no KV sharing) prefill attention through `attention_cte`. `all`: also E2B / E4B, 26B-A4B and Gemma 3 (CPU and simulator tests only, not run on hardware). `0`: the PyTorch prefill of earlier versions (dense fp32 attention single-shot; `NF.segmented_attention`'s PyTorch path, which reads the whole padded table, for later chunks). |
+| `GEMMA4_PREFILL_SWA_WINDOW` | `1` | `1`: sliding layers read only the trailing window of the prior. `0`: they read the whole block table (same result, more data). |
+| `GEMMA4_PREFILL_QKV` | `0` | `1`: prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). Opt-in; see [Performance](#performance). |
+| `GEMMA4_PREFILL_OPROJ` | `0` | `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
+
+Not covered (PyTorch prefill is used): an FP8 KV cache on a segmented chunk, and a segmented step that holds more than one
+request (the kernel takes one prior length; vLLM Neuron prefills one request per step by default).
+
+### Prompt-length recipes (Gemma 4 31B)
+
+With the prefill kernel, larger prefill buckets pay off. Recipes measured with prefix caching off and asynchronous scheduling
+(`--async-scheduling`); one sequence (`--max-num-seqs 1`, `num_seqs_buckets: [1]`) unless the row says otherwise. Serving recipes
+for several sequences at TP=16 / TP=32 are under [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234):
+
+| Tier | `--max-model-len` | `--max-num-batched-tokens` | `num_batched_tokens_buckets` | KV cap (`VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`) | Notes |
+|---|---|---|---|---|---|
+| Short prompts, TP=4 (1 `trn2.3xlarge`) | 16384 | 4096 | `[4096]` | 0.15 | One sequence. `[4096, 8192]` at cap 0.20 also works and is no faster; a 16384 bucket does not fit 24 GB per core (`NCC_EOOM001`) |
+| Several sequences, TP=4 | 8192 | 2048 | `[2048]` | 0.22 | `--max-num-seqs 8`, `num_seqs_buckets` [1, 4, 8], gmu 0.90; 4 sequences admitted |
+| Short prompts, TP=16 / TP=32 (`trn2.48xlarge`) | 16384 | 16384 | `[4096, 8192, 16384]` | 0.10 | One graph per bucket; a prompt runs in one step |
+| Long prompts, TP=16 / TP=32 | 63488 (65536 at TP=32) | 8192 | `[8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072` |
+| Long prompts, TP=4 | 63488 | 4096 | `[4096]` | 0.22 | A single 8192 bucket compiles but fails to load (`status=4 Allocation Failure`) |
+
+Compile time grows with each bucket (about 1.5 to 3 minutes per prefill graph at TP=4). Check the KV line in the vLLM log
+(`Maximum concurrency for ... tokens per request`) after a cap change.
+
+Example, long prompts on one `trn2.3xlarge` (63k-token prompt: 22.6 s to first token):
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.22
+vllm serve google/gemma-4-31B-it --served-model-name gemma4 --tensor-parallel-size 4 \
+    --max-model-len 63488 --max-num-seqs 1 --max-num-batched-tokens 4096 \
+    --no-enable-prefix-caching --async-scheduling --limit-mm-per-prompt '{"image":0,"audio":0}' \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [4096], "num_seqs_buckets": [1],
+                          "on_device_sampling_config": {"all_greedy": true}}}'
+```
+
+Example, short prompts on 4 devices of a `trn2.48xlarge` (16k-token prompt: 1.12 s):
+
+```bash
+export NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.10
+export NEURON_VISIBLE_DEVICES=0-15   # 16 logical cores = 4 Trainium2 devices
+vllm serve google/gemma-4-31B-it --served-model-name gemma4 --tensor-parallel-size 16 \
+    --max-model-len 16384 --max-num-seqs 1 --max-num-batched-tokens 16384 \
+    --no-enable-prefix-caching --async-scheduling --limit-mm-per-prompt '{"image":0,"audio":0}' \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [4096, 8192, 16384], "num_seqs_buckets": [1],
+                          "on_device_sampling_config": {"all_greedy": true}}}'
+```
 
 ### Mixture-of-experts paths (Gemma 4 26B-A4B, environment flags)
 
@@ -364,7 +436,8 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 | Gemma 3 4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (decode MLP uses a traceable PyTorch GELU: hidden size 1152 is outside the NKI MLP kernel tiling) | Not tested | Not tested |
-| Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
+| Gemma 4 31B, Trn2 (`trn2.48xlarge`, TP=16 / TP=32, LNC=2) | Working (prefill kernel; prompts up to 63k tokens) | Not tested | Not tested |
+| Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working (before the prefill kernel; not re-tested with it) | Not tested | Not tested |
 | Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
 | Gemma 4 E4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
 | Gemma 4 E2B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
@@ -393,9 +466,10 @@ Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested
 |---|---|
 | Text generation, chunked (segmented) prefill | ✅ |
 | Strict JSON output (structured outputs) | ✅ with synchronous scheduling (HTTP 500 with asynchronous scheduling on 0.29; not re-tested on 0.32) |
-| Prefix caching | ✅ |
+| Prefix caching | ✅ (the prefill-kernel timings were measured with prefix caching off) |
 | BF16 | ✅ |
-| Tensor parallelism | ✅ TP=4 (other values not tested on hardware; E2B / E4B / 26B-A4B also checked at TP=2 / TP=4 on CPU) |
+| Tensor parallelism | ✅ TP=4; Gemma 4 31B also TP=16 and TP=32 on `trn2.48xlarge` (E2B / E4B / 26B-A4B also checked at TP=2 / TP=4 on CPU) |
+| NKI prefill attention (`GEMMA4_PREFILL_KERNEL`, default on for 31B) | ✅ Gemma 4 31B on 0.32, Trn2, TP=4 / 16 / 32, single-shot and segmented, prompts up to 63k tokens; other models simulator only (`GEMMA4_PREFILL_KERNEL=all`) |
 | Several sequences per server (`--max-num-seqs` 4) | ✅ outputs identical to single-request decoding (0.29) |
 | `--max-num-seqs` 8 | ✅ on 0.32 with the [throughput configuration](#throughput-configuration-gemma-4-31b) |
 | NKI decode attention, head_dim 256 layers (`GEMMA4_D256_DECODE`, default on) | ✅ Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 4B / 12B on 0.32 (Trn2; Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 12B also on Trn3); Hugging Face argmax agreement equal to the PyTorch path (see Accuracy) |
@@ -428,6 +502,19 @@ at a time so that decode runs at an odd batch; the first 48 (Gemma 4 31B) or 64 
 | Gemma 3 1B | Gemma 3 configuration with `--hf-overrides`, head_dim 256 NKI decode (default) | 571/576 | 0.25 |
 
 The Gemma 3 1B, 4B and 27B disagreements are near-ties (margin 0.25 or less).
+
+**Prefill attention kernel (Gemma 4 31B).** Same reference (32 threads), with the 9 prompts in the model's chat template (the gate
+used for 26B-A4B, below; 26 to 7,067 prompt tokens), first 48 tokens, minimal configuration (512-token prefill chunks, so every
+prompt above 512 tokens runs the segmented kernel path with the windowed prior):
+
+| Configuration | HF BF16 | HF FP32 |
+|---|---|---|
+| prefill kernel on (default) | 425/432, max margin 0.50 | 425/432, max margin 0.37 |
+| `GEMMA4_PREFILL_KERNEL=0` (PyTorch prefill, the previous default) | 426/432, max margin 0.50 | 426/432, max margin 0.21 |
+| prefill kernel + `GEMMA4_PREFILL_QKV=1` | 426/432, max margin 0.25 | |
+
+The two default arms generate identical tokens on 6 of 9 prompts; the other 3 part at near-ties (positions 6, 22 and 37). The
+long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-token prompts) passed on every server, TP=4 to 32.
 
 **Trn3** (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2), same method and prompts:
 
@@ -518,7 +605,50 @@ tokens/s is the aggregate output throughput, and TPOT is the time per output tok
 
 ### Gemma 4 31B, vLLM Neuron 0.32 (SDK 2.34)
 
-**Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode:
+**Prefill attention kernel (`GEMMA4_PREFILL_KERNEL=1`, default), time to first token at one client.** Chat endpoint, streaming,
+8 output tokens, 5 warm-up and 30 measured requests per cell, prefix caching off, asynchronous scheduling, one sequence. The prompt
+builder and the correctness gate (capital of France, 2 + 2, a needle at 5 / 50 / 95 % of the context) are Armin Agha-Ebrahim's
+benchmark harness; every server passed the gate 7/7. TP=4 is one `trn2.3xlarge`; TP=16 and TP=32 are 4 and 8 Trainium2 devices of a
+`trn2.48xlarge` (LNC=2). "Before" is the same folder without the prefill kernel (PyTorch prefill attention), measured the same way
+with the largest buckets that compiled.
+
+| Prompt (tokens) | TP=4 (1 device) | before | TP=16 (4 devices) | before | TP=32 (8 devices) | before |
+|---|---:|---:|---:|---:|---:|---:|
+| 4,000 | 0.904 s | 2.84 s | 0.291 s | 0.360 s | 0.233 s | 0.271 s |
+| 8,000 | 1.79 s | 5.67 s | 0.551 s | 0.878 s | 0.424 s | 0.576 s |
+| 16,000 | 3.58 s | 11.3 s | 1.12 s | 2.73 s | 0.839 s | 1.57 s |
+| 32,000 | 10.9 s | 108 s | 2.93 s | 27.8 s | 2.17 s | 14.3 s |
+| 63,000 | 22.6 s | 213 s | 5.84 s | 53.9 s | 4.34 s | 28.6 s |
+
+Configurations ([Prompt-length recipes](#prompt-length-recipes-gemma-4-31b)): TP=4 `--max-model-len 16384`, buckets `[4096]`
+(16k and below) and `--max-model-len 63488`, buckets `[4096]`, KV cap 0.22 (32k and 63k; a single 8192 bucket compiles but fails
+to load, `status=4 Allocation Failure`); TP=16 / TP=32 the short tier up to 16k and the long tier above.
+
+**Serving throughput with the prefill kernel** (`vllm bench serve`, random prompts, chat endpoint, 128 output tokens, concurrency
+doubled until the output rate stops rising; KV cap 0.40, `--max-num-seqs 32`, gmu 0.90; per device = divided by the Trainium2 devices):
+
+| Shape | Config | Peak output tok/s (per device) | TTFT p99 at c=8 (queueing included) | TPOT p50 at c=1 | before (peak per device) |
+|---|---|---:|---:|---:|---:|
+| 1024 / 128 | TP=16, `--max-model-len 8192`, buckets [4096, 8192] | 188 (47.0) | 2.2 s | 16.5 ms | 42.4 |
+| 4000 / 128 | same | 189 (47.3) | 2.2 s | 16.5 ms | 42.6 |
+| 15872 / 128 | TP=16, `--max-model-len 16384`, buckets [4096, 8192, 16384] | 67.8 (16.9) | 14.2 s | 18.1 ms | 9.2 |
+| 1024 / 128 | TP=32, `--max-model-len 8192`, buckets [4096, 8192] | 215 (26.9) | 1.7 s | 13.9 ms | 25.0 |
+| 1024 / 128 | TP=4, `--max-model-len 8192`, buckets [2048], KV cap 0.22, `--max-num-seqs 8` | 66.8 (66.8) | 9.5 s | 34.8 ms | 49.8 |
+| 4000 / 128 | same | 54.4 (54.4) | 12.9 s | 34.8 ms | 30.1 |
+| 15872 / 128 | TP=4, `--max-model-len 16384`, buckets [2048], KV cap 0.22, `--max-num-seqs 4` | 22.0 (22.0) | 41.9 s | 36.0 ms | 8.8 |
+
+TP=16 and TP=32 rows: KV cap 0.40 (0.60 for TP=32 at 16k), 15 sequences admitted at 8k. The TP=4 rows admit 4 sequences at 8k and 3 at 16k
+(`Effective concurrency will be capped at ...` in the log); KV cap 0.25 admits 7 but then fails requests with a device-memory
+allocation error once 7 sequences decode, and cap 0.30 fails at 2 (the KV cap competes with the prefill graph's scratch HBM).
+Decode is unchanged by the prefill kernel (TPOT at c=1 is within 1 % of before). Larger prompt buckets compile slower: about 1.5 to 3
+minutes per prefill graph at TP=4.
+
+**Opt-in projection kernels** (TP=16, short tier, TTFT p50 at 4k / 8k / 16k): default 0.291 / 0.551 / 1.123 s;
+`GEMMA4_PREFILL_QKV=1` 0.288 / 0.539 / 1.089 s (-1 to -3 %); `GEMMA4_PREFILL_OPROJ=1` 0.288 / 0.548 / 1.124 s (no change).
+At TP=4 `GEMMA4_PREFILL_QKV=1` is 4 % slower (4k / 16k: 0.939 / 3.72 s against 0.904 / 3.58 s). Both stay off by default.
+
+**Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode (these decode
+rows predate the prefill kernel; TTFT here is the earlier PyTorch prefill):
 
 | Input / output | c | PyTorch tok/s | PyTorch TTFT p50 | PyTorch TPOT p50 | NKI d256 tok/s | NKI d256 TPOT p50 | TPOT change |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -863,8 +993,9 @@ as a pytest session on hardware yet.
   - split the global-layer KV gather across the two physical cores (today both repeat it);
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
-- NKI prefill attention for head_dim 256 and 512 (prefill uses the plugin's PyTorch fallback above head_dim 128, which reads the full
-  padded table on every 512-token segment).
+- Prefill kernel on hardware for E2B / E4B, 26B-A4B and Gemma 3 (simulator-tested; `GEMMA4_PREFILL_KERNEL=all`), and on Trn3.
+- Prefill kernel for segmented steps with several requests (packed prefill: one prior length per request).
+- A TP=4 63k-token prefill bucket of 8192 (compiles, fails to load with `Allocation Failure`; 4096 is used).
 - Reserve per-graph scratch in the KV sizing, so that larger KV caches do not fail with `Allocation Failure`.
 - Re-test asynchronous scheduling with structured outputs on 0.32.
 - The plugin's head_dim 128 kernels for gemma-3-27b.

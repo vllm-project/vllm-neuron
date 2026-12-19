@@ -486,6 +486,9 @@ def test_decode_kernels_on_shared_layers(tmp_path, monkeypatch, d512):
     ckpt = _write_checkpoint(hf, str(tmp_path))
     bf16 = {**KERNEL_GEOMETRY, "torch_dtype": "bfloat16"}
 
+    # Decode kernels only: the prefill stays on PyTorch in both runs, so the two decode steps read the same cache.
+    monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "0")
+
     def run(kernels):
         monkeypatch.setattr(model_mod, "_D256_DECODE", kernels)
         monkeypatch.setattr(model_mod, "_D512_DECODE", kernels and d512)
@@ -501,3 +504,127 @@ def test_decode_kernels_on_shared_layers(tmp_path, monkeypatch, d512):
     torch.testing.assert_close(got, torch_path, rtol=0, atol=0.1)
     hf_err = (torch_path - ref[-1]).abs().max().item()
     assert (got - ref[-1]).abs().max().item() < max(2 * hf_err, 0.2)
+
+
+@pytest.mark.skipif(
+    os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1"
+)
+@pytest.mark.parametrize("mode", ["prefill", "chunked"])
+def test_prefill_kernel_in_model(tmp_path, monkeypatch, mode):
+    """head_dim 256 / 512 in bf16: prefill attention through nkilib attention_cte (GEMMA4_PREFILL_KERNEL) in the
+    simulator, KV-shared layers included; the second chunk of a chunked prefill reads its prior from the paged cache
+    (sliding layers: trailing window). Same answer as the PyTorch prefill of the same model, and close to HF fp32."""
+    import gemma4_neuron.model as model_mod
+
+    calls = []
+    real = model_mod.Gemma4Attention._prefill_kernel
+
+    def spy(self, *a, **kw):
+        calls.append((self.layer_idx, self.kv_shared, bool(a[6])))
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(model_mod.Gemma4Attention, "_prefill_kernel", spy)
+    hf = _hf_model(KERNEL_GEOMETRY)
+    ids = torch.randint(0, VOCAB, (SEQ,), generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        ref = hf(input_ids=ids[None]).logits[0].float()
+    ckpt = _write_checkpoint(hf, str(tmp_path))
+    bf16 = {**KERNEL_GEOMETRY, "torch_dtype": "bfloat16"}
+
+    def run(kernel):
+        monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "all" if kernel else "0")
+        model = _our_model(ckpt, bf16)
+        if mode == "prefill":
+            return _prefill(model, ids)
+        return _chunked(model, ids, 16)
+
+    torch_path = run(False)
+    assert not calls
+    got = run(True)
+    assert sorted({i for i, _, _ in calls}) == list(range(len(LAYER_TYPES)))
+    assert any(shared for _, shared, _ in calls)
+    if mode == "chunked":
+        assert any(seg for _, _, seg in calls)
+    ref = ref if mode == "prefill" else ref[16:]
+    # bf16 through 10 random layers drifts several nats from HF fp32 on either path (the PyTorch prefill included),
+    # so the kernel path is held to the PyTorch path's own distance from HF fp32, max and mean.
+    t_err, k_err = (torch_path - ref).abs(), (got - ref).abs()
+    assert k_err.max().item() < 1.25 * t_err.max().item() + 0.25
+    assert k_err.mean().item() < 1.25 * t_err.mean().item() + 0.05
+    assert (got.argmax(-1) == ref.argmax(-1)).float().mean() >= (
+        torch_path.argmax(-1) == ref.argmax(-1)
+    ).float().mean() - 0.1
+
+
+@pytest.mark.skipif(
+    os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1"
+)
+def test_prefill_fused_qkv_matches_torch_projection(tmp_path, monkeypatch):
+    """GEMMA4_PREFILL_QKV: NF.qkv_proj (matmul + pre-RoPE QK RMSNorm + RoPE fused; V-norm in torch; partial RoPE on the
+    full-attention layers through cos 1 / sin 0) gives each layer's Q, K, V within 2 bf16 ulps of the torch
+    projection of the same layer, on the prefill chunk and on a segmented second chunk (positions offset)."""
+    import gemma4_neuron.model as model_mod
+
+    seen = []
+    real = model_mod.Gemma4Attention._project_qkv_fused
+
+    def spy(self, h, pos):
+        got = real(self, h, pos)
+        self.use_fused_qkv = False
+        want = self._project_qkv(h, pos, prefill=True)
+        self.use_fused_qkv = True
+        for a, b in zip(got, want):
+            assert a.shape == b.shape
+            err = (a.float() - b.float()).abs().max().item()
+            assert err <= 2 * 2.0**-7 * max(b.float().abs().max().item(), 1.0), err
+        seen.append((self.layer_idx, int(pos[0])))
+        return got
+
+    monkeypatch.setattr(model_mod.Gemma4Attention, "_project_qkv_fused", spy)
+    monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "0")
+    monkeypatch.setattr(model_mod, "_PREFILL_QKV", True)
+    cfg = {**KERNEL_GEOMETRY, "num_kv_shared_layers": 0}
+    hf = _hf_model(cfg)
+    ids = torch.randint(0, VOCAB, (SEQ,), generator=torch.Generator().manual_seed(1))
+    ckpt = _write_checkpoint(hf, str(tmp_path))
+    model = _our_model(ckpt, {**cfg, "torch_dtype": "bfloat16"})
+    _chunked(model, ids, 16)
+    assert sorted({i for i, _ in seen}) == list(range(len(LAYER_TYPES)))
+    assert {p for _, p in seen} == {0, 16}
+
+
+@pytest.mark.skipif(
+    os.environ.get("NKI_SIMULATOR") != "1", reason="needs NKI_SIMULATOR=1"
+)
+def test_prefill_oproj_kernel_in_model(tmp_path, monkeypatch):
+    """GEMMA4_PREFILL_OPROJ: NF.o_proj on prefill (simulator) gives the torch matmul's logits, prefill and a segmented
+    second chunk."""
+    import gemma4_neuron.model as model_mod
+    import vllm_neuron.functional as NF
+
+    calls = []
+    real = NF.o_proj
+
+    def spy(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(model_mod.NF, "o_proj", spy)
+    monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "0")
+    cfg = {**KERNEL_GEOMETRY, "num_kv_shared_layers": 0}
+    hf = _hf_model(cfg)
+    ids = torch.randint(0, VOCAB, (SEQ,), generator=torch.Generator().manual_seed(1))
+    ckpt = _write_checkpoint(hf, str(tmp_path))
+
+    def run(on):
+        monkeypatch.setattr(model_mod, "_PREFILL_OPROJ", on)
+        model = _our_model(ckpt, {**cfg, "torch_dtype": "bfloat16"})
+        return _prefill(model, ids), _chunked(model, ids, 16)
+
+    base = run(False)
+    assert not calls
+    got = run(True)
+    assert calls
+    for g, b in zip(got, base):
+        assert (g - b).abs().max().item() < 0.75
+        assert (g.argmax(-1) == b.argmax(-1)).float().mean() >= 0.9

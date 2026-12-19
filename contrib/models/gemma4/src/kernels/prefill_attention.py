@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill (context-encoding) attention for head_dim 256 and 512 through nkilib ``attention_cte``.
+
+The plugin's ``NF.flash_attention`` caps head_dim at 128 (``MAX_HEAD_DIM`` in
+``vllm_neuron/functional/attention/attention_cte.py``) and sends Gemma's 256 / 512 to its PyTorch path. The nkilib 2.34
+kernel itself takes head_dim up to 512 (d-tiled QK, flash sections of ``8192 // ceil(d / 128)`` keys), native GQA,
+the causal and sliding-window masks, and a prior K/V with a runtime length (its prefix-caching inputs). This module
+calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
+``softmax_dtype=float32``), without patching the plugin. Nothing is vendored.
+
+Two uses, both one request per step (vLLM-Neuron prefills one request at a time):
+
+- first chunk / single-shot prefill: Q, K, V of the chunk only (``prior=None``);
+- a later chunk (segmented prefill, ``kv_segment_size > 0``): this chunk's K/V as the active part, and the earlier
+  tokens read from the paged cache as the prior. ``prior_used_len`` (a device tensor) masks the unused tail.
+
+Sliding-window layers read only a trailing window of the prior (``trailing_window_blocks``): a static number of blocks
+(``ceil(window / block) + 1``) starting at a runtime block offset, so a chunk at position 60K still reads ~1K tokens
+per sliding layer instead of the whole table. The mask is shift-invariant: with the prior starting at token
+``start * block``, ``prior_used_len = cached - start * block`` and the kernel's relative positions give the same
+window as absolute ones. Full-attention layers read the whole table (static width = the block table's).
+
+This prefill design (attention_cte at d 256 / 512 with a windowed prior for the sliding layers) follows the
+approach in Armin Agha-Ebrahim's (GitHub ``arminagha1234``) Gemma 4 31B vLLM-Neuron implementation; the code here is a
+separate implementation on this contrib's flat paged cache.
+"""
+
+import os
+
+import torch
+
+__all__ = [
+    "attention_cte_kernel",
+    "prefill_attention",
+    "prefill_kernel_supported",
+    "trailing_window_blocks",
+    "prior_block_ids",
+]
+
+# Kernel limits we rely on (nkilib 2.34 core/attention/attention_cte.py: _MAX_HEAD_DIM = 512; batch here is the
+# folded query-head count of one rank).
+MAX_HEAD_DIM = 512
+MAX_HEADS = 512
+
+# K layout passed to the kernel: "0" (default) = [heads, d, S] like the plugin wrapper (K transposed in torch),
+# "1" = [heads, S, d] (the kernel transposes on load).
+_TP_K = os.environ.get("GEMMA4_PREFILL_TPK", "0").strip() == "1"
+
+try:
+    import nki
+    from nkilib.core.attention.attention_cte import attention_cte as _attention_cte
+
+    attention_cte_kernel = nki.jit()(_attention_cte)
+except ImportError:  # pragma: no cover - no nki in this environment
+    attention_cte_kernel = None
+
+
+def prefill_kernel_supported(
+    head_dim: int, num_q_heads: int, num_kv_heads: int, cache_dtype
+) -> bool:
+    """Static (trace-time) shape check for the kernel path; anything else keeps the PyTorch prefill."""
+    if attention_cte_kernel is None:
+        return False
+    if head_dim > MAX_HEAD_DIM or head_dim % 128:
+        return False
+    if num_q_heads > MAX_HEADS or num_q_heads % num_kv_heads:
+        return False
+    return cache_dtype in (None, torch.bfloat16)
+
+
+def trailing_window_blocks(
+    sliding_window: int, block_size: int, table_blocks: int
+) -> int:
+    """Static number of prior blocks a sliding layer reads: the window plus one block of slack, at most the table."""
+    return min(-(-sliding_window // block_size) + 1, table_blocks)
+
+
+def prior_block_ids(block_row, cached, block_size: int, sliding_window):
+    """Block ids of the prior to gather (static count) and the valid prior length within them.
+
+    block_row: ``[max_blocks]`` int block table of the one request (-1 = unallocated). cached: tensor, number of
+    tokens already in the cache (a multiple of block_size for segmented prefill). Returns ``(ids [n] int64, used [1]
+    int32)``: the prior is ``ids``' blocks laid end to end, of which the first ``used`` tokens are real.
+    """
+    table_blocks = block_row.shape[0]
+    row = block_row.clamp_min(0).to(torch.int64)
+    cached = cached.reshape(()).to(torch.int64)
+    if sliding_window is None:
+        return row, cached.reshape(1).to(torch.int32)
+    n = trailing_window_blocks(sliding_window, block_size, table_blocks)
+    filled = (cached + block_size - 1) // block_size
+    start = torch.clamp(filled - n, min=0)
+    pos = torch.clamp(
+        start + torch.arange(n, dtype=torch.int64, device=row.device),
+        max=table_blocks - 1,
+    )
+    ids = torch.index_select(row, 0, pos)
+    used = torch.clamp(cached - start * block_size, min=0)
+    return ids, used.reshape(1).to(torch.int32)
+
+
+def prefill_attention(
+    launch,
+    q,
+    k,
+    v,
+    scale: float,
+    sliding_window,
+    k_prior=None,
+    v_prior=None,
+    prior_used_len=None,
+    tp_k: bool | None = None,
+):
+    """Causal (optionally sliding-window) attention of one prompt chunk through ``launch``.
+
+    launch: ``wrap_nki(attention_cte_kernel)[lnc]`` on device, ``nki.simulate(...)`` in tests.
+    q: ``[Nh, T, d]``; k, v: ``[Nkv, T, d]`` (heads kv-major, ``Nh = Nkv * groups``).
+    k_prior, v_prior: ``[Nkv, P, d]`` earlier tokens (or None); prior_used_len: ``[1]`` int32, valid prior length.
+    Returns ``[Nh, T, d]`` in q's dtype.
+    """
+    tp_k = _TP_K if tp_k is None else tp_k
+    if scale != 1.0:
+        q = (
+            q * scale
+        )  # the kernel's SWA / prefix paths need scale 1.0 (as in the plugin wrapper)
+
+    def k_layout(t):
+        return t if tp_k else t.transpose(1, 2)
+
+    kwargs = dict(
+        q=q,
+        k=k_layout(k),
+        v=v,
+        scale=1.0,
+        causal_mask=True,
+        sliding_window=int(sliding_window or 0),
+        tp_q=True,
+        tp_k=tp_k,
+        tp_out=False,
+        cache_softmax=False,
+        softmax_dtype=torch.float32,
+    )
+    if k_prior is not None:
+        kwargs.update(
+            k_prior=k_layout(k_prior),
+            v_prior=v_prior,
+            prior_used_len=prior_used_len,
+        )
+    return launch(**kwargs)

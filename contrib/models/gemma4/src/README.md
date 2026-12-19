@@ -19,6 +19,7 @@ Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 | `kernels/moe_prefill.py`, `kernels/nkilib_moe_gelu/` | MoE prefill through a patched copy of the nki-library 2.34 `moe_cte` shard_on_block kernel with a GELU-tanh gate (stock 2.34 returns NaN for GELU); provenance in `kernels/README.md` |
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
 | `kernels/swa_decode.py` | NKI decode attention on precomputed Q/K/V for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, opt-in, the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), plus the DMA-descriptor guard, the frame planner and the torch-side input/output layout |
+| `kernels/prefill_attention.py` | Prefill attention through the installed nki-library 2.34 `attention_cte` at head_dim 256 / 512 (`GEMMA4_PREFILL_KERNEL`, on by default for 31B): single-shot, and later chunks with the paged-cache prior (sliding layers: trailing window only). Approach from Armin Agha-Ebrahim's implementation; see [NKI prefill attention](#nki-prefill-attention) |
 | `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
 | `kernels/nkilib_d256/` | Patched copies of two nki-library 2.34 files (`attention_tkg.py`, `attention_block_tkg.py`), selectable with `GEMMA4_D256_KERNEL=vendored`; provenance in `kernels/README.md` |
 | `kernels/nkilib_g4_d512/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (V-gather batch capped at 64 KiB per DMA descriptor element); used only by the head_dim 512 path |
@@ -261,9 +262,53 @@ LNC, kernel choice); never use it on a function of tensor values.
 **Eligibility.** BF16 cache, at most 128 decode tokens per step and at most 7 per sequence; the global layers also stop at
 `GEMMA4_D512_MAX_TOKENS` (16). Anything else (FP8 cache, larger buckets, speculative decoding) takes the PyTorch path.
 
-**Prefill is unchanged.** It still calls the plugin's `segmented_attention`, which falls back to PyTorch above head_dim 128 and
-gathers the full padded table for each 512-token segment. nki-library 2.34 `attention_segmented_cte` accepts head_dim up to 512
-(with segments of at most 2048 tokens above 256); wiring it in is open work.
+**Prefill.** See [NKI prefill attention](#nki-prefill-attention) below.
+
+## NKI prefill attention
+
+`kernels/prefill_attention.py`, on by default for Gemma 4 31B (`GEMMA4_PREFILL_KERNEL`). The design follows Armin Agha-Ebrahim's
+(GitHub `arminagha1234`) Gemma 4 31B vLLM Neuron implementation, which first showed on Trainium2 that nki-library `attention_cte`
+handles head_dim 256 and 512 and that windowing the prior of the sliding layers fixes long-prompt prefill. The code here is a
+separate implementation on this folder's flat paged cache; the differences are listed below.
+
+**Calling the kernel.** nki-library 2.34 `core/attention/attention_cte.py` allows head_dim up to 512 (`_MAX_HEAD_DIM`): Q is loaded in
+128-wide d tiles for QK, V in 512-wide tiles for PV, and the flash section shrinks to `8192 // ceil(d / 128)` keys (2048 at d 512). The
+plugin's `NF.flash_attention` checks `MAX_HEAD_DIM = 128` and sends larger heads to PyTorch. Rather than patching the installed plugin,
+the model wraps the installed kernel itself the same way the wrapper does: `wrap_nki(nki.jit()(attention_cte))[lnc]`, Q pre-scaled and
+`scale=1.0` (the kernel's sliding-window and prefix paths need it; Gemma 4's scale is 1.0 anyway), `softmax_dtype=float32`, Q as
+`[heads, T, d]`, K as `[kv_heads, d, T]`, V as `[kv_heads, T, d]`. GQA is native (the kernel maps 8 query heads to 4 or 1 KV heads), and
+the causal and sliding-window masks are built in the kernel.
+
+**Later chunks.** On a segmented step (`kv_segment_size > 0`), the earlier tokens are the kernel's prior (`k_prior`, `v_prior`,
+`prior_used_len`). The model gathers them with `kv_write.gather_kv` from the flat cache, after the write token of this step's cache
+write (or of the source layer on a KV-shared layer), so the read is ordered after the write. The gathered blocks also hold this chunk's
+own rows; they sit at or after `prior_used_len` and are masked, and the chunk itself is the kernel's active K/V.
+
+**Trailing window.** A sliding layer reads `n = ceil(window / block) + 1` blocks (33 at block 32 for window 1024), a static count, from
+a runtime start block `max(0, ceil(cached / block) - n)` of this request's block table row, and `prior_used_len = cached - start * block`.
+The kernel's mask is shift-invariant: relative to a prior that starts at `start * block`, query `i` of the chunk is at
+`prior_used_len + i` and the window `q - k < 1024` is the same as in absolute positions. Each layer uses its own block size (the HMA
+groups are 32 for sliding and 64 for global on 31B). Global layers read the whole row. `GEMMA4_PREFILL_SWA_WINDOW=0` reads the whole
+row on the sliding layers too (same result; the simulator test checks the two agree).
+
+**Differences from the contributed implementation.**
+
+- No site-packages patch (theirs raises the plugin's `MAX_HEAD_DIM` to 512 with `patch_wrapper_512.py`, which would also change every
+  other plugin model's head_dim > 128 path).
+- The prior is gathered through this folder's flat-cache NKI gather, ordered after the cache-write token, instead of `index_select`
+  over separate K and V caches.
+- Default on for the dense 31B only; E2B / E4B (KV sharing), 26B-A4B and Gemma 3 take `GEMMA4_PREFILL_KERNEL=all` (simulator-tested).
+- Decode is this folder's NKI decode path; the contributed version decodes in fp32 PyTorch over the full table.
+- The fused QKV projection (`NF.qkv_proj`) is gated per layer on the fused width (`(q + 2 kv) x d <= 4096`, the kernel's limit: the
+  sliding layers at TP=4), not on `world_size >= 8`; it and `NF.o_proj` are opt-in flags here.
+
+**Limits.** One request per segmented step (the kernel takes one `prior_used_len`; vLLM Neuron prefills one request per step). FP8
+cache on a segmented chunk takes the PyTorch path (the prior would need dequantizing).
+
+**Tests.** `test/unit/test_prefill_attention_sim.py` (simulator, one TP=4 rank: d 256 with 8/4 heads, d 512 with 8/1; single-shot at
+LNC 1 and 2; segmented chunks with priors of 512 to 8192 tokens in permuted blocks with poisoned tails; window vs whole-row gather;
+negative controls), and in-model tests in `test/unit/test_e_variants_model_cpu.py` (prefill and a chunked prefill through the
+kernel; the fused QKV per-layer equality; `NF.o_proj`).
 
 ## Decode profile: 1 vs 8 sequences
 
