@@ -144,6 +144,22 @@ def make_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
+def print_summary(name, neuron_out, fp32, bf16):
+    """One line per prompt: greedy agreement with FP32 and the logit errors before the split."""
+    logits, tokens = neuron_out
+    neuron, fp32, bf16 = logits[:, 0].float(), fp32[:, 0].float(), bf16[:, 0].float()
+    tokens = tokens[0]
+    ref = fp32.argmax(-1)
+    split = next((k for k in range(len(tokens)) if tokens[k] != ref[k]), len(tokens))
+    err, base = (neuron[:split] - fp32[:split]).abs(), (bf16[:split] - fp32[:split]).abs()
+    print(
+        f"SUMMARY {name}: greedy=fp32 {int((tokens == ref[: len(tokens)]).sum())}/{len(tokens)},"
+        f" first split {split if split < len(tokens) else None},"
+        f" |neuron-fp32| max {err.max():.3f} mean {err.mean():.4f},"
+        f" |hf_bf16-fp32| max {base.max():.3f} mean {base.mean():.4f}"
+    )
+
+
 def load_goldens(model_config, tokenizer, prompts):
     if GOLDENS_PATH:
         return torch.load(GOLDENS_PATH, weights_only=False)
@@ -173,8 +189,7 @@ def _engine_args() -> dict:
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         async_scheduling=False,
-        limit_mm_per_prompt={"image": 1, "video": 1},
-        allowed_local_media_path="/",
+        limit_mm_per_prompt={"image": 1, "video": 0},
         additional_config={
             "neuron_config": {
                 "on_device_sampling_config": {"all_greedy": True},
@@ -216,7 +231,14 @@ def test_text_logits(llm):
         assert ids[0] == tokenizer(text)["input_ids"], f"{name}: golden ids differ"
     vocab_size = goldens["fp32_logits"][0].shape[-1]
 
-    generate_fn = make_generate_fn(llm, OUTPUT_LENGTH, vocab_size)
+    engine_fn = make_generate_fn(llm, OUTPUT_LENGTH, vocab_size)
+    first_runs = {}
+
+    def generate_fn(input_ids):
+        out = engine_fn(input_ids)
+        first_runs.setdefault(tuple(input_ids[0]), out)
+        return out
+
     answer = tokenizer.decode(
         generate_fn([prompts_input_ids[names.index("passkey_3k")][0]])[1][0]
     )
@@ -230,6 +252,10 @@ def test_text_logits(llm):
         colorize=False,
         tol_map=TOL_MAP,
     )
+    for name, ids, fp32, bf16 in zip(
+        names, prompts_input_ids, goldens["fp32_logits"], goldens["dtype_logits"]
+    ):
+        print_summary(name, first_runs[tuple(ids[0])], fp32, bf16)
     for name, (passed, _) in zip(names, result.per_prompt_results):
         if name in SHORT_PROMPTS:
             assert passed, f"{name} failed the two-way logit validation"
@@ -249,20 +275,30 @@ def test_image_logits(llm):
     The goldens file holds, per prompt: the rendered chat-template text with one image
     placeholder (``prompts``), the image path (``images``, relative to the file), the
     expanded token ids (``input_ids``) and the FP32 / BF16 logits of 32 greedy steps.
-    The check: the processor expands the prompt to the same ids as HF, and until the
+    The check: the processor gives the same pixel values (goldens ``pixel_values``) and
+    expands the prompt to the same ids as HF, and until the
     first greedy split from FP32 the largest |Neuron - FP32| stays within
     ``IMAGE_LINF_RATIO`` x the BF16 HF reference's (the 50-layer BF16 vision tower has a
     few sensitive tokens, so the bound is looser than for text).
     """
     from PIL import Image
+    from transformers import AutoProcessor
     from vllm import SamplingParams
 
+    from muse_glimmer_neuron.processing import prepare_image
+
+    hf_processor = AutoProcessor.from_pretrained(MODEL_PATH)
     goldens = torch.load(VISION_GOLDENS_PATH, weights_only=False)
     root = os.path.dirname(VISION_GOLDENS_PATH)
     vocab_size = goldens["fp32_logits"][0].shape[-1]
     for i, name in enumerate(goldens["names"]):
         path = goldens["images"][i]
         image = Image.open(path if os.path.isabs(path) else os.path.join(root, path))
+        # the pixels the vision encoder gets are the HF reference's
+        _, pixel_values = prepare_image(hf_processor, image)
+        torch.testing.assert_close(
+            pixel_values.float(), goldens["pixel_values"][i].float(), rtol=0, atol=1e-6
+        )
         params = SamplingParams(
             temperature=0, max_tokens=OUTPUT_LENGTH, logprobs=vocab_size, ignore_eos=True
         )
@@ -294,6 +330,12 @@ def test_image_logits(llm):
         assert split >= 1, f"{name}: the first token differs from FP32"
         err = (neuron[:split] - fp32[:split]).abs().max()
         ref = (bf16[:split] - fp32[:split]).abs().max()
+        print(
+            f"SUMMARY {name}: greedy=fp32 {int((tokens == fp32.argmax(-1)[: len(tokens)]).sum())}/"
+            f"{len(tokens)}, first split {split if split < len(tokens) else None},"
+            f" |neuron-fp32| max {err:.3f} mean {(neuron[:split] - fp32[:split]).abs().mean():.4f},"
+            f" |hf_bf16-fp32| max {ref:.3f} mean {(bf16[:split] - fp32[:split]).abs().mean():.4f}"
+        )
         assert err <= IMAGE_LINF_RATIO * ref, (
             f"{name}: max |Neuron - FP32| {err:.3f} > {IMAGE_LINF_RATIO} x HF BF16 {ref:.3f}"
         )

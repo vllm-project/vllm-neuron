@@ -34,6 +34,7 @@ from vllm.multimodal.parse import ImageSize, MultiModalDataParser
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 
 from .shapes import (
+    IMAGE_SHAPES,
     IMAGE_SIZE_MOST_TOKENS,
     IMAGE_TOKENS,
     VIDEO_FRAMES,
@@ -52,6 +53,54 @@ def _sample_like_bringup(meta: dict, n_have: int):
     return pick, [int(have_idx[i]) for i in pick]
 
 
+def _hf_resize_target(image_processor, width: int, height: int):
+    """(width, height) that the HF image processor resizes a width x height input to."""
+    from transformers.models.muse_glimmer.image_processing_muse_glimmer import (
+        smart_resize,
+    )
+
+    target_h, target_w = smart_resize(
+        height=height,
+        width=width,
+        patch_size=image_processor.patch_size * image_processor.merge_size,
+        max_tokens=image_processor.max_image_tokens,
+    )
+    return target_w, target_h
+
+
+def _pil_resample(image_processor):
+    """The image processor's resample filter as a PIL filter (BICUBIC if it has none)."""
+    resample = getattr(image_processor, "resample", None)
+    try:
+        return Image.Resampling(int(resample))
+    except (TypeError, ValueError):
+        return Image.Resampling.BICUBIC
+
+
+def prepare_image(hf_processor, img):
+    """Prompt ids and pixel values of one image, at one of the fixed shapes.
+
+    An input that the HF processor already resizes to a fixed shape (for example a 448x448
+    or a 640x480 image) goes to the processor unchanged, so the pixels are the HF
+    reference's. Any other input is first resized to the fixed shape closest in aspect ratio
+    (with the processor's own filter), because the vision graph exists only for the fixed
+    patch counts.
+    """
+    img = (
+        img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
+    ).convert("RGB")
+    ip = hf_processor.image_processor
+    if _hf_resize_target(ip, *img.size) not in IMAGE_SHAPES:
+        img = img.resize(pick_image_shape(*img.size), _pil_resample(ip))
+    out = hf_processor(
+        text=hf_processor.image_token,
+        images=[img],
+        add_special_tokens=False,
+        return_tensors="pt",
+    )
+    return out["input_ids"][0].tolist(), out["pixel_values"]
+
+
 class _TransformersProcessor:
     """The transformers MuseGlimmerProcessor; images/videos resized to the validated sizes."""
 
@@ -62,23 +111,7 @@ class _TransformersProcessor:
         return getattr(self._hf, name)
 
     def image(self, img):
-        img = (
-            img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
-        ).convert("RGB")
-        out = self._hf(
-            text=self._hf.image_token,
-            # resample with the image processor's own filter (LANCZOS in the checkpoint), so
-            # the processor's smart_resize is then a no-op, as in the HF reference
-            images=[
-                img.resize(
-                    pick_image_shape(*img.size),
-                    Image.Resampling(int(getattr(self._hf.image_processor, "resample", 3))),
-                )
-            ],
-            add_special_tokens=False,
-            return_tensors="pt",
-        )
-        return out["input_ids"][0].tolist(), out["pixel_values"]
+        return prepare_image(self._hf, img)
 
     def video(self, frames, meta: dict):
         frames = np.asarray(frames)

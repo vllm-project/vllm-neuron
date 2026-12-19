@@ -83,7 +83,8 @@ def _gelu_exact(x: torch.Tensor) -> torch.Tensor:
     ``torch.nn.functional.gelu`` in a Python hook that Dynamo cannot trace under
     ``fullgraph=True``; the erf form traces everywhere.
     """
-    return 0.5 * x * (1.0 + torch.erf(x * 0.7071067811865476))
+    xf = x.float()
+    return (0.5 * xf * (1.0 + torch.erf(xf * 0.7071067811865476))).to(x.dtype)
 
 
 def _use_traceable_gelu(module: nn.Module) -> None:

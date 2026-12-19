@@ -27,6 +27,7 @@ def _encoder_cache_block_size(hf_config, encoder_neuron_config) -> int:
 
     from vllm_neuron.utils.mm_utils import get_encoder_cache_block_size
 
+    # Kept so the folder runs on the 0.29.0.1.2.0 release (the validated Trn3 / Trn2 setup).
     params = list(inspect.signature(get_encoder_cache_block_size).parameters)
     if len(params) > 1 and params[1] == "encoder_attention_block_size":
         return get_encoder_cache_block_size(
