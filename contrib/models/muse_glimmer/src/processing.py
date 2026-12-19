@@ -34,6 +34,7 @@ from vllm.multimodal.parse import ImageSize, MultiModalDataParser
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 
 from .shapes import (
+    IMAGE_SHAPES,
     IMAGE_SIZE_MOST_TOKENS,
     IMAGE_TOKENS,
     VIDEO_FRAMES,
@@ -52,6 +53,54 @@ def _sample_like_bringup(meta: dict, n_have: int):
     return pick, [int(have_idx[i]) for i in pick]
 
 
+def _hf_resize_target(image_processor, width: int, height: int):
+    """(width, height) that the HF image processor resizes a width x height input to."""
+    from transformers.models.muse_glimmer.image_processing_muse_glimmer import (
+        smart_resize,
+    )
+
+    target_h, target_w = smart_resize(
+        height=height,
+        width=width,
+        patch_size=image_processor.patch_size * image_processor.merge_size,
+        max_tokens=image_processor.max_image_tokens,
+    )
+    return target_w, target_h
+
+
+def _pil_resample(image_processor):
+    """The image processor's resample filter as a PIL filter (BICUBIC if it has none)."""
+    resample = getattr(image_processor, "resample", None)
+    try:
+        return Image.Resampling(int(resample))
+    except (TypeError, ValueError):
+        return Image.Resampling.BICUBIC
+
+
+def prepare_image(hf_processor, img):
+    """Prompt ids and pixel values of one image, at one of the fixed shapes.
+
+    An input that the HF processor already resizes to a fixed shape (for example a 448x448
+    or a 640x480 image) goes to the processor unchanged, so the pixels are the HF
+    reference's. Any other input is first resized to the fixed shape closest in aspect ratio
+    (with the processor's own filter), because the vision graph exists only for the fixed
+    patch counts.
+    """
+    img = (
+        img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
+    ).convert("RGB")
+    ip = hf_processor.image_processor
+    if _hf_resize_target(ip, *img.size) not in IMAGE_SHAPES:
+        img = img.resize(pick_image_shape(*img.size), _pil_resample(ip))
+    out = hf_processor(
+        text=hf_processor.image_token,
+        images=[img],
+        add_special_tokens=False,
+        return_tensors="pt",
+    )
+    return out["input_ids"][0].tolist(), out["pixel_values"]
+
+
 class _TransformersProcessor:
     """The transformers MuseGlimmerProcessor; images/videos resized to the validated sizes."""
 
@@ -62,16 +111,7 @@ class _TransformersProcessor:
         return getattr(self._hf, name)
 
     def image(self, img):
-        img = (
-            img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
-        ).convert("RGB")
-        out = self._hf(
-            text=self._hf.image_token,
-            images=[img.resize(pick_image_shape(*img.size))],
-            add_special_tokens=False,
-            return_tensors="pt",
-        )
-        return out["input_ids"][0].tolist(), out["pixel_values"]
+        return prepare_image(self._hf, img)
 
     def video(self, frames, meta: dict):
         frames = np.asarray(frames)
@@ -155,11 +195,21 @@ class MuseGlimmerNeuronDummyInputs(vmg.MuseGlimmerDummyInputsBuilder):
 
 
 class MuseGlimmerNeuronProcessor(vmg.MuseGlimmerMultiModalProcessor):
-    def _apply_hf_processor_main(self, mm_items, hf_processor_mm_kwargs):
+    # vLLM 0.29 passes hf_processor_mm_kwargs=, vLLM 0.32 passes hf_kwargs= (both by keyword);
+    # neither is used here.
+    def _apply_hf_processor_main(
+        self, mm_items, hf_kwargs=None, hf_processor_mm_kwargs=None
+    ):
         valid = mm_items.select(
             {k for k, c in mm_items.get_all_counts().items() if c > 0}
         )
-        mm_data, passthrough = self._get_hf_mm_data(valid)
+        # vLLM 0.32 dropped _get_hf_mm_data (now _get_hf_mm_inputs, which also builds the
+        # HF text); collect the processor and passthrough data from the items directly,
+        # as 0.29's _get_hf_mm_data did.
+        mm_data, passthrough = {}, {}
+        for items in valid.values():
+            mm_data.update(items.get_processor_data())
+            passthrough.update(items.get_passthrough_data())
         prompt_text = self.dummy_inputs.get_dummy_text(mm_items.get_all_counts())
         proc = self.info.get_hf_processor()
         tok = proc.tokenizer
@@ -179,6 +229,14 @@ class MuseGlimmerNeuronProcessor(vmg.MuseGlimmerMultiModalProcessor):
             img_pix.append(pix)
             img_sizes.append(ids.count(cfg.image_token_id))
         vid_blocks, vid_pix, vid_sizes, vid_ts = [], [], [], []
+        ratio = int(getattr(cfg.vision_config, "video_compression_ratio", 1) or 1)
+        if videos and ratio > 1:
+            # Muse-Glimmer 1.5 pools each video patch grid sqrt(ratio) x sqrt(ratio) inside the
+            # vision encoder; the fixed video graph here is the 1.0 (unpooled) one.
+            raise ValueError(
+                f"video input with vision_config.video_compression_ratio={ratio} "
+                "(Muse-Glimmer 1.5) is not supported on vLLM Neuron yet; use text and images"
+            )
         for v in videos:
             frames, meta = v if isinstance(v, tuple) else (v, {})
             if not meta.get("fps"):
