@@ -116,7 +116,7 @@ the outputs with the routing weights of the local experts.
 | Speculative decoding, multi-token prediction | Not supported. The factory rejects a speculative config and `forward` rejects speculative decode metadata. The `mtp.*` weights are not loaded. |
 | Prompt embeddings (`inputs_embeds`), LoRA | Not supported. `forward` rejects `inputs_embeds`. There is no LoRA code. |
 | Data, pipeline and decode context parallelism, multi-node | Not supported. The factory rejects them. |
-| Trn3 | Untested. |
+| Trn3 | TP 64 / EP 64 at LNC 2 on one trn3.48xlarge with vLLM Neuron 0.32.0.1.4.0: the integration test and the serve smoke; see the validation report in `../README.md`. No code differs from Trn2. |
 
 ## Configurations the factory rejects
 
