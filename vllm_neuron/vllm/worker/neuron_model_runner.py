@@ -7914,8 +7914,26 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     raw_sampled_token_ids=raw_sampled_token_ids,
                 )
 
-        # Release the large [T, aux_layers * H] device tensor (e.g. 80 MiB on
-        # 2048-token prefill chunks) as soon as drafting is done or skipped.
+        # On prefill steps, the draft NEFF consumes the large [T, aux_layers * H]
+        # target hidden states (40-160 MiB for T=512..2048). Under async
+        # execution those input buffers stay pinned in HBM until the draft NEFF
+        # completes and is reaped via host readback; during a multi-request
+        # prefill burst, keeping unwaited device views in the transition draft
+        # cache pins one prefill hidden-state buffer per live request and
+        # exhausts HBM. Materializing the tiny [bs, K+1] draft output to CPU on
+        # prefill steps immediately reaps the draft NEFF and frees
+        # aux_hidden_states without affecting steady-state decode async overlap.
+        if (
+            self.use_async_scheduling
+            and isinstance(self._draft_token_ids, torch.Tensor)
+            and not self._is_decode_shaped(attn_metadata)
+        ):
+            self._prefill_draft_tokens_cpu = self._draft_token_ids.cpu()
+        else:
+            self._prefill_draft_tokens_cpu = None
+
+        # Release the large [T, aux_layers * H] device tensor (e.g. 80-160 MiB
+        # on prefill chunks) as soon as drafting is done or skipped.
         aux_hidden_states = None
 
         # Trim sampler output back to real num_reqs before output generation.
@@ -8615,7 +8633,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if not self._uses_async_spec_transition_cache():
             return
 
-        full_draft_tokens = self._draft_token_ids
+        prefill_draft_cpu = getattr(self, "_prefill_draft_tokens_cpu", None)
+        self._prefill_draft_tokens_cpu = None
+        full_draft_tokens = (
+            prefill_draft_cpu
+            if prefill_draft_cpu is not None
+            else self._draft_token_ids
+        )
         if not (
             isinstance(full_draft_tokens, torch.Tensor) and full_draft_tokens.ndim == 2
         ):
@@ -8685,13 +8709,33 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if not full_pieces:
             return None
 
-        full_flat = torch.cat(full_pieces).to(dtype=torch.int32)
-        if drafts_pieces:
-            drafts_flat = torch.cat(drafts_pieces).to(dtype=torch.int32)
-        else:
-            drafts_flat = torch.empty(
-                0, dtype=torch.int32, device=full_pieces[0].device
+        target_device = getattr(self, "device", None) or full_pieces[0].device
+        if all(p.device.type == "cpu" for p in full_pieces):
+            full_flat = torch.cat(full_pieces).to(
+                device=target_device, dtype=torch.int32
             )
+            if drafts_pieces:
+                drafts_flat = torch.cat(drafts_pieces).to(
+                    device=target_device, dtype=torch.int32
+                )
+            else:
+                drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
+        else:
+            full_flat = torch.cat(
+                [
+                    p if p.device == target_device else p.to(target_device)
+                    for p in full_pieces
+                ]
+            ).to(dtype=torch.int32)
+            if drafts_pieces:
+                drafts_flat = torch.cat(
+                    [
+                        p if p.device == target_device else p.to(target_device)
+                        for p in drafts_pieces
+                    ]
+                ).to(dtype=torch.int32)
+            else:
+                drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
         return full_flat, drafts_flat
 
     def _drop_transition_spec_decode_if_cache_incomplete(
