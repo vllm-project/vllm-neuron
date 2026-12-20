@@ -14,7 +14,9 @@ Shapes are one TP=4 rank of Gemma 4 31B: sliding layers 8 query heads / 4 KV hea
   table), against attention over the full concatenated sequence. Every cache slot at or after the prior length and
   every unallocated block is poisoned, so reading past ``prior_used_len`` would show;
 - the trailing-window gather gives the same result as the whole-table gather (shift-invariant mask);
-- negative controls: no window on a sliding layer, a prior length off by one block, must not match.
+- negative controls: no window on a sliding layer, a prior length off by one block, must not match;
+- the per-rank TP=4 shapes of the other checkpoints (E2B / E4B window 512 and 2 query heads, Gemma 3 1B one query head,
+  4B / 12B, 27B head_dim 128), single-shot and segmented, with the Gemma 3 softmax scale (and a scale-1.0 negative control).
 
 Simulator result only; hardware validation is still required.
 """
@@ -261,13 +263,41 @@ def test_prior_block_ids_window_start():
 
     m, _ = _mods()
     row = torch.arange(100, 300, dtype=torch.int32)
+    # The window of the chunk's first query (position 4096) starts at token 3073, in block 96.
     ids, used = m.prior_block_ids(row, torch.tensor([[4096]]), 32, 1024)
-    assert ids.tolist() == list(range(100 + 128 - 33, 100 + 128))
-    assert used.tolist() == [33 * 32]
+    assert ids.tolist() == list(range(100 + 96, 100 + 96 + 33))
+    assert used.tolist() == [4096 - 96 * 32]
     ids, used = m.prior_block_ids(row, torch.tensor([[512]]), 32, 1024)
     assert ids.tolist()[:16] == list(range(100, 116)) and used.tolist() == [512]
     ids, used = m.prior_block_ids(row, torch.tensor([[512]]), 32, None)
     assert ids.shape[0] == 200 and used.tolist() == [512]
+
+
+def test_prior_block_ids_reads_only_live_blocks():
+    """No gathered block may be the null block (0), an unallocated column (-1) or a sliding block the scheduler freed.
+
+    The null block takes the decode padding writes of other requests, and a freed block can already belong to another
+    request. Both are masked by prior_used_len, but on trn2 (26B-A4B, a 3,545-token prompt prefilled as 2048 + 1497)
+    reading them changed the greedy token when other requests were decoding at the same time.
+    """
+    import torch
+
+    m, _ = _mods()
+    bs, window, cached = 32, 1024, 2048
+    row = torch.full((512,), -1, dtype=torch.int32)
+    row[: 2048 // bs + 47] = torch.arange(7, 7 + 2048 // bs + 47, dtype=torch.int32)
+    # vLLM frees sliding blocks wholly before the window of the next token and puts the null block in their place.
+    freed = (cached - window + 1) // bs
+    row_swa = row.clone()
+    row_swa[:freed] = 0
+    ids, used = m.prior_block_ids(row_swa, torch.tensor([[cached]]), bs, window)
+    assert (ids > 0).all(), ids
+    assert int(ids[0]) == int(row[freed])  # first gathered block is the first live one
+    assert ids.shape[0] == m.trailing_window_blocks(window, bs, 512)
+    assert int(used) == cached - freed * bs and int(used) >= window - 1
+    ids, used = m.prior_block_ids(row, torch.tensor([[cached]]), bs, None)
+    assert (ids > 0).all() and ids.shape[0] == 512 and int(used) == cached
+    assert ids[: cached // bs].tolist() == row[: cached // bs].tolist()
 
 
 def test_kernel_support_rule():
@@ -276,8 +306,95 @@ def test_kernel_support_rule():
     m, _ = _mods()
     assert m.prefill_kernel_supported(256, 8, 4, torch.bfloat16)
     assert m.prefill_kernel_supported(512, 8, 1, None)
+    assert m.prefill_kernel_supported(128, 8, 4, None)  # Gemma 3 27B
     assert not m.prefill_kernel_supported(
         64, 4, 2, None
     )  # tiny CPU test geometries stay on PyTorch
     assert not m.prefill_kernel_supported(640, 8, 1, None)
     assert not m.prefill_kernel_supported(256, 8, 4, torch.float8_e4m3fn)
+
+
+# Per-rank TP=4 geometries of the other checkpoints (block 32 unless noted): Gemma 4 E2B / E4B (2 query heads, 1 KV
+# head after replication, window 512, d256 sliding + d512 global), Gemma 3 1B (1 query head, window 512, scale 1/16),
+# 4B (2 / 1), 12B (4 / 2), 27B (head_dim 128, 8 / 4, scale 168 ** -0.5).
+OTHER = {
+    "e_swa": dict(nh=2, nkv=1, d=256, window=512, block=32, scale=1.0),
+    "e_global": dict(nh=2, nkv=1, d=512, window=None, block=32, scale=1.0),
+    "g3_1b_swa": dict(nh=1, nkv=1, d=256, window=512, block=32, scale=256**-0.5),
+    "g3_4b_global": dict(nh=2, nkv=1, d=256, window=None, block=32, scale=256**-0.5),
+    "g3_12b_swa": dict(nh=4, nkv=2, d=256, window=1024, block=32, scale=256**-0.5),
+    "g3_27b_swa": dict(nh=8, nkv=4, d=128, window=1024, block=32, scale=168**-0.5),
+    "g3_27b_global": dict(nh=8, nkv=4, d=128, window=None, block=32, scale=168**-0.5),
+}
+
+
+def _scaled_rms(g, shape, d):
+    import torch
+
+    # Gemma 3 has no QK-norm-to-unit-RMS + scale 1.0; give Q/K a spread that makes the softmax scale matter.
+    return (_rms(torch.randn(*shape, generator=g)) * 2.0).bfloat16()
+
+
+@pytest.mark.parametrize("geom", list(OTHER))
+@pytest.mark.parametrize("T", [640, 2048])
+def test_other_models_single_shot(geom, T):
+    import torch
+
+    m, ops = _mods()
+    G = OTHER[geom]
+    g = torch.Generator().manual_seed(T + G["d"] + G["nh"])
+    q = _scaled_rms(g, (G["nh"], T, G["d"]), G["d"])
+    k = _scaled_rms(g, (G["nkv"], T, G["d"]), G["d"])
+    v = _rms(torch.randn(G["nkv"], T, G["d"], generator=g)).bfloat16()
+    assert m.prefill_kernel_supported(G["d"], G["nh"], G["nkv"], None)
+    sim = _Sim(2)
+    got = m.prefill_attention(sim, q, k, v, G["scale"], G["window"])
+    ref = ops.prefill_attention_torch(
+        q, k, v, G["nh"] // G["nkv"], G["scale"], G["window"], torch.bfloat16
+    )
+    _check(got, ref)
+    if G["scale"] != 1.0:  # negative control: the softmax scale must matter
+        bad = ops.prefill_attention_torch(
+            q, k, v, G["nh"] // G["nkv"], 1.0, G["window"], torch.bfloat16
+        )
+        assert (got.float() - bad.float()).abs().max().item() > 0.05
+    if G["window"] is not None and T > G["window"]:
+        nowin = ops.prefill_attention_torch(
+            q, k, v, G["nh"] // G["nkv"], G["scale"], None, torch.bfloat16
+        )
+        assert (got.float() - nowin.float()).abs().max().item() > 0.05
+
+
+_SEG_OTHER = [
+    ("e_swa", 512, 512, 64),
+    ("e_swa", 3072, 512, 128),
+    ("e_global", 2048, 512, 96),
+    ("g3_1b_swa", 1536, 512, 96),
+    ("g3_4b_global", 2048, 512, 96),
+    ("g3_12b_swa", 4096, 512, 160),
+    ("g3_27b_swa", 2048, 512, 96),
+    ("g3_27b_global", 2048, 512, 96),
+]
+
+
+@pytest.mark.parametrize("geom,cached,T,table", _SEG_OTHER)
+def test_other_models_segmented(geom, cached, T, table):
+    """Later chunk with the paged prior (trailing window on sliding layers), Gemma 3 scale folded into Q."""
+    m, _ = _mods()
+    G = OTHER[geom]
+    q, k, v, planes, row, kf, vf = _paged_case(
+        G, cached, T, table, seed=cached + T + G["nh"]
+    )
+    q = (q.float() * 2.0).bfloat16()
+    kp, vp, used, ids = _gather_prior(m, planes, row, cached, G["block"], G["window"])
+    if G["window"] is not None:
+        assert ids.shape[0] == m.trailing_window_blocks(G["window"], G["block"], table)
+    sim = _Sim(2)
+    got = m.prefill_attention(sim, q, k, v, G["scale"], G["window"], kp, vp, used)
+    qs = (q * G["scale"]) if G["scale"] != 1.0 else q
+    ref = _full_ref(qs, kf, vf, G["nh"] // G["nkv"], G["window"], cached)
+    _check(got, ref)
+    bad = m.prefill_attention(
+        sim, q, k, v, G["scale"], G["window"], kp, vp, used - G["block"]
+    )
+    assert (bad.float() - ref.float()).abs().max().item() > 0.05

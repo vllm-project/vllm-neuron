@@ -123,16 +123,18 @@ _D512_DECODE = os.environ.get("GEMMA4_D512_DECODE", "0").strip().lower() in (
 _D512_MAX_TOKENS = int(os.environ.get("GEMMA4_D512_MAX_TOKENS", "16"))
 # Prefill attention through nkilib attention_cte (src/kernels/prefill_attention.py) for head_dim 256 and 512: native GQA,
 # causal / sliding-window mask in the kernel, and on later chunks of a segmented prefill the earlier tokens as the
-# kernel's prior (sliding layers: only the trailing window of blocks). "1" (default): dense Gemma 4 without KV sharing
-# (31B); "all": every model (E2B / E4B, 26B-A4B, Gemma 3; CPU/simulator-tested only); "0": the PyTorch prefill.
+# kernel's prior (sliding layers: only the trailing window of blocks). "1" (default): every model (Gemma 4 31B, E2B / E4B,
+# 26B-A4B; Gemma 3 1B / 4B / 12B / 27B; validated on trn2); "all": same as "1" (older spelling); "0": the PyTorch prefill.
 # Approach from Armin Agha-Ebrahim's Gemma 4 31B implementation (see README.md, Attribution).
 _PREFILL_KERNEL = os.environ.get("GEMMA4_PREFILL_KERNEL", "1").strip().lower()
 if _PREFILL_KERNEL in ("true", "yes", "on"):
     _PREFILL_KERNEL = "1"
 if _PREFILL_KERNEL in ("false", "no", "off"):
     _PREFILL_KERNEL = "0"
-if _PREFILL_KERNEL not in ("0", "1", "all"):
-    raise ValueError(f"GEMMA4_PREFILL_KERNEL={_PREFILL_KERNEL!r}: use 0, 1 or all")
+if _PREFILL_KERNEL == "all":
+    _PREFILL_KERNEL = "1"
+if _PREFILL_KERNEL not in ("0", "1"):
+    raise ValueError(f"GEMMA4_PREFILL_KERNEL={_PREFILL_KERNEL!r}: use 1 or 0")
 # Sliding layers on a segmented chunk read only the trailing window of the prior (default on); 0 reads the whole table.
 _PREFILL_SWA_WINDOW = os.environ.get("GEMMA4_PREFILL_SWA_WINDOW", "1").strip() != "0"
 # Prefill QKV through NF.qkv_proj (matmul + pre-RoPE QK RMSNorm + RoPE fused; V-norm stays in torch) on the layers whose
@@ -304,26 +306,26 @@ class Gemma4Attention(nn.Module):
                     "Gemma 4: head_dim 512 global decode attention uses the NKI kernel (shard=%s)",
                     self._global_shard,
                 )
-        # Optional NKI prefill attention (attention_cte, head_dim 256 / 512): GEMMA4_PREFILL_KERNEL.
+        # Optional NKI prefill attention (attention_cte, head_dim 128 / 256 / 512): GEMMA4_PREFILL_KERNEL.
         from .kernels.prefill_attention import prefill_kernel_supported
 
-        # Default ("1"): the dense Gemma 4 checkpoints without KV sharing (31B), where it is validated on trn2; the
-        # E2B / E4B (KV sharing), 26B-A4B (MoE) and Gemma 3 prefill stay on PyTorch unless GEMMA4_PREFILL_KERNEL=all.
-        validated = not (
-            self.is_gemma3
-            or config.enable_moe_block
-            or (config.num_kv_shared_layers or 0)
-        )
-        self.use_prefill_kernel = (
-            _PREFILL_KERNEL == "all" or (_PREFILL_KERNEL == "1" and validated)
-        ) and prefill_kernel_supported(
+        # Default ("1"): every supported layer of every model (head_dim 128 / 256 / 512; validated on trn2 for 31B, E2B,
+        # E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B). A KV-shared layer runs it on the source layer's K/V (and, on a
+        # later chunk, the source's cache).
+        self.use_prefill_kernel = _PREFILL_KERNEL == "1" and prefill_kernel_supported(
             self.head_dim,
             self.num_attention_heads_per_rank,
             self.num_key_value_heads_per_rank,
             None,
         )
         # Fused QKV (NF.qkv_proj) and NKI o_proj on prefill (GEMMA4_PREFILL_QKV / GEMMA4_PREFILL_OPROJ): Gemma 4
-        # layers that project their own K/V, where the fused width fits qkv_cte ((q + 2 kv) * d <= 4096).
+        # layers that project their own K/V, where the fused width fits qkv_cte ((q + 2 kv) * d <= 4096). Measured on
+        # the dense 31B only, so the other checkpoints keep the PyTorch projections.
+        validated = not (
+            self.is_gemma3
+            or config.enable_moe_block
+            or (config.num_kv_shared_layers or 0)
+        )
         fused_dim = self.q_size + 2 * self.kv_size
         self.use_fused_qkv = (
             _PREFILL_QKV

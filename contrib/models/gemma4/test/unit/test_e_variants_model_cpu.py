@@ -532,7 +532,7 @@ def test_prefill_kernel_in_model(tmp_path, monkeypatch, mode):
     bf16 = {**KERNEL_GEOMETRY, "torch_dtype": "bfloat16"}
 
     def run(kernel):
-        monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "all" if kernel else "0")
+        monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "1" if kernel else "0")
         model = _our_model(ckpt, bf16)
         if mode == "prefill":
             return _prefill(model, ids)

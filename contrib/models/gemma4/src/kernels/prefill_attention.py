@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prefill (context-encoding) attention for head_dim 256 and 512 through nkilib ``attention_cte``.
+"""Prefill (context-encoding) attention for head_dim 128, 256 and 512 through nkilib ``attention_cte``.
 
 The plugin's ``NF.flash_attention`` caps head_dim at 128 (``MAX_HEAD_DIM`` in
-``vllm_neuron/functional/attention/attention_cte.py``) and sends Gemma's 256 / 512 to its PyTorch path. The nkilib 2.34
+``vllm_neuron/functional/attention/attention_cte.py``) and sends Gemma's 256 / 512 to its PyTorch path. Gemma 3 27B
+(head_dim 128) also uses this module rather than the wrapper, so every checkpoint has one prefill path with the same
+segmented-prior and sliding-window handling (the Gemma 3 scale ``query_pre_attn_scalar ** -0.5`` is folded into Q). The nkilib 2.34
 kernel itself takes head_dim up to 512 (d-tiled QK, flash sections of ``8192 // ceil(d / 128)`` keys), native GQA,
 the causal and sliding-window masks, and a prior K/V with a runtime length (its prefix-caching inputs). This module
 calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
@@ -83,13 +85,20 @@ def prior_block_ids(block_row, cached, block_size: int, sliding_window):
     int32)``: the prior is ``ids``' blocks laid end to end, of which the first ``used`` tokens are real.
     """
     table_blocks = block_row.shape[0]
-    row = block_row.clamp_min(0).to(torch.int64)
     cached = cached.reshape(()).to(torch.int64)
+    # Read only blocks this request owns. Unallocated columns (-1) and the null block (0) hold other requests' data
+    # (decode padding rows write into the null block); vLLM also puts the null block in place of the sliding-window
+    # blocks it freed because they fell out of the window. Those positions are masked, but
+    # masked garbage is not harmless in the kernel (observed on trn2: a concurrency-dependent flip on 26B-A4B), so
+    # point every such column at the block that holds the last cached token, which is always live.
+    last = torch.clamp((cached - 1) // block_size, min=0, max=table_blocks - 1)
+    live = torch.index_select(block_row.to(torch.int64), 0, last.reshape(1))
+    row = torch.where(block_row > 0, block_row.to(torch.int64), live)
     if sliding_window is None:
         return row, cached.reshape(1).to(torch.int32)
     n = trailing_window_blocks(sliding_window, block_size, table_blocks)
-    filled = (cached + block_size - 1) // block_size
-    start = torch.clamp(filled - n, min=0)
+    # First block with a token inside the window of the chunk's first query: every block before it may be freed.
+    start = torch.clamp((cached - sliding_window + 1) // block_size, min=0)
     pos = torch.clamp(
         start + torch.arange(n, dtype=torch.int64, device=row.device),
         max=table_blocks - 1,
