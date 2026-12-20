@@ -5791,10 +5791,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Untrimmed block-table seq dim — used by the on-device
             # ``correct_spec_decode_positions_and_slot_mapping`` correction
             # which needs to compute slot indices into the *full* KV cache,
-            # not the SWA-windowed view. Always sized at max_model_len.
+            # not the SWA-windowed view. Always sized at max_model_len using
+            # the same DCP block stride and TRTLLM alignment as InputBatch.
             full_max_blocks_per_req = (
-                self.max_model_len + block_size - 1
-            ) // block_size
+                self.max_model_len + dcp_block_size - 1
+            ) // dcp_block_size
+            full_max_blocks_per_req = (
+                (full_max_blocks_per_req + alignment - 1) // alignment * alignment
+            )
 
             swa_kv_pos_offset = None
             # For SWA decode, warmup must match the trimmed shape that
