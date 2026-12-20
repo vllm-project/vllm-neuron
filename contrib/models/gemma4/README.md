@@ -62,6 +62,11 @@ Later additions, on top of that work and without changing its structure:
   the plugin patch his version needs (see [Prefill attention](#prefill-attention-environment-flags)). His design also motivated
   the larger prefill buckets in [Prompt-length recipes](#prompt-length-recipes-gemma-4-31b) and the two optional projection
   kernels (`GEMMA4_PREFILL_QKV`, `GEMMA4_PREFILL_OPROJ`).
+- TP=16 / TP=32 prefill, found by profiling this folder against **Armin Agha-Ebrahim's implementation on the same
+  `trn2.48xlarge`**: the fused QKV kernel on by default at TP >= 16 (his design), the KV-cache kernels split across the two
+  cores of a logical core, and his stack's nki-library 2.31 CTE MLP kernel, vendored unmodified in
+  `src/kernels/nkilib_mlp_cte_231/` for TP=32 (`GEMMA4_MLP_CTE231`). His benchmark harness (`bench_chat_ttft.py`,
+  `test_serving_chat.py`) measured every number in [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234).
 
 ## Usage
 
@@ -342,12 +347,17 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
   blocks of the prompt (33 blocks of 32 tokens), at any prompt position, so a chunk at token 60,000 reads about 1,100 tokens on 50 of
   the 60 layers. The global layers read the whole block table.
 - V-norm, QK-norm, RoPE and the cache write are unchanged; decode is unchanged.
+- The KV-cache write and gather kernels (`src/kv_write.py`, prefill and decode) split their 128-row tiles across the two cores
+  of a logical core at LNC=2; before, both cores moved every row (the same bytes twice). This cut the cache write of a
+  16k-token prefill from 1.0 ms to 0.55 ms per layer at TP=32.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `GEMMA4_PREFILL_KERNEL` | `1` | `1`: Gemma 4 31B (dense, no KV sharing) prefill attention through `attention_cte`. `all`: also E2B / E4B, 26B-A4B and Gemma 3 (CPU and simulator tests only, not run on hardware). `0`: the PyTorch prefill of earlier versions (dense fp32 attention single-shot; `NF.segmented_attention`'s PyTorch path, which reads the whole padded table, for later chunks). |
 | `GEMMA4_PREFILL_SWA_WINDOW` | `1` | `1`: sliding layers read only the trailing window of the prior. `0`: they read the whole block table (same result, more data). |
-| `GEMMA4_PREFILL_QKV` | `0` | `1`: prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). Opt-in; see [Performance](#performance). |
+| `GEMMA4_PREFILL_QKV` | `auto` | Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 16 (faster there), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
+| `GEMMA4_MLP_CTE231` | `auto` | Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (`src/kernels/mlp_cte_231.py`) instead of the plugin's `NF.mlp` (nki-library 2.34). `auto`: dense Gemma 4 layers with a per-rank MLP width of at most 672 (31B at TP=32), where it is 5 % faster per layer; at TP=16 (width 1344) it is slower, so off. `1`: every dense Gemma 4 layer that fits one kernel call; `0`: off. |
+| `GEMMA4_KV_DMA_BUFS` | `2` | Row tiles in flight per core in the KV-cache write / gather kernels (2-4). |
 | `GEMMA4_PREFILL_OPROJ` | `0` | `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
 
 Not covered (PyTorch prefill is used): an FP8 KV cache on a segmented chunk, and a segmented step that holds more than one
@@ -512,6 +522,8 @@ prompt above 512 tokens runs the segmented kernel path with the windowed prior):
 | prefill kernel on (default) | 425/432, max margin 0.50 | 425/432, max margin 0.37 |
 | `GEMMA4_PREFILL_KERNEL=0` (PyTorch prefill, the previous default) | 426/432, max margin 0.50 | 426/432, max margin 0.21 |
 | prefill kernel + `GEMMA4_PREFILL_QKV=1` | 426/432, max margin 0.25 | |
+| current defaults (at TP=4 the KV split and QKV fusion are off; vendored 2.31 MLP code present, not used at TP=4), re-run | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
+| + `GEMMA4_KV_LNC_SPLIT=1` | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
 
 The two default arms generate identical tokens on 6 of 9 prompts; the other 3 part at near-ties (positions 6, 22 and 37). The
 long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-token prompts) passed on every server, TP=4 to 32.
@@ -643,9 +655,29 @@ allocation error once 7 sequences decode, and cap 0.30 fails at 2 (the KV cap co
 Decode is unchanged by the prefill kernel (TPOT at c=1 is within 1 % of before). Larger prompt buckets compile slower: about 1.5 to 3
 minutes per prefill graph at TP=4.
 
-**Opt-in projection kernels** (TP=16, short tier, TTFT p50 at 4k / 8k / 16k): default 0.291 / 0.551 / 1.123 s;
+**Projection kernels** (TP=16, short tier, TTFT p50 at 4k / 8k / 16k, earlier run): without QKV fusion 0.291 / 0.551 / 1.123 s;
 `GEMMA4_PREFILL_QKV=1` 0.288 / 0.539 / 1.089 s (-1 to -3 %); `GEMMA4_PREFILL_OPROJ=1` 0.288 / 0.548 / 1.124 s (no change).
-At TP=4 `GEMMA4_PREFILL_QKV=1` is 4 % slower (4k / 16k: 0.939 / 3.72 s against 0.904 / 3.58 s). Both stay off by default.
+At TP=4 `GEMMA4_PREFILL_QKV=1` is 4 % slower (4k / 16k: 0.939 / 3.72 s against 0.904 / 3.58 s). QKV fusion is therefore on by
+default at TP >= 16 only (`auto`); `NF.o_proj` stays opt-in.
+
+**TP=16 / TP=32 prefill changes** (KV-cache kernels split across the LNC=2 cores, QKV fusion and, at TP=32, the vendored
+nki-library 2.31 MLP; see [src/README.md](src/README.md#nki-prefill-attention) for the profile), same harness, every lane on
+**one** `trn2.48xlarge`, side by side with Armin Agha-Ebrahim's implementation (its 0.21 image) on the other half of the
+instance. TTFT p50, s:
+
+| Prompt | TP=32 before | TP=32 now | contributed TP=32 | TP=16 before | TP=16 now | TP=4 before | TP=4 now |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4,000 | 0.232 | **0.215** | 0.223 | 0.284 | **0.275** | 0.935 | 0.938 |
+| 8,000 | 0.426 | **0.399** | 0.403 | 0.543 | **0.526** | 1.962 | 1.963 |
+| 16,000 | 0.835 | **0.785** | 0.781 | 1.125 | **1.056** | 4.380 | 4.418 |
+| 32,000 | 2.165 | **2.061** | 2.088 | 3.228 | **3.162** | 13.62 | TP4_32K |
+| 63,000 | 4.321 | **4.089** | 4.166 | 7.763 | **7.757** | 28.18 | TP4_63K |
+
+TP=4 is unchanged by design (the new defaults switch on at TP >= 16; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
+long-tier rows on this shared instance are slower than the single-tenant numbers above (other lanes compiling alongside); compare
+within a column. Loaded serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per
+device) against 179 (44.8) before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax
+gate at TP=4 (minimal configuration) is 427/432 bf16, max margin 0.50 (fp32 FP32_GATE).
 
 **Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode (these decode
 rows predate the prefill kernel; TTFT here is the earlier PyTorch prefill):
@@ -990,7 +1022,8 @@ as a pytest session on hardware yet.
 - FP8 KV cache: implement the packed FP8 layout (write, gather and prefill) so that segmented prefill and prefix caching keep working.
 - Decode step growth with the batch (profiled on 0.32, see Performance): context buckets address the global layers at short
   contexts. Remaining work:
-  - split the global-layer KV gather across the two physical cores (today both repeat it);
+  - split the KV write / gather across the two physical cores at TP < 16 as well (done at TP >= 16, `GEMMA4_KV_LNC_SPLIT`;
+    at TP=4 the split measured 7 % slower TTFT, cause not yet profiled);
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
 - Prefill kernel on hardware for E2B / E4B, 26B-A4B and Gemma 3 (simulator-tested; `GEMMA4_PREFILL_KERNEL=all`), and on Trn3.
@@ -1003,3 +1036,7 @@ as a pytest session on hardware yet.
 - 26B-A4B levers not yet measured: expert parallelism instead of sharding the expert intermediate dimension, the selective
   decode threshold, `GEMMA4_MOE_HIDDEN_TILE=128` for decode, and larger decode batches.
 - Drop the vendored `moe_cte` copy once a released nki-library handles GELU in `moe_cte` (see `src/kernels/README.md`).
+- Drop the vendored nki-library 2.31 CTE MLP (`src/kernels/nkilib_mlp_cte_231/`) once the installed CTE MLP is as fast at
+  small per-rank widths (TP=32: weight loads on the Sync queue, see `src/README.md`).
+- Remaining TP=32 per-layer gap to the contributed version's graph: sliding attention block 3.22 vs 3.01 ms, MLP 4.05 vs
+  3.85 ms at 16k tokens.

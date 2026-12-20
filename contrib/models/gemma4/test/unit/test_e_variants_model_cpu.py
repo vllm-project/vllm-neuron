@@ -582,7 +582,7 @@ def test_prefill_fused_qkv_matches_torch_projection(tmp_path, monkeypatch):
 
     monkeypatch.setattr(model_mod.Gemma4Attention, "_project_qkv_fused", spy)
     monkeypatch.setattr(model_mod, "_PREFILL_KERNEL", "0")
-    monkeypatch.setattr(model_mod, "_PREFILL_QKV", True)
+    monkeypatch.setattr(model_mod, "_PREFILL_QKV", "1")
     cfg = {**KERNEL_GEOMETRY, "num_kv_shared_layers": 0}
     hf = _hf_model(cfg)
     ids = torch.randint(0, VOCAB, (SEQ,), generator=torch.Generator().manual_seed(1))
