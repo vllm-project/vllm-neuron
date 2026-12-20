@@ -2376,12 +2376,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         handles the drift inside the compile boundary (see
         ``correct_spec_decode_positions_and_slot_mapping``).
 
+        Under variable-draft verify graphs (``VLLM_NEURON_DSPARK_ROWS``), each
+        request may have been scheduled with ``d_i < num_speculative_tokens``
+        drafts on the previous step (stored in ``prev_num_draft_tokens_list``).
+        Returning ``1 + d_i`` per slot keeps ``num_rejected == 0`` for every
+        request; returning ``1 + num_spec`` when ``d_i < num_spec`` would yield
+        negative ``num_rejected = d_i - num_spec`` and jump
+        ``num_computed_tokens`` forward by ``num_spec - d_i`` on every step.
+
         Returns:
-            ``[1 + num_speculative_tokens] * prev_num_reqs`` — the full-
-            acceptance count per request, sized to the **previous** step's
-            batch (since ``_update_states`` indexes via
-            ``prev_req_id_to_index``). ``[0]`` when speculative decoding is
-            disabled.
+            Per-slot optimistic full-acceptance counts indexed by the previous
+            step's batch order (``prev_req_id_to_index``). ``[0]`` when
+            speculative decoding is disabled.
         """
         if self.speculative_config is None:
             return [0]
@@ -2390,8 +2396,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # is larger) so any ``prev_req_index`` lookup in
         # ``_update_states`` is in-range. Using ``max_num_reqs`` is also
         # safe and simpler.
-        num_reqs = self.max_num_reqs
-        return [1 + num_spec] * max(num_reqs, 1)
+        num_reqs = max(self.max_num_reqs, 1)
+        prev_drafts = self.async_execution_buffer.get("prev_num_draft_tokens_list")
+        if prev_drafts:
+            counts = [1 + int(d) for d in prev_drafts]
+            if len(counts) < num_reqs:
+                counts.extend([1 + num_spec] * (num_reqs - len(counts)))
+            return counts
+        return [1 + num_spec] * num_reqs
 
     def _get_prev_spec_tensors_for_on_device_correction(
         self,
@@ -8710,32 +8722,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return None
 
         target_device = getattr(self, "device", None) or full_pieces[0].device
-        if all(p.device.type == "cpu" for p in full_pieces):
-            full_flat = torch.cat(full_pieces).to(
-                device=target_device, dtype=torch.int32
-            )
-            if drafts_pieces:
-                drafts_flat = torch.cat(drafts_pieces).to(
-                    device=target_device, dtype=torch.int32
-                )
-            else:
-                drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
+        # Assemble transition draft vectors on CPU before transferring once to
+        # target_device: batch-composition-change steps have already drained
+        # pending async output, and CPU assembly avoids eager mixed-device
+        # concat / slice-assign ops on PrivateUse1.
+        full_flat = torch.cat(
+            [p.cpu() if p.device.type != "cpu" else p for p in full_pieces]
+        ).to(device=target_device, dtype=torch.int32)
+        if drafts_pieces:
+            drafts_flat = torch.cat(
+                [p.cpu() if p.device.type != "cpu" else p for p in drafts_pieces]
+            ).to(device=target_device, dtype=torch.int32)
         else:
-            full_flat = torch.cat(
-                [
-                    p if p.device == target_device else p.to(target_device)
-                    for p in full_pieces
-                ]
-            ).to(dtype=torch.int32)
-            if drafts_pieces:
-                drafts_flat = torch.cat(
-                    [
-                        p if p.device == target_device else p.to(target_device)
-                        for p in drafts_pieces
-                    ]
-                ).to(dtype=torch.int32)
-            else:
-                drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
+            drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
         return full_flat, drafts_flat
 
     def _drop_transition_spec_decode_if_cache_incomplete(
@@ -8831,26 +8830,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Keep padded placeholder slots in input_ids and write the real
-        # transition draft rows over the live ones. Cloning after .to()
-        # avoids mutating the CPU-built fallback when input_ids already
-        # shares full_flat's device.
-        filled_input_ids = input_ids.to(
-            device=full_flat.device,
-            dtype=input_ids.dtype,
-        ).clone()
-        filled_input_ids[: full_flat.numel()] = full_flat.to(
-            device=filled_input_ids.device,
-            dtype=filled_input_ids.dtype,
+        # transition draft rows over the live ones on CPU, then transfer once
+        # to full_flat's device to avoid eager PrivateUse1 slice-assignment.
+        target_device = full_flat.device
+        filled_input_ids = input_ids.cpu().clone()
+        filled_input_ids[: full_flat.numel()] = full_flat.cpu().to(
+            dtype=filled_input_ids.dtype
         )
-        filled_draft_token_ids = spec_decode_metadata.draft_token_ids.to(
-            device=drafts_flat.device,
-            dtype=spec_decode_metadata.draft_token_ids.dtype,
-        ).clone()
-        filled_draft_token_ids[: drafts_flat.numel()] = drafts_flat.to(
-            device=filled_draft_token_ids.device,
-            dtype=filled_draft_token_ids.dtype,
+        filled_input_ids = filled_input_ids.to(device=target_device)
+        filled_draft_token_ids = spec_decode_metadata.draft_token_ids.cpu().clone()
+        filled_draft_token_ids[: drafts_flat.numel()] = drafts_flat.cpu().to(
+            dtype=filled_draft_token_ids.dtype
         )
-        spec_decode_metadata.draft_token_ids = filled_draft_token_ids
+        spec_decode_metadata.draft_token_ids = filled_draft_token_ids.to(
+            device=target_device
+        )
         self._consume_async_spec_transition_cache(req_ids)
         logger.debug(
             "Filled async spec batch-change inputs from transition cache: "
