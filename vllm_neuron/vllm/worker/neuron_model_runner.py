@@ -2376,12 +2376,18 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         handles the drift inside the compile boundary (see
         ``correct_spec_decode_positions_and_slot_mapping``).
 
+        Under variable-draft verify graphs (``VLLM_NEURON_DSPARK_ROWS``), each
+        request may have been scheduled with ``d_i < num_speculative_tokens``
+        drafts on the previous step (stored in ``prev_num_draft_tokens_list``).
+        Returning ``1 + d_i`` per slot keeps ``num_rejected == 0`` for every
+        request; returning ``1 + num_spec`` when ``d_i < num_spec`` would yield
+        negative ``num_rejected = d_i - num_spec`` and jump
+        ``num_computed_tokens`` forward by ``num_spec - d_i`` on every step.
+
         Returns:
-            ``[1 + num_speculative_tokens] * prev_num_reqs`` — the full-
-            acceptance count per request, sized to the **previous** step's
-            batch (since ``_update_states`` indexes via
-            ``prev_req_id_to_index``). ``[0]`` when speculative decoding is
-            disabled.
+            Per-slot optimistic full-acceptance counts indexed by the previous
+            step's batch order (``prev_req_id_to_index``). ``[0]`` when
+            speculative decoding is disabled.
         """
         if self.speculative_config is None:
             return [0]
@@ -2390,8 +2396,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # is larger) so any ``prev_req_index`` lookup in
         # ``_update_states`` is in-range. Using ``max_num_reqs`` is also
         # safe and simpler.
-        num_reqs = self.max_num_reqs
-        return [1 + num_spec] * max(num_reqs, 1)
+        num_reqs = max(self.max_num_reqs, 1)
+        prev_drafts = self.async_execution_buffer.get("prev_num_draft_tokens_list")
+        if prev_drafts:
+            counts = [1 + int(d) for d in prev_drafts]
+            if len(counts) < num_reqs:
+                counts.extend([1 + num_spec] * (num_reqs - len(counts)))
+            return counts
+        return [1 + num_spec] * num_reqs
 
     def _get_prev_spec_tensors_for_on_device_correction(
         self,
@@ -5763,7 +5775,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         is_prefill = (num_tokens // num_reqs) > decode_token_threshold
 
-        for _, kv_cache_group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
+        for kv_cache_group_id, kv_cache_group_spec in enumerate(
+            self.kv_cache_config.kv_cache_groups
+        ):
             spec = kv_cache_group_spec.kv_cache_spec
             block_size = spec.block_size
             # Block-table seq dim. Defaults to max_model_len; overridden by
@@ -5789,10 +5803,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # Untrimmed block-table seq dim — used by the on-device
             # ``correct_spec_decode_positions_and_slot_mapping`` correction
             # which needs to compute slot indices into the *full* KV cache,
-            # not the SWA-windowed view. Always sized at max_model_len.
+            # not the SWA-windowed view. Always sized at max_model_len using
+            # the same DCP block stride and TRTLLM alignment as InputBatch.
             full_max_blocks_per_req = (
-                self.max_model_len + block_size - 1
-            ) // block_size
+                self.max_model_len + dcp_block_size - 1
+            ) // dcp_block_size
+            full_max_blocks_per_req = (
+                (full_max_blocks_per_req + alignment - 1) // alignment * alignment
+            )
 
             swa_kv_pos_offset = None
             # For SWA decode, warmup must match the trimmed shape that
@@ -7908,6 +7926,28 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     raw_sampled_token_ids=raw_sampled_token_ids,
                 )
 
+        # On prefill steps, the draft NEFF consumes the large [T, aux_layers * H]
+        # target hidden states (40-160 MiB for T=512..2048). Under async
+        # execution those input buffers stay pinned in HBM until the draft NEFF
+        # completes and is reaped via host readback; during a multi-request
+        # prefill burst, keeping unwaited device views in the transition draft
+        # cache pins one prefill hidden-state buffer per live request and
+        # exhausts HBM. Materializing the tiny [bs, K+1] draft output to CPU on
+        # prefill steps immediately reaps the draft NEFF and frees
+        # aux_hidden_states without affecting steady-state decode async overlap.
+        if (
+            self.use_async_scheduling
+            and isinstance(self._draft_token_ids, torch.Tensor)
+            and not self._is_decode_shaped(attn_metadata)
+        ):
+            self._prefill_draft_tokens_cpu = self._draft_token_ids.cpu()
+        else:
+            self._prefill_draft_tokens_cpu = None
+
+        # Release the large [T, aux_layers * H] device tensor (e.g. 80-160 MiB
+        # on prefill chunks) as soon as drafting is done or skipped.
+        aux_hidden_states = None
+
         # Trim sampler output back to real num_reqs before output generation.
         # With spec decode batch padding, the sampler runs at padded_num_reqs;
         # output/bookkeeping expect only real requests.
@@ -7951,6 +7991,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 self, "_async_partial_prefill_req_ids", set()
             ),
         )
+        # Bound in-flight partial-prefill device outputs (e.g. 80 MiB DSpark
+        # aux_hidden_states per chunk) to depth 2 across all ranks: drain chunk
+        # k-1 AFTER submitting chunk k so the NPU stays saturated without
+        # queuing 15+ chunks into NRT's 32-slot async queue and exhausting HBM.
+        prev_partial = getattr(self, "_inflight_partial_prefill_output", None)
+        if async_output.is_all_partial_prefill():
+            self._inflight_partial_prefill_output = async_output
+        else:
+            self._inflight_partial_prefill_output = None
+        if prev_partial is not None:
+            prev_partial.get_output()
         self.async_execution_buffer["async_output"] = async_output
         return async_output
 
@@ -8594,7 +8645,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if not self._uses_async_spec_transition_cache():
             return
 
-        full_draft_tokens = self._draft_token_ids
+        prefill_draft_cpu = getattr(self, "_prefill_draft_tokens_cpu", None)
+        self._prefill_draft_tokens_cpu = None
+        full_draft_tokens = (
+            prefill_draft_cpu
+            if prefill_draft_cpu is not None
+            else self._draft_token_ids
+        )
         if not (
             isinstance(full_draft_tokens, torch.Tensor) and full_draft_tokens.ndim == 2
         ):
@@ -8664,13 +8721,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if not full_pieces:
             return None
 
-        full_flat = torch.cat(full_pieces).to(dtype=torch.int32)
+        target_device = getattr(self, "device", None) or full_pieces[0].device
+        # Assemble transition draft vectors on CPU before transferring once to
+        # target_device: batch-composition-change steps have already drained
+        # pending async output, and CPU assembly avoids eager mixed-device
+        # concat / slice-assign ops on PrivateUse1.
+        full_flat = torch.cat(
+            [p.cpu() if p.device.type != "cpu" else p for p in full_pieces]
+        ).to(device=target_device, dtype=torch.int32)
         if drafts_pieces:
-            drafts_flat = torch.cat(drafts_pieces).to(dtype=torch.int32)
+            drafts_flat = torch.cat(
+                [p.cpu() if p.device.type != "cpu" else p for p in drafts_pieces]
+            ).to(device=target_device, dtype=torch.int32)
         else:
-            drafts_flat = torch.empty(
-                0, dtype=torch.int32, device=full_pieces[0].device
-            )
+            drafts_flat = torch.empty(0, dtype=torch.int32, device=target_device)
         return full_flat, drafts_flat
 
     def _drop_transition_spec_decode_if_cache_incomplete(
@@ -8766,26 +8830,21 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             )
 
         # Keep padded placeholder slots in input_ids and write the real
-        # transition draft rows over the live ones. Cloning after .to()
-        # avoids mutating the CPU-built fallback when input_ids already
-        # shares full_flat's device.
-        filled_input_ids = input_ids.to(
-            device=full_flat.device,
-            dtype=input_ids.dtype,
-        ).clone()
-        filled_input_ids[: full_flat.numel()] = full_flat.to(
-            device=filled_input_ids.device,
-            dtype=filled_input_ids.dtype,
+        # transition draft rows over the live ones on CPU, then transfer once
+        # to full_flat's device to avoid eager PrivateUse1 slice-assignment.
+        target_device = full_flat.device
+        filled_input_ids = input_ids.cpu().clone()
+        filled_input_ids[: full_flat.numel()] = full_flat.cpu().to(
+            dtype=filled_input_ids.dtype
         )
-        filled_draft_token_ids = spec_decode_metadata.draft_token_ids.to(
-            device=drafts_flat.device,
-            dtype=spec_decode_metadata.draft_token_ids.dtype,
-        ).clone()
-        filled_draft_token_ids[: drafts_flat.numel()] = drafts_flat.to(
-            device=filled_draft_token_ids.device,
-            dtype=filled_draft_token_ids.dtype,
+        filled_input_ids = filled_input_ids.to(device=target_device)
+        filled_draft_token_ids = spec_decode_metadata.draft_token_ids.cpu().clone()
+        filled_draft_token_ids[: drafts_flat.numel()] = drafts_flat.cpu().to(
+            dtype=filled_draft_token_ids.dtype
         )
-        spec_decode_metadata.draft_token_ids = filled_draft_token_ids
+        spec_decode_metadata.draft_token_ids = filled_draft_token_ids.to(
+            device=target_device
+        )
         self._consume_async_spec_transition_cache(req_ids)
         logger.debug(
             "Filled async spec batch-change inputs from transition cache: "
@@ -8970,6 +9029,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if spec_decode_metadata is not None:
             spec_decode_metadata.cu_num_draft_tokens = (
                 spec_decode_metadata.cu_num_draft_tokens.to(self.device)
+            )
+            spec_decode_metadata.cu_num_sampled_tokens = (
+                spec_decode_metadata.cu_num_sampled_tokens.to(self.device)
             )
             # logits_indices / target_logits_indices / bonus_logits_indices
             # are consumed on-device by the target NEFF (rejection sampler,
