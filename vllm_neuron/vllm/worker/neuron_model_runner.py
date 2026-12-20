@@ -8977,6 +8977,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             spec_decode_metadata.cu_num_draft_tokens = (
                 spec_decode_metadata.cu_num_draft_tokens.to(self.device)
             )
+            spec_decode_metadata.cu_num_sampled_tokens = (
+                spec_decode_metadata.cu_num_sampled_tokens.to(self.device)
+            )
             # logits_indices / target_logits_indices / bonus_logits_indices
             # are consumed on-device by the target NEFF (rejection sampler,
             # bonus extraction, draft_token_ids gather).
