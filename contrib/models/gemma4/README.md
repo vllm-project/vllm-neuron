@@ -709,14 +709,14 @@ instance. TTFT p50, s:
 | 4,000 | 0.232 | **0.215** | 0.223 | 0.284 | **0.275** | 0.935 | 0.938 |
 | 8,000 | 0.426 | **0.399** | 0.403 | 0.543 | **0.526** | 1.962 | 1.963 |
 | 16,000 | 0.835 | **0.785** | 0.781 | 1.125 | **1.056** | 4.380 | 4.418 |
-| 32,000 | 2.165 | **2.061** | 2.088 | 3.228 | **3.162** | 13.62 | TP4_32K |
-| 63,000 | 4.321 | **4.089** | 4.166 | 7.763 | **7.757** | 28.18 | TP4_63K |
+| 32,000 | 2.165 | **2.061** | 2.088 | 3.228 | **3.162** | 13.62 | 11.0-14.2 (noisy) |
+| 63,000 | 4.321 | **4.089** | 4.166 | 7.763 | **7.757** | 28.18 | 27.3-29.3 (noisy) |
 
 TP=4 is unchanged by design (the new defaults switch on at TP >= 16; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
 long-tier rows on this shared instance are slower than the single-tenant numbers above (other lanes compiling alongside); compare
 within a column. Loaded serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per
 device) against 179 (44.8) before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax
-gate at TP=4 (minimal configuration) is 427/432 bf16, max margin 0.50 (fp32 FP32_GATE).
+gate at TP=4 (minimal configuration) is 427/432 bf16, max margin 0.50 (fp32 426/432, max 0.205).
 
 **Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode (these decode
 rows predate the prefill kernel; TTFT here is the earlier PyTorch prefill):
