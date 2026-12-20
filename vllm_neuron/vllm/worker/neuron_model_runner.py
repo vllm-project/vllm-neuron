@@ -7914,6 +7914,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     raw_sampled_token_ids=raw_sampled_token_ids,
                 )
 
+        # Release the large [T, aux_layers * H] device tensor (e.g. 80 MiB on
+        # 2048-token prefill chunks) as soon as drafting is done or skipped.
+        aux_hidden_states = None
+
         # Trim sampler output back to real num_reqs before output generation.
         # With spec decode batch padding, the sampler runs at padded_num_reqs;
         # output/bookkeeping expect only real requests.
@@ -7957,6 +7961,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 self, "_async_partial_prefill_req_ids", set()
             ),
         )
+        # Bound in-flight partial-prefill device outputs (e.g. 80 MiB DSpark
+        # aux_hidden_states per chunk) to depth 2 across all ranks: drain chunk
+        # k-1 AFTER submitting chunk k so the NPU stays saturated without
+        # queuing 15+ chunks into NRT's 32-slot async queue and exhausting HBM.
+        prev_partial = getattr(self, "_inflight_partial_prefill_output", None)
+        if async_output.is_all_partial_prefill():
+            self._inflight_partial_prefill_output = async_output
+        else:
+            self._inflight_partial_prefill_output = None
+        if prev_partial is not None:
+            prev_partial.get_output()
         self.async_execution_buffer["async_output"] = async_output
         return async_output
 
