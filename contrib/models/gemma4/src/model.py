@@ -139,8 +139,26 @@ if _PREFILL_KERNEL not in ("0", "1"):
 _PREFILL_SWA_WINDOW = os.environ.get("GEMMA4_PREFILL_SWA_WINDOW", "1").strip() != "0"
 # Prefill QKV through NF.qkv_proj (matmul + pre-RoPE QK RMSNorm + RoPE fused; V-norm stays in torch) on the layers whose
 # fused width fits the kernel, and prefill o_proj through NF.o_proj. See the README for the measured effect.
-_PREFILL_QKV = os.environ.get("GEMMA4_PREFILL_QKV", "0").strip() == "1"
+# GEMMA4_PREFILL_QKV: "auto" (default) = on at TP >= _PREFILL_QKV_MIN_TP (measured faster there, slower at TP4), "1" on,
+# "0" off.
+_PREFILL_QKV = os.environ.get("GEMMA4_PREFILL_QKV", "auto").strip().lower()
+if _PREFILL_QKV not in ("0", "1", "auto"):
+    raise ValueError(f"GEMMA4_PREFILL_QKV={_PREFILL_QKV!r}: use 0, 1 or auto")
+_PREFILL_QKV_MIN_TP = 16
 _PREFILL_OPROJ = os.environ.get("GEMMA4_PREFILL_OPROJ", "0").strip() == "1"
+# Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (kernels/mlp_cte_231.py) instead of NF.mlp (2.34):
+# "auto" (default): dense Gemma 4 layers whose per-rank intermediate width is at most _MLP_CTE231_MAX_I (TP >= 32 for
+# the 31B); "1": every dense Gemma 4 layer the kernel takes in one call; "0": NF.mlp. See the README for the measurement.
+_MLP_CTE231 = os.environ.get("GEMMA4_MLP_CTE231", "auto").strip().lower()
+if _MLP_CTE231 not in ("0", "1", "auto"):
+    raise ValueError(f"GEMMA4_MLP_CTE231={_MLP_CTE231!r}: use 0, 1 or auto")
+_MLP_CTE231_MAX_I = 672
+# KV-cache write / gather kernels (kv_write.py): at LNC=2 split the row tiles across the two cores instead of having both
+# move every row. "auto" (default): on at TP >= _KV_LNC_SPLIT_MIN_TP (faster at TP 16 / 32, slower at TP 4); "1" / "0".
+_KV_LNC_SPLIT = os.environ.get("GEMMA4_KV_LNC_SPLIT", "auto").strip().lower()
+if _KV_LNC_SPLIT not in ("0", "1", "auto"):
+    raise ValueError(f"GEMMA4_KV_LNC_SPLIT={_KV_LNC_SPLIT!r}: use 0, 1 or auto")
+_KV_LNC_SPLIT_MIN_TP = 16
 
 
 # =============================================================================
@@ -205,6 +223,9 @@ class Gemma4Attention(nn.Module):
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
         self.rank = self.tp_group.rank_in_group
+        self.kv_split = _KV_LNC_SPLIT == "1" or (
+            _KV_LNC_SPLIT == "auto" and self.world_size >= _KV_LNC_SPLIT_MIN_TP
+        )
 
         # Head sharding
         self.num_attention_heads_per_rank = self.num_attention_heads // self.world_size
@@ -328,7 +349,10 @@ class Gemma4Attention(nn.Module):
         )
         fused_dim = self.q_size + 2 * self.kv_size
         self.use_fused_qkv = (
-            _PREFILL_QKV
+            (
+                _PREFILL_QKV == "1"
+                or (_PREFILL_QKV == "auto" and self.world_size >= _PREFILL_QKV_MIN_TP)
+            )
             and validated
             and not self.kv_shared
             and fused_dim <= 4096
@@ -615,6 +639,7 @@ class Gemma4Attention(nn.Module):
             position_indices,
             self.num_key_value_heads_per_rank,
             self.kv_dims,
+            split=self.kv_split,
         )
 
     def forward_prefill(
@@ -749,7 +774,9 @@ class Gemma4Attention(nn.Module):
             ids, used = prior_block_ids(
                 block_table[0], cached_seq_len, block_size, window
             )
-            k_blocks, v_blocks = gather_kv(self.kv_flat, ids, self.kv_dims, after=token)
+            k_blocks, v_blocks = gather_kv(
+                self.kv_flat, ids, self.kv_dims, after=token, split=self.kv_split
+            )
             nkh = self.num_key_value_heads_per_rank
             span = ids.shape[0] * block_size
             # [n, heads, block, d] -> [heads, n * block, d]
@@ -933,6 +960,7 @@ class Gemma4Attention(nn.Module):
                 position_indices,
                 nkh,
                 self.kv_dims,
+                split=self.kv_split,
             )
             self._publish_shared_kv(shared_kv, k, v, token)
         if self._swa_decode_kernel_ok(q, tokens, S_decode, block_table):
@@ -949,7 +977,7 @@ class Gemma4Attention(nn.Module):
         # Clamp -1 (sentinel for unallocated blocks) to 0; masked positions are ignored by the attention mask.
         block_ids = torch.clamp(block_table.reshape(-1), min=0)
         k_blocks, v_blocks = gather_kv(
-            self.kv_flat, block_ids, self.kv_dims, after=token
+            self.kv_flat, block_ids, self.kv_dims, after=token, split=self.kv_split
         )
         # Reshape: [B, max_blocks, nkh, block_size, head_dim] -> [B, nkh, S_ctx, head_dim]
         k_gathered = (
@@ -1019,6 +1047,21 @@ class Gemma4MLP(nn.Module):
         self.intermediate_size_per_rank = intermediate_size // self.world_size
         self.prefill_mlp_chunks = _num_intermediate_chunks(
             self.intermediate_size_per_rank
+        )
+        # Vendored 2.31 CTE MLP on prefill (GEMMA4_MLP_CTE231): Gemma 4 dense layers (GeGLU, fused RMS pre-norm), one
+        # kernel call per layer (no I-chunking), not Gemma 3 (its pre-FFN norm stays in torch).
+        self.use_mlp_cte231 = (
+            _MLP_CTE231 != "0"
+            and not config.is_gemma3
+            and self.prefill_mlp_chunks == 1
+            and (
+                _MLP_CTE231 == "1"
+                or (
+                    self.intermediate_size_per_rank <= _MLP_CTE231_MAX_I
+                    and not config.enable_moe_block
+                    and not (config.num_kv_shared_layers or 0)
+                )
+            )
         )
 
         self.gate_proj_weight = nn.Parameter(
@@ -1090,7 +1133,15 @@ class Gemma4MLP(nn.Module):
         # kernel rejects outright (gemma-3-1b decode: H=1152 is not a multiple of
         # 256 at LNC=2) take _mlp_call's traceable torch path instead.
         chunks = self.prefill_mlp_chunks if is_prefill else 1
-        if chunks == 1:
+        if (
+            is_prefill
+            and self.use_mlp_cte231
+            and norm_weight is not None
+            and can_run_kernel(hidden_states)
+            and mlp_kernel_accepts(hidden_states, self.gate_proj_weight)
+        ):
+            output = self._mlp_cte231(hidden_states, norm_weight, norm_eps)
+        elif chunks == 1:
             output = self._mlp_call(
                 hidden_states,
                 self.gate_proj_weight,
@@ -1123,6 +1174,26 @@ class Gemma4MLP(nn.Module):
                 self.tp_group.all_reduce(output)
 
         return output
+
+    def _mlp_cte231(self, hidden, norm_weight, norm_eps):
+        """Prefill GeGLU MLP with the fused RMS pre-norm through the vendored nki-library 2.31 CTE kernel."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.mlp_cte_231 import ActFnType as A231
+        from .kernels.mlp_cte_231 import NormType as N231
+        from .kernels.mlp_cte_231 import mlp_cte_231_kernel
+
+        out = wrap_nki(mlp_cte_231_kernel)[get_logical_nc_config()](
+            hidden_tensor=hidden.unsqueeze(0),
+            gate_proj_weights_tensor=self.gate_proj_weight,
+            up_proj_weights_tensor=self.up_proj_weight,
+            down_proj_weights_tensor=self.down_proj_weight,
+            normalization_weights_tensor=norm_weight.unsqueeze(0),
+            activation_fn=A231.GELU_Tanh_Approx,
+            normalization_type=N231.RMS_NORM,
+            eps=norm_eps,
+        )
+        return out.squeeze(0)
 
     @staticmethod
     def _mlp_call(hidden, gate_w, up_w, down_w, norm_weight, norm_eps, norm_kwargs):
