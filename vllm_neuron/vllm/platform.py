@@ -373,6 +373,13 @@ class NeuronPlatform(Platform):
         "neuron_quant",
         "compressed-tensors",
         "modelopt",
+        # The published GPT-OSS checkpoints carry quant_method "mxfp4". vLLM
+        # renames it to "gpt_oss_mxfp4" for the GptOss architecture. The
+        # vLLM Neuron GPT-OSS loaders read this MXFP4 checkpoint directly.
+        # They keep MXFP4 on Trn3, and they dequantize to BF16 on Trn2. The
+        # model factory selects the path, so the checkpoint loads with no
+        # --hf-overrides.
+        "gpt_oss_mxfp4",
     ]
     # Neuron quantization paths that CPU-dequant compressed-tensors weights to
     # BF16 on the loader thread. On these paths the device only ever sees BF16
