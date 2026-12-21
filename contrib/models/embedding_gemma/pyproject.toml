@@ -1,0 +1,22 @@
+# Installs this folder's src/ as the ``embedding_gemma_neuron`` package and registers
+# Gemma3TextModel with vLLM in every process (front end, engine core, Neuron
+# workers) through a general-plugin entry point:
+#     pip install -e contrib/models/embedding_gemma
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-embedding-gemma"
+version = "0.1.0"
+description = "Gemma3TextModel contrib model for vllm-neuron"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[project.entry-points."vllm.general_plugins"]
+embedding_gemma_neuron = "embedding_gemma_neuron.plugin:register"
+
+[tool.setuptools]
+package-dir = {"embedding_gemma_neuron" = "src"}
+packages = ["embedding_gemma_neuron"]
