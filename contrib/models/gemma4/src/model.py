@@ -144,7 +144,7 @@ _PREFILL_SWA_WINDOW = os.environ.get("GEMMA4_PREFILL_SWA_WINDOW", "1").strip() !
 _PREFILL_QKV = os.environ.get("GEMMA4_PREFILL_QKV", "auto").strip().lower()
 if _PREFILL_QKV not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_PREFILL_QKV={_PREFILL_QKV!r}: use 0, 1 or auto")
-_PREFILL_QKV_MIN_TP = 16
+_PREFILL_QKV_MIN_TP = 8
 _PREFILL_OPROJ = os.environ.get("GEMMA4_PREFILL_OPROJ", "0").strip() == "1"
 # Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (kernels/mlp_cte_231.py) instead of NF.mlp (2.34):
 # "auto" (default): dense Gemma 4 layers whose per-rank intermediate width is at most _MLP_CTE231_MAX_I (TP >= 32 for
@@ -154,11 +154,11 @@ if _MLP_CTE231 not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_MLP_CTE231={_MLP_CTE231!r}: use 0, 1 or auto")
 _MLP_CTE231_MAX_I = 672
 # KV-cache write / gather kernels (kv_write.py): at LNC=2 split the row tiles across the two cores instead of having both
-# move every row. "auto" (default): on at TP >= _KV_LNC_SPLIT_MIN_TP (faster at TP 16 / 32, slower at TP 4); "1" / "0".
+# move every row. "auto" (default): on at TP >= _KV_LNC_SPLIT_MIN_TP (faster at TP 8 / 16 / 32, slower at TP 4); "1" / "0".
 _KV_LNC_SPLIT = os.environ.get("GEMMA4_KV_LNC_SPLIT", "auto").strip().lower()
 if _KV_LNC_SPLIT not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_KV_LNC_SPLIT={_KV_LNC_SPLIT!r}: use 0, 1 or auto")
-_KV_LNC_SPLIT_MIN_TP = 16
+_KV_LNC_SPLIT_MIN_TP = 8
 
 
 # =============================================================================
