@@ -63,7 +63,7 @@ Later additions, on top of that work and without changing its structure:
   the larger prefill buckets in [Prompt-length recipes](#prompt-length-recipes-gemma-4-31b) and the two optional projection
   kernels (`GEMMA4_PREFILL_QKV`, `GEMMA4_PREFILL_OPROJ`).
 - TP=16 / TP=32 prefill, found by profiling this folder against **Armin Agha-Ebrahim's implementation on the same
-  `trn2.48xlarge`**: the fused QKV kernel on by default at TP >= 16 (his design), the KV-cache kernels split across the two
+  `trn2.48xlarge`**: the fused QKV kernel on by default at TP >= 8 (his design), the KV-cache kernels split across the two
   cores of a logical core, and his stack's nki-library 2.31 CTE MLP kernel, vendored unmodified in
   `src/kernels/nkilib_mlp_cte_231/` for TP=32 (`GEMMA4_MLP_CTE231`). His benchmark harness (`bench_chat_ttft.py`,
   `test_serving_chat.py`) measured every number in [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234). The choice of the
@@ -366,10 +366,10 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 |---|---|---|
 | `GEMMA4_PREFILL_KERNEL` | `1` | `1`: prefill attention through `attention_cte` for every model (validated on Trn2 for Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B). `all` is accepted as a synonym (the earlier opt-in spelling). `0`: the PyTorch prefill of earlier versions (dense fp32 attention single-shot; `NF.segmented_attention`'s PyTorch path, which reads the whole padded table, for later chunks). |
 | `GEMMA4_PREFILL_SWA_WINDOW` | `1` | `1`: sliding layers read only the trailing window of the prior. `0`: they read the whole block table (same result, more data). |
-| `GEMMA4_PREFILL_QKV` | `auto` | Gemma 4 31B only (the other checkpoints keep the PyTorch projections). Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 16 (faster there), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
+| `GEMMA4_PREFILL_QKV` | `auto` | Gemma 4 31B only (the other checkpoints keep the PyTorch projections). Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 8 (faster there; TP=8 together with the KV split: TTFT 4K/16K 0.449/1.975 s vs 0.462/2.034 s), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
 | `GEMMA4_PREFILL_OPROJ` | `0` | Gemma 4 31B only. `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
 | `GEMMA4_MLP_CTE231` | `auto` | Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (`src/kernels/mlp_cte_231.py`) instead of the plugin's `NF.mlp` (nki-library 2.34). `auto`: dense Gemma 4 layers (not 26B-A4B, not the KV-sharing E2B / E4B, not Gemma 3) with a per-rank MLP width of at most 672 (31B at TP=32), where it is 5 % faster per layer; at TP=16 (width 1344) it is slower, so off. `1`: every Gemma 4 layer (not Gemma 3) that fits one kernel call; `0`: off. |
-| `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 16 (faster there), off below (slower at TP=4: 1.001 vs 0.934 s TTFT at 4K). `1` / `0` force it. |
+| `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 8 (faster there; at TP=8 decode TPOT at 8 sequences 47.4 vs 52.0 ms), off below (slower at TP=4: 1.001 vs 0.934 s TTFT at 4K). `1` / `0` force it. |
 | `GEMMA4_KV_DMA_BUFS` | `2` | Row tiles in flight per core in the KV-cache write / gather kernels (2-4). |
 
 Not covered (PyTorch prefill is used): an FP8 KV cache on a segmented chunk, and a segmented step that holds more than one
@@ -697,7 +697,7 @@ minutes per prefill graph at TP=4.
 **Projection kernels** (TP=16, short tier, TTFT p50 at 4k / 8k / 16k, earlier run): without QKV fusion 0.291 / 0.551 / 1.123 s;
 `GEMMA4_PREFILL_QKV=1` 0.288 / 0.539 / 1.089 s (-1 to -3 %); `GEMMA4_PREFILL_OPROJ=1` 0.288 / 0.548 / 1.124 s (no change).
 At TP=4 `GEMMA4_PREFILL_QKV=1` is 4 % slower (4k / 16k: 0.939 / 3.72 s against 0.904 / 3.58 s). QKV fusion is therefore on by
-default at TP >= 16 only (`auto`); `NF.o_proj` stays opt-in.
+default at TP >= 8 only (`auto`; TP=8 measured on a `trn2.48xlarge`); `NF.o_proj` stays opt-in.
 
 **TP=16 / TP=32 prefill changes** (KV-cache kernels split across the LNC=2 cores, QKV fusion and, at TP=32, the vendored
 nki-library 2.31 MLP; see [src/README.md](src/README.md#nki-prefill-attention) for the profile), same harness, every lane on
@@ -712,7 +712,7 @@ instance. TTFT p50, s:
 | 32,000 | 2.165 | **2.061** | 2.088 | 3.228 | **3.162** | 13.62 | 11.0-14.2 (noisy) |
 | 63,000 | 4.321 | **4.089** | 4.166 | 7.763 | **7.757** | 28.18 | 27.3-29.3 (noisy) |
 
-TP=4 is unchanged by design (the new defaults switch on at TP >= 16; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
+TP=4 is unchanged by design (the new defaults switch on at TP >= 8; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
 long-tier rows on this shared instance are slower than the single-tenant numbers above (other lanes compiling alongside); compare
 within a column. Loaded serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per
 device) against 179 (44.8) before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax
@@ -1086,7 +1086,7 @@ as a pytest session on hardware yet.
 - FP8 KV cache: implement the packed FP8 layout (write, gather and prefill) so that segmented prefill and prefix caching keep working.
 - Decode step growth with the batch (profiled on 0.32, see Performance): context buckets address the global layers at short
   contexts. Remaining work:
-  - split the KV write / gather across the two physical cores at TP < 16 as well (done at TP >= 16, `GEMMA4_KV_LNC_SPLIT`;
+  - split the KV write / gather across the two physical cores at TP=4 as well (done at TP >= 8, `GEMMA4_KV_LNC_SPLIT`;
     at TP=4 the split measured 7 % slower TTFT, cause not yet profiled);
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
