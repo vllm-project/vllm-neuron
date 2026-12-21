@@ -145,6 +145,7 @@ copy that moved the wrong device block: ``verify`` shows that.
 
 import contextlib
 import ctypes
+import dataclasses
 import errno
 import fcntl
 import functools
@@ -189,7 +190,10 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
 logger = init_logger(__name__)
@@ -367,6 +371,29 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
         ('sync', 'requested')
     """
     requested = _requested_xfer_mode(extra_config)
+    if extra_config.get("spec_name") == "NeuronTieringOffloadingSpec":
+        if requested == "async":
+            raise ValueError(
+                "xfer_mode=async does not support secondary tiers "
+                "(TieringOffloadingSpec): the host tier is then a strided shared "
+                "region, which the async copy mode does not support. Set xfer_mode "
+                "to auto or sync in kv_connector_extra_config"
+            )
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        nnodes = getattr(parallel_config, "nnodes_within_dp", 1) or 1
+        if nnodes > 1:
+            raise ValueError(
+                "CPU KV offloading with secondary tiers (TieringOffloadingSpec) runs "
+                f"on one node only; got nnodes_within_dp={nnodes}. Its host tier is a "
+                "file in the node's /dev/shm"
+            )
+        pp_size = getattr(parallel_config, "pipeline_parallel_size", 1) or 1
+        if pp_size > 1:
+            raise ValueError(
+                "CPU KV offloading with secondary tiers (TieringOffloadingSpec) does "
+                f"not support pipeline parallelism; got pipeline_parallel_size={pp_size}"
+            )
+        return "sync", "secondary tiers copy in sync mode only"
     if requested != "auto":
         return requested, "requested"
     reasons = []
@@ -1050,6 +1077,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         xfer_mode: str = "sync",
         verify: bool = False,
         verify_host_hash: bool = False,
+        host_region: Callable[[], SharedOffloadRegion] | None = None,
     ):
         if nrta_staging_bytes is None:
             nrta_staging_bytes = DEFAULT_NRTA_STAGING_BYTES
@@ -1071,6 +1099,11 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         self._refs_per_group = kv_caches.group_data_refs
         self._device_tensors: list[torch.Tensor] = []
         self._host_tensors: list[torch.Tensor] = []
+        # Maps the shared region the host tier lives in, in populate_host_tier;
+        # None for a private tier.
+        self._host_region = host_region
+        self._region: SharedOffloadRegion | None = None
+        self._pages: list[int] = []
         host_bytes = 0
         max_page = 0
         for kv_cache_tensor in kv_caches.tensors:
@@ -1088,11 +1121,12 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                     f"{tuple(device_tensor.shape)}"
                 )
             self._device_tensors.append(device_tensor)
+            self._pages.append(page)
             # Not resident until populate_host_tier, after warmup: the compile's
             # host memory peak then comes before the tier. The manager loads only
             # a block whose store completed, so the unfilled pages are never read.
-            host_tensor = _empty_unfilled((num_cpu_blocks, page))
-            self._host_tensors.append(host_tensor)
+            if host_region is None:
+                self._host_tensors.append(_empty_unfilled((num_cpu_blocks, page)))
             host_bytes += num_cpu_blocks * page
             max_page = max(max_page, page)
 
@@ -1180,8 +1214,17 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         """Make the host tier resident; call before the first store.
 
         Sync mode populates it (``_populate``). nrta DMAs need locked pages, and
-        ``mlock`` faults every page in, so nrta mode locks it (``_mlock``).
+        ``mlock`` faults every page in, so nrta mode locks it (``_mlock``). A tier
+        in a shared region is this rank's slots of it, which the region populates
+        as it maps them.
         """
+        if self._host_region is not None:
+            if self._region is None:
+                self._region = self._host_region()
+                self._host_tensors = [
+                    self._region.create_next_worker_view(page) for page in self._pages
+                ]
+            return
         for host_tensor in self._host_tensors:
             if self.xfer_mode == "async":
                 _mlock(host_tensor, "the CPU offloading host tier")
@@ -1318,6 +1361,11 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             device_view = device_tensor[device_start : device_start + count]
             if host_index is None:
                 host_view = host_tensor[host_start : host_start + count]
+                # Rows of a shared region are strided; device copies use
+                # contiguous host memory, so those runs go through staging.
+                if not host_view.is_contiguous():
+                    host_index = torch.arange(host_start, host_start + count)
+            if host_index is None:
                 if to_host:
                     host_view.copy_(device_view)
                 else:
@@ -2186,6 +2234,11 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             time.sleep(_NRTA_POLL_S)
 
     def shutdown(self) -> None:
+        if self._region is not None:
+            # The views pin the region's buffer; drop them so it can unmap.
+            self._host_tensors = []
+            self._region.cleanup()
+            self._region = None
         if self.xfer_mode != "async":
             return
         self._gate.remove_listener(self._nrta_kick)
@@ -2276,8 +2329,13 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
                     verify_host_hash=_config_flag(
                         self.extra_config, "verify_host_hash"
                     ),
+                    host_region=self._host_region(),
                 )
         return self._worker
+
+    def _host_region(self) -> Callable[[], SharedOffloadRegion] | None:
+        """What maps the shared region the host tier lives in; None for a private tier."""
+        return None
 
     def _safety_fraction(self) -> float:
         return float(
@@ -2568,6 +2626,66 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
                 page_bytes,
                 upstream_page,
             )
+
+
+class NeuronTieringOffloadingSpec(NeuronCPUOffloadingSpec, TieringOffloadingSpec):
+    """``TieringOffloadingSpec`` on Neuron: secondary tiers (``fs`` and others)
+    behind the Neuron host tier.
+
+    The secondary tiers run in the scheduler process and read and write host
+    blocks through upstream's ``SharedOffloadRegion``, a file in /dev/shm. So each
+    worker's host tier is its slots of that region instead of private memory. The
+    worker maps the region when it commits the tier, after warmup
+    (``NeuronCPUOffloadingSpec.populate_host_tier``), before the scheduler maps it.
+    The scheduler removes the file at shutdown (``get_manager``). Copies run in
+    sync mode only, on one node, without pipeline parallelism
+    (``resolve_xfer_mode``).
+
+    A rank's slot holds its K and V slabs, not upstream's layout, so the disk
+    files are never shared across parallel layouts (``is_parallelism_agnostic``
+    and ``replicated_layout`` are off). ``verify_host_hash`` is refused: a block
+    promoted from a secondary tier has no store of this worker to compare with.
+    """
+
+    def __init__(self, config):
+        config = dataclasses.replace(
+            config,
+            parallel=dataclasses.replace(
+                config.parallel, is_parallelism_agnostic=False
+            ),
+            replicated_layout=False,
+        )
+        super().__init__(config)
+        if _config_flag(self.extra_config, "verify_host_hash"):
+            raise ValueError(
+                "verify_host_hash does not support secondary tiers "
+                "(TieringOffloadingSpec); remove it from kv_connector_extra_config"
+            )
+
+    def get_manager(self):
+        if self._manager is None:
+            super().get_manager()
+            # The worker that creates the region file never shuts its connector
+            # down (NeuronWorker.shutdown calls the runner's no-op
+            # ensure_kv_transfer_shutdown). EngineCore shuts the scheduler down
+            # after the executor, so the scheduler's region removes the file.
+            self._scheduler_mmap._creator = True
+        return self._manager
+
+    def _warn_if_not_larger_than_hbm(self, kv_caches: CanonicalKVCaches) -> None:
+        # Hits come from the secondary tiers through the host tier, too.
+        if not self.secondary_tier_configs:
+            super()._warn_if_not_larger_than_hbm(kv_caches)
+
+    def _host_region(self) -> Callable[[], SharedOffloadRegion]:
+        return functools.partial(
+            SharedOffloadRegion,
+            engine_id=self.config.engine_id,
+            num_chunks=self.num_chunks,
+            rank=self.config.parallel.rank,
+            kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+            cpu_page_size=self.cpu_page_size_per_worker,
+        )
 
 
 class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
@@ -2954,6 +3072,12 @@ class NeuronOffloadingConnector(OffloadingConnector):
         does, the next lookup defers again and a prefill step for the request
         would schedule nothing.
         """
+        if isinstance(
+            getattr(self.connector_scheduler, "manager", None), TieringOffloadingManager
+        ):
+            # A secondary tier's lookup or promotion ends without a worker job,
+            # which _completions does not count.
+            return False
         deferred_at = self._deferred_lookups().get(request_id)
         return deferred_at is not None and deferred_at == self._completions
 
@@ -3111,7 +3235,8 @@ class NeuronOffloadingConnector(OffloadingConnector):
         """Make the host tier resident; see ``NeuronCPUOffloadingSpec.populate_host_tier``.
 
         A spec the platform did not swap in (a ``spec_name`` other than
-        ``CPUOffloadingSpec``) has no such method and is left as it is.
+        ``CPUOffloadingSpec`` or ``TieringOffloadingSpec``) has no such method and
+        is left as it is.
         """
         if self.connector_worker is None:
             return

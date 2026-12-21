@@ -190,7 +190,62 @@ lock limits can pick different modes, and the server then refuses to start. Set
 `xfer_mode` explicitly for a multi-node server, or give every node the same lock
 limit.
 
-### 5. Start the server
+### 5. (Optional) Add a local NVMe tier
+
+To keep blocks that the host tier evicts, add a filesystem tier behind it with
+upstream's `TieringOffloadingSpec`. The platform redirects it to
+`NeuronTieringOffloadingSpec`. Put `root_dir` on local NVMe. On a Trn3 instance,
+the instance-store NVMe is a RAID array (`md0`) mounted at `/data`.
+
+```bash
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+    --tensor-parallel-size 8 \
+    --enable-prefix-caching \
+    --max-num-batched-tokens 512 \
+    --shutdown-timeout 30 \
+    --kv-transfer-config '{
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use": 68719476736,
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": [
+                {"type": "fs", "root_dir": "/data/kv-cache",
+                 "n_read_threads": 16, "n_write_threads": 16}
+            ]
+        }
+    }'
+```
+
+- The host tier then lives in one file of the engine,
+  `/dev/shm/vllm_offload_<engine_id>.mmap`, so the scheduler's NVMe tier can read
+  and write its blocks. `/dev/shm` must hold `cpu_bytes_to_use`: start the
+  container with `--shm-size` larger than `cpu_bytes_to_use`, or with
+  `--ipc=host`. The server refuses to start when `/dev/shm` is too small.
+- `--kv-offloading-size` has no form for secondary tiers; use
+  `--kv-transfer-config`.
+- Copies run in `sync` mode: `auto` resolves to `sync`, and the server refuses
+  an explicit `async`. The server also refuses `verify_host_hash`, more than
+  one node, and pipeline parallelism.
+- The engine removes the file when it shuts down. With vLLM's default
+  `--shutdown-timeout 0`, a SIGTERM force-kills the engine, which then leaves
+  the file behind; set `--shutdown-timeout` above 0, for example 30. Remove
+  `/dev/shm/vllm_offload_*.mmap` of servers that no longer run.
+- The `fs` tier has no capacity limit and evicts nothing. `root_dir` keeps its
+  blocks after the server stops; remove the directory to clear it. A restarted
+  server reuses the blocks only with the same model, KV cache dtype, block size
+  and parallel layout.
+- The NVMe tier helps when prefill is slow. On one Trn3 node, Qwen3-8B, a
+  3,506-token prompt served from the NVMe tier after it left HBM and the host
+  tier had a time to first token of 0.56 s at TP 1, against 2.00 s to
+  recompute it. At TP 8 it took 0.32 s, against 0.23 s to recompute; after a
+  server restart, 0.20 s.
+- The NVMe tier's metrics are named `vllm:kv_offload_tiering_*`.
+- This guide covers the `fs` tier. The other secondary tier types (`obj`, `p2p`,
+  `kvcr`) are not tested on Neuron.
+
+### 6. Start the server
 
 Start the server as usual. In both modes, the host tier takes no memory during
 the compile. After warmup, each rank commits its tier: `sync` mode populates it,
@@ -271,6 +326,8 @@ Set these options in `kv_connector_extra_config`:
   or `block_size` to the KV cache block size. vLLM refuses a configuration that
   sets both.
 - `canonical_layout` is not supported.
+- With secondary tiers (`TieringOffloadingSpec`), copies run in `sync` mode only,
+  on one node, without pipeline parallelism or `verify_host_hash`.
 - MLA caches, key-only caches (such as a sparse-attention indexer), and Mamba or
   linear-attention state are not supported. The server refuses such a layer at
   startup.

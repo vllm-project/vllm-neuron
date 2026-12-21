@@ -116,7 +116,8 @@ process that starts the engines:
   itself, with `kv_load_failure_policy="recompute"`.
 - `OffloadingConnector` is redirected to `NeuronOffloadingConnector`, at the top
   level and in each child of a `MultiConnector`. `spec_name` becomes
-  `NeuronCPUOffloadingSpec`, unless the user names another spec. A module path
+  `NeuronCPUOffloadingSpec`, and `TieringOffloadingSpec` becomes
+  `NeuronTieringOffloadingSpec`, unless the user names another spec. A module path
   that the user set names the upstream module, so the redirect replaces it with
   the Neuron module path.
 - The copy mode is resolved once (see [Copy modes](#copy-modes)). The result is
@@ -442,6 +443,16 @@ that moved the wrong device block. `verify` shows that.
 - Decode-context parallelism (DCP) is not supported.
 - A chunk is one KV block (`blocks_per_chunk` is 1).
 - `canonical_layout` is not supported.
+- `TieringOffloadingSpec` (secondary tiers such as `fs`) runs in sync mode only.
+  `NeuronTieringOffloadingSpec` puts each rank's host tier in its slots of
+  upstream's `SharedOffloadRegion` (a file in `/dev/shm`) when it commits the tier
+  after warmup, so the scheduler's secondary tiers can read and write its blocks.
+  The region's rows interleave the ranks, so a run of several blocks is copied
+  through the staging buffer, and the async copy mode is refused. It also
+  refuses more than one node, pipeline parallelism and `verify_host_hash`, keeps the disk files per
+  parallel layout, and does not hold back prefill steps for deferred lookups
+  (a promotion from disk ends without a worker job). The scheduler removes the
+  region file at shutdown: the Neuron workers do not shut their connectors down.
 - Only attention layers with a K/V pair and an unpadded page are registered.
 - The async mode needs PP = 1 and no speculative decoding. `auto` uses sync for
   those.

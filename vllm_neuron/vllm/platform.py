@@ -3093,8 +3093,13 @@ class NeuronPlatform(Platform):
         if name in NEURON_CONNECTOR_MODULES and (redirected or not module_path):
             module_path = NEURON_CONNECTOR_MODULES[name]
         if name == "NeuronOffloadingConnector":
-            if extra.get("spec_name") in (None, "CPUOffloadingSpec"):
-                extra["spec_name"] = "NeuronCPUOffloadingSpec"
+            spec_name = extra.get("spec_name")
+            if spec_name in (None, "CPUOffloadingSpec", "TieringOffloadingSpec"):
+                extra["spec_name"] = (
+                    "NeuronTieringOffloadingSpec"
+                    if spec_name == "TieringOffloadingSpec"
+                    else "NeuronCPUOffloadingSpec"
+                )
                 extra["spec_module_path"] = NEURON_CONNECTOR_MODULES[name]
         return name, module_path
 
