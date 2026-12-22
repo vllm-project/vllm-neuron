@@ -1215,8 +1215,9 @@ nki 0.8.0, pytest 9.2.0; cold compile cache; wall time including compilation):
 | `trn3-dev1.48xlarge`, one device (TP=4), SDK 2.34 DLC | the `trn2.3xlarge` session, unchanged | **28 passed** | 2,538 s (31B 738 s, E4B 364 s, E2B 273 s, Gemma 3 12B 514 s, 26B-A4B 648 s) |
 
 The expected tokens of `test_model_gemma4_moe.py` were recorded on Trn2 before the prefill kernel became the default; they
-did not change with it. Every 26B-A4B greedy dump of the kernel-on gate runs (10 servers, 2048- and 512-token chunks) starts
-with the same 12 tokens on those three prompts, and the HF argmax gate of that configuration is 426/432 (see
+did not change with it. All 10 greedy dumps of the 26B-A4B gate runs with the current code (6 servers with the kernel on, 4
+with `GEMMA4_PREFILL_KERNEL=0`; 2048- and 512-token chunks) start with the same 12 tokens on those three prompts, the
+integration file passes with the kernel on, and the HF argmax gate of the kernel-on configuration is 426/432 (see
 [Accuracy](#gemma-4-26b-a4b-accuracy)).
 
 **Serving check.** [`test/integration/check_serving.py`](test/integration/check_serving.py) checks a running server (standard
