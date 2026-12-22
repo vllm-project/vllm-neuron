@@ -242,6 +242,64 @@ a `trn2.3xlarge` (TP=4, LNC=2, `--max-model-len 12288`, head_dim 256 NKI decode 
 At the failures, the device memory log showed 22.5 to 23.4 GiB of the 24 GiB per logical core in use (tensors, shared scratchpad,
 DMA rings).
 
+### Global-layer KV: decode context parallelism and K-only cache (Gemma 4 31B, TP >= 8)
+
+The 31B has 4 KV heads on its 10 global layers (head_dim 512). At TP=8 each global KV head is held by 2 ranks, at TP=16 by 4,
+at TP=32 by 8, and by default every one of them stores the whole sequence. At long contexts that replicated cache is most of the
+KV memory and most of the decode reads. Two options (`src/global_dcp.py`) remove the duplication; the sliding-window layers are
+not changed.
+
+- **Decode context parallelism (DCP)**, `GEMMA4_GLOBAL_DCP`, on by default (`auto`). The D ranks that hold the same global KV head
+  (consecutive TP ranks, D = TP / 4) each store a different 1/D of the sequence's global K/V. Prefill writes only the rows a rank
+  owns; on a later chunk the earlier tokens are all-gathered over the D ranks. Decode all-gathers Q over the D ranks, each rank
+  attends over its own rows, and the partial outputs are merged exactly with their log-sum-exp, then reduce-scattered back to the
+  heads of each rank. Collectives use a process group of the D ranks (`GEMMA4_GLOBAL_DCP_GROUP=tp` uses the TP group instead,
+  same result, more bytes).
+- **K-only cache**, `GEMMA4_KONLY_KV=1`, opt-in. On the K=V global layers, K before RoPE is exactly the k_norm weight times
+  V (both norms normalize the same projection), so the cache stores V only and decode rebuilds K from it (the weight is folded into
+  Q on the dimensions RoPE leaves unchanged; only the 128 rotated dimensions of K are built). It halves the global cache again.
+  On trn2 the extra decode work cost about what the extra KV gained, so it is off by default.
+- **How the runner sees it.** Nothing in vLLM Neuron changes and `--decode-context-parallel-size` is not used. The global layers
+  declare a narrower KV row (`head_size` 512 / D, / 2 more with K-only), and vLLM's hybrid KV-cache manager gives their KV group
+  a block that many times larger at the same page size (the log line `KV cache block_size resolved: ... per_group=[..., 64]` at
+  TP=8). The KV budget therefore holds more tokens, and `Maximum concurrency` in the log goes up.
+- Applies to Gemma 4 global layers with K=V (31B; 26B-A4B only with `GEMMA4_GLOBAL_DCP_MOE=1`, not validated on hardware) at
+  one global KV head per rank and a BF16 KV cache. TP=4 (one rank per head): `auto` gives D=1, the stock path. The opt-in
+  head_dim 512 NKI decode kernel (`GEMMA4_D512_DECODE=1`) is not used on these layers (it reads the full, pre-rotated cache).
+
+Measured on a `trn2.48xlarge` (BF16, LNC=2, gmu 0.90, async scheduling, `--max-num-batched-tokens 4096`, buckets `[4096]`,
+prefix caching off; every server passed the 7-prompt serving test, and no `Allocation Failure` under load). Throughput is the
+plateau of `vllm bench serve` (random chat prompts, 128 output tokens, concurrency doubled until it stops rising):
+
+| TP (devices) | `--max-model-len` | KV cap | Option | Max concurrency (log) | 15872/128 tok/s | 4000/128 tok/s |
+|---|---|---|---|---|---|---|
+| 8 (2) | 16384 | 0.95 | off (`GEMMA4_GLOBAL_DCP=0`) | 11.76 | 45.6 | 110.3 |
+| 8 (2) | 16384 | 0.95 | DCP (default) | 13.53 | **48.8** | **131.6** |
+| 8 (2) | 16384 | 0.95 | DCP + K-only | 14.63 | 47.9 | 127.3 |
+| 8 (2) | 65536 | 0.50 | off | 5.07 | 27.8 | - |
+| 8 (2) | 65536 | 0.50 | DCP (default) | 7.17 | **32.7** | - |
+| 8 (2) | 65536 | 0.50 | DCP + K-only | 9.04 | 31.8 | - |
+| 16 (4) | 16384 | 0.70 | off | 20.03 | 79.9 | 183.7 |
+| 16 (4) | 16384 | 0.70 | DCP (default) | 29.13 | **91.1** | **234.9** |
+| 16 (4) | 65536 | 0.70 | off | 8.93 | 44.9 | - |
+| 16 (4) | 65536 | 0.70 | DCP (default) | 20.07 | **65.9** | - |
+| 32 (8) | 16384 | 0.70 | off | 20.03 | 101.5 | 198.3 |
+| 32 (8) | 16384 | 0.70 | DCP (default) | 31.50 | **124.4** | **348.6** |
+| 8 (2) | 8192 (`--max-num-batched-tokens 8192`, buckets [4096, 8192]; "off" from an earlier run of the same configuration) | 0.60 | off / DCP | 13.78 / 15.03 | - | 140.4 / **153.8** |
+
+Time to first token at one request (TP=8) is unchanged within 5 %: 0.45 / 0.90 / 1.95 / 6.49 / 15.0 s at 4K / 8K / 16K / 32K / 63K
+tokens with DCP, against 0.45 / 0.90 / 1.98 / 6.78 / 15.8 s without.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GEMMA4_GLOBAL_DCP` | `auto` | `auto`: D = TP / global KV heads (31B: 2 at TP=8, 4 at TP=16, 8 at TP=32; 1 = off at TP=4). An integer D that divides that number uses a smaller group. `0`: off (every replica stores the whole sequence). |
+| `GEMMA4_KONLY_KV` | `0` | `1`: K-only cache on the K=V global layers (with or without DCP). |
+| `GEMMA4_KONLY_FOLD` | `1` | K-only decode: `1` folds the k_norm weight into Q and builds only the RoPE dimensions of K; `0` builds the whole K (slower). |
+| `GEMMA4_GLOBAL_DCP_GROUP` | `dcp` | `dcp`: collectives over a process group of the D ranks; `tp`: over the TP group. |
+| `GEMMA4_GLOBAL_DCP_MOE` | `0` | `1`: also apply DCP / K-only to 26B-A4B (2 global KV heads); not validated on hardware. |
+
+Changing these changes the compiled graphs; use a fresh `VLLM_CACHE_ROOT`.
+
 ### Gemma 4 E2B / E4B
 
 The tested configuration (both models; replace the checkpoint name). The checkpoints also carry vision and audio towers, which
@@ -539,6 +597,13 @@ prompt above 512 tokens runs the segmented kernel path with the windowed prior):
 
 The two default arms generate identical tokens on 6 of 9 prompts; the other 3 part at near-ties (positions 6, 22 and 37). The
 long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-token prompts) passed on every server, TP=4 to 32.
+
+**Global-layer decode context parallelism (Gemma 4 31B, `GEMMA4_GLOBAL_DCP=auto`).** Same chat-template gate, HF BF16, on a
+`trn2.48xlarge`: TP=8 (`--max-model-len 8192`, buckets [4096, 8192], 13 sequences) **425/432, max margin 0.375** (the same
+configuration without DCP: 426/432, max margin 0.375); TP=16 (`--max-model-len 16384`, 4096-token chunks) **426/432, max
+margin 0.25**. Against the run without DCP, 6 of 9 prompts generate identical tokens; the others part at near-ties. The
+7-prompt serving test, including the 16k- and 63k-token needle prompts, passed on all 21 DCP, K-only and baseline servers of the
+measurement that started (TP=8, 16 and 32).
 
 **Prefill attention kernel, the other models** (Trn2, TP=4, `--max-model-len 16384`, `--max-num-batched-tokens 2048`, buckets
 [512, 2048], `--max-num-seqs 8`). Same chat-template gate (9 prompts, 23 to 7,067 tokens, so prompts above 2,048 tokens run the
@@ -1031,6 +1096,20 @@ NKI_SIMULATOR=1 pytest --noconftest \
 Simulator results are development evidence only. Correctness and performance are shown on Trainium hardware (Accuracy,
 Performance and the integration tests below).
 
+The global-layer DCP / K-only layout ([Global-layer KV](#global-layer-kv-decode-context-parallelism-and-k-only-cache-gemma-4-31b-tp--8))
+has two test files. `test_global_dcp_cpu.py` (no vLLM) checks the ownership and row arithmetic against a brute-force model
+(every token stored by exactly one rank, pads skipped), that the derived K equals the model's own `rope(k_norm(x))` bit for bit
+in BF16, that the log-sum-exp merge of emulated ranks equals full attention (and that averaging the partial outputs does not),
+the folded K-only attention, and the page-size arithmetic that gives the global group its larger block.
+`test_global_dcp_engine_cpu.py` starts the real engine in CPU mode (TP=2 and TP=4 worker processes, float32, a small random
+K=V checkpoint, prompts of 77 to 1,500 tokens in 512-token chunks) for each option and compares the greedy tokens and logprobs
+with Hugging Face, teacher-forced; every option matches as closely as the stock path, and a negative control (no merge) does not:
+
+```bash
+pytest --noconftest contrib/models/gemma4/test/unit/test_global_dcp_cpu.py -v
+VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_global_dcp_engine_cpu.py -v
+```
+
 `test_moe_model_cpu.py` runs `model.py` on a small random 26B-A4B-like config (4 layers, 8 experts top-2, K = V global
 layers with 2 KV heads) loaded from a Hub-layout safetensors file, against Hugging Face in float32: prefill, chunked prefill
 and one decode step, the router and one MoE layer against transformers' modules, the per-rank expert weight layout at TP=4,
@@ -1091,6 +1170,9 @@ as a pytest session on hardware yet.
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
 - Prefill kernel on Trn3, and at prompts above 8k tokens for the models other than 31B.
+- Global-layer DCP / K-only: an NKI decode kernel that reads the owned rows and applies RoPE to a K-only cache on read (today the
+  PyTorch decode path; the K-only read cost is why it is opt-in); validate DCP on 26B-A4B (`GEMMA4_GLOBAL_DCP_MOE=1`) on hardware;
+  a segmented prefill that merges per-rank partial attention instead of all-gathering the prior (smaller transient at 56K+).
 - Prefill kernel for segmented steps with several requests (packed prefill: one prior length per request).
 - A TP=4 63k-token prefill bucket of 8192 (compiles, fails to load with `Allocation Failure`; 4096 is used).
 - Reserve per-graph scratch in the KV sizing, so that larger KV caches do not fail with `Allocation Failure`.

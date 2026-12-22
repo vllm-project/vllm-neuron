@@ -268,8 +268,21 @@ def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims, split
     rows_k = cache_row_index(block_idx, pos_idx, num_kv_heads, heads, block_size)
     rows = torch.cat([rows_k, rows_k + n_blocks * heads * block_size])
     values = torch.cat([k_rows, v_rows])
+    return write_kv_rows(flat, rows, values, head_dim, split=split, skip_oob=False)
+
+
+def write_kv_rows(flat, rows, values, head_dim, split=False, skip_oob=True):
+    """Write ``values[i]`` (``head_dim`` wide) to flat row ``rows[i]`` in place; return the ordering token.
+
+    A row index outside the cache writes nothing (the global-layer DCP layout routes tokens owned by another rank there;
+    the kernel skips them, the CPU path drops them when ``skip_oob``).
+    """
     if not can_run_kernel(flat):
-        flat.view(-1, head_dim).index_copy_(0, rows, values)
+        view = flat.view(-1, head_dim)
+        if skip_oob:
+            keep = (rows >= 0) & (rows < view.shape[0])
+            rows, values = rows[keep], values[keep]
+        view.index_copy_(0, rows, values)
         return _no_token(flat)
 
     n = rows.shape[0]

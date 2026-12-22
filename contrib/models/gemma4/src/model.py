@@ -59,9 +59,11 @@ from vllm_neuron.nn.sampler import Sampler
 import vllm_neuron.nn as nxdi_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 
+from . import global_dcp as GD
 from .config import Gemma4Config
+from .global_dcp import parse_dcp_flag, parse_konly_flag
 from .kernels.decode_torch import grouped_decode_attention_torch
-from .kv_write import gather_kv, write_kv
+from .kv_write import gather_kv, write_kv, write_kv_rows
 from .torch_ops import (  # noqa: F401  (re-exported names)
     Gemma4RMSNorm,
     Gemma4RotaryEmbedding,
@@ -159,6 +161,43 @@ _KV_LNC_SPLIT = os.environ.get("GEMMA4_KV_LNC_SPLIT", "auto").strip().lower()
 if _KV_LNC_SPLIT not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_KV_LNC_SPLIT={_KV_LNC_SPLIT!r}: use 0, 1 or auto")
 _KV_LNC_SPLIT_MIN_TP = 8
+# Global-layer KV layout (global_dcp.py), Gemma 4 K=V global layers (31B, 26B-A4B) only:
+# GEMMA4_GLOBAL_DCP: decode context parallelism over the ranks that hold the same global KV head. "auto" (default)
+# D = replicas of a global KV head (TP / global KV heads: 31B TP8 -> 2, TP16 -> 4, TP32 -> 8; TP4 -> 1 = off), N = that
+# D (must divide the replicas), "0" off. Measured on trn2 (README): more KV admitted and higher loaded throughput at TP8 / TP16.
+# GEMMA4_KONLY_KV: "1" caches V only (the normalized projection) and derives K = rope(k_norm.weight * V) at read.
+# Opt-in ("0" default): more KV again, but its decode read cost made it no faster than DCP alone on trn2.
+_GLOBAL_DCP = parse_dcp_flag(os.environ.get("GEMMA4_GLOBAL_DCP", "auto"))
+_KONLY_KV = parse_konly_flag(os.environ.get("GEMMA4_KONLY_KV", "0"))
+# K-only decode: fold the k_norm weight into Q instead of building K (GEMMA4_KONLY_FOLD=0 builds K = rope(w * V)).
+_KONLY_FOLD = os.environ.get("GEMMA4_KONLY_FOLD", "1").strip() != "0"
+_DCP_GROUPS: dict = {}
+
+
+def _global_dcp_group(dcp: int):
+    """Process group of ``dcp`` consecutive TP ranks (the ranks that hold one global KV head), built once per D.
+
+    Every rank builds its layers in the same order, so every rank reaches this call in the same order (the group
+    creation is collective).
+    """
+    from vllm.distributed.parallel_state import get_world_group
+    from vllm_neuron.parallel.neuron_parallel_state import init_model_parallel_group
+
+    tp = get_tp_group()
+    key = (tuple(tp.ranks), dcp)
+    if key not in _DCP_GROUPS:
+        world = get_world_group()
+        tp_size = tp.world_size
+        groups = [
+            [base + c * dcp + r for r in range(dcp)]
+            for base in range(0, world.world_size, tp_size)
+            for c in range(tp_size // dcp)
+        ]
+        with torch.device("cpu"):
+            _DCP_GROUPS[key] = init_model_parallel_group(
+                groups, world.local_rank, "gloo", group_name="gemma4_global_dcp"
+            )
+    return _DCP_GROUPS[key]
 
 
 # =============================================================================
@@ -242,6 +281,53 @@ class Gemma4Attention(nn.Module):
             self.num_attention_heads_per_rank // self.num_key_value_heads_per_rank
         )
 
+        # Global-layer KV layout (global_dcp.py): DCP over the D ranks that hold this layer's KV head, and/or a
+        # K-only cache (K=V layers). Gemma 4 global layers with one KV head per rank, V-norm and no KV sharing.
+        eligible = (
+            self.is_global
+            and not self.is_gemma3
+            and not geo.kv_shared
+            and not (config.num_kv_shared_layers or 0)
+            and self.num_key_value_heads_per_rank == 1
+            and geo.v_norm
+            and self.k_eq_v
+            # 26B-A4B (MoE, 2 global KV heads): not validated on hardware yet; GEMMA4_GLOBAL_DCP_MOE=1 opts in.
+            and (
+                not config.enable_moe_block
+                or os.environ.get("GEMMA4_GLOBAL_DCP_MOE", "0").strip() == "1"
+            )
+        )
+        self.dcp, self.konly = GD.resolve_layout(
+            _GLOBAL_DCP,
+            _KONLY_KV,
+            eligible=eligible,
+            k_eq_v=self.k_eq_v,
+            num_kv_replicas=self.num_kv_replicas,
+        )
+        self.global_layout = self.dcp > 1 or self.konly
+        # Exchange group for the DCP collectives: GEMMA4_GLOBAL_DCP_GROUP "dcp" (default) = a group of the D
+        # consecutive ranks; "tp" = the TP group (same math, TP / D times the bytes; no extra process group).
+        self._dcp_via_tp = (
+            os.environ.get("GEMMA4_GLOBAL_DCP_GROUP", "dcp").strip().lower() == "tp"
+        )
+        self.dcp_comm = None
+        if self.dcp > 1:
+            self.dcp_comm = (
+                self.tp_group if self._dcp_via_tp else _global_dcp_group(self.dcp)
+            )
+        if self.global_layout and not getattr(Gemma4Attention, "_logged_dcp", False):
+            Gemma4Attention._logged_dcp = True
+            logger.info(
+                "Gemma 4 global layers: decode context parallelism D=%d (%s group), K-only cache %s",
+                self.dcp,
+                "TP" if self._dcp_via_tp else "DCP",
+                self.konly,
+            )
+        self.kv_block_tokens = (
+            None  # tokens per page of this layer's KV group (global layout)
+        )
+        self.kv_rows_per_page = None  # rows this rank stores per page (global layout)
+
         # QKV weight shapes for TP
         q_size = self.num_attention_heads_per_rank * self.head_dim
         kv_size = self.num_key_value_heads_per_rank * self.head_dim
@@ -309,6 +395,7 @@ class Gemma4Attention(nn.Module):
             and self.is_global
             and self.head_dim == 512
             and self.sliding_window is None
+            and not self.global_layout  # the kernel reads a full, pre-rotated K cache
         )
         if self.use_global_decode_kernel:
             from .kernels.swa_decode import HAS_GEMMA4_KERNEL, env_global_shard
@@ -627,6 +714,8 @@ class Gemma4Attention(nn.Module):
 
     def _write_prefill_kv(self, k, v, meta, block_size):
         """Step 5 of prefill: write this chunk's K/V into the paged cache."""
+        if self.global_layout:
+            return self._write_global_rows(k, v, meta["slot_mapping"])
         block_indices, position_indices = paged_slot_indices(
             meta["slot_mapping"], block_size, self.cache_num_blocks
         )
@@ -640,6 +729,176 @@ class Gemma4Attention(nn.Module):
             self.num_key_value_heads_per_rank,
             self.kv_dims,
             split=self.kv_split,
+        )
+
+    # -- Global-layer KV layout (DCP / K-only; global_dcp.py) --
+
+    def _dcp_rank(self):
+        """This rank's index in its DCP group as a ``[1]`` int64 tensor (SPMD: from the stamped TP rank tensor)."""
+        r = getattr(self.tp_group, "rank_in_group_tensor", None)
+        if r is None:
+            r = torch.tensor([self.rank], dtype=torch.int32)
+        return torch.remainder(r.reshape(-1)[:1].to(torch.int64), self.dcp)
+
+    def _dcp_group_index(self):
+        """``[1]`` int64: which DCP group of the TP group this rank is in (TP-group exchange only)."""
+        r = getattr(self.tp_group, "rank_in_group_tensor", None)
+        if r is None:
+            r = torch.tensor([self.rank], dtype=torch.int32)
+        return torch.div(
+            r.reshape(-1)[:1].to(torch.int64), self.dcp, rounding_mode="floor"
+        )
+
+    def _dcp_all_gather(self, x):
+        """``[D * n, ...]``: ``x`` (``[n, ...]``) of every rank of this rank's DCP group, rank-major."""
+        if self.dcp == 1:
+            return x
+        if not self._dcp_via_tp:
+            return self.dcp_comm.all_gather(x.contiguous(), dim=0)
+        n = x.shape[0]
+        full = self.tp_group.all_gather(x.contiguous(), dim=0)  # [TP * n, ...]
+        idx = self._dcp_group_index() * (self.dcp * n) + torch.arange(
+            self.dcp * n, dtype=torch.int64, device=x.device
+        )
+        return torch.index_select(full, 0, idx)
+
+    def _dcp_reduce_scatter(self, x):
+        """``x`` ``[D * n, ...]`` summed over the DCP group; this rank keeps its ``n`` rows."""
+        if self.dcp == 1:
+            return x
+        if not self._dcp_via_tp:
+            return self.dcp_comm.reduce_scatter(x.contiguous(), dim=0)
+        rows = x.shape[0]
+        full = torch.zeros(
+            (self.world_size // self.dcp * rows,) + tuple(x.shape[1:]),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        idx = self._dcp_group_index() * rows + torch.arange(
+            rows, dtype=torch.int64, device=x.device
+        )
+        full = torch.index_copy(full, 0, idx, x)
+        return self.tp_group.reduce_scatter(full, dim=0)
+
+    def _write_global_rows(self, k, v, slot_mapping):
+        """Write the rows of this step's tokens that this rank owns (K-only: the V rows only); return the token."""
+        n_blocks, _, rows_per_plane, d = self.kv_dims
+        rows = GD.write_row_index(
+            slot_mapping,
+            self.kv_block_tokens,
+            self.kv_rows_per_page,
+            self._dcp_rank(),
+            n_blocks,
+            self.konly,
+        )
+        dt = self.cache_dtype
+        if self.konly:
+            values = v.reshape(-1, d).to(dt)
+        else:
+            rows = torch.cat([rows, rows + n_blocks * rows_per_plane])
+            values = torch.cat([k.reshape(-1, d).to(dt), v.reshape(-1, d).to(dt)])
+        return write_kv_rows(self.kv_flat, rows, values, d, split=self.kv_split)
+
+    def _global_local_rows(self, block_ids, token):
+        """This rank's cached rows of the pages ``block_ids`` (``[n]``): ``(k, v)``, each ``[n * rpp, d]``.
+
+        K-only: ``k`` is the cached normalized projection (K is derived by the caller), ``k is v``.
+        """
+        k_blocks, v_blocks = gather_kv(
+            self.kv_flat, block_ids, self.kv_dims, after=token, split=self.kv_split
+        )
+        k_rows, v_rows = GD.pages_to_rows(k_blocks, v_blocks, self.konly)
+        d = self.head_dim
+        return k_rows.reshape(-1, d), v_rows.reshape(-1, d)
+
+    def _derive_k(self, x, positions):
+        """K-only: K = rope(k_norm.weight * x) for cached rows ``x`` ``[..., P, d]`` at ``positions`` ``[P]``."""
+        rope = self.rotary_emb
+        cos, sin = GD.rope_cos_sin(
+            positions,
+            rope.rope_theta,
+            rope.head_dim,
+            rope.rope_angles,
+            rope.linear_factor,
+            x.dtype,
+        )
+        return GD.derive_k(x, self.k_norm.weight, cos, sin, rope.rope_angles)
+
+    def _global_prefill_prior(self, block_row, cached_seq_len, token):
+        """Segmented prefill prior of a global-layout layer: ``(k_prior, v_prior, used)``, ``[1, P, d]`` each.
+
+        Gathers this rank's rows of the whole table, all-gathers them over the DCP group and puts them back in sequence
+        order (K-only: then derives K). ``used`` masks everything at or after ``cached_seq_len``.
+        """
+        from .kernels.prefill_attention import prior_block_ids
+
+        ids, used = prior_block_ids(
+            block_row, cached_seq_len, self.kv_block_tokens, None
+        )
+        k_loc, v_loc = self._global_local_rows(ids, token)
+        n_cols = ids.shape[0]
+        rpp = self.kv_rows_per_page
+        if self.konly:
+            x = GD.interleave_prior(self._dcp_all_gather(k_loc), self.dcp, n_cols, rpp)
+            pos = torch.arange(x.shape[0], dtype=torch.int64, device=x.device)
+            k_prior, v_prior = self._derive_k(x, pos), x
+        else:
+            both = self._dcp_all_gather(torch.cat([k_loc, v_loc], dim=-1))
+            both = GD.interleave_prior(both, self.dcp, n_cols, rpp)
+            k_prior, v_prior = both[:, : self.head_dim], both[:, self.head_dim :]
+        return k_prior.unsqueeze(0), v_prior.unsqueeze(0), used
+
+    def _global_decode_attention(self, q, positions, block_table, token, B, S_decode):
+        """Decode attention of a global-layout layer; returns ``[B * S_decode, Nh * d]`` like the PyTorch path.
+
+        Q of every rank of the DCP group attends over this rank's rows; the exact LSE merge and a reduce-scatter give
+        each rank the output of its own heads.
+        """
+        nb = block_table.shape[1]
+        rpp = self.kv_rows_per_page
+        ids = torch.clamp(block_table.reshape(-1), min=0)
+        k_loc, v_loc = self._global_local_rows(ids, token)
+        L = nb * rpp
+        k_loc = k_loc.view(B, L, self.head_dim)
+        v_loc = v_loc.view(B, L, self.head_dim)
+        lpos = GD.local_positions(
+            nb, self.kv_block_tokens, rpp, self._dcp_rank(), device=q.device
+        )
+        keep = lpos.view(1, 1, L) <= positions.view(B, S_decode, 1).to(torch.int64)
+        q_all = self._dcp_all_gather(q)  # [D * Nh, T, d]
+        if self.konly and _KONLY_FOLD:
+            # K never materialized: k_norm.weight folded into Q on the NoPE dims, only the RoPE dims of K built.
+            rope = self.rotary_emb
+            cos, sin = GD.rope_cos_sin(
+                lpos,
+                rope.rope_theta,
+                rope.head_dim,
+                rope.rope_angles,
+                rope.linear_factor,
+                k_loc.dtype,
+            )
+            out, lse = GD.partial_attention_konly(
+                q_all,
+                k_loc,
+                self.k_norm.weight,
+                cos,
+                sin,
+                rope.rope_angles,
+                keep,
+                self.scaling,
+            )
+        else:
+            if self.konly:
+                k_loc = self._derive_k(k_loc, lpos)
+            out, lse = GD.partial_attention(q_all, k_loc, v_loc, keep, self.scaling)
+        if self.dcp > 1:
+            lse_all = self._dcp_all_gather(lse.unsqueeze(0))  # [D, D * Nh, T]
+            out = out * GD.merge_scale(lse, lse_all).unsqueeze(-1)
+            out = self._dcp_reduce_scatter(out)  # [Nh, T, d]
+        out = out.to(q.dtype)
+        T = B * S_decode
+        return out.transpose(0, 1).reshape(
+            T, self.num_attention_heads_per_rank * self.head_dim
         )
 
     def forward_prefill(
@@ -684,6 +943,24 @@ class Gemma4Attention(nn.Module):
             # earlier tokens, gathered from the cache after this step's write, as the kernel's prior.
             attn_output = self._prefill_kernel(
                 q, k, v, block_table, block_size, cached_seq_len, kv_segment_size, token
+            )
+        elif kv_segment_size and self.global_layout:
+            if block_table.shape[0] != 1:
+                raise NotImplementedError(
+                    "global DCP / K-only: segmented prefill of more than one request per step"
+                )
+            k_prior, v_prior, used = self._global_prefill_prior(
+                block_table[0], cached_seq_len, token
+            )
+            attn_output = GD.prefill_attention_prior_torch(
+                q,
+                k,
+                v,
+                k_prior,
+                v_prior,
+                used,
+                self.num_key_value_groups,
+                self.scaling,
             )
         elif kv_segment_size:
             # NF.segmented_attention routes head_dim > 128 to its trace-safe static-shape PyTorch path (GQA + sliding
@@ -769,7 +1046,11 @@ class Gemma4Attention(nn.Module):
 
         lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
         k_prior = v_prior = used = None
-        if kv_segment_size:
+        if kv_segment_size and self.global_layout:
+            k_prior, v_prior, used = self._global_prefill_prior(
+                block_table[0], cached_seq_len, token
+            )
+        elif kv_segment_size:
             window = self.sliding_window if _PREFILL_SWA_WINDOW else None
             ids, used = prior_block_ids(
                 block_table[0], cached_seq_len, block_size, window
@@ -945,6 +1226,15 @@ class Gemma4Attention(nn.Module):
 
         if self.kv_shared:
             k, v, token = self._source_kv(shared_kv)
+        elif self.global_layout:
+            token = self._write_global_rows(k, v, slot_mapping)
+            attn_output = self._global_decode_attention(
+                q, positions, block_table, token, B, S_decode
+            )
+            output = torch.matmul(attn_output, self.o_proj_weight)
+            if self.world_size > 1:
+                self.tp_group.all_reduce(output)
+            return output
         else:
             # Step 5: KV cache update. Write the new rows, then gather the blocks this step attends to. Both go
             # through kernels on the flat cache; the token orders the gather after the write.
@@ -1853,11 +2143,19 @@ class Gemma4ForCausalLM(nn.Module):
                 # No cache of its own: it reads its source layer's (bind_kv_cache aliases it).
                 continue
             layer_name = f"layers.{i}.self_attn"
+            attn = layer.self_attn
+            # Global DCP / K-only: a narrower declared row, so page unification gives this group a block of
+            # D * kf times the tokens at the same page bytes (global_dcp.py).
+            head_size = (
+                GD.declared_head_size(attn.head_dim, attn.dcp, attn.konly)
+                if attn.global_layout
+                else attn.head_dim
+            )
             layers.append(
                 LayerSpec(
                     name=layer_name,
                     num_kv_heads=layer.self_attn.num_key_value_heads_per_rank,
-                    head_size=layer.self_attn.head_dim,
+                    head_size=head_size,
                     dtype=layer.self_attn.dtype,
                     sliding_window_size=layer.self_attn.sliding_window,
                     chunk_size=None,
@@ -1903,6 +2201,15 @@ class Gemma4ForCausalLM(nn.Module):
             attn = layer.self_attn
             attn.kv_flat = self._flat_kv(k, v, shared)
             attn.kv_dims = tuple(int(x) for x in k.shape)
+            if attn.global_layout:
+                if k.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    raise ValueError(
+                        f"GEMMA4_GLOBAL_DCP / GEMMA4_KONLY_KV need a BF16 KV cache, got {k.dtype}"
+                    )
+                # The bound page is [n, 1, bs_g, head_size]; the kernels see it as rows of head_dim.
+                attn.kv_dims, attn.kv_block_tokens, attn.kv_rows_per_page = (
+                    GD.logical_kv_dims(k.shape, attn.head_dim, attn.dcp, attn.konly)
+                )
             attn.cache_dtype = k.dtype
             attn.cache_num_blocks = int(k.shape[0])
 
