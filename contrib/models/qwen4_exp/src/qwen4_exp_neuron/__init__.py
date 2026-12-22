@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.8-Flash-Next (``qwen4_exp``) and Qwen4-35B-A3B (``qwen4_moe``) for vllm-neuron 0.32 (Neuron 2.34), Model
-Runner V2.
+"""Qwen3.8-Flash-Next (``qwen4_exp``) and Qwen4-35B-A3B (``qwen4_moe``) for vllm-neuron 0.32 (Neuron 2.34 and
+2.34.1), Model Runner V2.
 
 Register with ``register()`` before vLLM builds the model config (a ``vllm.general_plugins`` entry point calls it in
 every process: frontend, engine core and each worker).

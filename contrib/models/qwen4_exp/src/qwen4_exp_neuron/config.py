@@ -14,8 +14,9 @@ Architecture overview (text model):
   the 1-based layers listed in ``ple_layer_ids``.
 
 The HF config can come from transformers (``Qwen4ExpTextConfig``, whose
-``layer_types`` say ``qwen_sparse_attention``) or from vLLM's own config class
-(``full_attention``). Both are accepted.
+``layer_types`` say ``qwen_sparse_attention`` up to transformers 5.17 and
+``indexed_attention`` from 5.18) or from vLLM's own config class
+(``full_attention``). All are accepted.
 """
 
 import json
@@ -29,7 +30,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 
 LINEAR_ATTENTION = "linear_attention"
 FULL_ATTENTION = "full_attention"
-_FULL_ATTENTION_ALIASES = (FULL_ATTENTION, "qwen_sparse_attention", "attention")
+_FULL_ATTENTION_ALIASES = (FULL_ATTENTION, "qwen_sparse_attention", "indexed_attention", "attention")
 
 
 def _text_config_dict(hf_config: Any) -> dict:

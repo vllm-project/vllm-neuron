@@ -31,13 +31,14 @@ import pytest
 MODEL_PATH = os.environ.get("QWEN38_MODEL_PATH", "/models/Qwen3.8-Flash-Next-FP8")
 GSM8K_URL = "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
 GSM8K_N = int(os.environ.get("QWEN38_GSM8K_N", "200"))
-# Measured on trn2 (TP=8, Neuron 2.34): 190 / 200 = 0.950. The full test set gives 0.929.
+# Measured on trn2 (TP=8): 192 / 200 = 0.960 on Neuron 2.34.1, 190 / 200 = 0.950 on Neuron 2.34. The full test set gives
+# 0.929 (Neuron 2.34).
 GSM8K_MIN = 0.90
 
 QWEN4_MODEL_PATH = os.environ.get("QWEN4_MODEL_PATH")
-# Measured on trn2 (TP=8, Neuron 2.34): 171 / 200 = 0.855 strict. The full test set gives 0.8506 strict and 0.9393
-# flexible. The strict score is lower because the model often writes "The answer is $460.", which the strict pattern
-# does not accept.
+# Measured on trn2 (TP=8): 175 / 200 = 0.875 strict on Neuron 2.34.1, 171 / 200 = 0.855 on Neuron 2.34. The full test
+# set gives 0.8506 strict and 0.9393 flexible (Neuron 2.34). The strict score is lower because the model often writes
+# "The answer is $460.", which the strict pattern does not accept.
 QWEN4_GSM8K_MIN = 0.80
 
 pytestmark = pytest.mark.skipif(not glob.glob("/dev/neuron*"), reason="needs Neuron devices (Trn2)")

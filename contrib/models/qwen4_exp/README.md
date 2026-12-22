@@ -61,7 +61,7 @@ call.
 At registration, the package checks the vllm-neuron objects that it changes (see
 [Runtime changes to vllm-neuron](#runtime-changes-to-vllm-neuron-that-this-package-applies)). If an object is
 missing or has a different signature, the registration stops with a `RuntimeError` that names the object and the
-expected vllm-neuron version (0.32.0.1.3.0).
+expected vllm-neuron version (0.32.0.1.4.0).
 
 ### Primary configuration
 
@@ -84,7 +84,8 @@ The primary configuration of both checkpoints is TP=8 on Trn2, with MTP (2 draft
 The model needs no model-specific environment variables in this configuration.
 
 Use only the prefill buckets of this table (or a subset of them). Other bucket sizes, for example 1,536 or 1,792
-tokens, are not supported: the blockwise MoE mapping of vllm-neuron 0.32.0.1.3.0 does not compile for them.
+tokens, are not supported: the blockwise MoE mapping of vllm-neuron does not compile for them (measured with
+vllm-neuron 0.32.0.1.3.0).
 
 ### Serve Qwen3.8-Flash-Next with the OpenAI-compatible server
 
@@ -264,12 +265,13 @@ helpers of that module (the page layout and the launch grid of the row kernels),
 
 ## Compatibility Matrix
 
-The tests used vllm-neuron 0.32.0.1.3.0 (vLLM 0.32.0) on a trn2.48xlarge instance.
+The tests used a trn2.48xlarge instance: Neuron SDK 2.34.1 with vllm-neuron 0.32.0.1.4.0 (vLLM 0.32.0,
+transformers 5.19.0), and Neuron SDK 2.34 with vllm-neuron 0.32.0.1.3.0 (vLLM 0.32.0, transformers 5.17.0).
 
-| Instance / SDK version | 2.34       | 2.33 and earlier |
-| ---------------------- | ---------- | ---------------- |
-| Trn3                   | Not tested | Not tested       |
-| Trn2                   | Working    | Not tested       |
+| Instance / SDK version | 2.34.1     | 2.34       | 2.33 and earlier |
+| ---------------------- | ---------- | ---------- | ---------------- |
+| Trn3                   | Not tested | Not tested | Not tested       |
+| Trn2                   | Working    | Working    | Not tested       |
 
 ## Example Checkpoints
 
@@ -283,7 +285,9 @@ The tests used vllm-neuron 0.32.0.1.3.0 (vLLM 0.32.0) on a trn2.48xlarge instanc
 ## Accuracy
 
 GSM8K chain of thought, 4-shot, greedy decoding, the full test set (1,319 questions), FP8 checkpoints, Neuron SDK
-2.34, vllm-neuron 0.32.0.1.3.0, trn2.48xlarge, TP=8.
+2.34, vllm-neuron 0.32.0.1.3.0, trn2.48xlarge, TP=8. On Neuron SDK 2.34.1 (vllm-neuron 0.32.0.1.4.0), the integration
+test (the first 200 questions, strict match) gives 192 / 200 for Qwen3.8-Flash-Next and 175 / 200 for Qwen4-35B-A3B.
+The full test set was not run again on 2.34.1.
 
 Qwen3.8-Flash-Next: thinking is disabled with a closed think block in the prompt (completions API).
 
@@ -318,6 +322,12 @@ with 2 draft tokens, the 5 prefill buckets), FP8 checkpoints. B is the number of
 One decode step can give up to 3 tokens for each request (1 token and 2 draft tokens). The MTP acceptance of
 Qwen4-35B-A3B in the GSM8K run was 82 % of the draft tokens.
 
+A check on Neuron SDK 2.34.1 (vllm-neuron 0.32.0.1.4.0) with the same configuration, one request (B=1) with 256
+output tokens: a decode step of 27.7 ms (Qwen3.8-Flash-Next) and 19.9 ms (Qwen4-35B-A3B), and a TTFT of 0.17 s and
+0.086 s (27- and 41-token prompts). Here the decode step is the time after the first token divided by the number of
+verify steps (the increase of the server metric `vllm:spec_decode_num_drafts_total`). The other numbers of this
+section were not measured again on 2.34.1.
+
 Serving benchmark (`vllm bench serve`, random prompts of 1,024 tokens, 512 output tokens, one TP=8 replica,
 `--max-num-seqs` 8), output token throughput:
 
@@ -342,7 +352,7 @@ tokens. The MTP acceptance on random tokens can be different from the acceptance
 | Text only | The vision weights of the checkpoints are not served. |
 | Long context | Qwen3.8-Flash-Next at TP=8 only, with the opt-in environment variables (see [Long context](#long-context)). |
 | Qwen4-35B-A3B chat text | With vLLM's default detokenizer settings, the reply text can have spaces around special tokens such as `<think>`. |
-| vllm-neuron version | The runtime changes are written for vllm-neuron 0.32.0.1.3.0. With another version, the registration can stop with a `RuntimeError`. |
+| vllm-neuron version | The runtime changes are written for vllm-neuron 0.32.0.1.4.0 (also tested with 0.32.0.1.3.0). With another version, the registration can stop with a `RuntimeError`. |
 
 ## Testing
 

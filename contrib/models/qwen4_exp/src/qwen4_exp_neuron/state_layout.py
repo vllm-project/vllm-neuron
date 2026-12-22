@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Copies of private helpers of ``vllm_neuron.functional.recurrent_state`` (vllm-neuron 0.32.0.1.3.0).
+"""Copies of private helpers of ``vllm_neuron.functional.recurrent_state`` (vllm-neuron 0.32.0.1.4.0).
 
 The state read / write kernels of this model (v2.py) need the layout of each state page in its cache carrier and the
 launch grid of the row kernels. vllm-neuron computes them in private helpers (``_validate_layout``,

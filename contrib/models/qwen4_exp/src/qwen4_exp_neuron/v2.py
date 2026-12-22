@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model Runner V2 interface of Qwen4-Exp (vllm-neuron 0.32 / Neuron 2.34).
+"""Model Runner V2 interface of Qwen4-Exp (vllm-neuron 0.32 / Neuron 2.34 and 2.34.1).
 
 The V2 runner owns the per-request state: every recurrent tensor is a page of the mamba state cache, addressed
 through ``attn_metadata`` (``recurrent_state_read_page_ids`` / ``_write_page_ids`` / ``_cold`` / ``_write_valid_mask``

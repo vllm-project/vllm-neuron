@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Runtime changes to vLLM and vllm-neuron that this package applies (written for vllm-neuron 0.32.0.1.3.0).
+"""Runtime changes to vLLM and vllm-neuron that this package applies (written for vllm-neuron 0.32.0.1.4.0).
 
 A contrib model must not change files outside its folder. Thus this module changes some vLLM and vllm-neuron
 objects at runtime. Every such change of the package is in this module. Each change would belong in vllm-neuron (or
@@ -35,7 +35,7 @@ import functools
 import importlib
 import inspect
 
-VLLM_NEURON_VERSION = "0.32.0.1.3.0"
+VLLM_NEURON_VERSION = "0.32.0.1.4.0"
 
 # Pages for each page-copy graph (the runner splits a larger mutation into passes of at most this many pages). The copy
 # graph stages all pages of a bucket in SBUF, so a large bucket of 256 / 512 KB pages does not fit.

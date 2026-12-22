@@ -5,8 +5,9 @@ The checkpoint has the Qwen4-Exp structure (the same weight names, the same 3 x 
 pattern, hyper-connections, n-gram PLE and one MTP layer) with other sizes. Every size comes from the config, so the
 model code is the same. Three names are new:
 
-1. transformers does not know ``qwen4_moe``. ``register_hf_configs`` registers subclasses of the Qwen4-Exp config
-   classes for ``qwen4_moe`` / ``qwen4_moe_text`` / ``qwen4_moe_vision``. The fields and their defaults are the same.
+1. transformers before 5.26 does not know ``qwen4_moe``. ``register_hf_configs`` then registers subclasses of the
+   Qwen4-Exp config classes for ``qwen4_moe`` / ``qwen4_moe_text`` / ``qwen4_moe_vision``. The fields and their
+   defaults are the same. A model type that transformers already has keeps the transformers class.
 2. The architecture names ``Qwen4MoeForConditionalGeneration`` / ``Qwen4MoeForCausalLM`` select the same model class
    (``__init__.register``). vLLM keys some per-architecture settings by name; ``platform_compat`` (change 9) gives
    the new names the Qwen4-Exp entries (``MODELS_CONFIG_MAP``: mamba state dtype, M-RoPE removal for a text-only run;
@@ -46,8 +47,11 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
 
 
 def register_hf_configs() -> None:
-    """Register the qwen4_moe config classes with transformers (``AutoConfig.register``). Idempotent."""
+    """Register the qwen4_moe config classes with transformers (``AutoConfig.register``) for the model types that
+    transformers does not have. A built-in class (transformers 5.26 and later) is not replaced. Idempotent."""
     from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     for cls in (Qwen4MoeConfig, Qwen4MoeTextConfig, Qwen4MoeVisionConfig):
-        AutoConfig.register(cls.model_type, cls, exist_ok=True)
+        if cls.model_type not in CONFIG_MAPPING:
+            AutoConfig.register(cls.model_type, cls)
