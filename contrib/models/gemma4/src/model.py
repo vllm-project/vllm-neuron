@@ -127,7 +127,7 @@ _D512_MAX_TOKENS = int(os.environ.get("GEMMA4_D512_MAX_TOKENS", "16"))
 # causal / sliding-window mask in the kernel, and on later chunks of a segmented prefill the earlier tokens as the
 # kernel's prior (sliding layers: only the trailing window of blocks). "1" (default): every model (Gemma 4 31B, E2B / E4B,
 # 26B-A4B; Gemma 3 1B / 4B / 12B / 27B; validated on trn2); "all": same as "1" (older spelling); "0": the PyTorch prefill.
-# Approach from Armin Agha-Ebrahim's Gemma 4 31B implementation (see README.md, Attribution).
+# Approach by Armin Agha-Ebrahim (see README.md, Attribution).
 _PREFILL_KERNEL = os.environ.get("GEMMA4_PREFILL_KERNEL", "1").strip().lower()
 if _PREFILL_KERNEL in ("true", "yes", "on"):
     _PREFILL_KERNEL = "1"

@@ -2,18 +2,18 @@
 """Prefill (CTE) MLP kernel from nki-library 2.31, vendored for the TP32 shape of Gemma 4 31B.
 
 At TP32 each rank's MLP intermediate width is 21504 / 32 = 672. On that shape the nki-library 2.34 CTE MLP ("basic"
-rewrite) took 4.27 ms per layer at 16K tokens on trn2 and this 2.31 kernel 4.05 ms (in the contributed implementation's
-own 0.21 graph, 3.85 ms). The Tensor-engine work is the same; 2.34 issues its weight loads on the Sync queue and spends
-1.4 ms of that queue per layer, 2.31 streams them on the GpSimd queue. At TP16 (I = 1344) the 2.31 kernel was 3 % slower
-end to end, so it is not used there. Results match the 2.34 kernel (simulator test).
+rewrite) took 4.27 ms per layer at 16K tokens on trn2 and this 2.31 kernel 4.05 ms. The Tensor-engine work is the same;
+2.34 issues its weight loads on the Sync queue and spends 1.4 ms of that queue per layer, 2.31 streams them on the GpSimd
+queue. At TP16 (I = 1344) the 2.31 kernel was 3 % slower end to end, so it is not used there. Results match the 2.34 kernel (simulator test).
 
 ``nkilib_mlp_cte_231/`` holds the unmodified 2.31 files the CTE path needs (``core/mlp/mlp_cte/*``, ``mlp_parameters``,
 nine ``core/utils`` helpers), laid out as in nki-library so their relative imports resolve inside the copy. Only this
 entry point is new: the CTE branch of 2.31 ``core/mlp/mlp.py`` (TKG and MX paths dropped). Used by ``model.py`` for
 prefill only, behind ``GEMMA4_MLP_CTE231`` (see the README); decode keeps the plugin's ``NF.mlp``.
 
-The TP32 profile analysis that led here compares this contrib against Armin Agha-Ebrahim's (GitHub ``arminagha1234``)
-Gemma 4 31B implementation, which ran the 2.31 kernel through the vLLM-Neuron 0.21 image.
+Source: aws-neuron/nki-library tag ``2.31`` (commit ee20d3f23edf62ff29781e778ffcc70d51873e44); md5 of every copied file
+in ``README.md`` of this folder (Provenance). Using the 2.31 CTE MLP kernel at this shape is Armin Agha-Ebrahim's
+(GitHub ``arminagha1234-aws``) choice, used with permission.
 """
 
 import nki

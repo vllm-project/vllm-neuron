@@ -8,9 +8,9 @@
 | `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
 | `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
-| `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Nothing vendored. Approach from Armin Agha-Ebrahim's Gemma 4 31B implementation (see the top-level README, Attribution). |
-| `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers), from the vLLM Neuron 0.21 / SDK 2.31 image, directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
-| `mlp_cte_231.py` | `@nki.jit` entry point for that copy: the CTE branch of 2.31 `core/mlp/mlp.py` (TKG and MX dropped, `force_cte_mode`). `GEMMA4_MLP_CTE231` (default `auto` = per-rank MLP width <= 672, the 31B at TP=32). Found by profiling against Armin Agha-Ebrahim's implementation, which ran this kernel on the 0.21 image. |
+| `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Nothing vendored. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). |
+| `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers) from aws-neuron/nki-library tag `2.31` (see Provenance), directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
+| `mlp_cte_231.py` | `@nki.jit` entry point for that copy: the CTE branch of 2.31 `core/mlp/mlp.py` (TKG and MX dropped, `force_cte_mode`). `GEMMA4_MLP_CTE231` (default `auto` = per-rank MLP width <= 672, the 31B at TP=32). Using the 2.31 kernel here is Armin Agha-Ebrahim's choice (see the top-level README, Attribution); the TP=32 profile is in [src/README.md](../README.md#nki-prefill-attention). |
 | `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
 | `decode.py` | Torch-facing wrapper (`wrap_nki`) around the vendored fused `attention_block_tkg`. **A sketch: not called** (no V-norm in that kernel). |
 | `nkilib_moe_gelu/moe_cte_utils.py` | Patched copy of nkilib `core/moe/moe_cte/moe_cte_utils.py`: `compute_intermediate_states` gets a GELU / GELU-tanh gate |
@@ -144,6 +144,38 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `compute_intermediate_states` calls `get_nl_act_fn_from_type` (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu`
   then fails) and whose `bwmm_shard_on_block` can accumulate in float32; until the second change is released, keep at least
   the `bwmm_shard_on_block` copy.
+
+- `nkilib_mlp_cte_231/`: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.31** (a lightweight tag on
+  commit `ee20d3f23edf62ff29781e778ffcc70d51873e44`, from `git ls-remote https://github.com/aws-neuron/nki-library.git
+  refs/tags/2.31`), files under `src/nkilib_src/nkilib/` of the tag. The 21 kernel files are **unmodified**: each md5 below
+  equals the file at the tag (compared with a checkout of the tag). The five `__init__.py` files are package markers of this
+  copy (one docstring line or the SPDX line), not the tag's; the entry point is `mlp_cte_231.py` (the CTE branch of the tag's
+  `core/mlp/mlp.py`, TKG and MX dropped). Re-check with `md5sum` against `git clone --branch 2.31
+  https://github.com/aws-neuron/nki-library`:
+
+  | File (under `nkilib_mlp_cte_231/` and `src/nkilib_src/nkilib/`) | md5 |
+  |---|---|
+  | `core/mlp/mlp_cte/mlp_cte.py` | `a9b745f9cac3f66eb6865cac30fc1a93` |
+  | `core/mlp/mlp_cte/mlp_cte_allocation.py` | `997e466265f8ac1c1f82ce7599784648` |
+  | `core/mlp/mlp_cte/mlp_cte_constants.py` | `19007cd66461e1738247104b76409e60` |
+  | `core/mlp/mlp_cte/mlp_cte_norm.py` | `2b811cf2513e7fd5cc81b3f456e4cce2` |
+  | `core/mlp/mlp_cte/mlp_cte_projection.py` | `8aa89658c4cf852c3441b73ac31c8ac1` |
+  | `core/mlp/mlp_cte/mlp_cte_quantization.py` | `5db941842e4dedefae185caae05ff588` |
+  | `core/mlp/mlp_cte/mlp_cte_sharding.py` | `4b38e94e550a3b96b37dab960d665013` |
+  | `core/mlp/mlp_cte/mlp_cte_tensor_io.py` | `42dff651d9373fc857c725835c4b7ca0` |
+  | `core/mlp/mlp_cte/mlp_cte_tile_info.py` | `3827a1c849f7d7e0e05af0e0a4b7a928` |
+  | `core/mlp/mlp_cte/mlp_cte_transpose.py` | `8b537e125a67543a62e4495be910be1a` |
+  | `core/mlp/mlp_cte/mlp_cte_utils.py` | `c51cde45779b5a57c8875ae52e170525` |
+  | `core/mlp/mlp_parameters.py` | `7041bb331ebb4a365eecbae9f7f37510` |
+  | `core/utils/allocator.py` | `0031d5f9bcaed5d4c2365bae272b1127` |
+  | `core/utils/common_types.py` | `12cc7f4967e365438c84b4932922ec3c` |
+  | `core/utils/kernel_assert.py` | `77ce261e208d2f710fe89e4d244554ba` |
+  | `core/utils/kernel_helpers.py` | `c82cc307c7766abc9c275a9561d46f6b` |
+  | `core/utils/logging.py` | `f2cce8ea7ec45e7e7c127d4113c4372c` |
+  | `core/utils/tensor_view.py` | `a48ff8a2d8eff0f2f255c70b5d2dc90a` |
+  | `core/utils/tile_info.py` | `0077358eb3a463e5516bc241fe857eb7` |
+  | `core/utils/tiled_range.py` | `9769054290d8e3df5b5e3b237649b828` |
+  | `core/utils/tree_logger.py` | `27ccce35c8cb7a69c2773b8aedc57c9e` |
 
 ## Licence
 

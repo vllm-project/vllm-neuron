@@ -15,6 +15,7 @@ prompts of the accuracy gate (README, "Gemma 4 26B-A4B accuracy") against the to
 when switching ``GEMMA4_*`` flags.
 """
 
+import gc
 import glob
 import os
 
@@ -79,7 +80,7 @@ CHAT_PREFIXES = {
 def llm():
     from vllm import LLM
 
-    return LLM(
+    engine = LLM(
         model=MODEL_PATH,
         tensor_parallel_size=4,
         max_model_len=8192,
@@ -97,6 +98,12 @@ def llm():
             }
         },
     )
+    yield engine
+    # The NeuronCores stay held until the engine processes exit; shut them down so that another test module can
+    # start its engine in the same pytest session.
+    engine.llm_engine.engine_core.shutdown()
+    del engine
+    gc.collect()
 
 
 def _chat(llm, prompt, max_tokens=64):

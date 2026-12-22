@@ -20,8 +20,8 @@ Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 | `kv_write.py` | NKI kernels that write new K/V rows into, and gather blocks from, the paged cache |
 | `global_dcp.py` | Global-layer KV layout (`GEMMA4_GLOBAL_DCP`, `GEMMA4_KONLY_KV`): which rank owns which rows of a page, the derived K of the K-only cache, the partial attention with its log-sum-exp and the exact merge; pure PyTorch |
 | `kernels/swa_decode.py` | NKI decode attention on precomputed Q/K/V for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, opt-in, the head_dim 512 global layers (`GEMMA4_D512_DECODE=1`), plus the DMA-descriptor guard, the frame planner and the torch-side input/output layout |
-| `kernels/prefill_attention.py` | Prefill attention through the installed nki-library 2.34 `attention_cte` at head_dim 128 / 256 / 512 (`GEMMA4_PREFILL_KERNEL`, on by default for every model): single-shot, and later chunks with the paged-cache prior (sliding layers: trailing window only). Approach from Armin Agha-Ebrahim's implementation; see [NKI prefill attention](#nki-prefill-attention) |
-| `kernels/mlp_cte_231.py`, `kernels/nkilib_mlp_cte_231/` | Prefill MLP through an unmodified copy of the nki-library 2.31 CTE MLP kernel (`GEMMA4_MLP_CTE231`; dense Gemma 4 at per-rank width <= 672, i.e. 31B at TP=32, by default), the kernel Armin Agha-Ebrahim's implementation uses; see [NKI prefill attention](#nki-prefill-attention) for the profile |
+| `kernels/prefill_attention.py` | Prefill attention through the installed nki-library 2.34 `attention_cte` at head_dim 128 / 256 / 512 (`GEMMA4_PREFILL_KERNEL`, on by default for every model): single-shot, and later chunks with the paged-cache prior (sliding layers: trailing window only). Armin Agha-Ebrahim's approach; see [NKI prefill attention](#nki-prefill-attention) |
+| `kernels/mlp_cte_231.py`, `kernels/nkilib_mlp_cte_231/` | Prefill MLP through an unmodified copy of the nki-library 2.31 CTE MLP kernel (`GEMMA4_MLP_CTE231`; dense Gemma 4 at per-rank width <= 672, i.e. 31B at TP=32, by default), Armin Agha-Ebrahim's choice of kernel; see [NKI prefill attention](#nki-prefill-attention) for the profile |
 | `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
 | `kernels/nkilib_d256/` | Patched copies of two nki-library 2.34 files (`attention_tkg.py`, `attention_block_tkg.py`), selectable with `GEMMA4_D256_KERNEL=vendored`; provenance in `kernels/README.md` |
 | `kernels/nkilib_g4_d512/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (V-gather batch capped at 64 KiB per DMA descriptor element); used only by the head_dim 512 path |
@@ -269,10 +269,10 @@ LNC, kernel choice); never use it on a function of tensor values.
 ## NKI prefill attention
 
 `kernels/prefill_attention.py`, on by default for every model (`GEMMA4_PREFILL_KERNEL`; Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3
-1B / 4B / 12B / 27B, validated on Trn2). The design follows Armin Agha-Ebrahim's
-(GitHub `arminagha1234`) Gemma 4 31B vLLM Neuron implementation, which first showed on Trainium2 that nki-library `attention_cte`
-handles head_dim 256 and 512 and that windowing the prior of the sliding layers fixes long-prompt prefill. The code here is a
-separate implementation on this folder's flat paged cache; the differences are listed below.
+1B / 4B / 12B / 27B, validated on Trn2). The design is Armin Agha-Ebrahim's (GitHub
+[`arminagha1234-aws`](https://github.com/arminagha1234-aws), used with permission): nki-library `attention_cte` handles head_dim
+256 and 512, and windowing the prior of the sliding layers keeps long-prompt prefill fast. The code here implements it on this
+folder's flat paged cache.
 
 **Calling the kernel.** nki-library 2.34 `core/attention/attention_cte.py` allows head_dim up to 512 (`_MAX_HEAD_DIM`): Q is loaded in
 128-wide d tiles for QK, V in 512-wide tiles for PV, and the flash section shrinks to `8192 // ceil(d / 128)` keys (2048 at d 512). The
@@ -304,42 +304,37 @@ Trn2 reading them was not harmless: 26B-A4B with 2048-token chunks gave a differ
 layers only, or off on segmented chunks, it did not flip, which leaves the global layers' whole-table read.
 `test_prefill_attention_sim.py::test_prior_block_ids_reads_only_live_blocks` checks the rule.
 
-**Differences from the contributed implementation.**
+**Design choices.**
 
-- No site-packages patch (theirs raises the plugin's `MAX_HEAD_DIM` to 512 with `patch_wrapper_512.py`, which would also change every
-  other plugin model's head_dim > 128 path).
-- The prior is gathered through this folder's flat-cache NKI gather, ordered after the cache-write token, instead of `index_select`
-  over separate K and V caches.
+- No site-packages patch: the plugin's `MAX_HEAD_DIM` check stays as it is (raising it would also change every other plugin
+  model's head_dim > 128 path); the model calls the installed kernel itself, as above.
+- The prior is gathered through this folder's flat-cache NKI gather, ordered after the cache-write token.
 - Default on for every model. KV-shared layers (E2B / E4B) run it on the source layer's K/V and cache; Gemma 3's scale
   (`query_pre_attn_scalar ** -0.5`) is folded into Q; Gemma 3 27B (head_dim 128) also uses this path rather than the plugin's
   head_dim 128 wrapper. The fused QKV / `o_proj` flags stay 31B-only (measured there only).
-- Decode is this folder's NKI decode path; the contributed version decodes in fp32 PyTorch over the full table.
 - The fused QKV projection (`NF.qkv_proj`) is gated per layer on the fused width (`(q + 2 kv) x d <= 4096`, the kernel's limit: the
-  sliding layers at TP=4), not on `world_size >= 8`. `GEMMA4_PREFILL_QKV=auto` turns it on at TP >= 16 (measured faster
-  there, 4 % slower at TP=4); `NF.o_proj` stays opt-in (no measurable change).
+  sliding layers at TP=4). `GEMMA4_PREFILL_QKV=auto` turns it on at TP >= 8 (measured faster there, 4 % slower at TP=4);
+  `NF.o_proj` stays opt-in (no measurable change).
 
-**TP=32 (8 devices): where the time went, and what changed.** Both implementations profiled on the same `trn2.48xlarge`
-(rank 0, one 16k-token single-shot prefill; one 8k chunk of a 63k prompt). The contributed version's prefill graph was 5 %
-shorter (713 vs 760 ms device time at 16k; 482 vs 507 ms per 8k chunk at 63k). Host time between graphs was under 0.1 ms in
-both, and the optimization level was not the cause (`-O1`, the contributed stack's level, measured the same as the 0.32
-default `-O2`). Per layer, between the attention all-gather and reduce-scatter:
+**TP=32 (8 devices): where the time went, and what changed.** Device profile of rank 0 on a `trn2.48xlarge`, one 16k-token
+single-shot prefill. Host time between graphs was under 0.1 ms, and the optimization level was not the cause (`-O1` measured the
+same as the 0.32 default `-O2`). Per layer, between the attention all-gather and reduce-scatter:
 
-| Per layer, 16k tokens | this folder (before) | contributed | this folder (after) |
-|---|---:|---:|---:|
-| sliding attention block | 3.66 ms | 3.01 ms | 3.23 ms (KV split) |
-| global attention block | 8.14 ms | 6.72 ms | 7.68 ms |
-| MLP block | 4.27 ms | 3.85 ms | 4.05 ms (2.31 MLP) |
+| Per layer, 16k tokens | before | after |
+|---|---:|---:|
+| sliding attention block | 3.66 ms | 3.23 ms (KV split) |
+| global attention block | 8.14 ms | 7.68 ms |
+| MLP block | 4.27 ms | 4.05 ms (2.31 MLP) |
 
-- The `attention_cte` kernel itself takes the same time in both (0.46 ms sliding, 2.4 ms global on core 0).
+- The `attention_cte` kernel itself took 0.46 ms (sliding) and 2.4 ms (global) on core 0.
 - **KV-cache write**: `kv_write.py`'s kernels ran their whole loop on both cores of the LNC=2 pair, so each core wrote every row
-  (16.8 MB per sliding layer at 16k, 1.0 ms of GpSimd indirect DMA). The contributed version's `index_put_` moved 4.2 MB per core.
-  The tiles now split by `program_id` (each row once), 1.0 to 0.55 ms. Also applies to decode and to the segmented-prefill gather.
-- **QKV**: the contributed version fuses QKV + QK-norm + RoPE (`NF.qkv_proj`) at TP >= 8; this folder ran a PyTorch matmul plus
-  separate norm / RoPE passes. Now on at TP >= 16.
-- **MLP**: same Tensor-engine work (3.25 vs 3.30 ms of matmuls); the nki-library 2.34 CTE MLP spends 1.4 ms per layer on the
-  Sync DMA queue loading weights in smaller pieces, where 2.31 streams them on GpSimd. The 2.31 kernel, vendored unchanged, is
-  used where the per-rank width is 672 (TP=32); at TP=16 (1344) it was slower end to end.
-- Collectives: identical sizes and counts (121 reduce-scatters of 176 MB, 121 all-gathers of 5.5 MB per 16k step), 224 vs 237 ms.
+  (16.8 MB per sliding layer at 16k, 1.0 ms of GpSimd indirect DMA). The tiles now split by `program_id` (each row once), 1.0 to
+  0.55 ms. Also applies to decode and to the segmented-prefill gather.
+- **QKV**: a PyTorch matmul plus separate norm / RoPE passes before; now `NF.qkv_proj` (QKV + QK-norm + RoPE fused) at TP >= 8.
+- **MLP**: the nki-library 2.34 CTE MLP spends 1.4 ms per layer on the Sync DMA queue loading weights in smaller pieces, where
+  2.31 streams them on GpSimd (same Tensor-engine work). The 2.31 kernel, vendored unchanged, is used where the per-rank width
+  is 672 (TP=32); at TP=16 (1344) it was slower end to end.
+- Collectives: 121 reduce-scatters of 176 MB and 121 all-gathers of 5.5 MB per 16k step.
 
 **Limits.** One request per segmented step (the kernel takes one `prior_used_len`; vLLM Neuron prefills one request per step). FP8
 cache on a segmented chunk takes the PyTorch path (the prior would need dequantizing).

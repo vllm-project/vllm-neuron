@@ -22,9 +22,9 @@ per sliding layer instead of the whole table. The mask is shift-invariant: with 
 ``start * block``, ``prior_used_len = cached - start * block`` and the kernel's relative positions give the same
 window as absolute ones. Full-attention layers read the whole table (static width = the block table's).
 
-This prefill design (attention_cte at d 256 / 512 with a windowed prior for the sliding layers) follows the
-approach in Armin Agha-Ebrahim's (GitHub ``arminagha1234``) Gemma 4 31B vLLM-Neuron implementation; the code here is a
-separate implementation on this contrib's flat paged cache.
+This prefill design (attention_cte at d 256 / 512 with a windowed prior for the sliding layers) is Armin
+Agha-Ebrahim's approach (GitHub ``arminagha1234-aws``, used with permission), implemented here on this contrib's flat
+paged cache.
 """
 
 import os

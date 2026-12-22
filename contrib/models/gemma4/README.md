@@ -37,9 +37,10 @@ are not loaded.
 
 ## Attribution
 
-The model code is adapted from Gemma 4 work by Armin Agha-Ebrahim (GitHub: `arminagha1234`). Changes in this folder include the
-single-chip TP=4 configuration, the vLLM Neuron 0.29 model interface, the paged KV-cache handling described in
-[src/README.md](src/README.md), and the tests.
+The model code is adapted from Gemma 4 work by Armin Agha-Ebrahim
+([`arminagha1234-aws`](https://github.com/arminagha1234-aws)). Changes in this folder include the single-chip TP=4
+configuration, the vLLM Neuron 0.29 model interface, the paged KV-cache handling described in [src/README.md](src/README.md),
+and the tests.
 
 Later additions, on top of that work and without changing its structure:
 
@@ -56,22 +57,16 @@ Later additions, on top of that work and without changing its structure:
   tested on Trn2 and Trn3.
 - NKI prefill attention for every model (`src/kernels/prefill_attention.py`, on by default): nki-library `attention_cte` at head_dim
   128, 256 and 512, with the sliding-window layers reading only the trailing window of the prompt's earlier chunks. **The approach is
-  Armin Agha-Ebrahim's** (GitHub: `arminagha1234`): his later Gemma 4 31B vLLM Neuron implementation, which serves 31B at TP16 and
-  TP32 on `trn2.48xlarge`, showed that the installed nki-library `attention_cte` kernel already takes head_dim 512 and that a
-  windowed prior makes long-prompt prefill fast. That design is re-implemented here on this folder's paged-cache layout, without
-  the plugin patch his version needs (see [Prefill attention](#prefill-attention-environment-flags)). His design also motivated
-  the larger prefill buckets in [Prompt-length recipes](#prompt-length-recipes-gemma-4-31b) and the two optional projection
-  kernels (`GEMMA4_PREFILL_QKV`, `GEMMA4_PREFILL_OPROJ`).
-- TP=16 / TP=32 prefill, found by profiling this folder against **Armin Agha-Ebrahim's implementation on the same
-  `trn2.48xlarge`**: the fused QKV kernel on by default at TP >= 8 (his design), the KV-cache kernels split across the two
-  cores of a logical core, and his stack's nki-library 2.31 CTE MLP kernel, vendored unmodified in
-  `src/kernels/nkilib_mlp_cte_231/` for TP=32 (`GEMMA4_MLP_CTE231`). His benchmark harness (`bench_chat_ttft.py`,
-  `test_serving_chat.py`) measured every number in [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234). The choice of the
-  nki-library 2.31 MLP kernel and the fused-QKV prefill design both come from his implementation; the KV-cache split was found
-  by the profile comparison.
+  Armin Agha-Ebrahim's**: calling the installed `attention_cte` kernel at head_dim 256 and 512, and windowing the prior of the
+  sliding layers for long prompts. It is implemented here on this folder's paged-cache layout (see
+  [Prefill attention](#prefill-attention-environment-flags)), together with the larger prefill buckets in
+  [Prompt-length recipes](#prompt-length-recipes-gemma-4-31b).
+- TP=16 / TP=32 prefill: the fused QKV prefill projection on by default at TP >= 8 (**his design**), the KV-cache kernels split
+  across the two cores of a logical core, and the nki-library 2.31 CTE MLP kernel for TP=32 (**his choice**), vendored unmodified
+  in `src/kernels/nkilib_mlp_cte_231/` (`GEMMA4_MLP_CTE231`, provenance in [src/kernels/README.md](src/kernels/README.md)).
 
-Armin Agha-Ebrahim has given permission to reuse his code in this folder. Code taken from or modelled on his implementation keeps
-this credit.
+Armin Agha-Ebrahim has given permission to use his code and designs in this folder. Code taken from or modelled on his work
+keeps this credit.
 
 ## Usage
 
@@ -268,7 +263,7 @@ not changed.
   head_dim 512 NKI decode kernel (`GEMMA4_D512_DECODE=1`) is not used on these layers (it reads the full, pre-rotated cache).
 
 Measured on a `trn2.48xlarge` (BF16, LNC=2, gmu 0.90, async scheduling, `--max-num-batched-tokens 4096`, buckets `[4096]`,
-prefix caching off; every server passed the 7-prompt serving test, and no `Allocation Failure` under load). Throughput is the
+prefix caching off; every server passed the serving check [`check_serving.py`](test/integration/check_serving.py) 7/7, and no `Allocation Failure` under load). Throughput is the
 plateau of `vllm bench serve` (random chat prompts, 128 output tokens, concurrency doubled until it stops rising):
 
 | TP (devices) | `--max-model-len` | KV cap | Option | Max concurrency (log) | 15872/128 tok/s | 4000/128 tok/s |
@@ -400,7 +395,7 @@ descriptors would exceed the 64 KiB hardware limit (logged once as `decode atten
 ### Prefill attention (environment flags)
 
 Prefill (prompt) attention of every model (Gemma 4 31B, E2B, E4B, 26B-A4B; Gemma 3 1B, 4B, 12B, 27B) runs through nki-library `attention_cte` by default (`src/kernels/prefill_attention.py`,
-the approach of Armin Agha-Ebrahim's implementation, see [Attribution](#attribution)). The installed nki-library 2.34 kernel takes
+Armin Agha-Ebrahim's approach, see [Attribution](#attribution)). The installed nki-library 2.34 kernel takes
 head_dim up to 512; the plugin's `NF.flash_attention` wrapper stops at 128, so the model calls the kernel directly, the same way
 the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal mask and the 1024-token sliding window itself.
 
@@ -509,22 +504,27 @@ Measured engine start of Gemma 4 on a `trn2.3xlarge` with vLLM Neuron 0.32:
 
 ## Compatibility Matrix
 
-| Model / instance | SDK 2.34 (vLLM Neuron 0.32.0.1.3.0) | SDK 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| Model / instance | SDK 2.34 (vLLM Neuron 0.32.0.1.3.0): what was tested | SDK 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
 | ---------------- | ----------------------------------- | ------------------------------- | ---------------- |
-| Gemma 4 31B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Working (original contrib; not re-tested with the changes listed under Attribution) | Not tested |
-| Gemma 3 12B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 3 4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 3 27B (head_dim 128, PyTorch attention), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (decode MLP uses a traceable PyTorch GELU: hidden size 1152 is outside the NKI MLP kernel tiling) | Not tested | Not tested |
-| Gemma 4 31B, Trn2 (`trn2.48xlarge`, TP=16 / TP=32, LNC=2) | Working (prefill kernel; prompts up to 63k tokens) | Not tested | Not tested |
-| Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working (before the prefill kernel; not re-tested with it) | Not tested | Not tested |
-| Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not tested | Not tested |
-| Gemma 4 E4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 E2B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 26B-A4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working (strict accuracy gate on chat-templated prompts, see [Accuracy](#gemma-4-26b-a4b-accuracy)) | Not supported | Not supported |
-| Gemma 4 E4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 E2B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working | Not supported | Not supported |
-| Gemma 4 26B-A4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working (teacher-forced gate, BF16 expert sum; strict gate run on Trn2) | Not supported | Not supported |
+| Gemma 4 31B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model.py`); HF argmax gate and serving check with the prefill kernel | Working (original contrib, PyTorch attention; not re-tested with the later changes) | Not tested |
+| Gemma 4 31B, Trn2 (`trn2.48xlarge`, TP=16 / TP=32, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model.py`, `GEMMA4_TEST_TP=16` and `32`: DCP, fused QKV, KV split, and at TP=32 the 2.31 MLP on); serving check up to 63k-token prompts | Not tested | Not tested |
+| Gemma 4 E4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model.py`); HF argmax gate and serving check with the prefill kernel | Not supported | Not supported |
+| Gemma 4 E2B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model.py`); HF argmax gate and serving check with the prefill kernel | Not supported | Not supported |
+| Gemma 4 26B-A4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model_gemma4_moe.py`); strict HF gate on chat-templated prompts with the prefill kernel, see [Accuracy](#gemma-4-26b-a4b-accuracy) | Not supported | Not supported |
+| Gemma 3 12B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (`test_model_gemma3.py`); HF argmax gate and serving check with the prefill kernel | Not tested | Not tested |
+| Gemma 3 4B, Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: HF argmax gate and serving check with the prefill kernel at `840c579` (no integration file; the later default changes act at TP >= 8 only, so the TP=4 code path is the current one) | Not tested | Not tested |
+| Gemma 3 27B (head_dim 128), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: as Gemma 3 4B (prefill kernel at head_dim 128; decode in PyTorch) | Not tested | Not tested |
+| Gemma 3 1B (`--hf-overrides`), Trn2 (`trn2.3xlarge`, TP=4, LNC=2) | Working: as Gemma 3 4B (decode MLP uses a traceable PyTorch GELU: hidden size 1152 is outside the NKI MLP kernel tiling) | Not tested | Not tested |
+| Gemma 4 31B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (SDK 2.34 DLC) (`test_model.py`); the HF argmax gate on Trn3 predates the prefill kernel (PyTorch prefill, code of #304) | Not tested | Not tested |
+| Gemma 4 E4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (SDK 2.34 DLC) (`test_model.py`); HF argmax gate predates the prefill kernel (PyTorch prefill, code at `241688b`) | Not supported | Not supported |
+| Gemma 4 E2B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (SDK 2.34 DLC) (`test_model.py`); HF argmax gate predates the prefill kernel (PyTorch prefill, code at `241688b`) | Not supported | Not supported |
+| Gemma 4 26B-A4B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (SDK 2.34 DLC) (`test_model_gemma4_moe.py`, including the 12 recorded greedy tokens); teacher-forced gate predates the prefill kernel and the float32 expert sum (PyTorch prefill, code at `241688b`); strict gate run on Trn2 | Not supported | Not supported |
+| Gemma 3 12B, Trn3 (`trn3-dev1.48xlarge`, one device, TP=4, LNC=2) | Working: integration tests pass at the PR head with the current defaults (SDK 2.34 DLC) (`test_model_gemma3.py`); HF argmax gate predates the prefill kernel (PyTorch prefill, code of #304) | Not tested | Not tested |
+
+"Current defaults" means the defaults of this PR head: prefill attention through `attention_cte` (`GEMMA4_PREFILL_KERNEL=1`),
+head_dim 256 NKI decode attention (`GEMMA4_D256_DECODE=1`), the MoE kernels with the float32 expert sum on 26B-A4B, and at
+TP >= 8 the fused prefill QKV, the LNC-split KV kernels and global-layer DCP (`auto`; at TP=4 these are off or D=1, the stock
+path). The integration-test commands and durations are under [Integration tests](#integration-tests-trn2).
 
 SDK 2.34: tested in the vLLM virtual environment of the Neuron Deep Learning AMI for SDK 2.34 as shipped (vLLM 0.32.0, vLLM Neuron
 0.32.0.1.3.0, torch 2.13.0, transformers 5.17.0, nki 0.8.0 with nki-library 2.34), with only this folder installed. The original
@@ -532,15 +532,19 @@ Gemma 4 configuration ran unchanged on 0.32; no code change was needed to move f
 
 Trn3: one device of a `trn3-dev1.48xlarge` (Trn3 UltraServer), 4 logical cores at LNC=2, TP=4, on the Neuron DLC for SDK 2.34
 (`pytorch-inference-vllm-neuronx:0.32.0.1.3.0-neuronx-py314-sdk2.34.0-ubuntu26.04`: vLLM Neuron 0.32.0.1.3.0, neuronx-cc
-2.29.16866.0, nki 0.8.0, transformers 5.17.0), with only this folder installed. The kernels compiled and ran on Trn3 unchanged.
+2.29.16866.0, nki 0.8.0, transformers 5.17.0), with only this folder installed. The kernels compiled and ran on Trn3 unchanged. At the PR head
+all three integration files pass there as one pytest session with the current defaults (see
+[Integration tests](#integration-tests-trn2)); the HF argmax gates and the timings on Trn3 were measured before the prefill
+kernel.
 
 E2B, E4B and 26B-A4B need the KV sharing, per-layer embedding and MoE code added after the SDK 2.33 release of this folder, and
 the MoE prefill kernel needs nki-library 2.34; they are not supported on 2.33.
 
 SDK 2.33: tested on the Neuron DLC `pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04` as shipped
 (vLLM 0.29.0, vLLM Neuron 0.29.0.1.2.0, transformers 5.17.0), with only this folder installed, before the NKI decode kernels and
-Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested on 0.29; on that release, set
-`GEMMA4_D256_DECODE=0` to run the configuration that was tested.
+Gemma 3 support were added, so with PyTorch attention for prefill and decode. The kernels use nki-library 2.34 and were not
+tested on 0.29; on that release, set `GEMMA4_D256_DECODE=0 GEMMA4_PREFILL_KERNEL=0` to run the configuration that was tested
+(the TP >= 8 options did not exist then; only TP=4 was tested).
 
 | Feature | Status |
 |---|---|
@@ -549,7 +553,7 @@ Gemma 3 support were added. The kernels use nki-library 2.34 and were not tested
 | Prefix caching | ✅ (the prefill-kernel timings were measured with prefix caching off) |
 | BF16 | ✅ |
 | Tensor parallelism | ✅ TP=4; Gemma 4 31B also TP=16 and TP=32 on `trn2.48xlarge` (E2B / E4B / 26B-A4B also checked at TP=2 / TP=4 on CPU) |
-| NKI prefill attention (`GEMMA4_PREFILL_KERNEL`, default on) | ✅ every model on 0.32, Trn2: Gemma 4 31B at TP=4 / 16 / 32, single-shot and segmented, prompts up to 63k tokens; E2B, E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B at TP=4, prompts up to 8k tokens (2048-token chunks); not run on Trn3 |
+| NKI prefill attention (`GEMMA4_PREFILL_KERNEL`, default on) | ✅ every model on 0.32, Trn2: Gemma 4 31B at TP=4 / 16 / 32, single-shot and segmented, prompts up to 63k tokens; E2B, E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B at TP=4, prompts up to 8k tokens (2048-token chunks); Trn3: integration tests of every file pass, accuracy gates not re-run |
 | Several sequences per server (`--max-num-seqs` 4) | ✅ outputs identical to single-request decoding (0.29) |
 | `--max-num-seqs` 8 | ✅ on 0.32 with the [throughput configuration](#throughput-configuration-gemma-4-31b) |
 | NKI decode attention, head_dim 256 layers (`GEMMA4_D256_DECODE`, default on) | ✅ Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 4B / 12B on 0.32 (Trn2; Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 12B also on Trn3); Hugging Face argmax agreement equal to the PyTorch path (see Accuracy) |
@@ -602,13 +606,14 @@ long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-to
 `trn2.48xlarge`: TP=8 (`--max-model-len 8192`, buckets [4096, 8192], 13 sequences) **425/432, max margin 0.375** (the same
 configuration without DCP: 426/432, max margin 0.375); TP=16 (`--max-model-len 16384`, 4096-token chunks) **426/432, max
 margin 0.25**. Against the run without DCP, 6 of 9 prompts generate identical tokens; the others part at near-ties. The
-7-prompt serving test, including the 16k- and 63k-token needle prompts, passed on all 21 DCP, K-only and baseline servers of the
+serving check ([`check_serving.py`](test/integration/check_serving.py), 7/7), including the 16k- and 63k-token needle prompts, passed on all 21 DCP, K-only and baseline servers of the
 measurement that started (TP=8, 16 and 32).
 
 **Prefill attention kernel, the other models** (Trn2, TP=4, `--max-model-len 16384`, `--max-num-batched-tokens 2048`, buckets
 [512, 2048], `--max-num-seqs 8`). Same chat-template gate (9 prompts, 23 to 7,067 tokens, so prompts above 2,048 tokens run the
 segmented path), Hugging Face BF16 on 32 threads, kernel on and off measured in the same session; every server also passed the
-contributor gate (capital, arithmetic, a needle at 5 / 50 / 95 % of an 8k prompt) 7/7:
+serving check ([`check_serving.py`](test/integration/check_serving.py): capital, arithmetic, a needle at 5 / 50 / 95 % of the
+prompt) 7/7:
 
 | Model | Prefill kernel on (default) | `GEMMA4_PREFILL_KERNEL=0` |
 |---|---|---|
@@ -722,9 +727,9 @@ tokens/s is the aggregate output throughput, and TPOT is the time per output tok
 ### Gemma 4 31B, vLLM Neuron 0.32 (SDK 2.34)
 
 **Prefill attention kernel (`GEMMA4_PREFILL_KERNEL=1`, default), time to first token at one client.** Chat endpoint, streaming,
-8 output tokens, 5 warm-up and 30 measured requests per cell, prefix caching off, asynchronous scheduling, one sequence. The prompt
-builder and the correctness gate (capital of France, 2 + 2, a needle at 5 / 50 / 95 % of the context) are Armin Agha-Ebrahim's
-benchmark harness; every server passed the gate 7/7. TP=4 is one `trn2.3xlarge`; TP=16 and TP=32 are 4 and 8 Trainium2 devices of a
+8 output tokens, 5 warm-up and 30 measured requests per cell, prefix caching off, asynchronous scheduling, one sequence. Every
+server passed the serving check ([`check_serving.py`](test/integration/check_serving.py): health, model listed, capital of
+France, 2 + 2, a needle at 5 / 50 / 95 % of the context) 7/7. TP=4 is one `trn2.3xlarge`; TP=16 and TP=32 are 4 and 8 Trainium2 devices of a
 `trn2.48xlarge` (LNC=2). "Before" is the same folder without the prefill kernel (PyTorch prefill attention), measured the same way
 with the largest buckets that compiled.
 
@@ -765,23 +770,22 @@ At TP=4 `GEMMA4_PREFILL_QKV=1` is 4 % slower (4k / 16k: 0.939 / 3.72 s against 0
 default at TP >= 8 only (`auto`; TP=8 measured on a `trn2.48xlarge`); `NF.o_proj` stays opt-in.
 
 **TP=16 / TP=32 prefill changes** (KV-cache kernels split across the LNC=2 cores, QKV fusion and, at TP=32, the vendored
-nki-library 2.31 MLP; see [src/README.md](src/README.md#nki-prefill-attention) for the profile), same harness, every lane on
-**one** `trn2.48xlarge`, side by side with Armin Agha-Ebrahim's implementation (its 0.21 image) on the other half of the
-instance. TTFT p50, s:
+nki-library 2.31 MLP; see [src/README.md](src/README.md#nki-prefill-attention) for the profile), same method, every lane on
+**one** `trn2.48xlarge` (other lanes compiling alongside). TTFT p50, s:
 
-| Prompt | TP=32 before | TP=32 now | contributed TP=32 | TP=16 before | TP=16 now | TP=4 before | TP=4 now |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 4,000 | 0.232 | **0.215** | 0.223 | 0.284 | **0.275** | 0.935 | 0.938 |
-| 8,000 | 0.426 | **0.399** | 0.403 | 0.543 | **0.526** | 1.962 | 1.963 |
-| 16,000 | 0.835 | **0.785** | 0.781 | 1.125 | **1.056** | 4.380 | 4.418 |
-| 32,000 | 2.165 | **2.061** | 2.088 | 3.228 | **3.162** | 13.62 | 11.0-14.2 (noisy) |
-| 63,000 | 4.321 | **4.089** | 4.166 | 7.763 | **7.757** | 28.18 | 27.3-29.3 (noisy) |
+| Prompt | TP=32 before | TP=32 now | TP=16 before | TP=16 now | TP=4 before | TP=4 now |
+|---|---:|---:|---:|---:|---:|---:|
+| 4,000 | 0.232 | **0.215** | 0.284 | **0.275** | 0.935 | 0.938 |
+| 8,000 | 0.426 | **0.399** | 0.543 | **0.526** | 1.962 | 1.963 |
+| 16,000 | 0.835 | **0.785** | 1.125 | **1.056** | 4.380 | 4.418 |
+| 32,000 | 2.165 | **2.061** | 3.228 | **3.162** | 13.62 | 11.0-14.2 (noisy) |
+| 63,000 | 4.321 | **4.089** | 7.763 | **7.757** | 28.18 | 27.3-29.3 (noisy) |
 
 TP=4 is unchanged by design (the new defaults switch on at TP >= 8; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
-long-tier rows on this shared instance are slower than the single-tenant numbers above (other lanes compiling alongside); compare
-within a column. Loaded serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per
-device) against 179 (44.8) before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax
-gate at TP=4 (minimal configuration) is 427/432 bf16, max margin 0.50 (fp32 426/432, max 0.205).
+long-tier rows on this shared instance are slower than the single-tenant numbers above; compare within a column. Loaded
+serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per device) against 179 (44.8)
+before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax gate at TP=4 (minimal
+configuration) is 427/432 bf16, max margin 0.50 (fp32 426/432, max 0.205).
 
 **Minimal configuration**, PyTorch attention (`GEMMA4_D256_DECODE=0`) against the default head_dim 256 NKI decode (these decode
 rows predate the prefill kernel; TTFT here is the earlier PyTorch prefill):
@@ -935,8 +939,8 @@ until the output rate stopped rising (every row reached the plateau at the 8-seq
   new requests take less time from the running decodes).
 - Gemma 3 27B (head_dim 128) gains about 14 % TTFT: at head_dim 128 the PyTorch prefill is not the bottleneck it is at 256 / 512.
 - These timings were measured before the live-block fix of the prior gather. The fix changes which blocks are read, not how many;
-  re-measured after it: E4B 8k TTFT 0.336 s (0.337 s before), 26B-A4B TTFT 0.220 / 0.443 / 0.876 s (1k / 4k / 8k) and peak 149 tok/s (unchanged), contributor gate 7/7.
-- Not measured: prompts above 8k tokens and larger prefill buckets for these models, Trn3.
+  re-measured after it: E4B 8k TTFT 0.336 s (0.337 s before), 26B-A4B TTFT 0.220 / 0.443 / 0.876 s (1k / 4k / 8k) and peak 149 tok/s (unchanged), serving check 7/7.
+- Not measured: prompts above 8k tokens and larger prefill buckets for these models, Trn3 timings.
 
 ### Gemma 4 31B, vLLM Neuron 0.29 (SDK 2.33), original contrib
 
@@ -1035,11 +1039,47 @@ pip install -e contrib/models/gemma4
 
 ### CPU tests (no Neuron hardware)
 
-Unit tests in vLLM Neuron CPU mode (the NKI simulator covers the KV-cache kernels; needs vLLM and vLLM Neuron installed):
+Every file under `test/unit/`, what it needs and how to run it. "vLLM CPU mode" files need vLLM and vLLM Neuron installed
+(`VLLM_NEURON_CPU_MODE=1`); "simulator" files need `nki` / `nkilib` 2.34 and `NKI_SIMULATOR=1` and skip without it; files run
+with `--noconftest` need neither vLLM nor Neuron hardware. Run from the repository root:
+
+| File | Needs | Command |
+|---|---|---|
+| `test_config_and_registration.py` | vLLM CPU mode | `VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_config_and_registration.py -v` |
+| `test_gemma3_cpu.py` | torch, transformers | `pytest --noconftest contrib/models/gemma4/test/unit/test_gemma3_cpu.py -v` |
+| `test_variants_and_mlp_cpu.py` | torch, transformers | `pytest --noconftest contrib/models/gemma4/test/unit/test_variants_and_mlp_cpu.py -v` |
+| `test_dma_descriptor_guard.py` | torch | `pytest --noconftest contrib/models/gemma4/test/unit/test_dma_descriptor_guard.py -v` |
+| `test_global_dcp_cpu.py` | torch | `pytest --noconftest contrib/models/gemma4/test/unit/test_global_dcp_cpu.py -v` |
+| `test_global_dcp_engine_cpu.py` | vLLM CPU mode (starts TP=2 / TP=4 engines) | `VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_global_dcp_engine_cpu.py -v` |
+| `test_e_variants_model_cpu.py` | vLLM CPU mode (+ simulator for the kernel cases) | `VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/test_e_variants_model_cpu.py -v` |
+| `test_moe_model_cpu.py` | vLLM CPU mode (+ simulator for the kernel cases) | `VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/test_moe_model_cpu.py -v` |
+| `test_kv_write_kernel.py` | vLLM CPU mode + simulator | `VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/test_kv_write_kernel.py -v` |
+| `test_kv_kernels_lnc2_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_kv_kernels_lnc2_sim.py -v` |
+| `test_prefill_attention_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_prefill_attention_sim.py -v` |
+| `test_mlp_cte_231_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_mlp_cte_231_sim.py -v` |
+| `test_swa_decode_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_swa_decode_sim.py -v` |
+| `test_global_d512_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_global_d512_sim.py -v` |
+| `test_d256_kernels_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_d256_kernels_sim.py -v` |
+| `test_e_variants_decode_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_e_variants_decode_sim.py -v` |
+| `test_moe_kernels_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_kernels_sim.py -v` |
+
+All of them in vLLM CPU mode (the simulator files run too; the engine and simulator files take several minutes):
 
 ```bash
 VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -v
 ```
+
+The three files added with the prefill kernel and the TP=16 / TP=32 work:
+
+- `test_prefill_attention_sim.py`: `attention_cte` prefill (`src/kernels/prefill_attention.py`) at one TP=4 rank of every
+  checkpoint (31B sliding head_dim 256 with 8 / 4 heads, global head_dim 512 with 8 / 1; E2B / E4B window 512; Gemma 3 1B, 4B /
+  12B, 27B head_dim 128 with the Gemma 3 scale) against the model's PyTorch prefill: single-shot at LNC 1 and 2, segmented chunks
+  with priors of 512 to 8,192 tokens gathered from permuted, poisoned blocks, trailing-window against whole-row gather, only live
+  blocks gathered, and negative controls (no window, prior length off by one block, scale 1.0 on Gemma 3).
+- `test_kv_kernels_lnc2_sim.py`: the KV-cache write and gather kernels (`src/kv_write.py`) at LNC 1 and 2, with and without the
+  split of the 128-row tiles across the two cores (`GEMMA4_KV_LNC_SPLIT`), against NumPy: every row moved exactly once.
+- `test_mlp_cte_231_sim.py`: the vendored nki-library 2.31 CTE MLP (`src/kernels/mlp_cte_231.py`) at the 31B per-rank widths
+  (I 672 = TP=32, 1344 = TP=16) against the installed 2.34 `mlp` kernel and a float32 NumPy GeGLU with the fused RMS pre-norm.
 
 The Gemma 3 parity and config tests and the DMA-descriptor guard tests need only torch and transformers (no vLLM). The Gemma 3
 tests compare a small random Gemma 3 against the Hugging Face model in float32 (prefill logits and one decode step on a
@@ -1126,38 +1166,66 @@ NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_ker
 
 ### Integration tests (Trn2)
 
-The integration tests serve the checkpoint on a `trn2.3xlarge` with the default flags and skip on machines without Neuron devices.
-Gemma 4 (minimal configuration): a factual answer, arithmetic, greedy determinism, a long prompt, and strict JSON output:
+The integration tests serve the real checkpoints with the default flags and skip on machines without Neuron devices. Each
+fixture shuts its engine down when its file (or variant) is done, so the files run as one pytest session on one chip.
+
+- `test_model.py`: Gemma 4 31B, E4B and E2B, each with its serving configuration above (31B: the minimal configuration; E2B /
+  E4B: the [E2B / E4B](#gemma-4-e2b--e4b) configuration). A factual answer, arithmetic, greedy determinism, a ~6.4k-token
+  prompt in several prefill segments, a ~6.4k-token prompt whose answer lies before the sliding window, and strict JSON
+  output. `GEMMA4_TEST_MODELS` (default `31b`) selects the variants; `GEMMA4_MODEL_PATH`, `GEMMA4_E4B_MODEL_PATH` and
+  `GEMMA4_E2B_MODEL_PATH` point at local copies. `GEMMA4_TEST_TP` (default 4) runs 31B at TP=16 or TP=32 on a `trn2.48xlarge`
+  with 4096-token prefill chunks and `--max-model-len 16384` (gmu 0.90), the TP >= 8 defaults on (DCP, fused QKV, KV split,
+  and at TP=32 the 2.31 MLP).
+- `test_model_gemma3.py`: Gemma 3 12B (the Gemma 3 configuration above; `GEMMA3_MODEL_PATH`, the checkpoint is gated): a
+  factual answer, arithmetic, greedy determinism, a ~3.5k-token prompt whose answer lies before the 1024-token window, and an
+  odd batch of 3 requests that must equal each request decoded alone.
+- `test_model_gemma4_moe.py`: Gemma 4 26B-A4B (the 26B-A4B recipe above; `GEMMA4_MOE_MODEL_PATH`): a factual answer,
+  arithmetic, greedy determinism, a ~3k-token prompt across the window, and the first 12 greedy tokens of three
+  chat-templated prompts of the accuracy gate against tokens recorded on Trn2.
+
+One `trn2.3xlarge`, all three files in one session:
 
 ```bash
-NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 pytest contrib/models/gemma4/test/integration/test_model.py \
-    -v -s --timeout=7200
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 GEMMA4_TEST_MODELS=31b,e4b,e2b \
+    pytest contrib/models/gemma4/test/integration/test_model.py \
+           contrib/models/gemma4/test/integration/test_model_gemma3.py \
+           contrib/models/gemma4/test/integration/test_model_gemma4_moe.py -v -s --timeout=7200
 ```
 
-Gemma 3 12B (the Gemma 3 configuration above; set `GEMMA3_MODEL_PATH` to a local copy or log in to the Hub first, the
-checkpoint is gated): a factual answer, arithmetic, greedy determinism, a ~3.5k-token prompt whose answer lies before the 1024-token
-window, and an odd batch of 3 requests that must equal each request decoded alone:
+Gemma 4 31B at TP=16 and TP=32 on a `trn2.48xlarge` (two sessions can run side by side on disjoint cores):
 
 ```bash
-NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
-    pytest contrib/models/gemma4/test/integration/test_model_gemma3.py -v -s --timeout=7200
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 NEURON_VISIBLE_DEVICES=0-15 GEMMA4_TEST_TP=16 \
+    pytest contrib/models/gemma4/test/integration/test_model.py -v -s --timeout=7200
+NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 NEURON_VISIBLE_DEVICES=32-63 GEMMA4_TEST_TP=32 \
+    pytest contrib/models/gemma4/test/integration/test_model.py -v -s --timeout=7200
 ```
 
-Gemma 4 26B-A4B (the 26B-A4B recipe above; `GEMMA4_MOE_MODEL_PATH`, default `google/gemma-4-26B-A4B-it`): a factual answer,
-arithmetic, greedy determinism, a ~3k-token prompt across the window, and the first 12 greedy tokens of three chat-templated
-prompts of the accuracy gate against the tokens recorded on Trn2:
+Set `GEMMA4_D256_DECODE=0` / `GEMMA4_PREFILL_KERNEL=0` (and a fresh `VLLM_CACHE_ROOT`) to run these files on the PyTorch
+attention paths.
+
+Results at the PR head (SDK 2.34 DLAMI vLLM environment: vLLM 0.32.0, vLLM Neuron 0.32.0.1.3.0, neuronx-cc 2.29.16866.0,
+nki 0.8.0, pytest 9.2.0; cold compile cache; wall time including compilation):
+
+| Instance | Session | Result | Wall time (per file / variant) |
+|---|---|---|---|
+| `trn2.3xlarge` (TP=4) | `test_model.py` (31B, E4B, E2B) + `test_model_gemma3.py` + `test_model_gemma4_moe.py`, one session | **28 passed** | 2,135 s (31B 664 s, E4B 320 s, E2B 242 s, Gemma 3 12B 429 s, 26B-A4B 479 s) |
+| `trn2.48xlarge`, cores 0-15 (TP=16, DCP D=4) | `GEMMA4_TEST_TP=16 test_model.py` | **6 passed** | 497 s |
+| `trn2.48xlarge`, cores 32-63 (TP=32, DCP D=8) | `GEMMA4_TEST_TP=32 test_model.py` | **6 passed** | 491 s |
+| `trn3-dev1.48xlarge`, one device (TP=4), SDK 2.34 DLC | the `trn2.3xlarge` session, unchanged | **28 passed** | 2,538 s (31B 738 s, E4B 364 s, E2B 273 s, Gemma 3 12B 514 s, 26B-A4B 648 s) |
+
+The expected tokens of `test_model_gemma4_moe.py` were recorded on Trn2 before the prefill kernel became the default; they
+did not change with it. Every 26B-A4B greedy dump of the kernel-on gate runs (10 servers, 2048- and 512-token chunks) starts
+with the same 12 tokens on those three prompts, and the HF argmax gate of that configuration is 426/432 (see
+[Accuracy](#gemma-4-26b-a4b-accuracy)).
+
+**Serving check.** [`test/integration/check_serving.py`](test/integration/check_serving.py) checks a running server (standard
+library only): `/health`, the model listed, the capital of France, 2 + 2, and a passcode at 5 / 50 / 95 % of a prompt of about
+`--context` tokens, all greedy through `/v1/chat/completions`. It prints one line per check and `RESULT 7/7 passed`:
 
 ```bash
-NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
-    pytest contrib/models/gemma4/test/integration/test_model_gemma4_moe.py -v -s --timeout=7200
+python contrib/models/gemma4/test/integration/check_serving.py --url http://127.0.0.1:8000 --model gemma4 --context 16000
 ```
-
-Set `GEMMA4_D256_DECODE=0` (and a fresh `VLLM_CACHE_ROOT`) to run these files on the PyTorch attention path.
-
-`test_model.py` reads the checkpoint from `GEMMA4_MODEL_PATH` (default `google/gemma-4-31B-it`). E2B and E4B were validated on
-hardware with the serving configurations above and the Hugging Face comparison under [Accuracy](#accuracy), not with this
-file. The expected tokens of `test_model_gemma4_moe.py` come from the 26B-A4B gate run on Trn2; the file itself has not been run
-as a pytest session on hardware yet.
 
 ## TODO
 
@@ -1169,7 +1237,8 @@ as a pytest session on hardware yet.
     at TP=4 the split measured 7 % slower TTFT, cause not yet profiled);
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
-- Prefill kernel on Trn3, and at prompts above 8k tokens for the models other than 31B.
+- Prefill kernel on Trn3: HF argmax gates and timings (the integration tests pass), and prompts above 8k tokens for the models other
+  than 31B.
 - Global-layer DCP / K-only: an NKI decode kernel that reads the owned rows and applies RoPE to a K-only cache on read (today the
   PyTorch decode path; the K-only read cost is why it is opt-in); validate DCP on 26B-A4B (`GEMMA4_GLOBAL_DCP_MOE=1`) on hardware;
   a segmented prefill that merges per-rank partial attention instead of all-gathering the prior (smaller transient at 56K+).
@@ -1184,5 +1253,5 @@ as a pytest session on hardware yet.
 - Drop the vendored `moe_cte` copy once a released nki-library handles GELU in `moe_cte` (see `src/kernels/README.md`).
 - Drop the vendored nki-library 2.31 CTE MLP (`src/kernels/nkilib_mlp_cte_231/`) once the installed CTE MLP is as fast at
   small per-rank widths (TP=32: weight loads on the Sync queue, see `src/README.md`).
-- Remaining TP=32 per-layer gap to the contributed version's graph: sliding attention block 3.22 vs 3.01 ms, MLP 4.05 vs
-  3.85 ms at 16k tokens.
+- TP=32 prefill per layer at 16k tokens (sliding attention block 3.23 ms, MLP 4.05 ms): profile the remaining DMA-queue
+  time of the sliding block and the MLP weight loads.

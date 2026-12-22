@@ -14,6 +14,7 @@ alone).
 The checkpoint is gated on the Hugging Face Hub; set ``GEMMA3_MODEL_PATH`` to a local copy or log in first.
 """
 
+import gc
 import glob
 import os
 
@@ -30,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 def llm():
     from vllm import LLM
 
-    return LLM(
+    engine = LLM(
         model=MODEL_PATH,
         tensor_parallel_size=4,
         max_model_len=8192,
@@ -48,6 +49,12 @@ def llm():
             }
         },
     )
+    yield engine
+    # The NeuronCores stay held until the engine processes exit; shut them down so that another test module can
+    # start its engine in the same pytest session.
+    engine.llm_engine.engine_core.shutdown()
+    del engine
+    gc.collect()
 
 
 def _chat(llm, prompts, max_tokens=64):
