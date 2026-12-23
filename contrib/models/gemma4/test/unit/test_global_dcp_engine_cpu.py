@@ -143,6 +143,11 @@ def _serve(ckpt, name, tp, env):
         os.pathsep
     )
     e["VLLM_NEURON_CPU_MODE"] = "1"
+    # The engine runs float32 and is held to 2e-4 of HF float32. Under NKI_SIMULATOR=1 the plugin's NKI MLP kernel
+    # takes the MLP at bf16 precision (22/24 greedy, 0.32 worst logprob delta, against 24/24 and 3e-5 with that kernel
+    # off), which would also hide the negative control. The kernels have their own simulator tests; this one checks
+    # the DCP / K-only math, so its engines always take the PyTorch paths.
+    e.pop("NKI_SIMULATOR", None)
     e.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
     with open(log, "w") as fh:
         r = subprocess.run(
