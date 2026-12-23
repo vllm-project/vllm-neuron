@@ -21,7 +21,8 @@ row) skips that expert's weight loads (``oob_mode=skip``); the row's output is t
 
 fp8 experts: ``gate_up`` / ``down`` are ``float8_e4m3fn`` codes with ``gu_scale [E, 1, 2 I_r]`` (one scale per
 gate/up output column) and ``dn_scale [E, I_r, 1]`` (one scale per down input row), both bf16. The weight DMAs move
-the codes (half the bytes of bf16), the codes are widened to bf16 in SBUF, and the scales never touch the weights:
+the codes (half the bytes of bf16), the matmuls take the codes as their moving tile, and the scales never touch the
+weights:
 
     gu = (x[t] @ codes_gu[e]) * gu_scale[e]                 # per-column scale on the [1, 2 I_r] PSUM result
     a  = r * dn_scale[e] * act(gu)                          # down's per-row scale folds into the activation
@@ -32,7 +33,12 @@ from __future__ import annotations
 
 import torch
 
+import os
+
 GATE_CAP, UP_CAP = 4.0, 25.0
+# fp8 experts: the e4m3 codes go to the tensor engine as the moving tile (bf16 stationary), with no bf16 copy in SBUF.
+# Measured 31.0 against 31.9 ms a token (1 client) for widening first; INKLING2_FP8_DIRECT=0 widens.
+FP8_DIRECT = os.environ.get("INKLING2_FP8_DIRECT", "1") != "0"
 P = 128
 N_TILE = 512          # PSUM bank: 512 fp32 a partition
 ROW = 32              # PSUM partition of token t: t * ROW (matmul column tiling of 32)
@@ -71,9 +77,12 @@ try:
         # weight landing buffers in the stored dtype (e4m3 codes for fp8), and bf16 working copies for the matmuls
         wgu = [nl.ndarray((P, H1 * I2), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(RING)]
         wd = [[nl.ndarray((P, H), dtype=down.dtype, buffer=nl.sbuf) for _ in i_parts] for _ in range(RING)]
-        if fp8:
+        if fp8 and FP8_DIRECT:
+            wgu_b, wd_b = wgu, wd
+        if fp8 and not FP8_DIRECT:
             wgu_b = [nl.ndarray((P, H1 * I2), dtype=x.dtype, buffer=nl.sbuf) for _ in range(RING)]
             wd_b = [[nl.ndarray((P, H), dtype=x.dtype, buffer=nl.sbuf) for _ in i_parts] for _ in range(RING)]
+        if fp8:
             gs_r = [nl.ndarray((1, I2), dtype=gu_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
             ds_r = [[nl.ndarray((P, 1), dtype=dn_scale.dtype, buffer=nl.sbuf) for _ in i_parts] for _ in range(RING)]
         else:
@@ -110,10 +119,11 @@ try:
                     for pi, (s, sz) in enumerate(i_parts):
                         nisa.dma_copy(dst=ds_r[slot][pi][0:sz, :], src=ds_e[s:s + sz, :],
                                       dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
-                    # e4m3 -> bf16 in SBUF (the HBM read stayed at 1 byte a weight)
-                    nisa.tensor_copy(dst=wgu_b[slot], src=wgu[slot])
-                    for pi, (s, sz) in enumerate(i_parts):
-                        nisa.tensor_copy(dst=wd_b[slot][pi][0:sz, :], src=wd[slot][pi][0:sz, :])
+                    if not FP8_DIRECT:
+                        # e4m3 -> bf16 in SBUF (the HBM read stayed at 1 byte a weight)
+                        nisa.tensor_copy(dst=wgu_b[slot], src=wgu[slot])
+                        for pi, (s, sz) in enumerate(i_parts):
+                            nisa.tensor_copy(dst=wd_b[slot][pi][0:sz, :], src=wd[slot][pi][0:sz, :])
 
                 # gate / up of this token: [1, 2I] in PSUM, accumulated over the H1 hidden blocks
                 gu_ps = nl.ndarray((1, I2), dtype=nl.float32, buffer=nl.psum)

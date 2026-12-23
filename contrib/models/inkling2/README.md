@@ -104,8 +104,9 @@ for a larger KV pool. The scales never touch the weights:
 - down has one scale per input row, folded into the activation together with the routing weight (`(a * s) @ codes
   = a @ (s * codes)`), so the token's 8 experts still sum in one PSUM accumulator.
 
-So the decode kernel moves the e4m3 codes (one byte a weight) and widens them in SBUF; no bf16 copy of the experts
-is ever formed. The codes are kept within +-240, where `float8_e4m3fn` and the IEEE e4m3 encoding that trn2 reads
+So the decode kernel moves the e4m3 codes (one byte a weight) and feeds them to the tensor engine as they are (bf16
+activations, e4m3 weights); no bf16 copy of the experts is formed. `INKLING2_FP8_DIRECT=0` widens the codes to bf16
+in SBUF first (0.9 ms a token slower). The codes are kept within +-240, where `float8_e4m3fn` and the IEEE e4m3 encoding that trn2 reads
 are the same bits. Decode buckets above 2 rows run the kernel in 2-row chunks (one kernel shape).
 
 `hybrid`, `--block-size 256`, same benchmark as above:
@@ -113,7 +114,7 @@ are the same bits. Decode buckets above 2 rows run the kernel in 2-row chunks (o
 | experts | `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` | KV pool | TPOT, 1 / 2 / 8 clients | output tokens/s, 8 clients | GSM8K-100 |
 |---|---|---|---|---|---|
 | bf16 | 0.10 | 38,400 tokens | 30.6 / 30.6 / 82.8 ms | 91.5 | 0.940 |
-| fp8 | 0.20 | 77,056 tokens | 31.9 / 32.0 / 85.9 ms | 88.3 | 0.920 |
+| fp8 | 0.20 | 77,056 tokens | 31.0 / 31.7 / 83.8 ms | 90.4 | 0.920 |
 
 The fp8 MoE output has a cosine of 0.9991 to 0.9992 to the bf16 MoE on every layer of the checkpoint. The two
 GSM8K questions are inside the spread of greedy runs (the bf16 `sliding` run also scored 0.920); the greedy goldens
