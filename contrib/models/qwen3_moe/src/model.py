@@ -856,13 +856,23 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self, hidden_states: torch.Tensor, gamma: torch.Tensor
     ) -> torch.Tensor:
         """Decode: fused RMSNorm + router + experts kernel, then all-reduce."""
+        # Without EP, read only the routed experts while the batch touches fewer
+        # expert slots than there are local experts (as GPT-OSS does). EP keeps
+        # the all-expert kernel, which needs rank_id to mask non-local experts.
+        total_tokens = hidden_states.shape[0]
+        use_all_experts = (
+            self.ep_degree > 1
+            or total_tokens * self.num_experts_per_token / self.num_local_experts >= 1.0
+        )
         output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
             gamma=gamma.unsqueeze(0).to(torch.float32),
             router_weights=self.router_weight.T,
             expert_gate_up_weights=self._gate_up_4d(),
             expert_down_weights=self.down_proj_weight,
-            rank_id=self._ep_rank_tensor(hidden_states.device),
+            rank_id=(
+                self._ep_rank_tensor(hidden_states.device) if use_all_experts else None
+            ),
             top_k=self.num_experts_per_token,
             eps=self.rms_norm_eps,
             # <-- MODEL-SPECIFIC: softmax over all experts, then top-k, then renorm
@@ -872,7 +882,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
             hidden_act_fn=ActFnType.SiLU,
             router_mm_dtype=nl.bfloat16,
-            is_all_expert=True,
+            is_all_expert=use_all_experts,
             skip_router_logits=True,
         )
         output = output.reshape(hidden_states.shape)
