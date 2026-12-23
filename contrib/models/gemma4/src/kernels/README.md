@@ -7,6 +7,7 @@
 | `nkilib_d256/attention_block_tkg.py` | Patched copy of nkilib `experimental/transformer/attention_block_tkg.py` |
 | `nkilib_d256/attention_tkg.py` | Patched copy of nkilib `core/attention/attention_tkg.py` |
 | `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
+| `nkilib_g4_kt/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (partitioned K load by one indirect DMA transpose); only the sliding-window path with `GEMMA4_SWA_KT=1`/`all` calls it |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
 | `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Nothing vendored. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). |
 | `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers) from aws-neuron/nki-library tag `2.31` (see Provenance), directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
@@ -28,6 +29,7 @@ must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry 
 | `GEMMA4_D256_DECODE` | `1` | `1`: the sliding-window layers (head_dim 256; Gemma 3: every head_dim 256 layer) run decode attention through `swa_decode.py`. `0`: PyTorch path. Global layers (512): see `GEMMA4_D512_DECODE` below. |
 | `GEMMA4_D256_KERNEL` | `gemma4` | `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nkilib 2.34. `vendored`: `nkilib_d256/attention_tkg.py`. |
 | `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the gemma4 kernel: `auto` follows `partitioned_kv_load_recommended` (on at >= 4 folded batches per core), `0`/`1` force it. |
+| `GEMMA4_SWA_KT` | `0` | Sliding-window layers, gemma4 kernel: `1` runs `nkilib_g4_kt/attention_tkg.py` wherever the partitioned K load is planned; it gathers each chunk of cache blocks with one indirect DMA transpose instead of one PE transpose and one PSUM copy per block position and d-tile (the 1152-token frame resizes the block to 1, so the stock path issues 64 transposes and 64 copies per folded batch per layer). `all` also requests the partitioned load in every bucket that allows it. Same result bit for bit in the simulator; the cache layout, KV write and prefill gather are unchanged. Simulator-validated only. |
 
 - Only attention moves to the kernel. QKV projection, QK-norm, the scale-free V-norm and RoPE stay in torch, and the cache
   write stays `kv_write.write_kv` (the attention kernel does not write the cache). The fused `attention_block_tkg` is not
@@ -112,7 +114,7 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   SDK 2.34. md5 of the unmodified 2.34 files (they equal the installed copies):
   - `core/attention/attention_tkg.py`: `ed3750d26448c5e7951b67d65ad459be`
   - `experimental/transformer/attention_block_tkg.py`: `4f2dd863dd190296caa48873cc315ca7`
-  - `models/gemma4/attention/attention_tkg.py`: `22a334797d29ca161e7b2c561ad05cd0` (base of `nkilib_g4_d512/`)
+  - `models/gemma4/attention/attention_tkg.py`: `22a334797d29ca161e7b2c561ad05cd0` (base of `nkilib_g4_d512/` and `nkilib_g4_kt/`)
 - Patches: branch `gemma3-trn2-perf-2.34` of `github.com/jimburtoft/nki-library`, rebased from `gemma3-trn2-perf-2.33`. Its
   `GEMMA3_TRN2_PATCHES.md` describes them:
   1. `attention_block_tkg`: in-kernel output projection for `d_head = n * 128`. Marker: `SUPPORTS_D256_OUT_PROJ`.
@@ -126,6 +128,10 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
      2.34 takes the append path.
   5. `nkilib_g4_d512/attention_tkg.py` (not on the branch; marker `gemma4 contrib patch`): `_compute_pv_matmul_and_store` caps
      `V_CAP` at `64 KiB / (d_head x dtype bytes)` rows.
+  6. `nkilib_g4_kt/attention_tkg.py` (not on the branch; marker `gemma4 contrib patch`): with `partitioned_kv_load` on a 2-byte
+     cache, `_load_k_prior_partitioned` issues one indirect `dma_transpose` per chunk of caller blocks (each block viewed as
+     `block_len * n_d_tiles` rows of 128), then `n_d_tiles x resized_block_len` strided copies into the stock `k_sb` ordering.
+     `_load_partitioned_k_blk_table` adds a uint32 index copy (-1 -> block 0, masked; rows padded to a multiple of 16).
 - Vendoring edits (the only differences from the branch files):
   - a provenance header;
   - relative imports rewritten to absolute `nkilib.*`, except that `attention_block_tkg` imports `attention_tkg` from the

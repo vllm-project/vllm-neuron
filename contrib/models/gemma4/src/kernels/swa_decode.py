@@ -14,6 +14,12 @@ Kernel (``GEMMA4_D256_KERNEL``):
   of that frame. It takes the tail-overwrite path for the active token (see "Frame" below).
 - ``vendored``: the patched copy in ``nkilib_d256/attention_tkg.py`` (grouped active-token stitch for d > 128).
 
+K load (``GEMMA4_SWA_KT``, sliding-window layers with the gemma4 kernel only): ``0`` (default) keeps the installed kernel.
+``1`` runs the patched copy in ``nkilib_g4_kt/attention_tkg.py`` wherever the partitioned K load is planned
+(``GEMMA4_D256_PKV``): each chunk of cache blocks is gathered with one indirect DMA transpose instead of one PE transpose
+and one PSUM copy per block position and d-tile. ``all`` also turns the partitioned load on for every bucket that allows it.
+The cache layout does not change, so the KV write, the prefill prior gather and the other layers are unaffected.
+
 Reads: the kernel gets the flat KV tensor of the shared buffer (read only, the same object ``write_kv`` writes)
 and views it in-kernel as the K and V block pools ``[n_blocks * kv_heads, block_len, d]``. The per-head block
 table is copied through the kernel OR-ed with ``after & 0``, where ``after`` is the token from ``write_kv``, so
@@ -67,11 +73,17 @@ try:  # nkilib >= 2.34
         attention_tkg as _gemma4_d512_attention_tkg,
     )
 
+    # head_dim <= 256 with GEMMA4_SWA_KT: patched copy whose partitioned K load uses one DMA transpose per chunk.
+    from .nkilib_g4_kt.attention_tkg import (
+        attention_tkg as _gemma4_kt_attention_tkg,
+    )
+
     HAS_GEMMA4_KERNEL = True
 except ImportError:  # pragma: no cover - older nkilib
     _g4_utils = None
     _gemma4_attention_tkg = None
     _gemma4_d512_attention_tkg = None
+    _gemma4_kt_attention_tkg = None
     HAS_GEMMA4_KERNEL = False
 
 __all__ = [
@@ -83,6 +95,7 @@ __all__ = [
     "dma_elem_plan",
     "env_global_shard",
     "env_kernel_choice",
+    "env_swa_kt",
     "grouped_decode_attention_torch",
     "plan_frame",
     "swa_decode_attention",
@@ -142,6 +155,19 @@ def _env_pkv() -> str:
     if v not in ("auto", "0", "1"):
         raise ValueError(f"GEMMA4_D256_PKV must be auto, 0 or 1, got {v!r}")
     return v
+
+
+def env_swa_kt() -> str:
+    """DMA-transpose K load of the sliding-window kernel (``GEMMA4_SWA_KT``): ``0`` (default), ``1`` or ``all``."""
+    v = os.environ.get("GEMMA4_SWA_KT", "0").strip().lower()
+    if v not in ("0", "1", "all"):
+        raise ValueError(f"GEMMA4_SWA_KT must be 0, 1 or all, got {v!r}")
+    return v
+
+
+def _kt_pkv(pkv: str, kt: str) -> str:
+    """``GEMMA4_SWA_KT=all`` with ``GEMMA4_D256_PKV=auto``: request the partitioned load wherever it is legal."""
+    return "1" if kt == "all" and pkv == "auto" else pkv
 
 
 @functools.lru_cache(maxsize=None)
@@ -512,10 +538,19 @@ def swa_decode_kernel_fits(
     kernel: Optional[str] = None,
     pkv: Optional[str] = None,
     shard: str = "batch",
+    kt: str = "0",
 ) -> bool:
-    """``dma_descriptors_fit`` from the step's shapes (same arguments as ``swa_decode_attention``)."""
+    """``dma_descriptors_fit`` from the step's shapes (same arguments as ``swa_decode_attention``).
+
+    With ``kt`` the K gather is a DMA transpose of d_tile-wide rows, smaller than the partitioned gather this models,
+    so the check stays conservative.
+    """
     _, kv_heads, block_len, d = kv_dims
     B, M = block_table_shape
+    kernel = kernel or env_kernel_choice()
+    pkv = pkv if pkv is not None else _env_pkv()
+    if kt != "0" and kernel == "gemma4" and int(d) <= 256:
+        pkv = _kt_pkv(pkv, kt)
     return dma_descriptors_fit(
         int(M),
         int(block_len),
@@ -523,8 +558,8 @@ def swa_decode_kernel_fits(
         int(q_heads) // int(kv_heads),
         int(tokens) // int(B),
         int(lnc),
-        kernel or env_kernel_choice(),
-        pkv if pkv is not None else _env_pkv(),
+        kernel,
+        pkv,
         shard,
         int(d),
     )
@@ -589,6 +624,7 @@ def swa_decode_attention_kernel(
     batch_shard_sprior_max: int,
     partitioned_kv_load: bool,
     start_pos_ids=None,
+    k_dma_transpose: bool = False,
 ):
     """Decode attention over the paged cache for precomputed (normed, RoPE-applied) Q/K/V. No cache write.
 
@@ -608,6 +644,8 @@ def swa_decode_attention_kernel(
         use_gemma4_kernel: True -> nkilib.models.gemma4 attention_tkg; False -> vendored nkilib_d256 copy.
         batch_shard_sprior_max, partitioned_kv_load: gemma4 kernel config (ignored for the vendored kernel).
         start_pos_ids: [F, S] float32 first visible frame slot (window start); None (omitted) = no window.
+        k_dma_transpose: gemma4 kernel, d <= 256: the patched copy (``nkilib_g4_kt``) whose partitioned K load uses one
+            DMA transpose per chunk of blocks (same result; ignored unless ``partitioned_kv_load``).
 
     Returns:
         [F, G, d, S] attention output in the dtype of q_rows.
@@ -693,7 +731,12 @@ def swa_decode_attention_kernel(
             partitioned_kv_load=partitioned_kv_load,
         )
         # d_head <= 256 keeps the installed kernel; above, the patched copy (V-gather cap, see nkilib_g4_d512).
-        attn = _gemma4_d512_attention_tkg if d_head > 256 else _gemma4_attention_tkg
+        if d_head > 256:
+            attn = _gemma4_d512_attention_tkg
+        elif k_dma_transpose and partitioned_kv_load:
+            attn = _gemma4_kt_attention_tkg
+        else:
+            attn = _gemma4_attention_tkg
     else:
         cfg = _core_utils.AttnTKGConfig(
             bs=folded,
@@ -769,6 +812,7 @@ def swa_decode_inputs(
     kernel: str = "gemma4",
     pkv: Optional[str] = None,
     shard: str = "batch",
+    kt: str = "0",
 ) -> dict:
     """Kernel keyword arguments (without ``kv_flat`` and ``after``) for one decode step.
 
@@ -779,6 +823,7 @@ def swa_decode_inputs(
         window: sliding window, or None for a full-attention layer (no ``start_pos_ids``).
         kv_dims: (n_blocks, Hkv, BL, d) of the layer. lnc: launch grid.
         pkv: partitioned K load (``auto``/``0``/``1``; None reads ``GEMMA4_D256_PKV``). shard: see ``plan_frame``.
+        kt: DMA-transpose K load (``0``/``1``/``all``, see the module docstring); gemma4 kernel, d <= 256 only.
     """
     n_blocks, kv_heads, block_len, d = kv_dims
     q_heads, tokens, _ = q.shape
@@ -787,6 +832,9 @@ def swa_decode_inputs(
     q_per_kv = q_heads // kv_heads
     folded = B * kv_heads
     pkv = pkv if pkv is not None else _env_pkv()
+    use_kt = kt != "0" and kernel == "gemma4" and d <= 256
+    if use_kt:
+        pkv = _kt_pkv(pkv, kt)
     if not dma_descriptors_fit(
         M, block_len, folded, q_per_kv, S, lnc, kernel, pkv, shard, d
     ):
@@ -844,6 +892,8 @@ def swa_decode_inputs(
         batch_shard_sprior_max=int(plan.batch_shard_sprior_max),
         partitioned_kv_load=bool(plan.partitioned_kv_load),
     )
+    if use_kt and plan.partitioned_kv_load:
+        kw["k_dma_transpose"] = True
     if window is not None:
         kw["start_pos_ids"] = fold(torch.clamp(pos - (window - 1), min=0))
     return kw
@@ -875,10 +925,11 @@ def swa_decode_attention(
     kernel: Optional[str] = None,
     pkv: Optional[str] = None,
     shard: str = "batch",
+    kt: str = "0",
 ) -> torch.Tensor:
     """Run the kernel through ``launch`` (``wrap_nki(swa_decode_attention_kernel)[lnc]``); returns [T, Hq * d].
 
-    ``window=None``: full attention (no window start passed to the kernel). ``pkv``/``shard``: see
+    ``window=None``: full attention (no window start passed to the kernel). ``pkv``/``shard``/``kt``: see
     ``swa_decode_inputs`` / ``plan_frame``.
     """
     kernel = kernel or env_kernel_choice()
@@ -895,6 +946,7 @@ def swa_decode_attention(
         kernel,
         pkv,
         shard,
+        kt,
     )
     out = launch(kv_flat=kv_flat, after=after, **kw)
     B = block_table.shape[0]

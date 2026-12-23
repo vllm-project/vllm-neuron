@@ -397,6 +397,13 @@ class Gemma4Attention(nn.Module):
             and self.sliding_window is None
             and not self.global_layout  # the kernel reads a full, pre-rotated K cache
         )
+        # GEMMA4_SWA_KT: DMA-transpose K load in the sliding-window decode kernel (sliding layers only; the cache
+        # layout is unchanged).
+        self._swa_kt = "0"
+        if self.use_swa_decode_kernel and self.sliding_window is not None:
+            from .kernels.swa_decode import env_swa_kt
+
+            self._swa_kt = env_swa_kt()
         if self.use_global_decode_kernel:
             from .kernels.swa_decode import HAS_GEMMA4_KERNEL, env_global_shard
 
@@ -465,9 +472,10 @@ class Gemma4Attention(nn.Module):
                 )
             else:
                 logger.info(
-                    "Gemma 4: sliding-window decode attention uses the NKI kernel (%s); "
+                    "Gemma 4: sliding-window decode attention uses the NKI kernel (%s, GEMMA4_SWA_KT=%s); "
                     "GEMMA4_D256_DECODE=0 selects the PyTorch path",
                     env_kernel_choice(),
+                    self._swa_kt,
                 )
         elif not _D256_DECODE and layer_idx == 0:
             logger.info(
@@ -1170,6 +1178,7 @@ class Gemma4Attention(nn.Module):
             tuple(block_table.shape),
             self.kv_dims,
             lnc,
+            kt=self._swa_kt,
         )
 
     def _swa_decode_kernel(
@@ -1222,6 +1231,7 @@ class Gemma4Attention(nn.Module):
             window,
             token,
             lnc,
+            kt=self._swa_kt,
         )
 
     def forward_decode(
