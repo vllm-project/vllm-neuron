@@ -10,11 +10,13 @@ the causal and sliding-window masks, and a prior K/V with a runtime length (its 
 calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
 ``softmax_dtype=float32``), without patching the plugin. Nothing is vendored.
 
-Two uses, both one request per step (vLLM-Neuron prefills one request at a time):
+Three uses:
 
 - first chunk / single-shot prefill: Q, K, V of the chunk only (``prior=None``);
 - a later chunk (segmented prefill, ``kv_segment_size > 0``): this chunk's K/V as the active part, and the earlier
   tokens read from the paged cache as the prior. ``prior_used_len`` (a device tensor) masks the unused tail.
+- packed prefill (plugins that pack several whole prompts into one step): the step's Q/K/V with per-token
+  ``bound_min`` / ``bound_max`` (the kernel's sequence-packing inputs), so each token attends only its own prompt.
 
 Sliding-window layers read only a trailing window of the prior (``trailing_window_blocks``): a static number of blocks
 (``ceil(window / block) + 1``) starting at a runtime block offset, so a chunk at position 60K still reads ~1K tokens
@@ -92,7 +94,11 @@ def prior_block_ids(block_row, cached, block_size: int, sliding_window):
     # masked garbage is not harmless in the kernel (observed on trn2: a concurrency-dependent flip on 26B-A4B), so
     # point every such column at the block that holds the last cached token, which is always live.
     last = torch.clamp((cached - 1) // block_size, min=0, max=table_blocks - 1)
-    live = torch.index_select(block_row.to(torch.int64), 0, last.reshape(1))
+    # A row with no block at all (Model Runner V2's synthetic warmup prefill: every column is -1) has no live block
+    # to point at; use the null block. Its prior length is 0 then, so the kernel masks every gathered row.
+    live = torch.clamp(
+        torch.index_select(block_row.to(torch.int64), 0, last.reshape(1)), min=0
+    )
     row = torch.where(block_row > 0, block_row.to(torch.int64), live)
     if sliding_window is None:
         return row, cached.reshape(1).to(torch.int32)
@@ -119,12 +125,17 @@ def prefill_attention(
     v_prior=None,
     prior_used_len=None,
     tp_k: bool | None = None,
+    bound_min=None,
+    bound_max=None,
 ):
     """Causal (optionally sliding-window) attention of one prompt chunk through ``launch``.
 
     launch: ``wrap_nki(attention_cte_kernel)[lnc]`` on device, ``nki.simulate(...)`` in tests.
     q: ``[Nh, T, d]``; k, v: ``[Nkv, T, d]`` (heads kv-major, ``Nh = Nkv * groups``).
     k_prior, v_prior: ``[Nkv, P, d]`` earlier tokens (or None); prior_used_len: ``[1]`` int32, valid prior length.
+    bound_min, bound_max: ``[T]`` int (packed prefill, no prior): token i attends only keys j with
+    ``bound_min[i] <= j < bound_max[i]``, its own prompt. They go to the kernel's sequence-packing inputs as
+    ``[Nh, T, 1]`` int32.
     Returns ``[Nh, T, d]`` in q's dtype.
     """
     tp_k = _TP_K if tp_k is None else tp_k
@@ -149,6 +160,22 @@ def prefill_attention(
         cache_softmax=False,
         softmax_dtype=torch.float32,
     )
+    if bound_min is not None:
+        if k_prior is not None:
+            raise ValueError(
+                "packed prefill bounds do not combine with a prior (the kernel refuses both)"
+            )
+        nh, tokens = q.shape[0], q.shape[1]
+
+        def per_head(b):
+            return (
+                b.reshape(1, tokens, 1)
+                .to(torch.int32)
+                .expand(nh, tokens, 1)
+                .contiguous()
+            )
+
+        kwargs.update(bound_min=per_head(bound_min), bound_max=per_head(bound_max))
     if k_prior is not None:
         kwargs.update(
             k_prior=k_layout(k_prior),

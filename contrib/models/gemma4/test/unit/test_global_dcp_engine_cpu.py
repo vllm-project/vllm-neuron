@@ -212,7 +212,10 @@ ARMS = [
 @pytest.mark.parametrize("name,tp,env,groups", ARMS, ids=[a[0] for a in ARMS])
 def test_engine_matches_hf(ckpt, name, tp, env, groups):
     res, line = _serve(ckpt, name, tp, env)
-    assert line.endswith(f"per_group={groups}"), line
+    # The Model Runner V1 logs the resolved per-group block sizes; Model Runner V2 (the only runner from vLLM
+    # Neuron 2.35) has no such line, and its greedy match below is the check.
+    if line:
+        assert line.endswith(f"per_group={groups}"), line
     agree, total, worst = _vs_hf(ckpt["hf"], res)
     assert agree == total, (agree, total)
     assert worst < 2e-4, worst

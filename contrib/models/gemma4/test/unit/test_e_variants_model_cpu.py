@@ -628,3 +628,97 @@ def test_prefill_oproj_kernel_in_model(tmp_path, monkeypatch):
     for g, b in zip(got, base):
         assert (g - b).abs().max().item() < 0.75
         assert (g.argmax(-1) == b.argmax(-1)).float().mean() >= 0.9
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Packed prefill (VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1 on plugins that support it)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _packed_step(model, prompts, n_pad):
+    """Several whole prompts in one prefill step, as the packed runner lays them out: back to back, each with its own
+    positions (from 0) and blocks, all padding at the end (position 0, slot 0 = the null block), per-token segment
+    bounds and the real-token count in the metadata. Returns the logits of every real token."""
+
+    _bind_cache(model)
+    ids, pos, slots, lens = [], [], [], []
+    next_block = 1
+    for p in prompts:
+        n = p.shape[0]
+        nb = -(-n // BLOCK)
+        table = torch.arange(next_block, next_block + nb, dtype=torch.int32)
+        next_block += nb
+        q = torch.arange(n, dtype=torch.int32)
+        ids.append(p)
+        pos.append(q)
+        slots.append((table[q // BLOCK].long() * BLOCK + q % BLOCK).to(torch.int64))
+        lens.append(n)
+    real = sum(lens)
+    ids.append(torch.zeros(n_pad, dtype=prompts[0].dtype))
+    pos.append(torch.zeros(n_pad, dtype=torch.int32))
+    slots.append(torch.zeros(n_pad, dtype=torch.int64))
+    ids, pos, slots = torch.cat(ids), torch.cat(pos), torch.cat(slots)
+    total = ids.shape[0]
+    lo, hi = segment_bounds(lens, total)
+    meta = {}
+    for spec in model.get_kv_spec().layers:
+        meta[spec.name] = dict(
+            max_query_len=max(lens),
+            decode_token_threshold=1,
+            slot_mapping=slots,
+            block_size=BLOCK,
+            cached_seq_len=torch.zeros((1, 1), dtype=torch.int32),
+            kv_segment_size=0,
+            block_table_tensor=torch.full((1, 2), -1, dtype=torch.int32),
+            max_blocks_per_seq=2,
+            packed_bound_min=torch.from_numpy(lo),
+            packed_bound_max=torch.from_numpy(hi),
+            packed_real_tokens=torch.tensor([real], dtype=torch.int64),
+        )
+    return model(
+        ids, pos, attn_metadata=meta, sampling_positions=torch.arange(real)
+    ).float()
+
+
+def test_packed_prefill_matches_each_prompt_alone(case):
+    """Two prompts and padding in one packed prefill step give each prompt's own HF logits: the segment bounds keep the
+    attention (full and sliding layers, and the KV-shared layers that read this step's source K/V) inside each prompt.
+    Negative control: without the bounds the second prompt attends the first and moves far off."""
+    from gemma4_neuron.factory import Gemma4ForConditionalGeneration
+
+    assert Gemma4ForConditionalGeneration.supports_packed_prefill
+    hf, ids = case["hf"], case["ids"]
+    a, b = ids[:19], ids[19:]
+    with torch.no_grad():
+        ref_b = hf(input_ids=b[None]).logits[0].float()
+    model = _our_model(case["ckpt"], case["overrides"])
+    got = _packed_step(model, [a, b], n_pad=5)
+    torch.testing.assert_close(got[:19], case["ref"][:19], **TOL)
+    torch.testing.assert_close(got[19:], ref_b, **TOL)
+
+    import gemma4_neuron.model as model_mod
+
+    orig = model_mod.prefill_attention_torch
+
+    def no_bounds(*args, bound_min=None, bound_max=None):
+        return orig(*args)
+
+    model_mod.prefill_attention_torch = no_bounds
+    try:
+        bad = _packed_step(model, [a, b], n_pad=5)
+    finally:
+        model_mod.prefill_attention_torch = orig
+    assert _mismatch(bad[19:], ref_b) > 100 * TOL["atol"]
+
+
+def segment_bounds(lens, total):
+    """Per-token [start, end) of its prompt as the packed runner builds them; the tail after sum(lens) is padding."""
+    import numpy as np
+
+    sizes = np.asarray(
+        list(lens) + ([total - sum(lens)] if total > sum(lens) else []), dtype=np.int64
+    )
+    ends = np.cumsum(sizes)
+    return np.repeat(ends - sizes, sizes).astype(np.int32), np.repeat(
+        ends, sizes
+    ).astype(np.int32)

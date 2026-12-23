@@ -29,6 +29,9 @@ class Gemma4ForConditionalGeneration(nn.Module):
     """
 
     is_text_generation_model = True
+    # Packed prefill (plugins that support it, VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1): the full-prefill attention reads
+    # the per-token packed_bound_min / packed_bound_max segment bounds, and the MoE padding mask reads packed_real_tokens.
+    supports_packed_prefill = True
 
     def __init__(
         self,

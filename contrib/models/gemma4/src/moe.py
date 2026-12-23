@@ -283,6 +283,7 @@ class Gemma4MoE(nn.Module):
         expert_input: torch.Tensor,
         is_prefill: bool,
         positions: torch.Tensor | None = None,
+        real_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """This rank's partial expert output ``[T, H]``.
 
@@ -306,7 +307,14 @@ class Gemma4MoE(nn.Module):
 
         path = self.prefill_path(x) if is_prefill else self.decode_path(x)
         if path == "cte":
-            if positions is not None:
+            if real_tokens is not None:
+                # Packed prefill: the first real_tokens rows are real, the rest is bucket padding.
+                rows = torch.arange(
+                    x.shape[0], device=x.device, dtype=real_tokens.dtype
+                )
+                real = rows < real_tokens.reshape(1)
+                affinities = affinities * real.to(affinities.dtype).unsqueeze(1)
+            elif positions is not None:
                 real = prefill_padding_mask(positions.reshape(-1))
                 affinities = affinities * real.to(affinities.dtype).unsqueeze(1)
             out = self._experts_cte(x, affinities)

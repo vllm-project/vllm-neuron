@@ -594,3 +594,79 @@ def test_moe_prefill_all_expert_tkg_fallback(case, monkeypatch):
     assert calls and all(use_all and t == SEQ for t, use_all in calls)
     bf16_err = _mismatch(base, ref)
     assert _mismatch(got, base) < max(bf16_err, 0.1)
+
+
+def test_packed_prefill_padding_and_segments(case, monkeypatch):
+    """Packed prefill on the MoE model: two prompts and padding in one step. Each prompt gets its own HF logits, and on
+    the moe_cte path exactly the rows after packed_real_tokens get zero affinities (positions restart per prompt, so
+    the repeated-position mask cannot find the padding there)."""
+    import gemma4_neuron.moe as moe_mod
+
+    seen = []
+
+    def fake_cte(self, x, affinities):
+        seen.append(affinities.detach().clone())
+        return moe_mod.geglu_experts_torch(
+            x, self.gate_up_proj_weight, self.down_proj_weight, affinities
+        )
+
+    monkeypatch.setattr(moe_mod.Gemma4MoE, "prefill_path", lambda self, x: "cte")
+    monkeypatch.setattr(moe_mod.Gemma4MoE, "_experts_cte", fake_cte)
+    hf, ids = case["hf"], case["ids"]
+    a, b, n_pad = ids[:17], ids[17:], 7
+    with torch.no_grad():
+        ref_b = hf(input_ids=b[None]).logits[0].float()
+    model = _our_model(case["ckpt"])
+    _bind_cache(model)
+    lens = [a.shape[0], b.shape[0]]
+    real = sum(lens)
+    nb_a = -(-lens[0] // BLOCK)
+    qa, qb = torch.arange(lens[0]), torch.arange(lens[1])
+    slots = torch.cat(
+        [
+            (1 + qa // BLOCK) * BLOCK + qa % BLOCK,
+            (1 + nb_a + qb // BLOCK) * BLOCK + qb % BLOCK,
+            torch.zeros(n_pad, dtype=torch.int64),
+        ]
+    ).to(torch.int64)
+    tok = torch.cat([a, b, torch.zeros(n_pad, dtype=ids.dtype)])
+    pos = torch.cat([qa, qb, torch.zeros(n_pad, dtype=torch.int64)]).to(torch.int32)
+    lo, hi = segment_bounds(lens, real + n_pad)
+    meta = {
+        spec.name: dict(
+            max_query_len=max(lens),
+            decode_token_threshold=1,
+            slot_mapping=slots,
+            block_size=BLOCK,
+            cached_seq_len=torch.zeros((1, 1), dtype=torch.int32),
+            kv_segment_size=0,
+            block_table_tensor=torch.full((1, 2), -1, dtype=torch.int32),
+            max_blocks_per_seq=2,
+            packed_bound_min=torch.from_numpy(lo),
+            packed_bound_max=torch.from_numpy(hi),
+            packed_real_tokens=torch.tensor([real], dtype=torch.int64),
+        )
+        for spec in model.get_kv_spec().layers
+    }
+    got = model(
+        tok, pos, attn_metadata=meta, sampling_positions=torch.arange(real)
+    ).float()
+    assert len(seen) == len(LAYER_TYPES)
+    for aff in seen:
+        assert ((aff[:real] != 0).sum(-1) == TOP_K).all()
+        assert (aff[real:] == 0).all()
+    torch.testing.assert_close(got[: lens[0]], case["ref"][: lens[0]], **TOL)
+    torch.testing.assert_close(got[lens[0] :], ref_b, **TOL)
+
+
+def segment_bounds(lens, total):
+    """Per-token [start, end) of its prompt as the packed runner builds them; the tail after sum(lens) is padding."""
+    import numpy as np
+
+    sizes = np.asarray(
+        list(lens) + ([total - sum(lens)] if total > sum(lens) else []), dtype=np.int64
+    )
+    ends = np.cumsum(sizes)
+    return np.repeat(ends - sizes, sizes).astype(np.int32), np.repeat(
+        ends, sizes
+    ).astype(np.int32)

@@ -938,11 +938,26 @@ class Gemma4Attention(nn.Module):
         # (compile-time constant per NEFF bucket). cached_seq_len is a TENSOR and
         # must NOT appear in the Python branch (Dynamo data-dependent branching,
         # which is what blocked chunked prefill >16K).
+        # Packed prefill (plugins with VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1): several whole prompts back to back in one
+        # step, with per-token [start, end) bounds of each token's prompt. Other plugins pass no bounds, so the graph
+        # does not change. A packed step is always a single-shot prefill (kv_segment_size 0).
+        meta = attn_metadata[layer_name]
+        bound_min = meta.get("packed_bound_min")
+        bound_max = meta.get("packed_bound_max") if bound_min is not None else None
         if self._prefill_kernel_ok(q, block_table, kv_segment_size):
             # NKI attention_cte (head_dim 256 / 512): this chunk's K/V as the active part; on a segmented chunk the
             # earlier tokens, gathered from the cache after this step's write, as the kernel's prior.
             attn_output = self._prefill_kernel(
-                q, k, v, block_table, block_size, cached_seq_len, kv_segment_size, token
+                q,
+                k,
+                v,
+                block_table,
+                block_size,
+                cached_seq_len,
+                kv_segment_size,
+                token,
+                bound_min=None if kv_segment_size else bound_min,
+                bound_max=None if kv_segment_size else bound_max,
             )
         elif kv_segment_size and self.global_layout:
             if block_table.shape[0] != 1:
@@ -982,7 +997,8 @@ class Gemma4Attention(nn.Module):
             )
         else:
             # Full prefill: expand KV for GQA + torch SDPA (head_dim 256/512 exceeds the NKI flash-attention limit
-            # of 128), causal or sliding-window causal mask (torch_ops.prefill_attention_torch).
+            # of 128), causal or sliding-window causal mask (torch_ops.prefill_attention_torch). Packed prefill adds the
+            # per-token segment bounds, so the mask is block-diagonal.
             attn_output = prefill_attention_torch(
                 q,
                 k,
@@ -991,6 +1007,8 @@ class Gemma4Attention(nn.Module):
                 self.scaling,
                 self.sliding_window,
                 self.dtype,
+                bound_min=bound_min,
+                bound_max=bound_max,
             )
         # attn_output: [Nh, T, Dh]
 
@@ -1026,7 +1044,17 @@ class Gemma4Attention(nn.Module):
         return not kv_segment_size or block_table.shape[0] == 1
 
     def _prefill_kernel(
-        self, q, k, v, block_table, block_size, cached_seq_len, kv_segment_size, token
+        self,
+        q,
+        k,
+        v,
+        block_table,
+        block_size,
+        cached_seq_len,
+        kv_segment_size,
+        token,
+        bound_min=None,
+        bound_max=None,
     ):
         """Prefill attention through nkilib attention_cte (``kernels/prefill_attention.py``); returns ``[Nh, T, Dh]``.
 
@@ -1035,6 +1063,9 @@ class Gemma4Attention(nn.Module):
         (``prior_block_ids``), full-attention layers the whole block table; ``prior_used_len`` masks the rest. The
         gathered prior includes this chunk's own rows (written above); they sit at or after ``prior_used_len`` and
         are masked, the chunk itself is the kernel's active K/V.
+
+        Packed prefill: ``bound_min`` / ``bound_max`` (int ``[T]``) go to the kernel's sequence-packing inputs, so each
+        token attends only its own prompt (on top of the causal and sliding-window masks).
         """
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
@@ -1073,6 +1104,8 @@ class Gemma4Attention(nn.Module):
             k_prior,
             v_prior,
             used,
+            bound_min=bound_min,
+            bound_max=bound_max,
         )
 
     # -- Decode path --
@@ -1625,6 +1658,7 @@ class Gemma4DecoderLayer(nn.Module):
         residual: torch.Tensor,
         is_prefill: bool,
         positions: torch.Tensor | None = None,
+        real_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``post_ffn_1(mlp(pre_ffn(x))) + post_ffn_2(experts(pre_ffn_2(x), router(x)))`` (Gemma 4 MoE layers).
 
@@ -1649,6 +1683,7 @@ class Gemma4DecoderLayer(nn.Module):
             self.pre_feedforward_layernorm_2(x),
             is_prefill=is_prefill,
             positions=positions,
+            **({"real_tokens": real_tokens} if real_tokens is not None else {}),
         )
         hidden = dense.shape[-1]
         both = torch.cat([dense, experts.to(dense.dtype)], dim=-1)
@@ -1702,8 +1737,13 @@ class Gemma4DecoderLayer(nn.Module):
         # MLP with fused pre-norm + post norm + residual fused
         residual = hidden_states
         if self.moe is not None:
+            # Packed prefill: positions restart per prompt, so the padding mask uses the real-token count.
+            real_tokens = attn_metadata[self.self_attn.attn_layer_name].get(
+                "packed_real_tokens"
+            )
+            packed = {"real_tokens": real_tokens} if real_tokens is not None else {}
             hidden_states = self._dense_and_experts(
-                residual, is_prefill=not is_decode, positions=positions
+                residual, is_prefill=not is_decode, positions=positions, **packed
             )
             hidden_states = residual + self.post_feedforward_layernorm(hidden_states)
         elif self.norm_offset:

@@ -300,6 +300,20 @@ def test_prior_block_ids_reads_only_live_blocks():
     assert ids[: cached // bs].tolist() == row[: cached // bs].tolist()
 
 
+def test_prior_block_ids_of_a_row_without_blocks():
+    """Model Runner V2 warms up a segmented prefill with a row of -1 columns: every gathered id must be in range."""
+    import torch
+
+    m, _ = _mods()
+    row = torch.full((96,), -1, dtype=torch.int32)
+    for window in (None, 1024):
+        ids, used = m.prior_block_ids(
+            row, torch.tensor([[0]], dtype=torch.int32), 32, window
+        )
+        assert int(ids.min()) >= 0
+        assert int(used) == 0
+
+
 def test_kernel_support_rule():
     import torch
 
@@ -398,3 +412,100 @@ def test_other_models_segmented(geom, cached, T, table):
         sim, q, k, v, G["scale"], G["window"], kp, vp, used - G["block"]
     )
     assert (bad.float() - ref.float()).abs().max().item() > 0.05
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Packed prefill: several whole prompts in one step, per-token segment bounds (the kernel's sequence packing)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _segment_bounds(lens, total):
+    """Per-token [start, end) of its prompt; the tail after sum(lens) is padding, its own segment."""
+    import torch
+
+    sizes = list(lens) + ([total - sum(lens)] if total > sum(lens) else [])
+    lo, hi, s = [], [], 0
+    for n in sizes:
+        lo += [s] * n
+        hi += [s + n] * n
+        s += n
+    return torch.tensor(lo, dtype=torch.int32), torch.tensor(hi, dtype=torch.int32)
+
+
+# (geometry, prompt lengths, bucket). Sliding: prompts shorter and longer than the window 1024, so the window and the
+# bounds both cut. Global: d512.
+_PACKED = [
+    ("swa", [300, 77, 600], 1024),
+    ("swa", [1500, 400], 2048),
+    ("global", [500, 700, 100], 2048),
+]
+
+
+@pytest.mark.parametrize("lnc", [1, 2])
+@pytest.mark.parametrize("geom,lens,T", _PACKED)
+def test_packed_prompts_match_each_prompt_alone(geom, lens, T, lnc):
+    """Each packed prompt's rows equal that prompt's own single-shot attention; padding rows are finite.
+
+    Negative control: without the bounds a later prompt attends the earlier ones and moves off.
+    """
+    import torch
+
+    m, ops = _mods()
+    G = GEOM[geom]
+    if lnc == 1 and T > 1024:
+        pytest.skip("LNC1 covered at the small bucket")
+    q, k, v = _qkv(
+        torch.Generator().manual_seed(T + len(lens)), G["nh"], G["nkv"], G["d"], T
+    )
+    lo, hi = _segment_bounds(lens, T)
+    sim = _Sim(lnc)
+    got = m.prefill_attention(
+        sim, q, k, v, 1.0, G["window"], bound_min=lo, bound_max=hi
+    )
+    assert sim.calls == 1
+    assert not torch_isnan(got)
+    groups = G["nh"] // G["nkv"]
+    s = 0
+    for n in lens:
+        ref = ops.prefill_attention_torch(
+            q[:, s : s + n],
+            k[:, s : s + n],
+            v[:, s : s + n],
+            groups,
+            1.0,
+            G["window"],
+            torch.bfloat16,
+        )
+        _check(got[:, s : s + n], ref)
+        s += n
+    # The model's torch fallback with the same bounds gives the same rows.
+    ref_all = ops.prefill_attention_torch(
+        q, k, v, groups, 1.0, G["window"], torch.bfloat16, bound_min=lo, bound_max=hi
+    )
+    _check(got[:, : sum(lens)], ref_all[:, : sum(lens)])
+    unbounded = m.prefill_attention(sim, q, k, v, 1.0, G["window"])
+    tail = slice(lens[0], lens[0] + lens[1])
+    assert (unbounded[:, tail].float() - got[:, tail].float()).abs().max().item() > 0.05
+
+
+def test_packed_bounds_refuse_a_prior():
+    import torch
+
+    m, _ = _mods()
+    q = torch.zeros(2, 4, 128, dtype=torch.bfloat16)
+    k = v = torch.zeros(1, 4, 128, dtype=torch.bfloat16)
+    lo, hi = _segment_bounds([4], 4)
+    with pytest.raises(ValueError, match="prior"):
+        m.prefill_attention(
+            lambda **kw: None,
+            q,
+            k,
+            v,
+            1.0,
+            None,
+            k,
+            v,
+            torch.ones(1, dtype=torch.int32),
+            bound_min=lo,
+            bound_max=hi,
+        )

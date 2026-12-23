@@ -194,10 +194,14 @@ def manual_sdpa(q, k, v, attn_mask, scaling):
     return out.to(q.dtype)
 
 
-def prefill_attention_torch(q, k, v, groups, scaling, sliding_window, dtype):
-    """Causal (optionally sliding-window) attention over one prompt.
+def prefill_attention_torch(
+    q, k, v, groups, scaling, sliding_window, dtype, bound_min=None, bound_max=None
+):
+    """Causal (optionally sliding-window) attention over one prompt, or over several packed prompts.
 
     q: [Nh, T, Dh]; k, v: [Nkv, T, Dh] with Nh = Nkv * groups (heads kv-major). Returns [Nh, T, Dh].
+    ``bound_min`` / ``bound_max`` (int ``[T]``, packed prefill): token i attends only KV j with
+    ``bound_min[i] <= j < bound_max[i]`` (its own prompt), on top of the causal / window mask.
     """
     nh, tokens, head_dim = q.shape
     nkv_heads = k.shape[0]
@@ -221,6 +225,10 @@ def prefill_attention_torch(q, k, v, groups, scaling, sliding_window, dtype):
         mask = causal & in_window  # [T, T]
     else:
         mask = col_idx <= row_idx
+    if bound_min is not None:
+        lo = bound_min.reshape(tokens, 1).to(col_idx.dtype)
+        hi = bound_max.reshape(tokens, 1).to(col_idx.dtype)
+        mask = mask & (col_idx >= lo) & (col_idx < hi)
     attn_mask = torch.where(
         mask,
         torch.zeros(1, dtype=dtype, device=device),
