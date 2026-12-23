@@ -116,6 +116,13 @@ are the same bits. Decode buckets above 2 rows run the kernel in 2-row chunks (o
 | bf16 | 0.10 | 38,400 tokens | 30.6 / 30.6 / 82.8 ms | 91.5 | 0.940 |
 | fp8 | 0.20 | 77,056 tokens | 31.0 / 31.7 / 83.8 ms | 90.4 | 0.920 |
 
+**Throughput ceiling.** At 4k the peak is set by the KV pool, not compute: the scheduler admits `KV pool / 4096`
+requests and queues the rest. Raising `--max-num-seqs` to 16 with `num_seqs_buckets: [2, 4, 8, 16]` (same benchmark,
+doubling clients until two steps gain under 5 %): bf16 experts (KV cap 0.10) peak at 95.2 tokens/s with 8 clients
+(9 requests fit); fp8 experts (KV cap 0.20) peak at 98.5 tokens/s with 16 clients (18 fit), TPOT 145 ms there.
+Past the limit throughput falls (the admitted requests run in the next, larger graph), so set `--max-num-seqs` to the
+KV pool's worst case.
+
 The fp8 MoE output has a cosine of 0.9991 to 0.9992 to the bf16 MoE on every layer of the checkpoint. The two
 GSM8K questions are inside the spread of greedy runs (the bf16 `sliding` run also scored 0.920); the greedy goldens
 diverge from bf16 only at near-ties.
