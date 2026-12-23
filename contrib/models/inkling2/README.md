@@ -52,16 +52,73 @@ export VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.10
 vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
   --tensor-parallel-size 8 --max-model-len 16384 --max-num-seqs 2 --max-num-batched-tokens 256 \
   --block-size 256 --gpu-memory-utilization 0.90 --no-enable-prefix-caching --optimization-level 3 \
-  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [256], "kv_segment_size_buckets": [512],
-                        "num_seqs_buckets": [2], "on_device_sampling_config": {"all_greedy": true}}}'
+  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [256], "num_seqs_buckets": [2],
+                        "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
-- `kv_segment_size_buckets: [512]` turns segmented prefill on, so a prompt longer than the 256-token step budget
-  prefills in chunks that read the earlier chunks' KV. The model runs its own attention and does not use the
-  segment size. A 256-token budget is not a segment size the plugin picks by default; without this key, newer plugin
-  releases refuse prompts longer than 256 tokens.
-- `--no-enable-prefix-caching` is required (`factory.py` refuses the launch otherwise): the convolution windows live
-  in the request's first KV block, which two requests sharing a cached prefix would share.
+- `--no-enable-prefix-caching` is kept in these flags because prefix caching with this model has not been measured.
+  The default and `hybrid` layouts address each request's convolution windows by the block of its last token, so
+  `factory.py` refuses prefix caching only for `state_mode: "wide"`.
+
+### `state_mode`: prefill-optimized or decode-optimized
+
+The short-convolution windows can be stored three ways, chosen with `"state_mode"` in the `neuron_config` (or the
+`INKLING2_STATE_MODE` environment variable). The three layouts give the same outputs. They trade decode latency
+against KV-pool size and prefix caching. Measured on one trn2.3xlarge, 4k context (`--max-model-len 4096
+--max-num-seqs 8`, `num_seqs_buckets: [2, 4, 8]`), random 1024-token prompts and 1024 output tokens:
+
+| `state_mode` | `--block-size` | TPOT, 1 / 2 / 8 clients | output tokens/s, 8 clients | KV pool (cap 0.10) | prefix caching |
+|---|---|---|---|---|---|
+| `sliding` (default) | 128 | 62.1 / 62.7 / 104.7 ms | 72.2 | 76,747 tokens | allowed |
+| `hybrid` | 256 | 30.6 / 30.6 / 82.8 ms | 91.5 | 38,400 tokens | allowed |
+| `wide` | 256 | as `hybrid` | as `hybrid` | 38,400 tokens | refused |
+
+- `sliding` declares the 40 sliding-window layer visits as sliding-window KV layers, so the runner frees their
+  blocks outside the 1024-token window. This doubles the KV pool. The windows are split over narrow state layers,
+  one scatter each a step, which is what makes its decode slower.
+- `hybrid` and `wide` keep the windows in one wide state layer (two scatters a step). vLLM gives every KV-cache
+  group one page size, and a page that wide would push the block size past what the plugin's sliding-window path
+  supports, so these modes declare every attention visit full-attention: no blocks are freed. Run them at
+  `--block-size 256`.
+- `sliding` and `hybrid` address a request's windows by the block of its last token, so two requests that share a
+  cached prefix never share a window. `wide` addresses them by the request's first block, and `factory.py` refuses
+  it with prefix caching.
+
+```bash
+vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
+  --tensor-parallel-size 8 --max-model-len 4096 --max-num-seqs 8 --max-num-batched-tokens 256 \
+  --block-size 256 --gpu-memory-utilization 0.90 --no-enable-prefix-caching --optimization-level 3 \
+  --additional-config '{"neuron_config": {"state_mode": "hybrid", "num_batched_tokens_buckets": [256],
+                        "kv_segment_size_buckets": [512], "num_seqs_buckets": [2, 4, 8],
+                        "on_device_sampling_config": {"all_greedy": true}}}'
+```
+
+### `fp8_experts`: half the expert memory
+
+`"fp8_experts": true` in the `neuron_config` (or `INKLING2_FP8_EXPERTS=1`) stores the MoE experts as e4m3, requantized
+at load from the dequantized checkpoint. Expert memory drops from 6.5 to 3.4 GB a core at TP=8, which leaves room
+for a larger KV pool. The scales never touch the weights:
+
+- gate/up has one scale per output column, applied to the `[tokens, 2 I]` result of `x @ codes` (`x @ (codes * s) =
+  (x @ codes) * s`);
+- down has one scale per input row, folded into the activation together with the routing weight (`(a * s) @ codes
+  = a @ (s * codes)`), so the token's 8 experts still sum in one PSUM accumulator.
+
+So the decode kernel moves the e4m3 codes (one byte a weight) and widens them in SBUF; no bf16 copy of the experts
+is ever formed. The codes are kept within +-240, where `float8_e4m3fn` and the IEEE e4m3 encoding that trn2 reads
+are the same bits. Decode buckets above 2 rows run the kernel in 2-row chunks (one kernel shape).
+
+`hybrid`, `--block-size 256`, same benchmark as above:
+
+| experts | `VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION` | KV pool | TPOT, 1 / 2 / 8 clients | output tokens/s, 8 clients | GSM8K-100 |
+|---|---|---|---|---|---|
+| bf16 | 0.10 | 38,400 tokens | 30.6 / 30.6 / 82.8 ms | 91.5 | 0.940 |
+| fp8 | 0.20 | 77,056 tokens | 31.9 / 32.0 / 85.9 ms | 88.3 | 0.920 |
+
+The fp8 MoE output has a cosine of 0.9991 to 0.9992 to the bf16 MoE on every layer of the checkpoint. The two
+GSM8K questions are inside the spread of greedy runs (the bf16 `sliding` run also scored 0.920); the greedy goldens
+diverge from bf16 only at near-ties.
+
 - `--optimization-level 3` compiles both graphs at `-O3` (without the flag, `Inkling2ForCausalLM.compiler_args_for`
   compiles the decode graph at `-O3` and the prefill graph at the runner's base level, `-O2`; measured TTFT 2.09 s
   either way). At `-O1` the modular flow wraps each of the decode step's 96 all-reduces
@@ -79,9 +136,10 @@ vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
   windows, relative bias, sinks, depth attentions, message gates, the MoE), with the caches behind a small interface.
   The unit tests run it against Hugging Face's implementation.
 - `src/model.py`: the vLLM side. Every layer visit has its own cache layer (24 + 2 x 12 = 48), one KV head of 128 a
-  rank. The 20 sliding-window layers read only the blocks of their window. The short-convolution windows (3 tokens
-  for each of 4 convolutions per cache layer) are an extra KV layer, `state.conv`, addressed by the request's first
-  block and read and written one block row a request.
+  rank at TP=8 (TP 1, 2 and 4 put several KV heads on a rank). Each layer reads its own KV-cache group's block table
+  and slots. With `state_mode: "sliding"` the 40 sliding-window visits are sliding-window KV layers, and the runner
+  frees their blocks outside the window. The short-convolution windows (3 tokens for each of 4 convolutions per
+  cache layer) live in state layers, written to the block of each request's last token (see `state_mode`).
 - `src/weights.py`: this rank's share of each checkpoint tensor. Attention splits by head (3 query heads and 1 KV
   head a rank); the MoE keeps all 128 experts on every rank and splits their intermediate dim (144 of 1152 a rank),
   so a decode step reads only each token's 8 experts. NVFP4 / MXFP8 dequantization and the `w13` gate/up
@@ -158,8 +216,8 @@ prefills run between decode steps).
 
 - Two requests at a 16k context, or one at 32k (the KV pool holds 38,400 tokens); longer contexts not tested. A 512-token prefill chunk, more rows or a larger KV pool do not leave room to load
   the graphs: the largest graph's scratchpad is 4.0 GB a core. Not investigated further.
-- The cache layers of the sliding-window layers keep the whole context although they read only the window; declaring
-  them as sliding-window layers would cut the KV per token about 6 times (longer contexts).
+- With `state_mode: "hybrid"` / `"wide"` the sliding-window layers keep the whole context in the KV cache although
+  they read only the window (the price of the single wide state layer); `"sliding"` frees those blocks.
 - The grouped prefill MoE kernel is correct on the chip (max |diff| 1.8e-3 against the torch MoE, largest value
   0.44) but slower: 6.07 against 2.65 ms for a 256-token chunk of one layer on one core (compiled at -O1). The
   prefill MoE is the torch one by default (every expert on every token of a chunk).
@@ -171,15 +229,15 @@ prefills run between decode steps).
   The configuration above avoids it.
 - The prefill graph is faster at `-O1` (TTFT 1.61 against 2.09 s), the decode graph at `-O3`; the runner applies a
   level to the prefill graph only through `--optimization-level`, which also sets the decode graph.
-- Not served: images, the DSpark speculative decoding draft, prefix caching, sampling other than greedy was not
-  tested.
+- Not served: images, the DSpark speculative decoding draft. Prefix caching (allowed with `sliding` / `hybrid`) and
+  sampling other than greedy were not tested.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33       | 2.32 and earlier |
-| ---------------------- | ---------- | ---------------- |
-| Trn3                   | Not tested | Not tested       |
-| Trn2                   | Working    | Not tested       |
+| Instance / SDK version | 2.34 (vllm-neuron 0.32.0.1.4.0) | 2.33       | 2.32 and earlier |
+| ---------------------- | ------------------------------- | ---------- | ---------------- |
+| Trn3                   | Not tested                      | Not tested | Not tested       |
+| Trn2                   | Working                         | Working    | Not tested       |
 
 ## Example Checkpoints
 
@@ -207,8 +265,12 @@ pytest contrib/models/inkling2/test/unit/
   prefill followed by one-token decode steps through the caches, and a chunked prefill plus decode with the sliding
   layers reading only their window (max |diff| 1.2e-4 in fp32, argmax 100 percent); the relative shift and the window
   block selection against their brute-force forms.
+- `test_tiny_e2e.py` (`VLLM_NEURON_CPU_MODE=1`): the whole serving path in vLLM-Neuron CPU mode on a random
+  24-layer checkpoint with the real structure, against Hugging Face fp32: chunked prefill past the window, decode,
+  batch 1 and 2, for every `state_mode`, bf16 and fp8 experts (max |logit diff| / logit range 0.012 to 0.036, argmax
+  12 of 12 on every prompt). Zeroing the convolution windows makes it fail, so the state path is exercised.
 - `test_weights_vs_hf.py`: the experts' dequantization and sharding against Hugging Face's load ops on the real
   checkpoint (`INKLING2_CKPT`), one NVFP4 and one MXFP8 layer: bit-identical.
 - `test_kernels_sim.py`: the three NKI kernels in the NKI CPU simulator (`nki.simulate`, logical NeuronCore config
-  1) against `ops.py`: the decode MoE at 1 and 2 rows, with padding rows and with every row padding; the decode
+  1) against `ops.py`: the decode MoE at 1 and 2 rows (bf16 and fp8 experts), with padding rows and with every row padding; the decode
   attention core for a sliding (window 1024) and a full-attention layer; the grouped prefill MoE.

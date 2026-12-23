@@ -80,3 +80,67 @@ def lm_head(w, rank: int, rows_per_rank: int, unpadded: int) -> torch.Tensor:
     if r1 > r0:
         out[:r1 - r0] = w[r0:r1].to(DTYPE)
     return out
+
+
+def gate_up_plain(w13, rank: int, inter_r: int) -> torch.Tensor:
+    """Unquantized ``w13 [E, 2I, H]`` (rows interleaved like the quantized ones): this rank's ``[E, 2 I_r, H]``."""
+    r0, r1 = 2 * inter_r * rank, 2 * inter_r * (rank + 1)
+    w = w13[:, r0:r1, :].to(DTYPE)
+    return torch.cat([w[:, 0::2], w[:, 1::2]], dim=1).contiguous()
+
+
+def down_plain(w2, rank: int, inter_r: int) -> torch.Tensor:
+    """Unquantized ``w2 [E, H, I]``: this rank's ``[E, H, I_r]``."""
+    return w2[:, :, inter_r * rank:inter_r * (rank + 1)].to(DTYPE).contiguous()
+
+
+# trn2 decodes float8_e4m3fn bytes as IEEE e4m3 (max 240; the plugin compiles with
+# --experimental-unsafe-fp8e4m3fn-as-fp8e4m3, and NKI kernels read the same bytes). The two formats agree on every
+# value up to 240, so codes are scaled into +-240: the bytes then mean the same thing on device, on CPU and in torch.
+FP8_E4M3_MAX = 240.0
+
+
+def to_fp8_e4m3(w_in_out: torch.Tensor, per: str = "out"):
+    """Requantize dequantized experts ``[E, in, out]`` to e4m3 with a bf16 scale per (expert, channel).
+
+    ``per="out"`` (gate_up): one scale per output column, shape ``[E, 1, out]``; ``x @ (codes * s) = (x @ codes) * s``,
+    so the scale multiplies the matmul's ``[T, out]`` result, not the weights.
+    ``per="in"`` (down): one scale per input row, shape ``[E, in, 1]``; ``a @ (s * codes) = (a * s) @ codes``, so the
+    scale folds into the activation ``a`` together with the routing weight, and the experts' outputs can still sum
+    in one accumulator.
+    Returns ``(codes [E, in, out] e4m3, scale)``, ``w ~= codes * scale``."""
+    w = w_in_out.float()
+    amax = w.abs().amax(dim=1 if per == "out" else 2, keepdim=True).clamp_(min=1e-12)
+    scale = (amax / FP8_E4M3_MAX).to(DTYPE).float().clamp_(min=1e-12)   # bf16-representable scale
+    codes = (w / scale).clamp_(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+    return codes.contiguous(), scale.to(DTYPE).contiguous()
+
+
+def expert_formats(checkpoint_path: str, num_layers: int) -> dict:
+    """Per layer, how the checkpoint stores the experts: ``nvfp4``, ``mxfp8`` or ``bf16`` (no scale tensors), read
+    from the safetensors index (or the single file's keys)."""
+    import json
+    import os
+
+    keys = None
+    idx = os.path.join(checkpoint_path, "model.safetensors.index.json")
+    if os.path.exists(idx):
+        keys = set(json.load(open(idx))["weight_map"])
+    else:
+        from safetensors import safe_open
+        f = os.path.join(checkpoint_path, "model.safetensors")
+        if os.path.exists(f):
+            with safe_open(f, "pt") as s:
+                keys = set(s.keys())
+    out = {}
+    if keys is None:
+        return out
+    for L in range(num_layers):
+        e = f"model.llm.layers.{L}.mlp.experts.w13_weight"
+        if e + "_amax" in keys:
+            out[L] = "nvfp4"
+        elif e + "_scale" in keys:
+            out[L] = "mxfp8"
+        elif e in keys:
+            out[L] = "bf16"
+    return out

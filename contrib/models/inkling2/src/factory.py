@@ -61,5 +61,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
         except Exception:  # noqa: BLE001 (no vLLM config outside an engine, e.g. unit tests)
             return
         if getattr(cache, "enable_prefix_caching", False):
-            raise ValueError("the Inkling 2 contrib model keeps the short-convolution windows in the request's first "
-                             "KV block; serve with --no-enable-prefix-caching")
+            import os
+
+            mode = os.environ.get("INKLING2_STATE_MODE") or getattr(neuron_config, "state_mode", None) or "sliding"
+            if mode == "wide":
+                raise ValueError("Inkling 2 state_mode='wide' (decode-optimized) addresses the short-convolution "
+                                 "windows by the request's first KV block, which collides across requests under "
+                                 "prefix caching; serve with --no-enable-prefix-caching, or use state_mode "
+                                 "'sliding'/'hybrid' which support prefix caching.")

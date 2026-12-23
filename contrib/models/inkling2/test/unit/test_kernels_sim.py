@@ -42,6 +42,24 @@ def test_moe_decode_hw_matches_gather(T):
     assert (out - ref).abs().max() <= 1e-2 * ref.abs().max()
 
 
+@pytest.mark.parametrize("T", [1, 2])
+def test_moe_decode_hw_fp8_matches_gather(T):
+    """fp8 experts: the kernel DMAs the e4m3 codes and applies the gate/up (per output column) and down (per input
+    row) scales to its results; the torch MoE does the same algebra on the same codes."""
+    from inkling2_neuron import weights as W
+    x, idx, w, gate_up, down = _moe_inputs(T, seed=2)
+    gc, gs = W.to_fp8_e4m3(gate_up, "out")
+    dc, ds = W.to_fp8_e4m3(down, "in")
+    ref = ops.moe_gather(x, idx, w, gc, dc, 4.0, 25.0, gu_scale=gs, dn_scale=ds)
+    out = torch.as_tensor(nki.simulate(K2.inkling2_moe_decode_hw)(
+        x, idx.reshape(1, -1).to(torch.int32), w.reshape(1, -1).float(), gc, dc, gs, ds)).float()
+    assert (out - ref).abs().max() <= 1e-2 * ref.abs().max()
+    # and close to the bf16 experts it was quantized from
+    bf = ops.moe_gather(x, idx, w, gate_up, down, 4.0, 25.0)
+    cos = torch.nn.functional.cosine_similarity(out.reshape(1, -1), bf.reshape(1, -1)).item()
+    assert cos > 0.995, cos
+
+
 def test_moe_decode_hw_all_padding_is_zero():
     """Warmup decodes rows that are all padding: every expert load is skipped and the output must stay finite (it
     reaches the null block's caches)."""
