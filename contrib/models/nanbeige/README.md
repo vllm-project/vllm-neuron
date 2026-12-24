@@ -96,14 +96,16 @@ variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 8) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 8) | Working (TP 8) | Not tested |
 
-Tested in the Neuron Deep Learning Container
-`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`
-with vLLM 0.29.0, transformers 5.17.0 and neuronx-cc 2.28.7631.0.
+Tested in these Neuron Deep Learning Containers; the validation report lists
+the versions:
+
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04`
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`
 
 ## Example Checkpoints
 
@@ -182,6 +184,59 @@ not run on CPU, so the module test covers prefill only.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 8 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native` | 4 passed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, BF16, batch 1, model length 2,048 | PASSED (346 s) on the aggregate σ-ratio 0.9662 ≤ 1.0; per-prompt check: 1/2 prompts within every bound |
+| `test_model_accuracy[4-2048]` | TP 8, BF16, batch 4, model length 2,048 | PASSED (540 s) on the aggregate σ-ratio 0.9662 ≤ 1.0; per-prompt check: 1/2 prompts within every bound |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/nanbeige` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.011) | Max K50 (≤ 0.02) | Max K1000 (≤ 0.03) | Max All (≤ 0.05) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | PASSED | 0.0000 | 0.0099 | 0.0121 | 0.0121 | 0.0138 |
+| `[1-2048]` | 2/2 | FAILED | 0.0000 | 0.0207 (> 0.011) | 0.0207 (> 0.02) | 0.0210 | 0.0247 |
+| `[4-2048]` | 1/2 | PASSED | 0.0000 | 0.0099 | 0.0121 | 0.0121 | 0.0138 |
+| `[4-2048]` | 2/2 | FAILED | 0.0000 | 0.0207 (> 0.011) | 0.0207 (> 0.02) | 0.0210 | 0.0247 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[1-2048]`, prompt 2/2: over the bound for K5 at generated token 24, K50 at generated token 24.
+- `[1-2048]`, aggregates: σ-ratio 0.9662; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` FAIL, `pp_max_l2_1.5x` 1/2, `pp_max_linf_1.5x` 2/2.
+- `[4-2048]`, prompt 2/2: over the bound for K5 at generated token 24, K50 at generated token 24.
+- `[4-2048]`, aggregates: σ-ratio 0.9662; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` FAIL, `pp_max_l2_1.5x` 1/2, `pp_max_linf_1.5x` 2/2.
+- No argmax divergence.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" Paris.\n</think>\n\nHere are a few ways to respond to your sta"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"\n 不仅如此，斐波那契数列还有多种变体，例如卢卡斯数列、斐波那契编码、斐波那契堆等数据结构。\n\n卢卡斯"` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-19)
 
 #### Environment
@@ -236,16 +291,18 @@ Prompt 2 over K5 at generated token 24 (L-inf vs FP32: Neuron 0.0175, CPU BF16 0
 - **No dataset accuracy result.** There is no GSM8K or other dataset
   accuracy run, so this README states no accuracy score. The accuracy
   evidence is the logit validation above.
-- **One two-way bound is exceeded.** On vLLM Neuron 0.29.0.1.2.0, prompt 2
-  exceeds the top-5 two-way bound (0.0168 against 0.011) at one token. The
-  integration cases pass on the aggregate σ-ratio, as described above.
+- **Two-way bounds are exceeded for one prompt.** On vLLM Neuron 0.29.0.1.2.0, prompt 2
+  exceeds the top-5 two-way bound (0.0168 against 0.011) at one token. On
+  0.32.0.1.4.0 it exceeds the top-5 bound (0.0207 against 0.011) and the
+  top-50 bound (0.0207 against 0.02) at the same token. The integration cases
+  pass on the aggregate σ-ratio, as described above.
 - **The integration goldens do not come from the checkpoint's model code.**
   The remote code cannot generate on transformers 5.17 (see the changes
   above), so the goldens come from the folder's independent upstream-Llama
   loop reference. `test_nanbeige_reference_matches_remote_code` compares that
   reference with the remote code in FP32, without a KV cache, on the
   last-position logits of one prompt (`atol=2e-3`, `rtol=1e-3`, same argmax),
-  and passed in the 0.29.0.1.2.0 run.
+  and passed in the 0.29.0.1.2.0 and 0.32.0.1.4.0 runs.
 - **Logprob strings for padding ids.** The mapping of the padding ids to `""`
   is in the integration test only. A request outside the test that returns
   logprobs for those ids is not covered by it.
@@ -255,7 +312,7 @@ Prompt 2 over K5 at generated token 24 (L-inf vs FP32: Neuron 0.0175, CPU BF16 0
   install. The offline example under Usage, which relies on the installed
   entry point alone, has no separate run.
 - **Module tests not run.** The 2 cases of `test/module/` were not part of
-  the 0.29.0.1.2.0 run.
+  the 0.29.0.1.2.0 or 0.32.0.1.4.0 run.
 - **`PROMPTS_2` is vendored.** The two validation prompts are the
   `PROMPTS_2` set that the port's original tests used, copied verbatim into
   `test/nanbeige_utils.py` and into the integration test, as
@@ -265,8 +322,8 @@ Prompt 2 over K5 at generated token 24 (L-inf vs FP32: Neuron 0.0175, CPU BF16 0
   factory. A contrib model is not in `get_models()`. So the test in this
   folder registers the local factory with vLLM's `ModelRegistry` and asserts
   that the architecture resolves to the factory. The case count is the same.
-- **Untested configurations.** Only TP8 (device: one node on 0.29.0.1.2.0)
-  and TP2 (CPU) have results; no other
+- **Untested configurations.** Only TP8 (device: one node on 0.29.0.1.2.0
+  and 0.32.0.1.4.0) and TP2 (CPU) have results; no other
   tensor-parallel degree, no Trn3, no quantized weights, no speculative
   decoding (the code has a rejection-sampling branch with no evidence behind
   it), no data-parallel or disaggregated (prefill/decode) deployment, no
