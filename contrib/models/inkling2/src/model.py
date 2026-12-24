@@ -18,6 +18,7 @@ A prefill step is one request's chunk; a decode step is one token per row.
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 from torch import nn
@@ -39,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 DTYPE = torch.bfloat16
 F32 = torch.float32
-STATE_LAYER = "state.conv"
+
 
 
 def _nki(kernel):
@@ -47,6 +48,15 @@ def _nki(kernel):
     from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
     return wrap_nki(kernel)[get_logical_nc_config()]
+
+
+def merge_image_rows(h: torch.Tensor, encoder_buffer: torch.Tensor, encoder_slots: torch.Tensor) -> torch.Tensor:
+    """Write the encoder-cache rows ``encoder_buffer [blocks, block, H]`` into ``h [T, H]`` at the positions whose
+    ``encoder_slots [T]`` is a cache slot (rank 0: the tokens are not sequence-parallel scattered)."""
+    import vllm_neuron.functional as NF
+
+    merged, _ = NF.merge_multimodal_embeddings(h, encoder_buffer, encoder_slots, rank=0)
+    return merged
 
 
 def cache_name(c: int) -> str:
@@ -69,7 +79,12 @@ class Layer(nn.Module):
         self.post_norm, self.mlp_query = P(H), P(1, H, dtype=F32)
         self.post_attn_conv, self.post_mlp_conv = P(H, ops.CONV_TAPS, dtype=F32), P(H, ops.CONV_TAPS, dtype=F32)
         self.router, self.router_bias = P(H, E, dtype=F32), P(E, dtype=F32)
-        self.gate_up, self.down = P(E, H, 2 * I), P(E, I, H)
+        if cfg.fp8_experts:
+            # e4m3 codes + per-(expert, output-channel) bf16 scale; dequantized to bf16 at MoE time
+            self.gate_up, self.down = P(E, H, 2 * I, dtype=torch.float8_e4m3fn), P(E, I, H, dtype=torch.float8_e4m3fn)
+            self.gate_up_scale, self.down_scale = P(E, 1, 2 * I), P(E, I, 1)
+        else:
+            self.gate_up, self.down = P(E, H, 2 * I), P(E, I, H)
         self.full = cfg.is_full(L)
         if L > 0:
             self.attn_query = P(3 if self.full else 1, H, dtype=F32)
@@ -99,64 +114,129 @@ class Layer(nn.Module):
 
 class StateLayout:
     """The conv windows of one request: per cache layer, keys ``[3, kv_ch]``, values ``[3, kv_ch]``, attention
-    output ``[3, H]``, MoE output ``[3, H]`` (bf16, oldest first), cache layers in order; the first half of the
-    record in the state layer's K plane and the second half in its V plane, each at the request's first block."""
+    output ``[3, H]``, MoE output ``[3, H]`` (bf16, oldest first), cache layers in order.
+
+    Two physical layouts, by ``cfg.state_mode``:
+    - ``sliding``: the record is split over ``n_layers`` narrow sliding-window state layers with the attention layers'
+      page geometry.
+    - ``wide`` / ``hybrid``: the whole record is one block of a single wide state layer (half in its K plane, half in
+      its V plane), sized by ``head_size``.
+    The record sits in one block per request: the block of the request's last processed token (``sliding``,
+    ``hybrid``) or its first block (``wide``)."""
 
     def __init__(self, cfg: Inkling2Config, block_size: int):
         kv_ch, H = cfg.kv_heads_per_rank * cfg.head_dim, cfg.hidden_size
         self.widths = (kv_ch, kv_ch, H, H)
         self.per_layer = ops.CONV_WINDOW * sum(self.widths)
         self.total = cfg.cache_layers * self.per_layer
-        self.half = -(-self.total // 2)
         self.block_size = block_size
-        self.head_size = -(-self.half // block_size)
-        self.plane_block = block_size * self.head_size          # elements of one block in one plane
+        self.mode = getattr(cfg, "state_mode", "sliding")
+        self.window = 2 * block_size
+        if self.mode == "sliding":
+            # narrow sliding-window layers sharing the attention page geometry; last-token-block addressed, so the
+            # runner frees blocks outside the window and prefix caching stays viable
+            self.plane = cfg.kv_heads_per_rank * block_size * cfg.head_dim   # one block, one plane
+            self.page = 2 * self.plane
+            n = -(-self.total // self.page)
+            # a multiple of 8: vLLM groups each cache type in groups of the smallest type's count (8 global visits)
+            self.n_layers = -(-n // 8) * 8
+            self.head_size = cfg.head_dim
+            self.num_kv_heads = cfg.kv_heads_per_rank
+        else:
+            # ONE wide full-attention layer: one block holds the whole record (half K plane, half V plane). Few
+            # scatters -> fast decode. head_size chosen so block_size x head_size x kv_heads >= half the record.
+            self.n_layers = 1
+            self.num_kv_heads = 1
+            self.half = -(-self.total // 2)
+            self.head_size = -(-self.half // block_size)
+            self.plane = block_size * self.head_size                        # elements of one block in one plane
+            self.page = 2 * self.plane
 
     def offset(self, c: int, slot: int) -> int:
         return c * self.per_layer + ops.CONV_WINDOW * sum(self.widths[:slot])
 
 
-class PagedIO(ops.LayerIO):
-    """``ops.LayerIO`` over vLLM's paged caches for one step: ``B`` rows of ``S`` tokens."""
+def state_name(j: int) -> str:
+    return f"state.{j}"
 
-    def __init__(self, model: "Inkling2ForCausalLM", positions, block_table, slot_mapping, first_blocks, valid,
-                 reset, B: int, S: int):
-        # padding entries of the block table are -1: read the null block there (its positions are past the
-        # request's length, so the causal mask drops them)
-        self.m, self.positions, self.slot_mapping = model, positions, slot_mapping
-        self.block_table = block_table.to(torch.int64).clamp(min=0)
+
+class _Group:
+    """One KV-cache group's view of this step: the (clamped) block table, the write slots, the key positions."""
+
+    def __init__(self, md, B: int, S: int, positions, decode: bool):
+        bt = md["block_table_tensor"][:B].to(torch.int64)
+        # padding entries are -1 (the runner's DMA-skip sentinel for the null block): read the null block there
+        self.table = bt.clamp(min=0)
+        self.slots = md["slot_mapping"].reshape(-1)
+        off = md.get("swa_kv_pos_offset") if decode else None
+        self.offset = (off.to(torch.int64).reshape(-1)[:B] if off is not None
+                       else torch.zeros(B, dtype=torch.int64, device=bt.device))
+        self.trimmed = off is not None
+        self.positions = positions
+
+
+class PagedIO(ops.LayerIO):
+    """``ops.LayerIO`` over vLLM's paged caches for one step: ``B`` rows of ``S`` tokens.
+
+    Every cache layer reads its own group's metadata (``attn_metadata[name]``): the sliding-window, global and
+    state layers are separate KV-cache groups with their own block tables and slot mappings. On decode the runner
+    trims a sliding group's table to its window and passes the trimmed frame's first position
+    (``swa_kv_pos_offset``)."""
+
+    def __init__(self, model: "Inkling2ForCausalLM", attn_metadata, positions, valid, B: int, S: int):
+        self.m, self.positions = model, positions
         self.B, self.S, self.valid = B, S, valid
-        # decode rows the runner padded (slot 0, the null block's first slot, as in prefill): the NKI MoE skips
-        # their expert loads
-        self.valid_rows = (slot_mapping.reshape(B, S)[:, 0] > 0) if S == 1 else None
-        L = model.state_layout
-        planes = model.state_planes                    # [N, plane_block] each: one row per block
-        # whole-block reads and writes (one contiguous row a request): an element-indexed gather of the record
-        # costs an indirect copy per element (measured 16.7 ms a row a step)
-        self.first = first_blocks.to(torch.int64).clamp(min=0)
-        rec = torch.cat([planes[0].index_select(0, self.first)[:, :L.half],
-                         planes[1].index_select(0, self.first)[:, :L.half]], dim=1)[:, :L.total]
-        if reset is not None:
-            rec = rec * reset.to(rec.dtype)
-        self.rec = rec
+        decode = S == 1
+        self._groups: dict[str, _Group] = {}
+        self._md = attn_metadata
+        self._decode = decode
+        full = self.group(cache_name(model.config.full_cache_layer))
+        # decode rows the runner padded (slot -1 or 0, the null block): the NKI MoE skips their expert loads
+        self.valid_rows = (full.slots.reshape(B, S)[:, 0] > 0) if decode else None
+        self._read_state()
         self.new = {}
 
-    def kv(self, c, k, v, window=None):
-        kc, vc = self.m.kv_cache[c]
-        n, _, block, d = kc.shape
-        blk, pos = paged_slot_indices(self.slot_mapping, block, n)
-        kc[blk, 0, pos] = k.transpose(1, 2).reshape(-1, d)
-        vc[blk, 0, pos] = v.transpose(1, 2).reshape(-1, d)
-        if window is None:
-            blocks, first = self.block_table, torch.zeros(self.B, dtype=torch.int64, device=k.device)
-        else:
-            # a sliding layer reads only the blocks of its window (about S + window keys, not the whole context)
-            blocks, first = ops.window_blocks(self.block_table, self.positions[:, 0], self.S, window, block)
-        nr = blocks.shape[1]
-        k_ctx = kc.index_select(0, blocks.reshape(-1)).view(self.B, 1, nr * block, d)
-        v_ctx = vc.index_select(0, blocks.reshape(-1)).view(self.B, 1, nr * block, d)
-        kv_pos = first.view(-1, 1) + torch.arange(nr * block, device=k.device).view(1, -1)
-        return k_ctx, v_ctx, kv_pos
+    def group(self, name) -> _Group:
+        # memoized by layer name (a dict identity would become a dynamo guard); layers of one group share one
+        # metadata dict, so the first layer of each group builds it
+        g = self._groups.get(name)
+        if g is None:
+            g = self._groups[name] = _Group(self._md[name], self.B, self.S, self.positions, self._decode)
+        return g
+
+    # -- the conv-window record --
+
+    def _state_blocks(self, j: int, pos: torch.Tensor) -> torch.Tensor:
+        """Block id of state layer ``j`` holding absolute position ``pos [B]`` (clamped to 0, the null block).
+
+        ``sliding``/``hybrid`` address by the request's current position (last-token block), so prefix caching is
+        viable; ``wide`` addresses by the request's first block, which two live requests could share under prefix
+        caching (the factory refuses prefix caching in ``wide`` mode)."""
+        g = self.group(state_name(j))
+        if self.m.state_layout.mode == "wide":
+            return g.table[:, 0]
+        bs = self.m.state_layout.block_size
+        col = (pos.clamp(min=0) - g.offset).div(bs, rounding_mode="floor").clamp(0, g.table.shape[1] - 1)
+        return g.table.gather(1, col.view(-1, 1)).view(-1)
+
+    def _read_state(self):
+        L = self.m.state_layout
+        pos0 = self.positions[:, 0]
+        prev = pos0 - 1                                   # the request's last processed token
+        parts = []
+        for j in range(L.n_layers):
+            kc, vc = self.m.state_cache[j]
+            blk = self._state_blocks(j, prev)
+            if L.mode == "sliding":
+                parts.append(kc.reshape(kc.shape[0], -1).index_select(0, blk))
+                parts.append(vc.reshape(vc.shape[0], -1).index_select(0, blk))
+            else:
+                # index the native shape on dim 0 then flatten (matches the wide-mode write)
+                parts.append(kc[blk].reshape(self.B, -1))
+                parts.append(vc[blk].reshape(self.B, -1))
+        rec = torch.cat(parts, dim=1)[:, :L.total]
+        # a request's first chunk starts from zero windows
+        self.rec = rec * (pos0 > 0).to(rec.dtype).view(-1, 1)
 
     def window(self, c, slot):
         L = self.m.state_layout
@@ -166,14 +246,83 @@ class PagedIO(ops.LayerIO):
     def put_window(self, c, slot, seq):
         self.new[(c, slot)] = ops.next_window(seq, self.valid).to(DTYPE)
 
-    def moe_decode(self, x, idx, w, gate_up, down):
-        """The decode MoE: the NKI kernel (kernels/moe_decode_hw.py) unless INKLING2_NKI_MOE=0, else torch."""
-        # the kernel for buckets of up to 2 rows (unrolled over each row's 8 experts, an 8-row decode graph of 48
-        # visits took the compiler past the host's memory); larger buckets run the torch MoE
-        if self.m.moe_kernel and x.shape[0] <= 2:
+    def publish(self):
+        """Write every new window to the request's state block(s) (padding rows go to the null block).
+
+        ``wide`` / ``hybrid``: one wide state layer, two scatters a step, written in its native 4-D shape.
+        ``sliding``: one scatter per state layer and plane; the 2-D-view form measured faster there than the 4-D
+        form (62 against 94 ms a token)."""
+        L = self.m.state_layout
+        parts = [self.new[(c, s)].reshape(self.B, -1) for c in range(self.m.config.cache_layers) for s in range(4)]
+        rec = torch.cat(parts, dim=1)
+        rec = torch.cat([rec, rec.new_zeros(self.B, L.n_layers * L.page - L.total)], dim=1)
+        last = self.positions[:, 0] + (self.valid - 1 if not isinstance(self.valid, int) else self.valid - 1)
+        for j in range(L.n_layers):
+            kc, vc = self.m.state_cache[j]
+            _, hkv, block, d = kc.shape
+            blk = self._state_blocks(j, last)
+            chunk = rec[:, j * L.page:(j + 1) * L.page].to(kc.dtype)
+            if L.mode == "sliding":
+                kc.view(kc.shape[0], -1)[blk] = chunk[:, :L.plane]
+                vc.view(vc.shape[0], -1)[blk] = chunk[:, L.plane:]
+            else:
+                kc[blk] = chunk[:, :L.plane].view(self.B, hkv, block, d)
+                vc[blk] = chunk[:, L.plane:].view(self.B, hkv, block, d)
+
+    # -- attention caches --
+
+    def kv(self, c, k, v, window=None):
+        g = self.group(cache_name(c))
+        n, hkv, block, d = self.m.kv_dims[c]
+        blk, pos = paged_slot_indices(g.slots, block, n)
+        kc, vc = self.m.kv_cache[c]
+        kc[blk, :, pos] = k.permute(0, 2, 1, 3).reshape(-1, hkv, d).to(kc.dtype)
+        vc[blk, :, pos] = v.permute(0, 2, 1, 3).reshape(-1, hkv, d).to(vc.dtype)
+        if window is None or g.trimmed or self.m.config.state_mode != "sliding":
+            # a global layer reads its whole table; a sliding layer's decode table is already trimmed to its window;
+            # in wide/hybrid mode every attention layer is full-attention, so there is no window to apply
+            blocks, first = g.table, g.offset
+        else:
+            # sliding prefill: only the blocks of the window (about S + window keys, not the whole context)
+            blocks, first = ops.window_blocks(g.table, self.positions[:, 0], self.S, window, block)
+        nr = blocks.shape[1]
+        sel = blocks.reshape(-1)
+        k_ctx = self.m.kv_cache[c][0].index_select(0, sel)
+        v_ctx = self.m.kv_cache[c][1].index_select(0, sel)
+        if hkv == 1:
+            # 1 KV head per rank (TP = num_kv_heads): the head dim is size 1, so a plain reshape merges nr * block;
+            # the general path's 5-D permute is a logical no-op here
+            k_ctx = k_ctx.reshape(self.B, nr * block, d).unsqueeze(1).to(k.dtype)
+            v_ctx = v_ctx.reshape(self.B, nr * block, d).unsqueeze(1).to(v.dtype)
+        else:
+            k_ctx = k_ctx.view(self.B, nr, hkv, block, d).permute(0, 2, 1, 3, 4).reshape(self.B, hkv, nr * block, d).to(k.dtype)
+            v_ctx = v_ctx.view(self.B, nr, hkv, block, d).permute(0, 2, 1, 3, 4).reshape(self.B, hkv, nr * block, d).to(v.dtype)
+        kv_pos = first.view(-1, 1) + torch.arange(nr * block, device=k.device).view(1, -1)
+        return k_ctx, v_ctx, kv_pos
+
+    def moe_decode(self, x, idx, w, gate_up, down, gu_scale=None, dn_scale=None):
+        """The decode MoE: the NKI kernel (kernels/moe_decode_hw.py) unless INKLING2_NKI_MOE=0, else torch. With
+        fp8 experts the kernel reads the e4m3 codes (half the bytes) and applies the scales to its gate/up result and
+        its activation.
+
+        The kernel is unrolled over a call's rows x 8 experts, so one call covers at most 2 rows (an 8-row kernel in
+        a 48-visit graph took the compiler past the host's memory). Larger buckets run the torch MoE, except with fp8
+        experts (or ``INKLING2_NKI_MOE_CHUNK=1``), where they run the kernel in 2-row chunks: every chunk has the
+        same shape, so it is one kernel compiled once (the torch MoE over gathered e4m3 codes measured 432 ms a
+        token at 8 rows)."""
+        T = x.shape[0]
+        if self.m.moe_kernel and gate_up.shape[-1] <= 512:
             from .kernels import moe_decode_hw as K2
-            return K2.moe_decode_hw(_nki, x, idx, w, gate_up, down, self.valid_rows)
-        return ops.moe_gather(x, idx, w, gate_up, down, self.m.config.gate_cap, self.m.config.up_cap)
+            if T <= 2:
+                return K2.moe_decode_hw(_nki, x, idx, w, gate_up, down, self.valid_rows, gu_scale, dn_scale)
+            chunk = self.m.moe_kernel_chunk if self.m.moe_kernel_chunk is not None else gu_scale is not None
+            if chunk and T % 2 == 0:
+                vr = self.valid_rows
+                return torch.cat([K2.moe_decode_hw(_nki, x[r:r + 2], idx[r:r + 2], w[r:r + 2], gate_up, down,
+                                                   None if vr is None else vr[r:r + 2], gu_scale, dn_scale)
+                                  for r in range(0, T, 2)], dim=0)
+        return ops.moe_gather(x, idx, w, gate_up, down, self.m.config.gate_cap, self.m.config.up_cap,
+                              gu_scale=gu_scale, dn_scale=dn_scale)
 
     @property
     def moe_prefill(self):
@@ -181,7 +330,12 @@ class PagedIO(ops.LayerIO):
         if not self.m.moe_prefill_kernel:
             return None
         from .kernels import moe_prefill_grouped as K5
-        return lambda x, idx, w, gate_up, down: K5.moe_prefill(_nki, x, idx, w, gate_up, down)
+        def run(x, idx, w, gate_up, down, gu_scale=None, dn_scale=None):
+            if gu_scale is not None:   # the grouped prefill kernel is bf16-only: widen this layer's experts
+                gate_up = gate_up.to(x.dtype) * gu_scale.to(x.dtype)
+                down = down.to(x.dtype) * dn_scale.to(x.dtype)
+            return K5.moe_prefill(_nki, x, idx, w, gate_up, down)
+        return run
 
     @property
     def attn_decode(self):
@@ -194,17 +348,6 @@ class PagedIO(ops.LayerIO):
     def all_reduce(self, x):
         tp = self.m.tp_group
         return tp.all_reduce(x) if tp.world_size > 1 else x
-
-    def publish(self):
-        """Write every new window back to the request's first block (padding rows go to the null block)."""
-        L = self.m.state_layout
-        parts = [self.new[(c, s)].reshape(self.B, -1) for c in range(self.m.config.cache_layers) for s in range(4)]
-        rec = torch.cat(parts, dim=1)
-        rec = torch.cat([rec[:, :L.half], rec.new_zeros(self.B, L.plane_block - L.half),
-                         rec[:, L.half:], rec.new_zeros(self.B, L.plane_block - (L.total - L.half))], dim=1)
-        planes = self.m.state_planes
-        planes[0].index_copy_(0, self.first, rec[:, :L.plane_block])
-        planes[1].index_copy_(0, self.first, rec[:, L.plane_block:])
 
 
 class Inkling2ForCausalLM(nn.Module):
@@ -220,7 +363,7 @@ class Inkling2ForCausalLM(nn.Module):
         config.tp_size = self.world_size
         problems = config.problems()
         if problems:
-            raise ValueError("the Inkling 2 contrib model cannot serve this config: " + "; ".join(problems))
+            raise ValueError("Inkling 2 cannot serve this config: " + "; ".join(problems))
         self.config = c = config
         self.embed_tokens = VocabDimShardedEmbedding(vocab_size=c.vocab_size, embed_dim=c.hidden_size, dtype=DTYPE,
                                                      tp_group=self.tp_group.device_group)
@@ -240,22 +383,42 @@ class Inkling2ForCausalLM(nn.Module):
         # NKI kernels: the decode MoE (kernels/moe_decode_hw.py) by default, INKLING2_NKI_MOE=0 for the torch one;
         # opt-in: the decode attention core (INKLING2_NKI_ATTN=1, kernels/attn_decode.py; slower in the server) and
         # the grouped prefill MoE (INKLING2_NKI_MOE_PREFILL=1, kernels/moe_prefill_grouped.py; experimental)
-        import os
 
         self.moe_kernel = os.environ.get("INKLING2_NKI_MOE", "1") != "0"
         self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN") == "1"
         self.moe_prefill_kernel = os.environ.get("INKLING2_NKI_MOE_PREFILL") == "1"
+        # decode buckets above 2 rows: the kernel in 2-row chunks. Default: on with fp8 experts, off with bf16.
+        chunk = os.environ.get("INKLING2_NKI_MOE_CHUNK")
+        self.moe_kernel_chunk = None if chunk is None else chunk == "1"
         self.kv_cache = None
+        self._expert_formats = {}
         self.state_layout = None
-        self.state_planes = None
+        self.state_cache = None
         self.block_size = None
         self._capture_block_size()
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
+        return cls(cls.text_config(hf_config, neuron_config))
+
+    @staticmethod
+    def text_config(hf_config: PretrainedConfig, neuron_config: NeuronConfig) -> Inkling2Config:
+        """The decoder config, with the state-cache mode and the expert format resolved."""
         cfg = Inkling2Config.from_hf(hf_config)
         cfg.neuron_config = neuron_config
-        return cls(cfg)
+        # state-cache mode: env override > neuron_config > config default
+        mode = os.environ.get("INKLING2_STATE_MODE")
+        if mode is None:
+            mode = getattr(neuron_config, "state_mode", None) or getattr(cfg, "state_mode", "sliding")
+        if mode not in ("sliding", "wide", "hybrid"):
+            raise ValueError(f"INKLING2_STATE_MODE must be sliding|wide|hybrid, got {mode!r}")
+        cfg.state_mode = mode
+        fp8 = os.environ.get("INKLING2_FP8_EXPERTS")
+        if fp8 is not None:
+            cfg.fp8_experts = fp8 not in ("0", "", "false", "False")
+        else:
+            cfg.fp8_experts = bool(getattr(neuron_config, "fp8_experts", None) or getattr(cfg, "fp8_experts", False))
+        return cfg
 
     def compiler_args_for(self, graph_type, example_inputs, base):
         """neuronx-cc arguments a graph (the runner calls this unless ``--optimization-level`` is given).
@@ -263,7 +426,6 @@ class Inkling2ForCausalLM(nn.Module):
         The decode graph compiles at ``-O3``: the ``-O1`` modular flow wraps each collective
         (``PSEUDO_FUNCTION_RETURN`` / ``EVENT_SEMAPHORE``), and a decode step here has 96 all-reduces (two a layer
         visit). ``INKLING2_DECODE_O`` / ``INKLING2_PREFILL_O`` override the levels (prefill keeps the base level)."""
-        import os
 
         from vllm_neuron.utils.compiler_args_ctx import with_optimization_level
 
@@ -284,26 +446,47 @@ class Inkling2ForCausalLM(nn.Module):
             pass
 
     def get_kv_spec(self) -> KVSpec:
+        """The attention KV layers and the conv-window state layer(s), by ``state_mode``:
+
+        - ``sliding``: the 40 sliding-window visits are sliding-window KV layers (the runner frees their blocks outside
+          the window), and the conv record is ``n_layers`` narrow sliding-window state layers.
+        - ``wide`` / ``hybrid``: every attention visit is a full-attention layer and the conv record is one wide state
+          layer (two scatters a step). A wide state page cannot share the KV cache with sliding-window layers (vLLM
+          gives every cache group one page size, which would push the block size past what the plugin's
+          sliding-window path supports), so these modes do not declare sliding-window layers."""
         c = self.config
         if self.block_size is None:
             raise RuntimeError("the Inkling 2 model was built outside a vLLM engine config")
-        self.state_layout = StateLayout(c, self.block_size)
-        layers = [LayerSpec(name=cache_name(i), num_kv_heads=c.kv_heads_per_rank, head_size=c.head_dim, dtype=DTYPE)
+        self.state_layout = L = StateLayout(c, self.block_size)
+        akw = dict(num_kv_heads=c.kv_heads_per_rank, head_size=c.head_dim, dtype=DTYPE)
+        sliding_attn = L.mode == "sliding"
+        layers = [LayerSpec(name=cache_name(i),
+                            sliding_window_size=(None if (c.cache_is_full(i) or not sliding_attn) else c.window),
+                            **akw)
                   for i in range(c.cache_layers)]
-        layers.append(LayerSpec(name=STATE_LAYER, num_kv_heads=1, head_size=self.state_layout.head_size, dtype=DTYPE))
+        if L.mode == "sliding":
+            layers += [LayerSpec(name=state_name(j), sliding_window_size=L.window, **akw) for j in range(L.n_layers)]
+        else:
+            # one wide full-attention state layer (num_kv_heads 1, large head_size holds the whole record)
+            layers.append(LayerSpec(name=state_name(0), num_kv_heads=L.num_kv_heads, head_size=L.head_size,
+                                    dtype=DTYPE))
         return KVSpec(layers=layers)
 
     def bind_kv_cache(self, kv_caches: dict) -> None:
         if self.state_layout is None:
             self.get_kv_spec()
-        self.kv_cache = [(kv_caches[cache_name(i)][0], kv_caches[cache_name(i)][1])
-                         for i in range(self.config.cache_layers)]
-        planes = kv_caches[STATE_LAYER]
-        self.state_planes = [planes[0].reshape(planes[0].shape[0], -1), planes[1].reshape(planes[1].shape[0], -1)]
-        L = self.state_layout
-        if planes[0].shape[-2] * planes[0].shape[-1] != L.plane_block:
-            raise ValueError(f"{STATE_LAYER}: cache {tuple(planes[0].shape)}, expected {L.block_size} x "
-                             f"{L.head_size} per block")
+        self.kv_cache, self.kv_dims = [], []
+        for i in range(self.config.cache_layers):
+            k, v = kv_caches[cache_name(i)]
+            self.kv_cache.append((k, v))
+            self.kv_dims.append(tuple(int(x) for x in k.shape))     # (n_blocks, hkv, block, head_dim)
+        # state layers keep their [N, 1, block, d] views (the conv record is written with index_copy_, off the
+        # decode-attention critical path)
+        self.state_cache = [(kv_caches[state_name(j)][0], kv_caches[state_name(j)][1])
+                            for j in range(self.state_layout.n_layers)]
+        k0 = self.state_cache[0][0]
+        if k0[0].numel() != self.state_layout.plane:
+            raise ValueError(f"state cache block {tuple(k0.shape[1:])}, expected {self.state_layout.plane} elements")
 
     # -- forward --
 
@@ -321,6 +504,10 @@ class Inkling2ForCausalLM(nn.Module):
                 input_ids,
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
+        # image embeddings (prefill steps of a multimodal engine): the on-device encoder cache and, per token, the
+        # cache row it reads (text positions hold an out-of-range slot, which the merge skips)
+        encoder_buffer = kwargs.pop("encoder_embedding_buffer", None)
+        encoder_slots = kwargs.pop("encoder_slot_mapping", None)
         if kwargs:
             raise TypeError(f"unexpected forward arguments {sorted(kwargs)}")
         if inputs_embeds is not None:
@@ -328,26 +515,23 @@ class Inkling2ForCausalLM(nn.Module):
         if spec_decode_metadata is not None:
             raise ValueError("speculative decoding is not supported")
         c = self.config
-        md0 = attn_metadata[cache_name(0)]
+        md0 = attn_metadata[cache_name(c.full_cache_layer)]
         is_prefill = md0["max_query_len"] > md0["decode_token_threshold"]
         positions = positions.to(torch.int64)
         T = input_ids.shape[-1] if input_ids.dim() == 1 else input_ids.numel()
         h = self.embed_tokens(input_ids.reshape(-1), scatter_tokens=False, rank=rank)
         h = ops.rms_norm(h, self.embed_norm, c.eps, DTYPE)
-        block_table = md0["block_table_tensor"]
+        if encoder_buffer is not None and encoder_slots is not None:
+            # as Hugging Face: the image features replace the (normed) embeddings at the image-token positions
+            h = merge_image_rows(h, encoder_buffer, encoder_slots)
         if is_prefill:
             B, S = 1, T
-            block_table = block_table[:1]
-            # the chunk's real tokens: the runner pads a chunk with slot 0 (the null block's first slot)
-            valid = (md0["slot_mapping"] > 0).sum().to(torch.int64).view(1)
-            # keep the convolution state of earlier chunks only when this chunk starts past position 0
-            reset = (positions.reshape(-1)[:1] > 0).view(1, 1)
+            # the chunk's real tokens: the runner pads a chunk with slot -1 or 0 (the null block)
+            valid = (md0["slot_mapping"].reshape(-1) > 0).sum().to(torch.int64).view(1)
         else:
             B, S = T, 1
-            block_table = block_table[:T]
-            valid, reset = 1, None
-        io = PagedIO(self, positions.reshape(B, S), block_table, md0["slot_mapping"].reshape(-1),
-                     block_table[:, 0], valid, reset, B, S)
+            valid = 1
+        io = PagedIO(self, attn_metadata, positions.reshape(B, S), valid, B, S)
         params = {"layers": [l.params() for l in self.layers], "message_query": self.message_query,
                   "final_query": self.final_query, "norm": self.norm}
         h = ops.text_model(params, c, h.view(B, S, -1), io, dense=bool(is_prefill))
@@ -413,15 +597,31 @@ class Inkling2ForCausalLM(nn.Module):
             add(lay.router, g + "mlp.gate.weight", lambda s, rank: T_(f32(s[0][:])))
             add(lay.router_bias, g + "mlp.gate.bias", lambda s, rank: f32(s[0][:]))
             e = g + "mlp.experts."
-            nv = L < 20  # NVFP4 layers carry amax and the outer denominator; MXFP8 ones do not
-            keys13 = [e + "w13_weight", e + "w13_weight_scale"] + (
-                [e + "w13_weight_amax", e + "w13_weight_outer_scale_denominator"] if nv else [])
-            keys2 = [e + "w2_weight", e + "w2_weight_scale"] + (
-                [e + "w2_weight_amax", e + "w2_weight_outer_scale_denominator"] if nv else [])
-            add(lay.gate_up, keys13, lambda s, rank, nv=nv: W.gate_up(
-                s[0], s[1], s[2] if nv else None, s[3] if nv else None, rank, I).transpose(1, 2).contiguous())
-            add(lay.down, keys2, lambda s, rank, nv=nv: W.down(
-                s[0], s[1], s[2] if nv else None, s[3] if nv else None, rank, I).transpose(1, 2).contiguous())
+            fmt = self._expert_formats.get(L, "nvfp4" if L < 20 else "mxfp8")
+            # dequantize this rank's experts to bf16 [E, in, out] ([E,H,2I] gate_up, [E,I,H] down), the layout ops.py
+            # reads. Then store either bf16 (default) or e4m3 codes + a per-output-channel bf16 scale (fp8_experts).
+            if fmt == "bf16":
+                gu_bf16 = lambda s, rank: W.gate_up_plain(s[0], rank, I).transpose(1, 2).contiguous()
+                dn_bf16 = lambda s, rank: W.down_plain(s[0], rank, I).transpose(1, 2).contiguous()
+                keys13, keys2 = [e + "w13_weight"], [e + "w2_weight"]
+            else:
+                nv = fmt == "nvfp4"  # NVFP4 layers carry amax and the outer denominator; MXFP8 ones do not
+                keys13 = [e + "w13_weight", e + "w13_weight_scale"] + (
+                    [e + "w13_weight_amax", e + "w13_weight_outer_scale_denominator"] if nv else [])
+                keys2 = [e + "w2_weight", e + "w2_weight_scale"] + (
+                    [e + "w2_weight_amax", e + "w2_weight_outer_scale_denominator"] if nv else [])
+                gu_bf16 = lambda s, rank, nv=nv: W.gate_up(
+                    s[0], s[1], s[2] if nv else None, s[3] if nv else None, rank, I).transpose(1, 2).contiguous()
+                dn_bf16 = lambda s, rank, nv=nv: W.down(
+                    s[0], s[1], s[2] if nv else None, s[3] if nv else None, rank, I).transpose(1, 2).contiguous()
+            if c.fp8_experts:
+                add(lay.gate_up, keys13, lambda s, rank, f=gu_bf16: W.to_fp8_e4m3(f(s, rank))[0])
+                add(lay.gate_up_scale, keys13, lambda s, rank, f=gu_bf16: W.to_fp8_e4m3(f(s, rank))[1])
+                add(lay.down, keys2, lambda s, rank, f=dn_bf16: W.to_fp8_e4m3(f(s, rank), "in")[0])
+                add(lay.down_scale, keys2, lambda s, rank, f=dn_bf16: W.to_fp8_e4m3(f(s, rank), "in")[1])
+            else:
+                add(lay.gate_up, keys13, gu_bf16)
+                add(lay.down, keys2, dn_bf16)
             if lay.full:
                 for x in ("k", "v"):
                     add(getattr(lay, f"{x}_static"), a + f"{x}_sconv.static_w",
@@ -447,10 +647,13 @@ class Inkling2ForCausalLM(nn.Module):
         """Read this rank's share of every text-decoder tensor (``weights.py``). The vision tower, its projector
         and the speculator's weights are never named, so they are never read."""
         self._capture_block_size()
+        self._expert_formats = W.expert_formats(checkpoint_path, self.config.num_layers)
         mappings = self._loaders_and_mappings()
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
         result = checkpoint.load_sharded_pipelined(self.rank, self.world_size, self, mappings, device)
-        state = {k: (v.to(DTYPE) if v.dtype.is_floating_point and v.dtype not in (DTYPE, F32) else v)
+        # normalize odd float dtypes to bf16, but keep e4m3 (the fp8_experts codes) and fp32 as-is
+        keep = (DTYPE, F32, torch.float8_e4m3fn)
+        state = {k: (v.to(DTYPE) if v.dtype.is_floating_point and v.dtype not in keep else v)
                  for k, v in result.state_dict.items()}
         missing = set(dict(self.named_parameters())) - set(state)
         if missing:

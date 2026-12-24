@@ -83,6 +83,16 @@ class Inkling2Config:
     gate_rank: int = 64
     full_layers: tuple = field(default_factory=lambda: (5, 11, 17, 23))
     tp_size: int = 1
+    # conv-window state cache layout:
+    #   "sliding"  prefill-optimized: 24 narrow sliding-window state layers, last-token-block addressed, prefix
+    #              caching ON, ~62 ms decode TPOT (shipped default).
+    #   "wide"     decode-optimized: one wide state layer (contrib shape), first-block addressed, prefix caching
+    #              OFF, ~25 ms decode TPOT.
+    #   "hybrid"   middle: one wide state layer, last-token-block addressed, prefix caching ON.
+    state_mode: str = "sliding"
+    # store the MoE experts as e4m3 (halves expert HBM: 6.5 -> 3.4 GB/core at TP8; enables TP4/LNC2 + DP).
+    # Requantized at load from the checkpoint's dequantized bf16, per-(expert, output-channel) bf16 scale.
+    fp8_experts: bool = False
 
     @classmethod
     def from_hf(cls, hf, tp_size: int = 1) -> "Inkling2Config":
@@ -118,6 +128,20 @@ class Inkling2Config:
     def loop_layers(self) -> int:
         return self.loop_end - self.loop_start
 
+    def cache_layer_model_layer(self, c: int) -> int:
+        """The model layer that cache layer ``c`` belongs to (prelude/core/coda first, then the core's later passes)."""
+        if c < self.num_layers:
+            return c
+        return self.loop_start + (c - self.num_layers) % self.loop_layers
+
+    def cache_is_full(self, c: int) -> bool:
+        return self.is_full(self.cache_layer_model_layer(c))
+
+    @property
+    def full_cache_layer(self) -> int:
+        """A global-attention cache layer (its group's metadata says prefill or decode and carries the slots)."""
+        return self.full_layers[0]
+
     @property
     def cache_layers(self) -> int:
         """One KV and conv-state cache per layer visit: the core layers once per pass."""
@@ -145,6 +169,8 @@ class Inkling2Config:
         out = []
         if self.num_kv_heads % self.tp_size or self.num_heads % self.tp_size:
             out.append(f"{self.num_heads} query / {self.num_kv_heads} KV heads do not split over TP {self.tp_size}")
+        if self.tp_size > self.num_kv_heads:
+            out.append(f"TP {self.tp_size} is more than the {self.num_kv_heads} KV heads")
         if self.moe_inter % self.tp_size:
             out.append(f"expert intermediate {self.moe_inter} does not split over TP {self.tp_size}")
         if self.vocab_size % self.tp_size:
