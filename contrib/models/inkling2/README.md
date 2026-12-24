@@ -161,8 +161,9 @@ vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
   `<|unused_200054|>` (200054, `image_token_id`) per image, e.g. `... <|content_image|><|unused_200054|><|end_message|>`.
   The processor (`src/processing.py`, vendored: vLLM 0.32 has no Inkling 2 class) replaces each 200054 by
   `rows x cols` copies, one per 40 x 40 px cell; only those positions receive image features. The processor needs
-  no tokenizer. Tested with token-id prompts (`TokensPrompt(prompt_token_ids=..., multi_modal_data={"image": ...})`);
-  chat requests through the checkpoint's chat template are not tested yet.
+  no tokenizer. Tested with token-id prompts (`TokensPrompt(prompt_token_ids=..., multi_modal_data={"image": ...})`) and
+  with `/v1/chat/completions` requests carrying `image_url` parts (the server's prompt token counts equal Hugging
+  Face's expanded prompts).
 - **Pixels**: Hugging Face's `Inkling2ImageProcessor` (`src/vision_preprocessing.py`): RGB (alpha composited onto
   its checkerboard), padded to a multiple of 40 px with -1, normalized on the host as `(x / 255 - 0.5) / 0.5`. The
   model sets `supports_mm_device_do_normalize = False`.
@@ -181,7 +182,24 @@ vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
 - Runners: the architecture is added to Model Runner V2's multimodal list, so `VLLM_USE_V2_MODEL_RUNNER=1` serves
   images; the default runner for this MoE model stays V1. Both pass the CPU test below.
 
-**Validation (CPU mode only; hardware validation pending).** `test/unit/test_tiny_e2e_mm.py` runs the whole path
+**Validation on trn2** (TP=8, LNC=1, `state_mode=hybrid`, bf16 experts, the flags above with `--max-model-len 4096`;
+the same on the default runner and on V2). Hugging Face `Inkling2LoopForConditionalGeneration` in bf16 on CPU is the
+reference: greedy, 48 tokens, chat-template prompts with synthetic images.
+
+| Prompt | Image cells (tokens) | Leading tokens equal to HF | First difference |
+|---|---|---|---|
+| shapes and colors | 6 x 8 (48) | 48/48 | -- |
+| read the text | 15 x 21 (315) | 34/48 | HF top-2 tie (logit gap 0.07) |
+| count bars, read the word | 25 x 25 (625) | 24/48 | HF top-2 tie (logit gap 0.09) |
+| two images | 48 + 315 | 48/48 | -- |
+
+Both differences are a choice between near-equal tokens, and the generated text answers the questions correctly
+(red circle and blue square; "HELLO 42"; "FIVE" above five green rectangles). The chat endpoint produced the same
+text. Text-only prompts through the image engine match the text-only engine's goldens, except one prompt that
+diverges at a three-way near tie (logits 27.11 / 27.06 / 27.02). A warm image request (prefill up to 659 tokens plus
+48 decode steps) takes 1.8-2.3 s offline.
+
+**Validation on CPU.** `test/unit/test_tiny_e2e_mm.py` runs the whole path
 (processor, encoder cache sizing, encoder warmup, `embed_multimodal`, chunked prefill with the merge, decode) on a
 random 24-layer checkpoint with a 2-layer vision tower, TP=2, 32-token prefill chunks, against Hugging Face's
 `Inkling2LoopForConditionalGeneration` in fp32 with the same pixels (raw logits, teacher forced, 8 steps):
