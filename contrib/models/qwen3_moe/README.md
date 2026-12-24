@@ -63,10 +63,11 @@ vllm serve Qwen/Qwen3-30B-A3B \
     --additional-config '{"logical_nc_config": 2, "neuron_config": {"num_batched_tokens_buckets": [2048], "num_seqs_buckets": [4]}}'
 ```
 
-- Without `--enable-expert-parallel`, each rank holds all 128 experts with a
-  48-column shard of the expert intermediate dimension, below the 128-column
-  minimum of the prefill MoE kernel, so prefill runs the PyTorch MoE path and
-  the model logs a warning. That layout is untested on device.
+- Without `--enable-expert-parallel` at TP 16, each rank holds all 128 experts
+  with a 48-column shard of the expert intermediate dimension, below the
+  128-column minimum of the prefill MoE kernel, so prefill runs the PyTorch MoE
+  path and the model logs a warning. That layout is untested on device. TP 4
+  without EP is tested; see the next section.
 - `--max-num-batched-tokens` equal to `--max-model-len` prefills a prompt in
   one step. A smaller value needs segmented prefill (the model runner turns it
   on for a step budget of 512, 1024, 2048, 4096 or 8192 tokens, or with
@@ -83,6 +84,41 @@ vllm serve Qwen/Qwen3-30B-A3B \
   export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
   export NEURON_LOGICAL_NC_CONFIG=2
   ```
+
+### Serve TP 4 replicas without expert parallelism
+
+The model also runs at TP 4 without EP, which uses 4 of the 64 logical
+NeuronCores, so 16 replicas fit one trn2.48xlarge. Each rank holds all 128
+experts with a 192-column shard of the expert intermediate dimension, so
+prefill uses the `moe_cte` kernel. Decode reads only the routed experts while a
+step routes fewer expert slots than there are experts (batch × 8 < 128; see
+`src/README.md`). The tested replica, with the exports of the previous
+section (`NEURON_LOGICAL_NC_CONFIG=2` sets LNC 2):
+
+```bash
+NEURON_VISIBLE_DEVICES=0,1,2,3 VLLM_NEURON_RESERVED_HEADROOM_GIB=8 \
+vllm serve Qwen/Qwen3-30B-A3B \
+    --revision ad44e777bcd18fa416d9da3bd8f70d33ebb85d39 \
+    --host 127.0.0.1 \
+    --dtype bfloat16 \
+    --tensor-parallel-size 4 \
+    --max-model-len 9216 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 8 \
+    --no-enable-prefix-caching \
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [1024, 2048, 4096], "kv_segment_size_buckets": [4096], "num_seqs_buckets": [1, 2, 4, 8]}}'
+```
+
+- `NEURON_VISIBLE_DEVICES` lists the replica's logical NeuronCores; a replica
+  needs exactly TP of them. Give each replica its own cores and `--port`.
+- `VLLM_NEURON_RESERVED_HEADROOM_GIB=8` is needed. With the default memory
+  budget, the server ran out of device memory under load at concurrency 2, and
+  with 5 GiB at concurrency 4: each decode graph adds device DMA rings. With
+  8 GiB, the KV cache gets 1.76 GiB per rank (24 GiB, less 14.24 GiB of weights
+  and the headroom), 77,088 tokens, enough for 8 sequences of 9,216 tokens.
+- `--max-num-batched-tokens 4096` with `kv_segment_size_buckets` prefills a
+  longer prompt in 4096-token segments.
+- This configuration leaves async scheduling on (the vLLM default).
 
 Then send a request:
 
@@ -153,10 +189,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 16 with EP 16, LNC 2) | Not tested |
+| Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 and earlier |
+| ---------------------- | ------------------------------- | --------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 16 with EP 16, LNC 2) | Working (TP 16 with EP 16, and TP 4 without EP; LNC 2) | Not tested |
 
 Everything outside the tested cell is untested, not known-broken.
 
@@ -174,19 +210,28 @@ vocabulary. `src/README.md` lists every rejected option.
 
 ## Testing
 
-The integration test serves the model with the offline `LLM(...)` API at TP 16
-with EP 16 and LNC 2, and validates the raw logits of 16 greedy tokens for two
-short prompts against a HuggingFace reference (an FP32 baseline and a BF16 pass
-teacher-forced along the FP32 tokens). It runs `[1-2048]` (batch 1) and
-`[4-2048]` (batch 4, each prompt in all four rows), both at a 2048-token model
-length with single-step prefill. It asserts `result.passed` of
-`multi_prompt_logit_validation`. It needs 16 logical NeuronCores at LNC 2:
+The integration test serves the model with the offline `LLM(...)` API at LNC 2
+in two topologies, `tp16_ep16` (TP 16 with EP 16) and `tp4` (TP 4 without EP),
+and validates the raw logits of 16 greedy tokens for two short prompts against
+a HuggingFace reference (an FP32 baseline and a BF16 pass teacher-forced along
+the FP32 tokens). For each topology it runs batch 1 and batch 4 (each prompt in
+all four rows), both at a 2048-token model length with single-step prefill:
+`[1-2048-tp16_ep16]`, `[4-2048-tp16_ep16]`, `[1-2048-tp4]` and `[4-2048-tp4]`.
+It asserts `result.passed` of `multi_prompt_logit_validation`. vLLM Neuron
+requires exactly TP visible NeuronCores, so run one topology per invocation:
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
+NEURON_VISIBLE_DEVICES=$(seq -s, 0 15) \
 QWEN3_MOE_CHECKPOINT_PATH=/path/to/Qwen3-30B-A3B \
     pytest contrib/models/qwen3_moe/test/integration/test_model.py \
-    -v -s --timeout=14400
+    -k tp16_ep16 -v -s --timeout=14400
+
+NEURON_LOGICAL_NC_CONFIG=2 VLLM_NEURON_BACKEND=neuron_native \
+NEURON_VISIBLE_DEVICES=0,1,2,3 \
+QWEN3_MOE_CHECKPOINT_PATH=/path/to/Qwen3-30B-A3B \
+    pytest contrib/models/qwen3_moe/test/integration/test_model.py \
+    -k tp4 -v -s --timeout=14400
 ```
 
 `QWEN3_MOE_CHECKPOINT_PATH` is a local copy of the pinned revision; without it
@@ -221,7 +266,8 @@ VLLM_NEURON_CPU_MODE=1 VLLM_NEURON_BACKEND=neuron_native \
   `Qwen3MoeTopKRouter`, the gate and call arguments of its `router_topk`
   kernel path (with a stub kernel), and the KV writes of padding slots (-1).
 - `test_moe_block.py`: the sparse MoE block on 2 ranks, with EP 2 and without
-  EP, in prefill and batch-4 decode, compared three-way (FP32 HF, BF16 HF,
+  EP, in prefill, batch-4 decode (all-expert kernel path) and batch-1 decode
+  (selective-expert path without EP), compared three-way (FP32 HF, BF16 HF,
   BF16 `src/`) with the HF `Qwen3MoeSparseMoeBlock`.
 - `test_tiny_model.py`: the whole model on 2 ranks (prefill and 3 decode
   steps through the paged KV cache) on a 2-layer checkpoint with the per-rank
@@ -241,6 +287,85 @@ into an application. `test/conftest.py` shuts down the plugin's `MPExecutor`
 worker pool at the end of the session.
 
 ## Validation report
+
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-23)
+
+#### Environment
+
+| Image | Instance | LNC | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` (Neuron SDK 2.34.1, Python 3.14.6) | 1 × `trn2.48xlarge` | 2 | 16 with EP 16; 4 without EP | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+The checkpoint is `Qwen/Qwen3-30B-A3B` at the pinned revision
+`ad44e777bcd18fa416d9da3bd8f70d33ebb85d39`.
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 58 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048-tp16_ep16]`, `[4-2048-tp16_ep16]` | TP 16 with EP 16, as for 0.32.0.1.3.0 | PASSED; every maximum in the logit validation table of 0.32.0.1.3.0 below is the same, and the aggregate σ-ratio is 0.9806 in both cases |
+| `test_model_accuracy[1-2048-tp4]` | TP 4 without EP, LNC 2, BF16, batch 1, model length 2,048, single-step prefill, 2 prompts (6 and 11 tokens) × 16 greedy tokens | PASSED: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence |
+| `test_model_accuracy[4-2048-tp4]` | The same, batch 4 (each prompt in all 4 rows) | PASSED: 2/2 prompts within every `TOL_MAP` bound, no argmax divergence |
+| `vllm serve` smoke, TP 4 | The TP 4 serve command under Usage | Passed, 4 of 4 prompts, 32 completion tokens each |
+| `vllm bench serve`, TP 4 | The same server, random prompts, 1,024 in / 128 out and 4,096 in / 256 out, concurrency 1, 2, 4 and 8 | No errors; see Performance |
+
+#### Logit validation (TP 4)
+
+| Case | Prompt | Overall Status | Max K5 (≤ 0.04) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) | Argmax divergence (≤ 1 ULP) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048-tp4]` | 1/2, `The color of the sky is` | PASSED | 0.0279 at token 12 | 0.0279 at token 12 | 0.0299 at token 12 | 0.0407 at token 13 | 0.0000 (none) |
+| `[1-2048-tp4]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0250 at token 13 | 0.0287 at token 13 | 0.0287 at token 13 | 0.0314 at token 5 | 0.0000 (none) |
+| `[4-2048-tp4]` | 1/2, `The color of the sky is` | PASSED | 0.0251 at token 3 | 0.0269 at token 13 | 0.0315 at token 12 | 0.0357 at token 12 | 0.0000 (none) |
+| `[4-2048-tp4]` | 2/2, `A short summary of the history of the printing press:` | PASSED | 0.0349 at token 12 | 0.0349 at token 12 | 0.0349 at token 12 | 0.0349 at token 12 | 0.0000 (none) |
+
+Both TP 4 cases pass on the per-prompt two-way check against the CPU BF16
+reference, 2/2 prompts (token is the generated token, 0 is the first). The
+aggregate σ-ratio is 0.9471 for `[1-2048-tp4]` and 1.0561 for `[4-2048-tp4]`;
+`agg_bc` is FAIL in both.
+
+#### Serve smoke (TP 4)
+
+`/v1/completions`, `temperature` 0, `max_tokens` 32, `ignore_eos`, one request
+per prompt; first 60 characters of each output, as a Python string literal:
+
+| Prompt | Output |
+|---|---|
+| `The capital of France is` | `' Paris. The capital of the United Kingdom is London. The cap'` |
+| `def fibonacci(n):` + a docstring line | `'    if n == 0:\n        return 0\n    elif n == 1:\n        ret'` |
+| `Explain in one sentence why the sky is blue:` | `" The sky appears blue because the Earth's atmosphere scatter"` |
+| `1, 2, 3, 5, 8, 13,` | `' 21, 34, 55, 89, 144, 233, 377, '` |
+
+#### Performance (TP 4, one replica)
+
+`vllm bench serve` against the TP 4 serve command, 40 requests per point (80 at
+concurrency 8). The first value is the plugin before this change, which decodes
+with the all-expert kernel at every batch size; the second is the plugin as
+documented here. Prefill is unchanged.
+
+| Input / output tokens | Concurrency | Output tokens/s | p99 inter-token latency (ms) | p99 time to first token (ms) |
+|---|---|---|---|---|
+| 1,024 / 128 | 1 | 18 → 86 | 54.1 → 10.9 | 161 → 160 |
+| 1,024 / 128 | 2 | 36 → 149 | 60.3 → 15.9 | 359 → 315 |
+| 1,024 / 128 | 4 | 66 → 193 | 92.9 → 23.3 | 651 → 611 |
+| 1,024 / 128 | 8 | 129 → 232 | 60.5 → 32.0 | 1,232 → 1,185 |
+| 4,096 / 256 | 1 | 18 → 85 | 54.2 → 11.0 | 337 → 334 |
+| 4,096 / 256 | 2 | 36 → 148 | 54.0 → 11.5 | 696 → 650 |
+| 4,096 / 256 | 4 | 66 → 191 | 56.2 → 16.6 | 1,315 → 1,261 |
+| 4,096 / 256 | 8 | 128 → 228 | 53.7 → 26.0 | 2,543 → 2,498 |
+
+#### Exceptions
+
+- **Parallelism:** TP 16 with EP 16 and TP 4 without EP, at LNC 2 on one node,
+  ran on device; other TP sizes, TP 16 without EP, LNC 1 and multi-node are
+  untested. Many TP 4 replicas on one node were not run with this plugin
+  version.
+- **Context and batch:** logits are validated only for two short prompts at
+  batch 1 and 4 and a 2,048-token model length. The TP 4 serve runs used a
+  9,216-token model length with segmented prefill and async scheduling, with
+  greedy outputs and benchmarks only, no logit validation.
+- **Not tested:** other checkpoints, Trn3 and other plugin versions. No dataset
+  evaluation.
 
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-02)
 
