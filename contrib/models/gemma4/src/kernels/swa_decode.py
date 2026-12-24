@@ -14,8 +14,8 @@ Kernel (``GEMMA4_D256_KERNEL``):
   of that frame. It takes the tail-overwrite path for the active token (see "Frame" below).
 - ``vendored``: the patched copy in ``nkilib_d256/attention_tkg.py`` (grouped active-token stitch for d > 128).
 
-K load (``GEMMA4_SWA_KT``, sliding-window layers with the gemma4 kernel only): ``0`` (default) keeps the installed kernel.
-``1`` runs the patched copy in ``nkilib_g4_kt/attention_tkg.py`` wherever the partitioned K load is planned
+K load (``GEMMA4_SWA_KT``, sliding-window layers with the gemma4 kernel only): ``0`` keeps the installed kernel.
+``1`` (default) runs the patched copy in ``nkilib_g4_kt/attention_tkg.py`` wherever the partitioned K load is planned
 (``GEMMA4_D256_PKV``): each chunk of cache blocks is gathered with one indirect DMA transpose instead of one PE transpose
 and one PSUM copy per block position and d-tile. ``all`` also turns the partitioned load on for every bucket that allows it.
 The cache layout does not change, so the KV write, the prefill prior gather and the other layers are unaffected.
@@ -158,8 +158,8 @@ def _env_pkv() -> str:
 
 
 def env_swa_kt() -> str:
-    """DMA-transpose K load of the sliding-window kernel (``GEMMA4_SWA_KT``): ``0`` (default), ``1`` or ``all``."""
-    v = os.environ.get("GEMMA4_SWA_KT", "0").strip().lower()
+    """DMA-transpose K load of the sliding-window kernel (``GEMMA4_SWA_KT``): ``0``, ``1`` (default) or ``all``."""
+    v = os.environ.get("GEMMA4_SWA_KT", "1").strip().lower()
     if v not in ("0", "1", "all"):
         raise ValueError(f"GEMMA4_SWA_KT must be 0, 1 or all, got {v!r}")
     return v

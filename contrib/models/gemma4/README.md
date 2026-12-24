@@ -375,7 +375,7 @@ built, so set them before `vllm serve` or `LLM(...)`. Each flag accepts `1`/`tru
 | `GEMMA4_D256_DECODE` | `1` | `1`: head_dim 256 layers run decode attention through `src/kernels/swa_decode.py`. Gemma 4: the 50 sliding-window layers. Gemma 3: every head_dim 256 layer (sliding and full attention; see `GEMMA4_D256_GLOBAL`). `0`: the PyTorch path of the original contrib. |
 | `GEMMA4_D256_KERNEL` | `gemma4` | Kernel behind `GEMMA4_D256_DECODE`. `gemma4`: `nkilib.models.gemma4.attention.attention_tkg` from the installed nki-library 2.34. `vendored`: the patched copy in `src/kernels/nkilib_d256/`. If the installed nki-library has no `nkilib.models.gemma4`, `vendored` is used. |
 | `GEMMA4_D256_PKV` | `auto` | Partitioned K load of the `gemma4` kernel. `auto`: on when the kernel's own rule recommends it (4 or more folded batches per core); `0` / `1`: force off / on. |
-| `GEMMA4_SWA_KT` | `0` | Sliding-window layers: `1` loads K with one indirect DMA transpose per chunk of blocks wherever the partitioned K load runs (`src/kernels/nkilib_g4_kt/`), replacing the per-position PE transposes and PSUM copies; `all` also turns the partitioned load on in every bucket that allows it. Cache layout unchanged. Simulator-validated; not yet measured on hardware. |
+| `GEMMA4_SWA_KT` | `1` | Sliding-window layers: `1` loads K with one indirect DMA transpose per chunk of blocks wherever the partitioned K load runs (`src/kernels/nkilib_g4_kt/`; 4 or more folded batches per core, i.e. 4 or more sequences at TP=8), replacing the per-position PE transposes and PSUM copies; `all` also turns the partitioned load on in every bucket that allows it; `0`: the installed kernel. Cache layout unchanged. On Trn2 (31B, TP=8, 1024-token prompts, 8k max model length) decode ITL at 13 sequences 37.62 -> 36.32 ms, at 32 sequences 58.51 -> 53.21 ms; TP=4 at 13 sequences 79.87 -> 75.66 ms; the kernel's share of the step at 13 sequences fell from 11.5 to 8.3 ms. See [Accuracy](#accuracy) for the checks. |
 | `GEMMA4_D256_GLOBAL` | `1` | Gemma 3 only, with `GEMMA4_D256_DECODE=1`. `1`: the full-attention (head_dim 256) layers also use the kernel, on the full or context-bucketed table. `0`: they stay on PyTorch. No effect on Gemma 4 (its global layers are head_dim 512). |
 | `GEMMA4_D512_DECODE` | `0` | Gemma 4 only, opt-in. `1`: the 10 head_dim 512 global layers run decode attention through the same kernel module (no window, partitioned K load off). It lowered TPOT at 4k-token prompts and raised it at 1k-token prompts (see [Performance](#performance)), so it is a long-context option. Independent of `GEMMA4_D256_DECODE`. Needs `nkilib.models.gemma4`; without it the flag logs a warning and stays off. |
 | `GEMMA4_D512_SHARD` | `sprior` | LNC=2 sharding of the global-layer kernel. `sprior`: the kernel's stock rule; small batches split the context across the two physical cores and combine the softmax. `batch`: even folded batches are split by batch instead (odd batches still split the context). Only `sprior` was run on hardware. |
@@ -609,6 +609,16 @@ configuration without DCP: 426/432, max margin 0.375); TP=16 (`--max-model-len 1
 margin 0.25**. Against the run without DCP, 6 of 9 prompts generate identical tokens; the others part at near-ties. The
 serving check ([`check_serving.py`](test/integration/check_serving.py), 7/7), including the 16k- and 63k-token needle prompts, passed on all 21 DCP, K-only and baseline servers of the
 measurement that started (TP=8, 16 and 32).
+
+**DMA-transpose K load (Gemma 4 31B, `GEMMA4_SWA_KT=1`).** TP=8 on a `trn2.48xlarge` (`--max-model-len 8192`, buckets
+[4096, 8192], 13 sequences, DCP on). Same chat-template gate, HF BF16: `GEMMA4_SWA_KT=0` 426/432, `GEMMA4_SWA_KT=1` **426/432**,
+max margin 0.50 for both. The same 9 prompts decoded inside a 32-sequence decode step (29 other long requests running): 428/432
+for both settings. Greedy rows of 104 chat prompts (128 tokens, 13 concurrent) match the `GEMMA4_SWA_KT=0` server on 207 of 208
+rows (the `0` server against itself: 206 of 208). Standalone kernel runs on Trn2 give the same output as the stock kernel bit for
+bit at 13, 24 and 32 sequences. Inside the served decode graph the 32-sequence bucket rounds differently (about 45 % of 104 rows
+part from the `GEMMA4_SWA_KT=0` rows within 128 tokens, at tokens where the two candidates are close); against Hugging Face FP32
+teacher-forcing on those rows the two settings are equally close (mean |logprob difference| 0.0068 with `1`, 0.0071 with `0`).
+The serving check passed 7/7 on every server.
 
 **Prefill attention kernel, the other models** (Trn2, TP=4, `--max-model-len 16384`, `--max-num-batched-tokens 2048`, buckets
 [512, 2048], `--max-num-seqs 8`). Same chat-template gate (9 prompts, 23 to 7,067 tokens, so prompts above 2,048 tokens run the

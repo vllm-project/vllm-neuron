@@ -372,7 +372,7 @@ def test_kt_env_and_routing():
             m.env_swa_kt()
     finally:
         os.environ.pop("GEMMA4_SWA_KT")
-    assert m.env_swa_kt() == "0"
+    assert m.env_swa_kt() == "1"
     c = _make_case(8, [1000], seed=1)
     args = (
         c["q"],

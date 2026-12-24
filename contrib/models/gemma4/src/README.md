@@ -25,7 +25,7 @@ Neuron 0.32.0.1.3.0 (SDK 2.34). Each section says which.
 | `kernels/decode_torch.py` | The PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests) |
 | `kernels/nkilib_d256/` | Patched copies of two nki-library 2.34 files (`attention_tkg.py`, `attention_block_tkg.py`), selectable with `GEMMA4_D256_KERNEL=vendored`; provenance in `kernels/README.md` |
 | `kernels/nkilib_g4_d512/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (V-gather batch capped at 64 KiB per DMA descriptor element); used only by the head_dim 512 path |
-| `kernels/nkilib_g4_kt/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (partitioned K load by one indirect DMA transpose instead of per-position PE transposes); used only by the sliding-window decode path with `GEMMA4_SWA_KT` (default off) |
+| `kernels/nkilib_g4_kt/` | Patched copy of the nki-library 2.34 Gemma 4 `attention_tkg.py` (partitioned K load by one indirect DMA transpose instead of per-position PE transposes); used by the sliding-window decode path with `GEMMA4_SWA_KT=1` (default) |
 | `kernels/decode.py` | Wrapper sketch around the vendored fused `attention_block_tkg`; not called (that kernel has no V-norm) |
 
 ## Architecture notes
