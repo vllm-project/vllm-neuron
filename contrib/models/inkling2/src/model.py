@@ -50,6 +50,15 @@ def _nki(kernel):
     return wrap_nki(kernel)[get_logical_nc_config()]
 
 
+def merge_image_rows(h: torch.Tensor, encoder_buffer: torch.Tensor, encoder_slots: torch.Tensor) -> torch.Tensor:
+    """Write the encoder-cache rows ``encoder_buffer [blocks, block, H]`` into ``h [T, H]`` at the positions whose
+    ``encoder_slots [T]`` is a cache slot (rank 0: the tokens are not sequence-parallel scattered)."""
+    import vllm_neuron.functional as NF
+
+    merged, _ = NF.merge_multimodal_embeddings(h, encoder_buffer, encoder_slots, rank=0)
+    return merged
+
+
 def cache_name(c: int) -> str:
     return f"layers.{c}.self_attn"
 
@@ -390,6 +399,11 @@ class Inkling2ForCausalLM(nn.Module):
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
+        return cls(cls.text_config(hf_config, neuron_config))
+
+    @staticmethod
+    def text_config(hf_config: PretrainedConfig, neuron_config: NeuronConfig) -> Inkling2Config:
+        """The decoder config, with the state-cache mode and the expert format resolved."""
         cfg = Inkling2Config.from_hf(hf_config)
         cfg.neuron_config = neuron_config
         # state-cache mode: env override > neuron_config > config default
@@ -404,7 +418,7 @@ class Inkling2ForCausalLM(nn.Module):
             cfg.fp8_experts = fp8 not in ("0", "", "false", "False")
         else:
             cfg.fp8_experts = bool(getattr(neuron_config, "fp8_experts", None) or getattr(cfg, "fp8_experts", False))
-        return cls(cfg)
+        return cfg
 
     def compiler_args_for(self, graph_type, example_inputs, base):
         """neuronx-cc arguments a graph (the runner calls this unless ``--optimization-level`` is given).
@@ -490,6 +504,10 @@ class Inkling2ForCausalLM(nn.Module):
                 input_ids,
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
+        # image embeddings (prefill steps of a multimodal engine): the on-device encoder cache and, per token, the
+        # cache row it reads (text positions hold an out-of-range slot, which the merge skips)
+        encoder_buffer = kwargs.pop("encoder_embedding_buffer", None)
+        encoder_slots = kwargs.pop("encoder_slot_mapping", None)
         if kwargs:
             raise TypeError(f"unexpected forward arguments {sorted(kwargs)}")
         if inputs_embeds is not None:
@@ -503,6 +521,9 @@ class Inkling2ForCausalLM(nn.Module):
         T = input_ids.shape[-1] if input_ids.dim() == 1 else input_ids.numel()
         h = self.embed_tokens(input_ids.reshape(-1), scatter_tokens=False, rank=rank)
         h = ops.rms_norm(h, self.embed_norm, c.eps, DTYPE)
+        if encoder_buffer is not None and encoder_slots is not None:
+            # as Hugging Face: the image features replace the (normed) embeddings at the image-token positions
+            h = merge_image_rows(h, encoder_buffer, encoder_slots)
         if is_prefill:
             B, S = 1, T
             # the chunk's real tokens: the runner pads a chunk with slot -1 or 0 (the null block)
