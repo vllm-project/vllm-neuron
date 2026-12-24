@@ -98,10 +98,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 
 Everything outside the tested cell is untested, not known-broken.
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 2) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 2) | Working (TP 2) | Not tested |
 
 ## Example Checkpoints
 
@@ -167,6 +167,56 @@ for the three-way accuracy pattern these tests follow.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 2 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 3 passed, 0 skipped |
+| `test_model_accuracy[1-256]` | TP 2, BF16, batch 1, model length 256 | PASSED (632 s) on the aggregate σ-ratio 0.8112 ≤ 1.0; per-prompt check: 0/2 prompts within every bound |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/hrm_text` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.011) | Max K50 (≤ 0.02) | Max K1000 (≤ 0.03) | Max All (≤ 0.05) |
+|---|---|---|---|---|---|---|---|
+| `[1-256]` | 1/2 | FAILED | 0.0000 | 0.0248 (> 0.011) | 0.0311 (> 0.02) | 0.0405 (> 0.03) | 0.0405 |
+| `[1-256]` | 2/2 | FAILED | 0.0000 | 0.0264 (> 0.011) | 0.0264 (> 0.02) | 0.0264 | 0.0805 (> 0.05) |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+It also asserts `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt.
+
+- `[1-256]`, prompt 1/2: over the bound for K5 at generated token 1, K50 at generated token 1, K1000 at generated token 1.
+- `[1-256]`, prompt 1/2: argmax divergence at generated token 12, gap 0.0000, within 1 ULP.
+- `[1-256]`, prompt 2/2: over the bound for K5 at generated token 3, K50 at generated token 3, All at generated token 1.
+- `[1-256]`, aggregates: σ-ratio 0.8112; `agg_bc` FAIL, `agg_l2_1.2x` PASS, `agg_l2_1.5x` PASS, `agg_linf_1.2x` PASS, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" the capital of France is the capital of France is the capit"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"::::::::::::::::::::::::::::::::"` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-18)
 
 #### Environment
@@ -225,7 +275,7 @@ Error against the FP32 reference, per prompt (max over the 16 generated tokens):
 |---|---|
 | Architecture class | `HrmTextForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | BF16; the factory accepts bfloat16 only |
-| Parallelism | TP 2 on one node for the 0.29.0.1.2.0 run. The port supports TP 1 and TP 2 only (12 heads; the decode kernel needs an even head count per rank) |
+| Parallelism | TP 2 on one node for the 0.29.0.1.2.0 and 0.32.0.1.4.0 runs. The port supports TP 1 and TP 2 only (12 heads; the decode kernel needs an even head count per rank) |
 | KV cache | 128 slots (`16 x H_cycles x (L_cycles + 1)`), because each pass of a layer writes its own slot. The component tests use a block size of 32 |
 | Context length | 256 tokens for the logit tests; 2,048 with a 1,024-token prefill bucket for serving |
 | Registration | `pip install -e contrib/models/hrm_text` (entry point `hrm_text_neuron.plugin:register`). Not in `vllm_neuron/model/registry.py` |
@@ -236,14 +286,14 @@ Error against the FP32 reference, per prompt (max over the 16 generated tokens):
 - No dataset accuracy run (no GSM8K or similar) exists for this model. The
   logit comparison is the only accuracy gate.
 - No throughput, latency or time-to-first-token figures exist.
-- On 0.29.0.1.2.0 the only serving check is the smoke above. No 1,024 in /
-  512 out run was made on 0.29.0.1.2.0, and no 8,192 in / 1,024 out run was
+- On 0.29.0.1.2.0 and 0.32.0.1.4.0 the only serving check is the smoke above.
+  No 1,024 in / 512 out run was made on either version, and no 8,192 in / 1,024 out run was
   made on any version.
-- The module tests and multi-node TP were not run on 0.29.0.1.2.0.
+- The module tests and multi-node TP were not run on 0.29.0.1.2.0 and 0.32.0.1.4.0.
 - Only TP 2 was run. TP 1, which the code supports, is untested, and larger
   degrees are unsupported by the decode kernel.
 - No evidence for Trn3, or for this folder's code on any version other than
-  0.29.0.1.2.0.
+  0.29.0.1.2.0 and 0.32.0.1.4.0.
 - Not covered by any run: quantization (the port has no quantized path),
   PrefixLM attention through `token_type_ids` (not implemented), prefix
   caching, LoRA and speculative decoding.
