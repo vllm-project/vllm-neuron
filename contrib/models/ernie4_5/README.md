@@ -112,10 +112,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 This matrix shows the instance types and versions this folder was tested
 with. The Trn2 result was produced on `trn2.48xlarge`.
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 1) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 1) | Working (TP 1) | Not tested |
 
 ## Example Checkpoints
 
@@ -216,6 +216,58 @@ model folder per invocation.
 
 This section records the validation evidence for this contribution.
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 1 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 5 passed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 1, BF16, batch 1, model length 2,048 | PASSED (85 s) on the per-prompt check: 2/2 prompts within every bound |
+| `test_model_accuracy[4-2048]` | TP 1, BF16, batch 4, model length 2,048 | PASSED (130 s) on the per-prompt check: 2/2 prompts within every bound |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/ernie4_5` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.04) | Max K50 (≤ 0.04) | Max K1000 (≤ 0.06) | Max All (≤ 0.065) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | PASSED | 0.0000 | 0.0350 | 0.0388 | 0.0388 | 0.0601 |
+| `[1-2048]` | 2/2 | PASSED | 0.0000 | 0.0165 | 0.0165 | 0.0165 | 0.0165 |
+| `[4-2048]` | 1/2 | PASSED | 0.0000 | 0.0350 | 0.0388 | 0.0388 | 0.0601 |
+| `[4-2048]` | 2/2 | PASSED | 0.0000 | 0.0165 | 0.0165 | 0.0165 | 0.0165 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[1-2048]`, prompt 2/2: argmax divergence at generated token 2, gap 0.0000, within 1 ULP.
+- `[1-2048]`, aggregates: σ-ratio 1.0885 (> 1.0); `agg_bc` FAIL, `agg_l2_1.2x` PASS, `agg_l2_1.5x` PASS, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+- `[4-2048]`, prompt 2/2: argmax divergence at generated token 2, gap 0.0000, within 1 ULP.
+- `[4-2048]`, aggregates: σ-ratio 1.0885 (> 1.0); `agg_bc` FAIL, `agg_l2_1.2x` PASS, `agg_l2_1.5x` PASS, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" the capital of France.\n\nThe capital of France is Paris.\n\nTh"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"\n\n    if n == 0:\n        return 0\n    elif n == 1:\n        r"` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-19)
 
 #### Environment
@@ -270,7 +322,8 @@ Test passed on two-way validation, 2/2 prompts (`multi_prompt_logit_validation`)
 
 - The shipped `test/integration/test_model.py` is an offline single-node
   adaptation of the two-node 1P1D logit test (same prompts, output length and
-  TP 1), written for this contribution. It ran on vLLM Neuron 0.29.0.1.2.0 as
+  TP 1), written for this contribution. It ran on vLLM Neuron 0.29.0.1.2.0
+  and 0.32.0.1.4.0 as
   recorded above, with a K5 bound of 0.04 where the 1P1D test used 0.015.
 - Dropped: `test_di_logits_serving.py` (the 1P1D logit and serving test). It
   needs a shared multi-node serving harness that does not ship with this
@@ -320,10 +373,11 @@ Test passed on two-way validation, 2/2 prompts (`multi_prompt_logit_validation`)
 - The statements about vLLM's built-in `Ernie4_5ForCausalLM`, the
   `from_configs` failure and the fresh-interpreter inspection of string
   registrations were read from vLLM source, not reproduced in a run.
-- The vLLM Neuron 0.29.0.1.2.0 run used this folder: the tests loaded `src/`
-  from it, and the serve smoke ran through its installed entry point.
-- Untested in our evidence: Trn3; TP > 1 on vLLM Neuron 0.29.0.1.2.0; the
-  module tests on vLLM Neuron 0.29.0.1.2.0; the offline `LLM(...)` example
+- The vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0 runs used this folder: the
+  tests loaded `src/` from it, and the serve smokes ran through its installed
+  entry point.
+- Untested in our evidence: Trn3; TP > 1 and the module tests on
+  vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0; the offline `LLM(...)` example
   with the installed package (the integration test registers in-process);
   prefix caching and chunked prefill (the segmented-attention path exists in
   `src/model.py`, and every run disabled prefix caching); speculative decoding
@@ -335,4 +389,5 @@ Test passed on two-way validation, 2/2 prompts (`multi_prompt_logit_validation`)
   but the folder contains no data-parallel wiring and our evidence covers
   none. Treat DP as unverified.
 - No GSM8K score, latency or throughput figure appears in this README. The
-  measured logit errors come from the vLLM Neuron 0.29.0.1.2.0 run.
+  measured logit errors come from the vLLM Neuron 0.29.0.1.2.0 and
+  0.32.0.1.4.0 runs.
