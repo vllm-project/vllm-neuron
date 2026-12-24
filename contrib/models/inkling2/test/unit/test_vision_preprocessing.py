@@ -16,7 +16,7 @@ try:
 except ImportError:  # pragma: no cover
     pytest.skip("transformers without inkling2", allow_module_level=True)
 
-from inkling2_neuron import vision_preprocessing as VP
+from inkling2_neuron import vision_preprocessing as VP  # noqa: E402
 
 SIZES = [(39, 41), (40, 40), (130, 95), (400, 120)]  # (width, height) as PIL takes them
 

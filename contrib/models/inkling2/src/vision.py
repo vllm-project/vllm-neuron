@@ -80,7 +80,9 @@ class _Layer(nn.Module):
     def __init__(self, d: VisionDims, heads: int, inter: int, dtype):
         super().__init__()
         D, qkv = d.hidden, heads * d.head_dim
-        p = lambda *s: nn.Parameter(torch.zeros(*s, dtype=dtype), requires_grad=False)
+        def p(*s):
+            return nn.Parameter(torch.zeros(*s, dtype=dtype), requires_grad=False)
+
         self.ln_1_w, self.ln_1_b, self.ln_2_w, self.ln_2_b = p(D), p(D), p(D), p(D)
         self.qkv_w, self.qkv_b = p(3 * qkv, D), p(3 * qkv)  # [q; k; v] rows of this rank's heads (q / k permuted)
         self.out_w, self.out_b = p(D, qkv), p(D)  # out_b is zero on ranks > 0
@@ -108,7 +110,9 @@ class Inkling2VisionTower(nn.Module):
         self.heads = d.heads // tp_size
         self.inter = d.intermediate // tp_size
         self.proj_hidden = d.proj_hidden // tp_size
-        p = lambda *s: nn.Parameter(torch.zeros(*s, dtype=dtype), requires_grad=False)
+        def p(*s):
+            return nn.Parameter(torch.zeros(*s, dtype=dtype), requires_grad=False)
+
         D = d.hidden
         self.patch_w = p(D, d.patch * d.patch * d.channels)
         self.pos_grid = p(d.grid * d.grid, D)  # row-major (y, x) learned grid
@@ -162,15 +166,20 @@ class Inkling2VisionTower(nn.Module):
         put(self.ln_pre_w, get(bb + "ln_pre.weight"))
         put(self.ln_pre_b, get(bb + "ln_pre.bias"))
         for i, L in enumerate(self.layers):
-            g = lambda s: get(f"{bb}layers.{i}.{s}")
-            put(L.ln_1_w, g("ln_1.weight")); put(L.ln_1_b, g("ln_1.bias"))
-            put(L.ln_2_w, g("ln_2.weight")); put(L.ln_2_b, g("ln_2.bias"))
-            put(L.ls_1, g("ls_1.gamma")); put(L.ls_2, g("ls_2.gamma"))
+            def g(s, i=i):
+                return get(f"{bb}layers.{i}.{s}")
+
+            for name in ("ln_1", "ln_2"):
+                put(getattr(L, f"{name}_w"), g(f"{name}.weight"))
+                put(getattr(L, f"{name}_b"), g(f"{name}.bias"))
+            put(L.ls_1, g("ls_1.gamma"))
+            put(L.ls_2, g("ls_2.gamma"))
             put(L.qkv_w, torch.cat([heads(g(f"self_attn.{x}_proj.weight"), x != "v") for x in "qkv"]))
             put(L.qkv_b, torch.cat([heads(g(f"self_attn.{x}_proj.bias"), x != "v") for x in "qkv"]))
             put(L.out_w, cols(g("self_attn.out_proj.weight"), n))
             put(L.out_b, g("self_attn.out_proj.bias") * float(first))
-            put(L.fc_w, rows(g("mlp.c_fc.weight"), n)); put(L.fc_b, rows(g("mlp.c_fc.bias"), n))
+            put(L.fc_w, rows(g("mlp.c_fc.weight"), n))
+            put(L.fc_b, rows(g("mlp.c_fc.bias"), n))
             put(L.proj_w, cols(g("mlp.c_proj.weight"), n))
             put(L.proj_b, g("mlp.c_proj.bias") * float(first))
         put(self.proj_in_w, rows(get("proj_in.weight"), n))
