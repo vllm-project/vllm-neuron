@@ -44,7 +44,7 @@ wrappers use, so a test can assert that the kernel path was taken.
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 TP8 and TP16 both have recorded results on `trn2.48xlarge`. With vLLM Neuron
-0.29.0.1.2.0, the single-node integration logit test ran at TP8 and the
+0.29.0.1.2.0 and 0.32.0.1.4.0, the single-node integration logit test ran at TP8 and the
 `vllm serve` smoke at TP16. The CPU tests construct the model at TP8 on the
 meta device and run the numerics at TP1.
 
