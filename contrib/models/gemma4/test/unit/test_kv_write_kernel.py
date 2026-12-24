@@ -92,3 +92,22 @@ def test_write_then_gather_sees_the_write():
     ids = torch.tensor([2, 9, 2])
     k_blk, v_blk = gather_kv(flat, ids, dims, after=token)
     assert torch.equal(k_blk, ref[0][ids]) and torch.equal(v_blk, ref[1][ids])
+
+
+def test_gather_spread_ids_match_index_select():
+    """GEMMA4_GATHER_SPREAD ids (global_dcp.gather_block_ids) through the gather kernel: same allocated blocks."""
+    from gemma4_neuron import global_dcp as GD
+    from gemma4_neuron.kv_write import gather_kv
+
+    n_blocks, heads, bs, dh = 24, 1, 64, 512
+    planes, flat, dims = _cache(n_blocks, heads, bs, dh)
+    table = torch.full((3, 10), -1, dtype=torch.int32)
+    table[0, :4] = torch.tensor([5, 9, 0, 23])
+    table[1, :1] = torch.tensor([17])
+    ids = GD.gather_block_ids(table, n_blocks, True)
+    assert 0 <= int(ids.min()) and int(ids.max()) < n_blocks
+    k_blk, v_blk = gather_kv(flat, ids, dims)
+    assert torch.equal(k_blk, planes[0][ids]) and torch.equal(v_blk, planes[1][ids])
+    alloc = table.reshape(-1) >= 0
+    ref = table.reshape(-1)[alloc].long()
+    assert torch.equal(k_blk[alloc], planes[0][ref]) and torch.equal(v_blk[alloc], planes[1][ref])

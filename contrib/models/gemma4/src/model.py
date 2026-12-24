@@ -171,6 +171,10 @@ _GLOBAL_DCP = parse_dcp_flag(os.environ.get("GEMMA4_GLOBAL_DCP", "auto"))
 _KONLY_KV = parse_konly_flag(os.environ.get("GEMMA4_KONLY_KV", "0"))
 # K-only decode: fold the k_norm weight into Q instead of building K (GEMMA4_KONLY_FOLD=0 builds K = rope(w * V)).
 _KONLY_FOLD = os.environ.get("GEMMA4_KONLY_FOLD", "1").strip() != "0"
+# Decode KV gather (PyTorch global / fallback paths): GEMMA4_GATHER_SPREAD=1 points the unallocated block-table entries
+# at distinct pool blocks (global_dcp.gather_block_ids) instead of all at block 0. Same result (those rows are masked).
+# Off by default until measured on trn2.
+_GATHER_SPREAD = os.environ.get("GEMMA4_GATHER_SPREAD", "0").strip() == "1"
 _DCP_GROUPS: dict = {}
 
 
@@ -864,7 +868,7 @@ class Gemma4Attention(nn.Module):
         """
         nb = block_table.shape[1]
         rpp = self.kv_rows_per_page
-        ids = torch.clamp(block_table.reshape(-1), min=0)
+        ids = GD.gather_block_ids(block_table, self.kv_dims[0], _GATHER_SPREAD)
         k_loc, v_loc = self._global_local_rows(ids, token)
         L = nb * rpp
         k_loc = k_loc.view(B, L, self.head_dim)
@@ -1307,8 +1311,9 @@ class Gemma4Attention(nn.Module):
             return output
 
         S_ctx = max_blocks_per_seq * block_size
-        # Clamp -1 (sentinel for unallocated blocks) to 0; masked positions are ignored by the attention mask.
-        block_ids = torch.clamp(block_table.reshape(-1), min=0)
+        # -1 (sentinel for unallocated blocks) -> block 0, or spread over the pool (GEMMA4_GATHER_SPREAD=1); masked
+        # positions are ignored by the attention mask.
+        block_ids = GD.gather_block_ids(block_table, self.kv_dims[0], _GATHER_SPREAD)
         k_blocks, v_blocks = gather_kv(
             self.kv_flat, block_ids, self.kv_dims, after=token, split=self.kv_split
         )

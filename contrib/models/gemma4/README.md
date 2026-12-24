@@ -425,6 +425,7 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 | `GEMMA4_MLP_CTE231` | `auto` | Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (`src/kernels/mlp_cte_231.py`) instead of the plugin's `NF.mlp` (nki-library 2.34). `auto`: dense Gemma 4 layers (not 26B-A4B, not the KV-sharing E2B / E4B, not Gemma 3) with a per-rank MLP width of at most 672 (31B at TP=32), where it is 5 % faster per layer; at TP=16 (width 1344) it is slower, so off. `1`: every Gemma 4 layer (not Gemma 3) that fits one kernel call; `0`: off. |
 | `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 8 (faster there; at TP=8 decode TPOT at 8 sequences 47.4 vs 52.0 ms), off below (slower at TP=4: 1.001 vs 0.934 s TTFT at 4K). `1` / `0` force it. |
 | `GEMMA4_KV_DMA_BUFS` | `2` | Row tiles in flight per core in the KV-cache write / gather kernels (2-4). |
+| `GEMMA4_GATHER_SPREAD` | `0` | Decode KV gather of the PyTorch global-layer path (and the PyTorch decode fallback): `1` points the unallocated block-table entries at distinct cache blocks instead of all at block 0. The gathered rows of those entries are masked, so the result is unchanged. Opt-in until measured. |
 
 Not covered (PyTorch prefill is used): an FP8 KV cache on a segmented chunk, and a segmented step that holds more than one
 request (the kernel takes one prior length; vLLM Neuron prefills one request per step by default).

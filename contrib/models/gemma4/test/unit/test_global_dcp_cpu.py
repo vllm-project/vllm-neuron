@@ -283,3 +283,25 @@ def test_konly_fold_matches_explicit_k():
     )
     torch.testing.assert_close(o32, r32, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(l32, rl32, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("n_blocks", [1, 7, 64])
+def test_gather_block_ids_spread(n_blocks):
+    """GEMMA4_GATHER_SPREAD: allocated entries unchanged, unallocated ones in range and (where possible) distinct."""
+    torch.manual_seed(5)
+    B, nb = 4, 12
+    table = torch.randint(0, n_blocks, (B, nb), dtype=torch.int32)
+    live = torch.tensor([12, 3, 0, 7]).view(B, 1)
+    table = torch.where(torch.arange(nb).view(1, nb) < live, table, torch.full_like(table, -1))
+    off = GD.gather_block_ids(table, n_blocks, False)
+    on = GD.gather_block_ids(table, n_blocks, True)
+    flat = table.reshape(-1)
+    alloc = flat >= 0
+    assert on.dtype == flat.dtype and on.shape == flat.shape
+    assert torch.equal(on[alloc], flat[alloc]) and torch.equal(off[alloc], flat[alloc])
+    assert (off[~alloc] == 0).all()
+    assert int(on.min()) >= 0 and int(on.max()) < n_blocks
+    # every run of unallocated entries of one row reads min(len, n_blocks) distinct blocks
+    for b in range(B):
+        r = on.view(B, nb)[b][table[b] < 0]
+        assert len(set(r.tolist())) == min(r.numel(), n_blocks)

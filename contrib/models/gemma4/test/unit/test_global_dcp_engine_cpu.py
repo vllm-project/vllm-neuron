@@ -211,6 +211,8 @@ ARMS = [
         "[32, 32, 128]",
     ),
     ("d2_tp4", 4, {"GEMMA4_GLOBAL_DCP": "2"}, "[32, 32, 32]"),
+    ("base_spread", 2, {"GEMMA4_GLOBAL_DCP": "0", "GEMMA4_GATHER_SPREAD": "1"}, "[32, 32, 32]"),
+    ("dcp_spread", 2, {"GEMMA4_GLOBAL_DCP": "auto", "GEMMA4_GATHER_SPREAD": "1"}, "[32, 32, 64]"),
 ]
 
 

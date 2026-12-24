@@ -156,6 +156,23 @@ def local_positions(n_cols: int, bs_g: int, rpp: int, dcp_rank, device=None):
     return (j * bs_g + rank * rpp + r).reshape(-1)
 
 
+def gather_block_ids(block_table, n_blocks: int, spread: bool):
+    """Flat pool block ids of a decode block table (``[B, nb]``, -1 = unallocated) for the KV gather: ``[B * nb]``.
+
+    Unallocated entries are read and then masked (or belong to a padding row), so any in-range block will do.
+    ``spread=False`` clamps them to block 0, so every one of them reads the same block; ``spread=True`` gives
+    entry ``i`` of the flattened table block ``i % n_blocks``, which spreads those reads over distinct blocks (the
+    same idea as nki-library's spread of inactive block-table slots). Allocated entries are unchanged either way.
+    """
+    ids = block_table.reshape(-1)
+    if not spread:
+        return torch.clamp(ids, min=0)
+    fill = torch.remainder(
+        torch.arange(ids.shape[0], dtype=ids.dtype, device=ids.device), n_blocks
+    )
+    return torch.where(ids < 0, fill, ids)
+
+
 def pages_to_rows(k_blocks, v_blocks, konly: bool):
     """Gathered planes ``[nb, 1, rows_per_plane, d]`` -> this rank's rows per page: ``(k, v)``, each ``[nb, rpp, d]``.
 
