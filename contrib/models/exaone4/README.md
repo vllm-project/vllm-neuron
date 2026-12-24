@@ -88,20 +88,22 @@ list of `VLLM_NEURON_*` environment variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| --- | --- | --- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 8) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| --- | --- | --- | --- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 8) | Working (TP 8) | Not tested |
 
-Tested in the Neuron Deep Learning Container
-`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`;
-the validation report lists the versions.
+Tested in these Neuron Deep Learning Containers; the validation report lists
+the versions:
+
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04`
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`
 
 ## Example Checkpoints
 
 - <https://huggingface.co/LGAI-EXAONE/EXAONE-4.0-32B/tree/a1d54d1c148c30881ed27e035b650da489b51b92>
-  (revision `a1d54d1c148c30881ed27e035b650da489b51b92`; the 0.29 run loaded
-  `main`, which has pointed at this commit since 2025-08-04)
+  (revision `a1d54d1c148c30881ed27e035b650da489b51b92`; the 0.29 and
+  0.32 runs loaded `main`, which has pointed at this commit since 2025-08-04)
 
 ## Testing
 
@@ -156,6 +158,54 @@ reference: the TP8 fused-QKV and o_proj loaders, and the padded MLP shards
 checkpoint MLP). See the Exceptions section.
 
 ## Validation report
+
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 8 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1`, `EXAONE4_CHECKPOINT_PATH` set, so the checkpoint tests run | 9 passed, 0 skipped |
+| `test_model_accuracy[4-2048]` | TP 8, BF16, batch 4, model length 2,048 | PASSED (554 s) on the per-prompt check: 2/2 prompts within every bound |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/exaone4` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.025) | Max K50 (≤ 0.04) | Max K1000 (≤ 0.06) | Max All (≤ 0.065) |
+|---|---|---|---|---|---|---|---|
+| `[4-2048]` | 1/2 | PASSED | 0.0000 | 0.0154 | 0.0154 | 0.0154 | 0.0154 |
+| `[4-2048]` | 2/2 | PASSED | 0.2500 | 0.0120 | 0.0120 | 0.0130 | 0.0130 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[4-2048]`, prompt 1/2: argmax divergence at generated token 11, gap 0.0000, within 1 ULP.
+- `[4-2048]`, prompt 2/2: argmax divergence at generated token 1, gap 0.2500, within 1 ULP.
+- `[4-2048]`, aggregates: σ-ratio 1.2516 (> 1.0); `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` FAIL, `pp_max_l2_1.5x` 1/2, `pp_max_linf_1.5x` 1/2.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" Paris.\"\n\nThe answer is: \"The capital of France is Paris.\""` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"\n    if n <= 0:\n        return 0\n    elif n == 1:\n        re"` |
+
+#### Changes for 0.32
+
+None.
 
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-18)
 
@@ -219,7 +269,7 @@ Test passed on 2/2 prompts (`multi_prompt_logit_validation`); the aggregate bloc
   harness and a metric-publishing layer into the model folder, so the suites
   were dropped.
 - **No test in this folder reproduces the two-node deployment.** The shipped
-  integration test, run on 0.29.0.1.2.0, is single-node and offline.
+  integration test, run on 0.29.0.1.2.0 and 0.32.0.1.4.0, is single-node and offline.
 - **The checkpoint resolver changed.** The port's loading test resolved the
   checkpoint through a shared test helper
   (`test/vllm_neuron/utils/logit_test_utils.get_model_checkpoint`) that does
@@ -268,7 +318,7 @@ Test passed on 2/2 prompts (`multi_prompt_logit_validation`); the aggregate bloc
   (`vllm_neuron/vllm/worker/neuron_model_runner.py`), which vLLM's classes do
   not define, so the run fails with an `AttributeError` rather than producing
   wrong output. Installing the folder registers it in every process; the
-  0.29.0.1.2.0 `vllm serve` run used that path. The tests do not need the
+  0.29.0.1.2.0 and 0.32.0.1.4.0 `vllm serve` runs used that path. The tests do not need the
   install: they register the class loaded from `src/`, and the engine and
   workers inherit it through `fork`, the default start method. That failure
   mode is read from the code, not observed.

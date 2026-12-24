@@ -49,7 +49,7 @@ trace time, carrying the result of the same eligibility predicate the
 - The embedding and the LM head are sharded on the vocabulary dimension.
 
 TP8 is the only degree with recorded results: TP8 single-node in the vLLM
-Neuron 0.29.0.1.2.0 logit test and `vllm serve` run. The unit tests check the
+Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0 logit tests and `vllm serve` runs. The unit tests check the
 loader transforms at TP8 (ranks 0, 3 and 7) and run the tiny end-to-end cases
 at TP1 and TP2.
 
