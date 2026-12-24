@@ -15,6 +15,7 @@ skips the image merge and must fail the same comparison.
 """
 
 import contextlib
+import logging
 import os
 import sys
 
@@ -166,12 +167,60 @@ def _passes(res, strict_argmax=True):
                for err, agree, n, gap in res.values())
 
 
+class _Fd2:
+    """A stream that writes straight to file descriptor 2 (so forked workers and fd redirection both see it)."""
+
+    def write(self, s):
+        os.write(2, s.encode(errors="replace"))
+        return len(s)
+
+    def flush(self):
+        pass
+
+
+@contextlib.contextmanager
+def _engine_log():
+    """Collect the engine's log output, including the forked TP workers'. vllm's stream handlers keep the
+    ``sys.stdout``/``sys.stderr`` object they saw when logging was configured (under pytest, a capture buffer that
+    forked workers do not share), so neither capfd nor caplog sees the runner's lines reliably. Point those handlers
+    at fd 2 and fd 1/2 at a temporary file while the engine runs."""
+    import tempfile
+
+    names = [""] + list(logging.root.manager.loggerDict)
+    handlers = {h for n in names for h in getattr(logging.getLogger(n), "handlers", [])
+                if type(h) is logging.StreamHandler}
+    lines = []
+    with tempfile.TemporaryFile() as f:
+        old = {h: h.stream for h in handlers}  # may be a closed capture buffer: assign, do not flush it
+        for h in handlers:
+            h.stream = _Fd2()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = [os.dup(1), os.dup(2)]
+        os.dup2(f.fileno(), 1)
+        os.dup2(f.fileno(), 2)
+        try:
+            yield lines
+        finally:
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+            for h, s in old.items():
+                h.stream = s
+            f.seek(0)
+            lines.extend(f.read().decode(errors="replace").splitlines())
+            for ln in lines:  # keep the output visible to pytest's report
+                print(ln, file=sys.stderr)
+
+
 @pytest.mark.parametrize("runner", ["default", "v2"])
 def test_tiny_images_match_hf(ckpt, runner, capfd):
     path, ref = ckpt
-    cases, outs = _run(path, runner)
-    log = capfd.readouterr()
-    text = log.out + log.err
+    with _engine_log() as lines:
+        cases, outs = _run(path, runner)
+    out = capfd.readouterr()
+    text = "\n".join(lines + [out.out, out.err])
     v2 = "Using the standalone V2 Neuron model runner" in text
     assert v2 == (runner == "v2"), f"runner {runner}: V2 log line {'' if v2 else 'not '}seen"
     # the encoder path ran: separate encoder graph, on-device encoder cache, encoder warmup
@@ -211,9 +260,10 @@ def test_tiny_no_encoder_config_serves_text(ckpt, runner, capfd):
 
     path, ref = ckpt
     cases = [c for c in _cases() if not c[2]] + [("text_only_2", _text(150, 10), [])]
-    _, outs = _run(path, runner, encoder=False, cases=cases)
-    log = capfd.readouterr()
-    text = log.out + log.err
+    with _engine_log() as lines:
+        _, outs = _run(path, runner, encoder=False, cases=cases)
+    out = capfd.readouterr()
+    text = "\n".join(lines + [out.out, out.err])
     assert ("Using the standalone V2 Neuron model runner" in text) == (runner == "v2")
     assert "serving text only" in text
     assert "On-device encoder cache" not in text and "compiled separately" not in text
