@@ -117,12 +117,22 @@ are the same bits. Decode buckets above 2 rows run the kernel in 2-row chunks (o
 | bf16 | 0.10 | 38,400 tokens | 30.6 / 30.6 / 82.8 ms | 91.5 | 0.940 |
 | fp8 | 0.20 | 77,056 tokens | 31.0 / 31.7 / 83.8 ms | 90.4 | 0.920 |
 
-**Throughput ceiling.** At 4k the peak is set by the KV pool, not compute: the scheduler admits `KV pool / 4096`
-requests and queues the rest. Raising `--max-num-seqs` to 16 with `num_seqs_buckets: [2, 4, 8, 16]` (same benchmark,
-doubling clients until two steps gain under 5 %): bf16 experts (KV cap 0.10) peak at 95.2 tokens/s with 8 clients
-(9 requests fit); fp8 experts (KV cap 0.20) peak at 98.5 tokens/s with 16 clients (18 fit), TPOT 145 ms there.
-Past the limit throughput falls (the admitted requests run in the next, larger graph), so set `--max-num-seqs` to the
-KV pool's worst case.
+**Throughput ceiling.** At 4k the scheduler admits `KV pool / 4096` requests and queues the rest, and past that
+limit throughput falls (the admitted requests run in the next, larger graph). Same benchmark, doubling clients until
+two steps gain under 5 %, `num_seqs_buckets: [2, 4, 8, 16, 32]`, `--max-num-seqs 32`:
+
+| experts | KV cap | KV pool | peak output tokens/s (clients) | 32 clients | GSM8K-100 |
+|---|---|---|---|---|---|
+| bf16 | 0.10 | 38,400 tokens | 94.7 (8; 9 requests fit) | 60.3 | 0.940 |
+| fp8 | 0.20 | 77,056 tokens | 98.1 (16; 18 fit) | 62.9 | 0.920 |
+| fp8 | 0.30 | 115,712 tokens | 98.6 (16; 28 fit) | 90.8 | 0.920 |
+| fp8 | 0.40 | 154,368 tokens | **101.4** (32; flat through 64 clients) | 101.4 | 0.920 |
+
+With fp8 experts, a KV cap of 0.40 holds 37 worst-case 4k requests and the plateau is set by the decode graph (about
+9.1 ms a row at 16 and 32 rows), not by the KV pool; the single-client TPOT is unchanged (31.0 ms). This is the
+recommended throughput configuration: `fp8_experts`, `hybrid`, `--block-size 256`, KV cap 0.40, `--max-num-seqs 32`,
+`num_seqs_buckets: [2, 4, 8, 16, 32]`. bf16 experts take twice the expert HBM; caps above 0.10 were not measured with
+them.
 
 The fp8 MoE output has a cosine of 0.9991 to 0.9992 to the bf16 MoE on every layer of the checkpoint. The two
 GSM8K questions are inside the spread of greedy runs (the bf16 `sliding` run also scored 0.920); the greedy goldens
