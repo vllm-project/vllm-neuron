@@ -102,10 +102,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 
 Everything outside the one tested cell is untested, not known-broken.
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 2) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 2) | Working (TP 2) | Not tested |
 
 ## Example Checkpoints
 
@@ -182,6 +182,47 @@ for the three-way accuracy pattern these tests follow.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 2 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 9 passed, 0 skipped |
+| `test_model_embeddings[single_1024]` | TP 2, one 1,024-token input | PASSED (111 s) |
+| `test_model_embeddings[batch_700_300]` | TP 2, 700 + 300 tokens in one batch | PASSED (80 s) |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/modernbert` | Passed: 3 embeddings of dimension 384, all finite, related pair above unrelated pair |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Embedding validation
+
+| Case | Neuron vs FP32 HF, min cos (floor 0.99) | Neuron vs FP32 HF, mean cos | BF16 HF vs FP32 HF, min cos (not gated) |
+|---|---|---|---|
+| `single_1024` | 0.999994 | 0.999994 | 0.999982 |
+| `batch_700_300` | 0.999993 | 0.999993 | 0.999976 |
+
+#### Serve smoke
+
+`/v1/embeddings`, one request with 3 inputs; cosine of the first input against the other two.
+
+| Pair | Cosine |
+|---|---|
+| "The capital of France is Paris." and "Paris is the capital city of France." | 0.9802 |
+| "The capital of France is Paris." and "Bananas are yellow fruit." | 0.6922 |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-19)
 
 #### Environment
@@ -233,7 +274,7 @@ Gate: per-vector cosine against FP32 HF, `assert_pooling_close_three_way(task="e
 | Architecture class | `ModernBertModel` (the `architectures` field of the checkpoint); the implementation class is `ModernBertForEmbedding` |
 | Model kind | Pooling (embedding) model: `is_pooling_model`, CLS sequence pooling, `attn_type = "encoder_only"`. No LM head, no sampler, no decode phase |
 | Implementation | BF16; the factory rejects a `quantization_config` |
-| Parallelism | TP 2 on one node for the 0.29.0.1.2.0 run. 12 heads and intermediate 1536 give 6 heads and 768 channels per rank |
+| Parallelism | TP 2 on one node for the 0.29.0.1.2.0 and 0.32.0.1.4.0 runs. 12 heads and intermediate 1536 give 6 heads and 768 channels per rank |
 | Context length | 1,024-token inputs (and 700 + 300 in one batch), with a 2,048-token context and batched-token limit |
 | Registration | Not in `vllm_neuron/model/registry.py`. `pip install -e contrib/models/modernbert` registers `ModernBertModel` through a `vllm.general_plugins` entry point (see Usage) |
 | Model-specific serving args | `--runner pooling` (required), `--no-enable-prefix-caching` (required), `--dtype bfloat16`, and `--pooler-config '{"seq_pooling_type": "CLS", "use_activation": true}'`. The model also rejects an FP8 KV cache and chunked prefill with `max_num_batched_tokens < max_model_len` |
@@ -279,8 +320,8 @@ or retrieval-quality evaluation (see Exceptions).
 
 | Mode | Inputs | Evidence |
 |---|---|---|
-| Offline, `LLM.embed` | One 1,024-token input; 700 + 300 tokens in one batch | Integration test PASSED on 0.29.0.1.2.0 |
-| Online, `vllm serve` `/v1/embeddings` | 3 short sentences in one request | Serve smoke passed on 0.29.0.1.2.0 |
+| Offline, `LLM.embed` | One 1,024-token input; 700 + 300 tokens in one batch | Integration test PASSED on 0.29.0.1.2.0 and 0.32.0.1.4.0 |
+| Online, `vllm serve` `/v1/embeddings` | 3 short sentences in one request | Serve smoke passed on 0.29.0.1.2.0 and 0.32.0.1.4.0 |
 | Online at 1,024 input tokens | — | No evidence |
 | Any input above the 2,048-token context | — | No evidence |
 
@@ -306,11 +347,11 @@ Untested configurations and missing coverage:
 - There is no logit validation, and there cannot be. "Numerical correctness"
   gives the reason and describes the cosine floor.
 - `test/module/test_device.py` (one rank on each of 2 nodes) was not run on
-  vLLM Neuron 0.29.0.1.2.0.
+  vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0.
 - Only TP 2 was run. TP 1 and larger degrees are untested, and a degree that
   does not divide the 12 heads is rejected by the code.
 - No evidence for Trn3, or for the current code on any vLLM Neuron version
-  other than 0.29.0.1.2.0.
+  other than 0.29.0.1.2.0 and 0.32.0.1.4.0.
 - No run covers the classify pooling task (the plugin's classify assertion is
   not implemented and this checkpoint has no classifier head), quantization, an
   FP8 KV cache, prefix caching or chunked prefill. The last four are rejected
