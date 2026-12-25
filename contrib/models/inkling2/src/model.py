@@ -309,10 +309,15 @@ class PagedIO(ops.LayerIO):
         a 48-visit graph took the compiler past the host's memory). Larger buckets run the torch MoE, except with fp8
         experts (or ``INKLING2_NKI_MOE_CHUNK=1``), where they run the kernel in 2-row chunks: every chunk has the
         same shape, so it is one kernel compiled once (the torch MoE over gathered e4m3 codes measured 432 ms a
-        token at 8 rows)."""
+        token at 8 rows). With ``INKLING2_NKI_MOE_GROUPED=1`` buckets above 2 rows run kernels/moe_decode_grouped.py
+        in one call instead: each of the call's active experts is read once, for all the rows routed to it."""
         T = x.shape[0]
         if self.m.moe_kernel and gate_up.shape[-1] <= 512:
             from .kernels import moe_decode_hw as K2
+            if self.m.moe_grouped and T > 2:
+                # kernels/moe_decode_grouped.py: each active expert read once a call, all its rows in one matmul
+                from .kernels import moe_decode_grouped as K6
+                return K6.moe_decode_grouped(_nki, x, idx, w, gate_up, down, self.valid_rows, gu_scale, dn_scale)
             if T <= 2:
                 return K2.moe_decode_hw(_nki, x, idx, w, gate_up, down, self.valid_rows, gu_scale, dn_scale)
             chunk = self.m.moe_kernel_chunk if self.m.moe_kernel_chunk is not None else gu_scale is not None
@@ -390,6 +395,8 @@ class Inkling2ForCausalLM(nn.Module):
         # decode buckets above 2 rows: the kernel in 2-row chunks. Default: on with fp8 experts, off with bf16.
         chunk = os.environ.get("INKLING2_NKI_MOE_CHUNK")
         self.moe_kernel_chunk = None if chunk is None else chunk == "1"
+        # decode buckets above 2 rows: the expert-grouped kernel (kernels/moe_decode_grouped.py), opt-in
+        self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED") == "1"
         self.kv_cache = None
         self._expert_formats = {}
         self.state_layout = None
