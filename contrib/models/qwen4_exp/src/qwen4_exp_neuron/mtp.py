@@ -148,7 +148,7 @@ class Qwen4ExpMTP(nn.Module):
                             head_size=attn.head_dim, dtype=self.config.torch_dtype)]
         if not attn.dense and not _MTP_IDX_IN_TARGET:
             # QSA indexer: one raw key per token, replicated on every rank (as the target's). With
-            # QWEN4_EXP_MTP_IDX_IN_TARGET=1 the target declares this cache (v2.get_kv_spec).
+            # QWEN4_EXP_MTP_IDX_IN_TARGET on (the default) the target declares this cache (v2.get_kv_spec).
             layers.append(LayerSpec(name=self.attn_layer_name + ".indexer", num_kv_heads=1,
                                     head_size=self.config.indexer_head_dim, dtype=self.config.torch_dtype,
                                     key_only=True))
@@ -270,8 +270,8 @@ def _qsa_draft_idx(mtp: Qwen4ExpMTP, attn_metadata: dict, cur: torch.Tensor | No
     ``{"paged_idx": meta}`` with the indexer cache's metadata (``cur`` given: a one-token draft step at positions
     ``cur``, the slot mapping computed from the indexer cache's own block table).
 
-    With QWEN4_EXP_MTP_IDX_IN_TARGET=1 the indexer cache uses the metadata of the draft's K/V layer (block table,
-    slot mapping, block size), the same slots as its K/V.
+    With QWEN4_EXP_MTP_IDX_IN_TARGET on (the default) the indexer cache uses the metadata of the draft's K/V layer
+    (block table, slot mapping, block size), the same slots as its K/V.
     """
     attn = mtp.layers[0].self_attn
     if attn.dense:

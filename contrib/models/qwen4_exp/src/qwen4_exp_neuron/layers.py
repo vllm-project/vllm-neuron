@@ -2293,18 +2293,18 @@ def _qsa_sparse_prefill(attn: Qwen4ExpAttention, x, positions, meta, num_valid=N
     return all_reduce(attn.o_proj(out), attn.tp)
 
 
-# Long context, opt-in at import (QWEN4_EXP_QSA_DENSE_SHORT=1): a QSA prefill step (T > _QSA_SPARSE_MAX_T) runs as the
-# dense prefill when its window has at most indexer.block_topk complete blocks. Then top-k takes every block of the
-# window, so the QSA key set of every valid query is the dense set (bit-identical outputs for valid queries), without
-# the indexer scores, top-k, scatter and [T, T] gather. This step's raw indexer keys are still written to the key-only
-# cache. The choice depends only on static shapes (table widths), so a graph is all dense or all QSA.
-_QSA_DENSE_SHORT = __import__("os").environ.get("QWEN4_EXP_QSA_DENSE_SHORT", "0") == "1"
+# Long context, on by default (QWEN4_EXP_QSA_DENSE_SHORT=0 at import turns it off): a QSA prefill step (T >
+# _QSA_SPARSE_MAX_T) runs as the dense prefill when its window has at most indexer.block_topk complete blocks. Then
+# top-k takes every block of the window, so the QSA key set of every valid query is the dense set (bit-identical
+# outputs for valid queries), without the indexer scores, top-k, scatter and [T, T] gather. This step's raw indexer
+# keys are still written to the key-only cache. The choice depends only on static shapes: a graph is all dense or QSA.
+_QSA_DENSE_SHORT = __import__("os").environ.get("QWEN4_EXP_QSA_DENSE_SHORT", "1") != "0"
 
 
 def _qsa_dense_short_fits(attn: Qwen4ExpAttention, meta: dict, idx_meta: dict | None, t: int) -> bool:
     import os
 
-    if os.environ.get("QWEN4_EXP_QSA_DENSE_SHORT", "0") != "1" or attn.dense or idx_meta is None or t <= _QSA_SPARSE_MAX_T:
+    if os.environ.get("QWEN4_EXP_QSA_DENSE_SHORT", "1") == "0" or attn.dense or idx_meta is None or t <= _QSA_SPARSE_MAX_T:
         return False
     ix = attn.indexer
     s_kv = meta["block_table_tensor"].shape[1] * attn.k_cache.shape[2]
@@ -2317,7 +2317,7 @@ def _qsa_dense_short_fits(attn: Qwen4ExpAttention, meta: dict, idx_meta: dict | 
     # = 2,080 tokens). The trim picks that table only for a step whose positions are all below the bucket. With
     # bucket = block_topk * ratio, top-k then takes every block, so the dense form is exact.
     bucket, bs = ix.block_topk * ix.ratio, attn.k_cache.shape[2]
-    return os.environ.get("QWEN4_EXP_PREFILL_CTX_V2", "0") == "1" and s_kv <= -(-bucket // bs) * bs
+    return os.environ.get("QWEN4_EXP_PREFILL_CTX_V2", "1") != "0" and s_kv <= -(-bucket // bs) * bs
 
 
 def _paged_prefill_dense_short(attn: Qwen4ExpAttention, x, positions, meta, num_valid=None, idx_meta=None):

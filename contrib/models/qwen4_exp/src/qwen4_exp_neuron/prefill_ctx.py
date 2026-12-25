@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prefill context buckets for Qwen4-Exp on Model Runner V2 (long context, host side only; opt-in).
+"""Prefill context buckets for Qwen4-Exp on Model Runner V2 (long context, host side only).
 
-Enable with ``QWEN4_EXP_PREFILL_CTX_V2=1``. The feature acts only when ``max_model_len > 32,768``, with data /
-decode-context / prefill-context parallel size 1. Below that, nothing is installed. This module chooses the
+On by default; ``QWEN4_EXP_PREFILL_CTX_V2=0`` turns it off. The feature acts only when ``max_model_len > 32,768``, with
+data / decode-context / prefill-context parallel size 1. Below that, nothing is installed. This module chooses the
 buckets; the wrappers of the V2 runner and worker are in platform_compat.py (``install_prefill_ctx``).
 
 The V2 runner builds every full-attention block table of a prefill step at the full ``max_model_len`` width
@@ -18,9 +18,9 @@ the recurrent metadata are built from the untrimmed rows, as in decode, so only 
 columns can only hold positions past every query of the step. Warm-up / trace build each (T, kv_segment_size) prefill
 target at every bucket >= T as well as at the full width.
 
-Buckets: 2,048, 8,192 and 32,768 (those below max_model_len). ``QWEN4_EXP_PREFILL_CTX_BUCKETS="2048,32768"`` changes
-the list (fewer prefill graphs: device HBM is tight with MTP). The model's traced code is unchanged: the trim only
-changes the block-table width that the existing graphs are traced with.
+Buckets: 8,192 and 20,480 (those below max_model_len). ``QWEN4_EXP_PREFILL_CTX_BUCKETS="2048,8192,32768"`` changes the
+list (each bucket adds prefill graphs: device HBM is tight with MTP). The model's traced code is unchanged: the trim
+only changes the block-table width that the existing graphs are traced with.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import os
 logger = logging.getLogger(__name__)
 
 MIN_MAX_MODEL_LEN = 32768  # enabled only above this
-CTX_BUCKETS = (2048, 8192, 32768)
+CTX_BUCKETS = (8192, 20480)
 
 STATS_V2: dict = {"trimmed": 0, "full": 0, "by_ctx": {}, "warmup": [], "rows_trimmed": 0}
 _V2_STEP_CTX: list = [None]  # (runner, ctx) while _assemble_model_input builds a trimmed prefill input
@@ -39,8 +39,8 @@ _V2_INSTALLED: list[int] = []
 
 
 def requested() -> bool:
-    """True when the opt-in ``QWEN4_EXP_PREFILL_CTX_V2=1`` is set."""
-    return os.environ.get("QWEN4_EXP_PREFILL_CTX_V2", "0") == "1"
+    """True unless ``QWEN4_EXP_PREFILL_CTX_V2=0`` is set (on by default)."""
+    return os.environ.get("QWEN4_EXP_PREFILL_CTX_V2", "1") != "0"
 
 
 def buckets_v2(max_model_len: int | None) -> list[int]:
@@ -106,7 +106,7 @@ def _v2_log(prefix: str) -> None:
 
 
 def maybe_install(vllm_config=None) -> list[int]:
-    """Install the runner / worker wrappers (``platform_compat.install_prefill_ctx``) if QWEN4_EXP_PREFILL_CTX_V2=1
+    """Install the runner / worker wrappers (``platform_compat.install_prefill_ctx``) if QWEN4_EXP_PREFILL_CTX_V2 is on
     and the serving config qualifies; returns the buckets ([] = off).
 
     The model factory calls this while the runner builds the model. The runner reads ``_q4x_prefill_ctx_buckets``

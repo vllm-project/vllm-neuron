@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-resident PLE n-gram table (below TP 32; ``model_bf16.Qwen4ExpForCausalLM`` calls :func:`enable`).
+"""Host-resident PLE n-gram table (below TP 32 when ``ple_device.place`` puts it on the host: :func:`enable`).
 
 Device placement (TP >= 32): the PLE n-gram table is a model parameter (row-sharded over TP, FP8 bytes for the FP8
 checkpoint), the n-gram ids are hashed in the graph, and the looked-up rows are all-reduced. Nothing in this module
 runs.
 
-Host placement (TP < 32): the table is never on the device. Every worker process memory-maps the checkpoint's
+Host placement (ple_device): the table is never on the device. Every worker process memory-maps the checkpoint's
 ``ngram_embedding.shard_{0..S-1}.weight`` read-only (one page cache shared by all TP ranks and DP replicas). In each
 step the graph hashes the n-gram ids, ``v2._host_ple_rows`` (a graph break) gathers the rows ``[T, heads * D]`` on the
 host and sends them back: the raw e4m3fn bytes (``uint8``) for the FP8 checkpoint, decoded on the device by the same

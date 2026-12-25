@@ -37,12 +37,12 @@ logger = logging.getLogger(__name__)
 
 STATE_ALIGNMENT = 128  # gdn_cte chunk: a prefill resumed on this grid runs the cold run's chunks
 
-# Long context, opt-in (QWEN4_EXP_MTP_IDX_IN_TARGET=1, with MTP only): the target declares the MTP draft layer's QSA
-# indexer cache ``layers.{N}.self_attn.indexer`` (N = the target layer count). Past dense_attention_exact_len the
-# draft has two caches of two spec types, and one vLLM KV cache group holds one spec type, so the V2 runner cannot put
-# every draft layer in one full-attention group. With the switch the draft names only its K/V layer (mtp.py) and
-# addresses the indexer cache with its K/V group's block table and slot mapping.
-_MTP_IDX_IN_TARGET = os.environ.get("QWEN4_EXP_MTP_IDX_IN_TARGET", "0") == "1"
+# Long context, with MTP only; on by default (QWEN4_EXP_MTP_IDX_IN_TARGET=0 turns it off): the target declares the
+# MTP draft layer's QSA indexer cache ``layers.{N}.self_attn.indexer`` (N = the target layer count). Past
+# dense_attention_exact_len the draft has two caches of two spec types, and one vLLM KV cache group holds one spec type,
+# so the V2 runner cannot put every draft layer in one full-attention group. With the switch the draft names only its
+# K/V layer (mtp.py) and addresses the indexer cache with its K/V group's block table and slot mapping.
+_MTP_IDX_IN_TARGET = os.environ.get("QWEN4_EXP_MTP_IDX_IN_TARGET", "1") != "0"
 
 # Decode batch sizes that read the states with kernels/state_pages.py (see _read_states). The other batch sizes use
 # the V2 row read.
@@ -247,7 +247,7 @@ def get_kv_spec(self) -> KVSpec:
                                     key_only=True))
     layers += _layer_specs(self)
     spec = KVSpec(layers=layers)
-    if _MTP_IDX_IN_TARGET:
+    if _MTP_IDX_IN_TARGET and self.config.num_mtp_layers:  # only when the server runs the MTP draft
         attn = [a for _, a in self._attention_layers()]
         if attn and not attn[0].dense:  # the draft layer is QSA exactly when the target's are (same max_model_len rule)
             spec.layers.append(LayerSpec(name=f"layers.{len(self.model.layers)}.self_attn.indexer", num_kv_heads=1,

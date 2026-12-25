@@ -47,7 +47,7 @@ _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2, to
 # Set once, at model construction (before any graph is traced), from the current vLLM config's tensor_parallel_size
 # (TP 32 when no vLLM config is in scope, e.g. a model built outside the runner):
 #   one copy of the hyper-connection transposes (layers._HCA_ON): below TP 32, where the weights need the room;
-#   the PLE n-gram table: in host memory below TP 32 (ple_host.py), a row-sharded model parameter at TP 32;
+#   the PLE n-gram table: a row-sharded model parameter, or below TP 32 in host memory if it does not fit (ple_device);
 #   the batch rows of the MTP verify PLE kernels (layers._PLE_VERIFY_KERNEL_MAX_B): 4 below TP 32, 1 at TP 32;
 #   the row split of the state write kernel (v2._WRITE_SPLIT_ROWS): at TP 32.
 # Every hyper-connection read of the model is tagged with the attention group (the prefill read split by tokens).
@@ -140,9 +140,9 @@ class Qwen4ExpForCausalLM(nn.Module):
         L.wio_wrap(self.lm_head)  # decode / verify / MTP-draft rows read an [in, out] copy of the LM head
         L._hcs_tag(self, self.config.attn_tp)
         if tp < 32:
-            from . import ple_host
+            from . import ple_device
 
-            ple_host.enable(self)
+            ple_device.place(self, config, tp)  # host table (ple_host.enable) or device table, QWEN4_EXP_PLE_DEVICE
 
     @classmethod
     def from_configs(cls, hf_config, neuron_config: NeuronConfig | None):

@@ -27,10 +27,13 @@ Changes (``install()`` unless noted):
 7. ``install_prefill_ctx()``: prefill context buckets in the V2 runner and worker (long context, opt-in).
 8. ``SpeculativeConfig.hf_config_override``: the MTP draft config for ``qwen4_moe`` (Qwen4-35B-A3B).
 9. ``MODELS_CONFIG_MAP`` and ``engram._NGRAM_LAYER_FIELDS``: the Qwen4-Exp entries for the ``Qwen4Moe*`` names.
+10. ``ModelConfig.verify_with_parallel_config``: at TP 32, vLLM's check that the attention heads divide
+    by the TP size sees the head count padded up to a multiple of the TP size (the model splits attention itself).
 """
 
 from __future__ import annotations
 
+import copy
 import functools
 import importlib
 import inspect
@@ -625,6 +628,70 @@ def _patch_qwen4_moe_arch_tables() -> None:
             engram._NGRAM_LAYER_FIELDS.setdefault(new, engram._NGRAM_LAYER_FIELDS[old])
 
 
+# ── 10. TP 32: vLLM's head-count check ─────────────────────────────────────────────────────────────────────────────────
+# vLLM requires total_num_attention_heads % tensor_parallel_size == 0. This model splits attention over its own
+# attention groups of 8 ranks (parallel.py, ep_degree = TP / 8) and checks that split itself, so for these
+# architectures the vLLM check sees the head count padded up to a multiple of the TP size.
+_TP_CHECK_ARCHS = {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"}
+
+
+def _wrapped_chain(fn, depth: int = 4):
+    """``fn`` and the functions that its closure holds, recursively (vllm-neuron wraps this method for DCP)."""
+    chain, todo = [], [fn]
+    while todo and len(chain) < depth:
+        f = todo.pop(0)
+        chain.append(f)
+        cells = getattr(f, "__closure__", None) or ()
+        todo += [c.cell_contents for c in cells if inspect.isfunction(c.cell_contents)]
+    return chain
+
+
+def _check_tp_head_check() -> None:
+    target = "vllm.config.model.ModelConfig.verify_with_parallel_config"
+    fn = _resolve("vllm.config.model", "ModelConfig.verify_with_parallel_config")
+    _require_params(target, fn, ("parallel_config",))
+    text = "self.model_arch_config.total_num_attention_heads"
+    for f in _wrapped_chain(fn):
+        try:
+            if text in inspect.getsource(f):
+                return
+        except (OSError, TypeError):
+            return  # no source to check
+    _fail(target, f"neither it nor a function that it wraps reads {text!r}")
+
+
+def _config_for_tp_checks(model_config, tp: int):
+    from .qwen4_moe import ARCH_ALIASES  # Qwen4-35B-A3B architecture names (the same model class)
+
+    arch_config = getattr(model_config, "model_arch_config", None)
+    names = getattr(model_config, "architectures", None) or ()
+    if arch_config is None or not (_TP_CHECK_ARCHS | set(ARCH_ALIASES)).intersection(names):
+        return model_config
+    heads = arch_config.total_num_attention_heads
+    if heads % tp == 0:
+        return model_config
+    padded_arch = copy.copy(arch_config)
+    padded_arch.total_num_attention_heads = -(-heads // tp) * tp
+    view = copy.copy(model_config)
+    view.model_arch_config = padded_arch
+    return view
+
+
+def _patch_tp_head_check() -> None:
+    from vllm.config.model import ModelConfig
+
+    verify = ModelConfig.verify_with_parallel_config
+    if getattr(verify, "_qwen4_exp_tp_check", False):
+        return
+
+    def patched(self, parallel_config):
+        return verify(_config_for_tp_checks(self, parallel_config.tensor_parallel_size), parallel_config)
+
+    patched._qwen4_exp_tp_check = True
+    patched._neuron_dcp_patched = getattr(verify, "_neuron_dcp_patched", False)
+    ModelConfig.verify_with_parallel_config = patched
+
+
 # ── install ────────────────────────────────────────────────────────────────────────────────────────────────────────
 def check() -> None:
     """Run the checks of every change of ``install()`` (and of ``install_prefill_ctx()`` when the long-context opt-in
@@ -641,6 +708,7 @@ def check() -> None:
         _check_prefill_ctx()
     _check_qwen4_moe_draft_config()
     _check_qwen4_moe_arch_tables()
+    _check_tp_head_check()
 
 
 def install(models: list[tuple[str, type]]) -> None:
@@ -651,6 +719,7 @@ def install(models: list[tuple[str, type]]) -> None:
     check()
     _patch_worker_registry(models)
     _patch_fp8_quantization()
+    _patch_tp_head_check()
     _patch_key_only_merge()
     _patch_page_copy_bucket()
     _patch_page_copy_rows()
