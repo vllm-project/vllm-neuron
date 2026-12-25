@@ -310,11 +310,12 @@ class PagedIO(ops.LayerIO):
         experts (or ``INKLING2_NKI_MOE_CHUNK=1``), where they run the kernel in 2-row chunks: every chunk has the
         same shape, so it is one kernel compiled once (the torch MoE over gathered e4m3 codes measured 432 ms a
         token at 8 rows). With ``INKLING2_NKI_MOE_GROUPED=1`` buckets above 2 rows run kernels/moe_decode_grouped.py
-        in one call instead: each of the call's active experts is read once, for all the rows routed to it."""
+        in one call instead: each of the call's active experts is read once, for all the rows routed to it
+        (``INKLING2_NKI_MOE_GROUPED_MIN_ROWS``, default 8: at 4 rows two 2-row chunks measured 3.9 % faster)."""
         T = x.shape[0]
         if self.m.moe_kernel and gate_up.shape[-1] <= 512:
             from .kernels import moe_decode_hw as K2
-            if self.m.moe_grouped and T > 2:
+            if self.m.moe_grouped and T >= self.m.moe_grouped_min_rows:
                 # kernels/moe_decode_grouped.py: each active expert read once a call, all its rows in one matmul
                 from .kernels import moe_decode_grouped as K6
                 return K6.moe_decode_grouped(_nki, x, idx, w, gate_up, down, self.valid_rows, gu_scale, dn_scale)
@@ -397,6 +398,7 @@ class Inkling2ForCausalLM(nn.Module):
         self.moe_kernel_chunk = None if chunk is None else chunk == "1"
         # decode buckets above 2 rows: the expert-grouped kernel (kernels/moe_decode_grouped.py), opt-in
         self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED") == "1"
+        self.moe_grouped_min_rows = int(os.environ.get("INKLING2_NKI_MOE_GROUPED_MIN_ROWS", "8"))
         self.kv_cache = None
         self._expert_formats = {}
         self.state_layout = None
