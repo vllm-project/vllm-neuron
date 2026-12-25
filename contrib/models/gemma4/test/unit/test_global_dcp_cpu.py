@@ -292,7 +292,9 @@ def test_gather_block_ids_spread(n_blocks):
     B, nb = 4, 12
     table = torch.randint(0, n_blocks, (B, nb), dtype=torch.int32)
     live = torch.tensor([12, 3, 0, 7]).view(B, 1)
-    table = torch.where(torch.arange(nb).view(1, nb) < live, table, torch.full_like(table, -1))
+    table = torch.where(
+        torch.arange(nb).view(1, nb) < live, table, torch.full_like(table, -1)
+    )
     off = GD.gather_block_ids(table, n_blocks, False)
     on = GD.gather_block_ids(table, n_blocks, True)
     flat = table.reshape(-1)

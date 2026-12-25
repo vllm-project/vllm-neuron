@@ -1083,7 +1083,9 @@ class Gemma4Attention(nn.Module):
                 block_table[0], cached_seq_len, token
             )
         else:
-            ids, used = prior_block_ids(block_table[0], cached_seq_len, block_size, None)
+            ids, used = prior_block_ids(
+                block_table[0], cached_seq_len, block_size, None
+            )
             k_blocks, v_blocks = gather_kv(
                 self.kv_flat, ids, self.kv_dims, after=token, split=self.kv_split
             )

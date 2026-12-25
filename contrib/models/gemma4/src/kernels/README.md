@@ -9,7 +9,8 @@
 | `nkilib_g4_d512/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (head_dim 512 V-gather cap); only the d512 global path calls it |
 | `nkilib_g4_kt/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (partitioned K load by one indirect DMA transpose); the sliding-window path calls it with `GEMMA4_SWA_KT=1` (default) / `all` |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
-| `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Nothing vendored. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). |
+| `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). The global-layer segmented path (`GEMMA4_PREFILL_GLOBAL_SEG`) calls `nkilib_segcte/` below. |
+| `nkilib_segcte/` | nki-library 2.34 `core/attention/attention_segmented_cte.py` and its two dependencies `fused_segmented_attention.py` / `attention_cte.py`, with the fix that runs every flash-attention section (see "Segmented global prefill" below). Only `prefill_attention_segmented` calls it. |
 | `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers) from aws-neuron/nki-library tag `2.31` (see Provenance), directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
 | `mlp_cte_231.py` | `@nki.jit` entry point for that copy: the CTE branch of 2.31 `core/mlp/mlp.py` (TKG and MX dropped, `force_cte_mode`). `GEMMA4_MLP_CTE231` (default `auto` = per-rank MLP width <= 672, the 31B at TP=32). Using the 2.31 kernel here is Armin Agha-Ebrahim's choice (see the top-level README, Attribution); the TP=32 profile is in [src/README.md](../README.md#nki-prefill-attention). |
 | `decode_torch.py` | The model's PyTorch decode attention (head_dim 512 layers by default, every layer with `GEMMA4_D256_DECODE=0`, the per-step fallback, and the reference of the kernel tests). |
@@ -108,6 +109,29 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
 - Padding rows of a prefill bucket must reach the kernel with zero routing weights; `moe.py` masks them (see
   [src/README.md](../README.md#gemma-4-26b-a4b-mixture-of-experts)).
 
+## Segmented global prefill (`nkilib_segcte/`)
+
+- **Issue in the installed nki-library 2.34 `attention_segmented_cte`:** `attention_cte` splits a K range longer than
+  `10240 // ceil(head_dim / 128)` keys into flash-attention sections of `8192 // ceil(head_dim / 128)` keys (2048 at head_dim
+  512). The 2.34 segmented kernel runs only the first section of each K/V span it holds in SBUF (the chunk's own K/V, or one
+  prior segment), and its SBUF-K/V `attention_cte` passes re-read the first section. There is no error. At head_dim 512 every
+  chunk longer than 2560 tokens is wrong from row 2048 on (simulator, one call: T 3072 / 4096 / 8192 give 1020-6113 wrong rows,
+  relative error 0.5-1.1).
+- **Fix:** the copy runs sections 1.. after each fused `_run_groups` call, with their own SBUF K/V slice and fresh attention
+  buffers, and gives each section of an SBUF-K/V `attention_cte` call its own slice. This is the same change as the nki-library
+  mainline fix "Run every flash-attention section in segmented CTE", backported to tag 2.34. Fork branch:
+  `github.com/jimburtoft/nki-library` `segmented-cte-long-query` (base tag `2.34`); the kernel diff is
+  `nkilib_segcte/patches/segmented-cte-all-sections.on-2.34.patch`.
+- **How the model calls it:** one call per chunk (`GEMMA4_PREFILL_SEG_KERNEL=vendored`, the default). With
+  `GEMMA4_PREFILL_SEG_KERNEL=stock` the installed kernel is used instead, one call per 2048-query slice (slice `s` sees
+  `cached + s` prior tokens), which keeps every span inside one section and gives the same result.
+- **Simulator:** at the failing shapes (head_dim 512, chunk 3072 / 4096 / 8192, prior 0 to 55,296, LNC 1 and 2) the copy matches
+  an fp32 reference to 0.0035-0.0037 relative error per row (the stock floor at one section); on 10 single-section shapes
+  (head_dim 512 / 256 / 128) its output is bit-identical to the installed kernel. Tests: `test/unit/test_prefill_global_seg_sim.py`
+  (the copy single-shot, the stock kernel sliced, the stock kernel single-shot as a negative control).
+- **Delete** `nkilib_segcte/` and the slicing once a released nki-library runs every section (its
+  `fused_segmented_attention.py` defines `_run_later_sections`); `test_installed_kernel_still_needs_the_copy` then fails.
+
 ## Provenance
 
 - Base: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.34**, the version bundled with nki 0.8.0 / Neuron
@@ -150,6 +174,14 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `compute_intermediate_states` calls `get_nl_act_fn_from_type` (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu`
   then fails) and whose `bwmm_shard_on_block` can accumulate in float32; until the second change is released, keep at least
   the `bwmm_shard_on_block` copy.
+
+- `nkilib_segcte/`: base tag **2.34**. md5 of the unmodified 2.34 files (equal to the installed copies):
+  `core/attention/attention_segmented_cte.py` `2373e15d4e23a8f436b355eefd4735fe`, `core/attention/fused_segmented_attention.py`
+  `aa55ba14f3ff7617015351e7f913746c`, `core/attention/attention_cte.py` `febb82ac51f193ccbd5f11b41aa80dea`. After only the
+  kernel patch (fork commit `60a9db5`): `fused_segmented_attention.py` `51b8d2abaef5474805283426626e4254`, `attention_cte.py` `620a5c289f43e0f10617ae7cc4938713`;
+  `attention_segmented_cte.py` is not patched. Vendoring edits: a two-line provenance header and `..utils` imports rewritten to
+  `nkilib.core.utils` (sibling imports stay relative). Vendored files: `attention_segmented_cte.py` `229f92c553f6c9c80be935298ce763a4`,
+  `fused_segmented_attention.py` `7c365e498bade8c0c20bb5d624f50097`, `attention_cte.py` `729961b1b303ee4788409d393c57b875`.
 
 - `nkilib_mlp_cte_231/`: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.31** (a lightweight tag on
   commit `ee20d3f23edf62ff29781e778ffcc70d51873e44`, from `git ls-remote https://github.com/aws-neuron/nki-library.git

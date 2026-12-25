@@ -8,7 +8,8 @@ segmented-prior and sliding-window handling (the Gemma 3 scale ``query_pre_attn_
 kernel itself takes head_dim up to 512 (d-tiled QK, flash sections of ``8192 // ceil(d / 128)`` keys), native GQA,
 the causal and sliding-window masks, and a prior K/V with a runtime length (its prefix-caching inputs). This module
 calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
-``softmax_dtype=float32``), without patching the plugin. Nothing is vendored.
+``softmax_dtype=float32``), without patching the plugin. The global-layer segmented path (``GEMMA4_PREFILL_GLOBAL_SEG``)
+calls a vendored, fixed copy of ``attention_segmented_cte`` (``nkilib_segcte/``); everything else is the installed nkilib.
 
 Three uses:
 
@@ -36,6 +37,7 @@ import torch
 __all__ = [
     "attention_cte_kernel",
     "attention_segmented_cte_kernel",
+    "attention_segmented_cte_stock_kernel",
     "global_segmented_supported",
     "prefill_attention_segmented",
     "prefill_attention",
@@ -61,14 +63,40 @@ try:
 except ImportError:  # pragma: no cover - no nki in this environment
     attention_cte_kernel = None
 
+# attention_segmented_cte: the installed nkilib 2.34 copy computes only the first flash-attention section of a K/V span
+# that is longer than 10240 // ceil(d / 128) keys (sections of 8192 // ceil(d / 128): 2048 keys at d 512), with no assert;
+# at d 512 that is any chunk longer than 2560 tokens (simulator: T 3072 / 4096 give wrong rows from row 2048 on).
+# nkilib_segcte/ is the 2.34 kernel with the upstream fix (every section runs; see kernels/README.md), called single-shot.
+# GEMMA4_PREFILL_SEG_KERNEL: "vendored" (default) or "stock" (installed kernel, called per 2048-query slice).
 try:
     from nkilib.core.attention.attention_segmented_cte import (
-        attention_segmented_cte as _attention_segmented_cte,
+        attention_segmented_cte as _attention_segmented_cte_stock,
     )
 
-    attention_segmented_cte_kernel = nki.jit()(_attention_segmented_cte)
+    attention_segmented_cte_stock_kernel = nki.jit()(_attention_segmented_cte_stock)
 except ImportError:  # pragma: no cover - no nki / older nkilib
-    attention_segmented_cte_kernel = None
+    attention_segmented_cte_stock_kernel = None
+try:
+    from .nkilib_segcte.attention_segmented_cte import (
+        attention_segmented_cte as _attention_segmented_cte_fixed,
+    )
+
+    attention_segmented_cte_fixed_kernel = nki.jit()(_attention_segmented_cte_fixed)
+except ImportError:  # pragma: no cover - no nki / nkilib
+    attention_segmented_cte_fixed_kernel = None
+_SEG_KERNEL = os.environ.get("GEMMA4_PREFILL_SEG_KERNEL", "vendored").strip().lower()
+if _SEG_KERNEL not in ("vendored", "stock"):
+    raise ValueError(
+        f"GEMMA4_PREFILL_SEG_KERNEL must be 'vendored' or 'stock', got {_SEG_KERNEL!r}"
+    )
+_SEG_USE_FIXED = (
+    _SEG_KERNEL == "vendored" and attention_segmented_cte_fixed_kernel is not None
+)
+attention_segmented_cte_kernel = (
+    attention_segmented_cte_fixed_kernel
+    if _SEG_USE_FIXED
+    else attention_segmented_cte_stock_kernel
+)
 
 # Global-layer (full-attention) segmented chunks through nkilib attention_segmented_cte instead of attention_cte with the
 # whole-table prior. attention_cte's work is set by the STATIC prior width (the block table's): every chunk of a long prompt
@@ -76,8 +104,8 @@ except ImportError:  # pragma: no cover - no nki / older nkilib
 # count (prior_used_len), so a chunk pays for the tokens cached so far. Measured standalone on trn2 (one global layer, one
 # rank): TP4 4096-token chunk at a 63488-token table 33.6 ms with attention_cte at any cached length vs 3.6 ms (4K cached) with
 # the segmented kernel; TP32 8192-token chunk at a 65536-token table, 24K cached: 10.4 vs 4.2 ms.
-# GEMMA4_PREFILL_GLOBAL_SEG: "1" on, "0" off (default until the in-model A/B is in the README).
-_GLOBAL_SEG = os.environ.get("GEMMA4_PREFILL_GLOBAL_SEG", "0").strip() == "1"
+# GEMMA4_PREFILL_GLOBAL_SEG: "1" on (default), "0" off (attention_cte over the whole table on every chunk).
+_GLOBAL_SEG = os.environ.get("GEMMA4_PREFILL_GLOBAL_SEG", "1").strip() == "1"
 # The gathered sequence is handed to the kernel as pages of _SEG_BLOCK tokens with an identity block table (any cache
 # page size works: chunk starts are multiples of 128); the kernel reads _SEG_SIZE prior tokens per iteration (2048 is its
 # limit at head_dim > 256).
@@ -98,7 +126,9 @@ def global_segmented_supported(head_dim: int, tokens: int, width: int) -> bool:
     )
 
 
-def prefill_attention_segmented(launch, q, k_all, v_all, prior_used_len, scale: float):
+def prefill_attention_segmented(
+    launch, q, k_all, v_all, prior_used_len, scale: float, slice_queries=None
+):
     """Causal full attention of one chunk through ``attention_segmented_cte`` over a gathered, contiguous sequence.
 
     launch: ``wrap_nki(attention_segmented_cte_kernel)[lnc]`` (``nki.simulate(...)`` in tests).
@@ -106,10 +136,12 @@ def prefill_attention_segmented(launch, q, k_all, v_all, prior_used_len, scale: 
     after this step's cache write: the earlier tokens at ``[0, prior_used_len)``, this chunk's own rows at
     ``[prior_used_len, prior_used_len + T)``, anything after is never read unmasked. prior_used_len: ``[1]`` int32, a
     multiple of 128 (segmented-prefill chunk starts are). The kernel computes over the cached tokens only (runtime trip
-    count over 2048-token prior segments) and reads the chunk's K/V from page ``prior_used_len // 128``; the chunk is
-    processed in 2048-query slices (see below). Returns
-    ``[Nh, T, d]`` in q's dtype.
+    count over 2048-token prior segments) and reads the chunk's K/V from page ``prior_used_len // 128``. slice_queries:
+    None = follow the selected kernel (one call per chunk for the vendored fixed kernel, 2048-query slices for the stock
+    one); True / False force it (tests). Returns ``[Nh, T, d]`` in q's dtype.
     """
+    if slice_queries is None:
+        slice_queries = not _SEG_USE_FIXED
     if scale != 1.0:
         q = q * scale
     nkv, width, d = k_all.shape
@@ -122,15 +154,15 @@ def prefill_attention_segmented(launch, q, k_all, v_all, prior_used_len, scale: 
     kp, vp = pages(k_all), pages(v_all)
     base = prior_used_len.reshape(1, 1).to(torch.int32)
     tokens = q.shape[1]
-    # One call per _SEG_SIZE queries: nkilib 2.34 attention_segmented_cte is wrong (no assert) when the query length
-    # exceeds prior_seg_size (simulator, d 512: T 2560 / 3072 / 4096 give wrong rows; T <= 2048 exact at any prior).
-    # Slice s sees the chunk's earlier slices as prior (prior_tokens = cached + s), so the result is the same causal
-    # attention over [prior; chunk].
+    # Stock kernel: one call per _SEG_SIZE queries keeps every K/V span within one flash section (see the note at the
+    # imports). Slice s sees the chunk's earlier slices as prior (prior_tokens = cached + s), so the result is the same
+    # causal attention over [prior; chunk]. Fixed kernel: one call per chunk.
+    step = _SEG_SIZE if slice_queries else tokens
     outs = []
-    for s in range(0, tokens, _SEG_SIZE):
+    for s in range(0, tokens, step):
         outs.append(
             launch(
-                q=q[:, s : s + _SEG_SIZE].contiguous(),
+                q=q[:, s : s + step].contiguous(),
                 k_cache=kp,
                 v_cache=vp,
                 block_tables=table,
@@ -141,7 +173,9 @@ def prefill_attention_segmented(launch, q, k_all, v_all, prior_used_len, scale: 
                 tp_q=True,
                 tp_out=False,
                 sliding_window=None,
-                num_q_heads=q.shape[0],  # query heads per batch item (head h reads kv head h * Nkv // Nh)
+                num_q_heads=q.shape[
+                    0
+                ],  # query heads per batch item (head h reads kv head h * Nkv // Nh)
             )
         )
     return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)

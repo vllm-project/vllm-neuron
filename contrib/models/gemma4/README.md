@@ -419,7 +419,8 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 | Variable | Default | Effect |
 |---|---|---|
 | `GEMMA4_PREFILL_KERNEL` | `1` | `1`: prefill attention through `attention_cte` for every model (validated on Trn2 for Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B). `all` is accepted as a synonym (the earlier opt-in spelling). `0`: the PyTorch prefill of earlier versions (dense fp32 attention single-shot; `NF.segmented_attention`'s PyTorch path, which reads the whole padded table, for later chunks). |
-| `GEMMA4_PREFILL_GLOBAL_SEG` | `0` | Full-attention (global) layers on a later chunk of a segmented prefill: `1` runs nki-library `attention_segmented_cte` over the gathered sequence instead of `attention_cte` with the whole block table as the prior. `attention_cte`'s work is set by the static prior width (the block table, i.e. `--max-model-len`) on every chunk, the first one included; the segmented kernel loops over the tokens cached so far (runtime trip count). The chunk is processed in 2048-query slices: the 2.34 kernel gives wrong rows (no error) for a query length above its 2048-token segment at head_dim 512. Measured on Trn2 (31B, same `trn2.48xlarge`, c=1 TTFT p50, `1` vs `0`): TP=4 long-prompt tier (63488 / [4096]) 16K / 32K / 63K 3.46 / 7.31 / 19.33 vs 4.93 / 12.10 / 25.10 s; TP=4 16384 / [4096] 4K / 8K / 16K 0.83 / 1.67 / 3.40 vs 0.90 / 1.80 / 3.58 s; TP=16 long tier 1.15 / 2.41 / 5.33 vs 1.45 / 2.88 / 5.76 s; TP=32 long tier 0.89 / 1.85 / 4.01 vs 1.05 / 2.11 / 4.20 s. `check_serving.py` 7/7 and the HF argmax chat gate (BF16 427-430/432, max margin 0.5, same as `0`) on every arm. Opt-in until it is the default. |
+| `GEMMA4_PREFILL_GLOBAL_SEG` | `1` | Full-attention (global) layers on a later chunk of a segmented prefill: `1` runs nki-library `attention_segmented_cte` over the gathered sequence, so a chunk computes over the tokens cached so far (runtime trip count) instead of the whole block table. `0`: `attention_cte` with the whole block table as the prior, whose work is set by the static prior width (`--max-model-len`) on every chunk. The installed nki-library 2.34 `attention_segmented_cte` gives wrong rows (no error) at head_dim 512 for a chunk longer than 2560 tokens (every row from 2048 on: it runs only the first 2048-key flash-attention section of the chunk), so the model calls a fixed copy (`src/kernels/nkilib_segcte/`, see [src/kernels/README.md](src/kernels/README.md#segmented-global-prefill-nkilib_segcte)), one call per chunk. TTFT and accuracy: "Segmented global prefill" under [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234) and [Accuracy](#accuracy). |
+| `GEMMA4_PREFILL_SEG_KERNEL` | `vendored` | Kernel of the `GEMMA4_PREFILL_GLOBAL_SEG` path. `vendored`: the fixed copy, one call per chunk. `stock`: the installed nki-library kernel, one call per 2048-query slice (slice `s` sees `cached + s` prior tokens), which keeps it inside its correct range; same result and TTFT within 1 %. Also the fallback when the copy cannot be imported. |
 | `GEMMA4_PREFILL_SWA_WINDOW` | `1` | `1`: sliding layers read only the trailing window of the prior. `0`: they read the whole block table (same result, more data). |
 | `GEMMA4_PREFILL_QKV` | `auto` | Gemma 4 31B only (the other checkpoints keep the PyTorch projections). Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 8 (faster there; TP=8 together with the KV split: TTFT 4K/16K 0.449/1.975 s vs 0.462/2.034 s), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
 | `GEMMA4_PREFILL_OPROJ` | `0` | Gemma 4 31B only. `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
@@ -633,6 +634,12 @@ prompt above 512 tokens runs the segmented kernel path with the windowed prior):
 | current defaults (at TP=4 the KV split and QKV fusion are off; vendored 2.31 MLP code present, not used at TP=4), re-run | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
 | + `GEMMA4_KV_LNC_SPLIT=1` | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
 
+**Segmented global prefill (`GEMMA4_PREFILL_GLOBAL_SEG=1` with the fixed copy, default).** Same chat-template gate, HF BF16
+(32 threads), TP=4 servers of the TTFT runs (4096-token chunks, so the 3,547- and 7,067-token prompts run the global segmented
+path): `--max-model-len 63488` 428/432, max margin 0.50; `--max-model-len 16384` 430/432, max margin 0.25. Every mismatch is a
+near-tie. `check_serving.py` 7/7 on every server. With the stock kernel called once per 4096-token chunk (no slicing) the same
+gate gave 418/432 with a 30-logit margin, which is why the model does not call the installed kernel that way.
+
 The two default arms generate identical tokens on 6 of 9 prompts; the other 3 part at near-ties (positions 6, 22 and 37). The
 long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-token prompts) passed on every server, TP=4 to 32.
 
@@ -788,6 +795,36 @@ with the largest buckets that compiled.
 Configurations ([Prompt-length recipes](#prompt-length-recipes-gemma-4-31b)): TP=4 `--max-model-len 16384`, buckets `[4096]`
 (16k and below) and `--max-model-len 63488`, buckets `[4096]`, KV cap 0.22 (32k and 63k; a single 8192 bucket compiles but fails
 to load, `status=4 Allocation Failure`); TP=16 / TP=32 the short tier up to 16k and the long tier above.
+
+**Segmented global prefill (`GEMMA4_PREFILL_GLOBAL_SEG=1`, default).** Same method (chat, 8 output tokens, 5 warm-up and 30
+measured requests, TTFT p50 in seconds), one `trn2.3xlarge` (TP=4), all three arms on the same instance. "Before" is
+`GEMMA4_PREFILL_GLOBAL_SEG=0`; "sliced" is the stock kernel per 2048-query slice (`GEMMA4_PREFILL_SEG_KERNEL=stock`); "default" is
+the fixed copy, one call per chunk. Every server passed `check_serving.py` 7/7.
+
+| Configuration | Prompt | before (`=0`) | sliced (stock kernel) | **default (fixed copy)** |
+|---|---|---:|---:|---:|
+| `--max-model-len 63488`, buckets [4096], KV cap 0.22 | 16,000 | 4.972 | 3.463 | **3.451** |
+| | 32,000 | 11.718 | 8.452 | **8.464** |
+| | 63,000 | 24.334 | 20.530 | **20.543** |
+| `--max-model-len 16384`, buckets [4096], KV cap 0.15 | 4,000 | 0.905 | 0.825 | **0.820** |
+| | 8,000 | 1.809 | 1.662 | **1.650** |
+| | 16,000 | 3.797 | 3.499 | **3.508** |
+
+The 32,000-token series drifts upward over the 30 runs on every arm (median of the first 6 runs: before 9.97, sliced 7.47,
+default 7.44 s). The fixed copy and the sliced call are equal in TTFT (within 1 %); the copy lets the kernel be called once per
+chunk, as designed.
+
+TP=16 and TP=32 (4 and 8 Trainium2 devices of one `trn2.48xlarge`, LNC=2, long tier: `--max-model-len` 63488 / 65536, buckets
+[8192], KV cap 0.10), measured with the sliced call (stock kernel), which has the same TTFT as the default above:
+
+| Prompt | TP=16 before (`=0`) | TP=16 `=1` (sliced) | TP=32 before (`=0`) | TP=32 `=1` (sliced) |
+|---|---:|---:|---:|---:|
+| 16,000 | 1.454 | **1.147** | 1.052 | **0.892** |
+| 32,000 | 2.881 | **2.413** | 2.108 | **1.854** |
+| 63,000 | 5.763 | **5.332** | 4.197 | **4.014** |
+
+The gain is largest at 16-32K: with `=0` every chunk's global layers compute over the whole 63-65K table; with `=1` a chunk
+pays only for the tokens cached so far. At 63K the last chunks attend most of the table either way.
 
 **Serving throughput with the prefill kernel** (`vllm bench serve`, random prompts, chat endpoint, 128 output tokens, concurrency
 doubled until the output rate stops rising; KV cap 0.40, `--max-num-seqs 32`, gmu 0.90; per device = divided by the Trainium2 devices):
@@ -1100,6 +1137,7 @@ with `--noconftest` need neither vLLM nor Neuron hardware. Run from the reposito
 | `test_kv_write_kernel.py` | vLLM CPU mode + simulator | `VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/test_kv_write_kernel.py -v` |
 | `test_kv_kernels_lnc2_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_kv_kernels_lnc2_sim.py -v` |
 | `test_prefill_attention_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_prefill_attention_sim.py -v` |
+| `test_prefill_global_seg_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_prefill_global_seg_sim.py -v` |
 | `test_mlp_cte_231_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_mlp_cte_231_sim.py -v` |
 | `test_swa_decode_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_swa_decode_sim.py -v` |
 | `test_global_d512_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_global_d512_sim.py -v` |
@@ -1120,6 +1158,11 @@ The three files added with the prefill kernel and the TP=16 / TP=32 work:
   12B, 27B head_dim 128 with the Gemma 3 scale) against the model's PyTorch prefill: single-shot at LNC 1 and 2, segmented chunks
   with priors of 512 to 8,192 tokens gathered from permuted, poisoned blocks, trailing-window against whole-row gather, only live
   blocks gathered, and negative controls (no window, prior length off by one block, scale 1.0 on Gemma 3).
+- `test_prefill_global_seg_sim.py`: the global-layer segmented path (`prefill_attention_segmented`, head_dim 512, TP=4 / TP=32
+  rank shapes, chunks of 512 to 8192 tokens with priors of 0 to 24,576, LNC 1 and 2) against dense causal attention over
+  [prior; chunk], with the rows past prior + chunk poisoned: the fixed copy one call per chunk, the stock kernel per 2048-query
+  slice, and the stock kernel once per chunk as a negative control (must be wrong). A guard fails once the installed nki-library
+  carries the fix, so the copy can be deleted.
 - `test_kv_kernels_lnc2_sim.py`: the KV-cache write and gather kernels (`src/kv_write.py`) at LNC 1 and 2, with and without the
   split of the 128-row tiles across the two cores (`GEMMA4_KV_LNC_SPLIT`), against NumPy: every row moved exactly once.
 - `test_mlp_cte_231_sim.py`: the vendored nki-library 2.31 CTE MLP (`src/kernels/mlp_cte_231.py`) at the 31B per-rank widths

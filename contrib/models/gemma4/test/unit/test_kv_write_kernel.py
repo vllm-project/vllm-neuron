@@ -110,4 +110,6 @@ def test_gather_spread_ids_match_index_select():
     assert torch.equal(k_blk, planes[0][ids]) and torch.equal(v_blk, planes[1][ids])
     alloc = table.reshape(-1) >= 0
     ref = table.reshape(-1)[alloc].long()
-    assert torch.equal(k_blk[alloc], planes[0][ref]) and torch.equal(v_blk[alloc], planes[1][ref])
+    assert torch.equal(k_blk[alloc], planes[0][ref]) and torch.equal(
+        v_blk[alloc], planes[1][ref]
+    )
