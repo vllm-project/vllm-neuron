@@ -14,3 +14,6 @@ qwen4_exp = "qwen4_exp_neuron:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+qwen4_exp_neuron = ["placements/*.npz"]

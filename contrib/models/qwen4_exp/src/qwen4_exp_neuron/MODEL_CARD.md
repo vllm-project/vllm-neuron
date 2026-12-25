@@ -35,6 +35,7 @@ attention heads, 256 experts). Every size comes from the config, so the model co
 | `gdn_ckpt.py`, `moe_prefill.py`, `hc_feature_split.py`, `prefill_sp.py`, `prefill_wio.py`, `wio_free.py` | The prefill speed-ups. |
 | `guard_filter.py` | The precompile guard filter when the n-gram table is in host memory (`QWEN4_EXP_GUARD_FILTER`). |
 | `bucket_check.py` | Refuses, when the model loads, the prefill buckets that the blockwise MoE mapping of vllm-neuron gets wrong (change 14 of [Runtime changes](../../README.md#runtime-changes-to-vllm-neuron-that-this-package-applies); vllm-project/vllm-neuron#338). |
+| `ep_place.py`, `placements/` | The static expert placement and its tables (`QWEN4_EXP_EP_PLACE`). |
 | `kernels/` | The model's NKI kernels. |
 
 ## Switches
@@ -64,8 +65,9 @@ A switch that a model or configuration does not reach has no effect. Each proces
 | `QWEN4_EXP_PREFILL_WIO` | Prefill: the projections read the weight copies in [in, out] layout, as the decode kernels do. |
 | `QWEN4_EXP_WIO_FREE` | Frees the [out, in] weight copies that no step reads then (needs `QWEN4_EXP_PREFILL_WIO`). |
 
-The README describes `QWEN4_EXP_PLE_DEVICE` ([PLE table placement](../../README.md#ple-table-placement)) and
-`QWEN4_EXP_GUARD_FILTER` ([Guard filter](../../README.md#guard-filter-host-ple-table)).
+The README describes `QWEN4_EXP_PLE_DEVICE` ([PLE table placement](../../README.md#ple-table-placement)),
+`QWEN4_EXP_GUARD_FILTER` ([Guard filter](../../README.md#guard-filter-host-ple-table)) and `QWEN4_EXP_EP_PLACE`
+([Expert placement](../../README.md#expert-placement)).
 
 ## Long-context variables
 

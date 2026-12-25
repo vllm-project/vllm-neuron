@@ -44,6 +44,9 @@ fixed order (some capture, at import, the function bound by an earlier one) and 
                                                    "auto" default, "1" device, "0" host)
   guard_filter       QWEN4_EXP_GUARD_FILTER        vllm_neuron.envs.get_precompile_guard_filter_fn (drop the Dynamo
                                                    guards on the model's own state when the PLE table is on the host)
+  ep_place           QWEN4_EXP_EP_PLACE            model_bf16._load_per_expert (static expert placement over the TP
+                                                   ranks: the shipped table of the model and TP size; "0" off, or
+                                                   <path>.npz:<key>)
 """
 
 import importlib
@@ -70,6 +73,7 @@ SWITCHES = {
     "wio_free": "QWEN4_EXP_WIO_FREE",
     "ple_device": "QWEN4_EXP_PLE_DEVICE",
     "guard_filter": "QWEN4_EXP_GUARD_FILTER",
+    "ep_place": "QWEN4_EXP_EP_PLACE",
 }
 
 

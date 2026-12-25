@@ -421,7 +421,7 @@ The speed-ups of the package are on by default for both checkpoints. Each has it
 
 The QSA switches matter only above 2,051 tokens of context, and the MTP switches only with MTP.
 [MODEL_CARD.md](src/qwen4_exp_neuron/MODEL_CARD.md#switches) describes each switch and the switches that need
-another one. `QWEN4_EXP_PLE_DEVICE` and `QWEN4_EXP_GUARD_FILTER` are in the next sections.
+another one. `QWEN4_EXP_PLE_DEVICE`, `QWEN4_EXP_GUARD_FILTER` and `QWEN4_EXP_EP_PLACE` are in the next sections.
 
 ## PLE table placement
 
@@ -448,6 +448,55 @@ waits. The model's state does not change after loading, so the package drops tho
 inputs, the step metadata and the global state. On Qwen3.8-Flash-Next at TP=8 with MTP, this makes a decode step
 2.75 ms faster (36.6 to 33.8 ms) with the same greedy outputs. If `VLLM_NEURON_PRECOMPILE_GUARD_FILTER` is set to a
 filter, that filter is used instead.
+
+## Expert placement
+
+Each TP rank holds E / TP of the routed experts of a layer. In a decode or MTP verify step the MoE output is
+all-reduced right after the kernel, so the rank with the most routed experts sets the time of the layer. By default
+the package loads the experts in a placement that spreads the experts that are often routed together over different
+ranks. `QWEN4_EXP_EP_PLACE` selects the placement:
+
+| Value | Placement |
+|---|---|
+| unset or `1` | The shipped table for the model and the TP size (chosen at load time). Without a table for the configuration, the experts load in the original order, and the log has one line `ep_place: no table for L=.. E=.. R=..`. |
+| `0` | The original order (expert e on rank e / (E / TP)). |
+| `<path>.npz:<key>` | The given table: rank of each expert, integer, shape [layers, experts]. |
+
+The tables are in `src/qwen4_exp_neuron/placements/`: TP=8 and TP=32 for both checkpoints. The loader checks the
+placement against the checkpoint (the expert names, the router rows, and one FP8 scale row per projection of each
+loaded expert) and raises RuntimeError on a mismatch. The log has one line with the table file and its md5. The
+placement changes only which expert goes into which slot of the weight tensors and the order of the router rows, so
+the compiled graphs and the compile cache are the same with or without it.
+
+In the long-context configurations, the placement makes a decode step 0.1 to 0.5 ms (about 1 %) shorter for
+Qwen4-35B-A3B at TP=8 and 0.1 to 0.3 ms at TP=32, and 0.20 to 0.42 ms shorter for Qwen3.8-Flash-Next at TP=8. The
+experts are summed on other ranks, so the rounding changes: on the full GSM8K, paired with and without the
+placement, no difference is significant (Qwen3.8-Flash-Next at TP=8: 1,223 and 1,227 of 1,319, McNemar p = 0.608).
+
+The tables were made with the scripts in `tools/ep_place/`, from routing censuses on four public corpora: the
+vllm-neuron documentation and the `vllm_neuron` Python source, 2,000 C4 web documents (the C4 sample that torchtitan
+ships as `tests/assets/c4_test`), and trl-lib/Capybara chat conversations in the model's chat template. The census
+runs the FP8 checkpoint on CPU and saves the router's top-k experts of each token in each layer. The trainer cuts
+the tokens into windows of T tokens (one MTP verify step: T = draft tokens + 1; the Qwen3.8-Flash-Next tables use
+T = 4, the Qwen4-35B-A3B tables T = 3). It then minimizes, for each layer, the mean decode MoE kernel time at the
+largest number of routed experts on one rank (`tools/ep_place/kernel_cost.json`, measured on trn2), plus small
+balance terms. The search swaps experts between ranks, from the original order, and reports held-out chunks of every
+corpus. To make a table (here Qwen4-35B-A3B at TP=8):
+
+```bash
+python tools/ep_place/extract_text.py --c4 <torchtitan>/tests/assets/c4_test/data.json \
+    --chat <trl-lib/Capybara>/data/train-00000-of-00001.parquet --out text
+for c in docs:8 code:4 c4:6 chat:6; do
+    python tools/ep_place/route_census.py --model /models/Qwen4-35B-A3B-FP8 --trust-remote-code \
+        --corpus ${c%:*} --chunks ${c#*:} --text-dir text --source-tree <vllm-neuron checkout> --out route_${c%:*}.pt
+done
+python tools/ep_place/place.py --ranks 8 --tokens 3 --experts 256 --cost tools/ep_place/kernel_cost.json \
+    --out ep_L40_E256_R8.npz docs=route_docs.pt code=route_code.pt c4=route_c4.pt chat=route_chat.pt
+```
+
+Pass the result as `QWEN4_EXP_EP_PLACE=ep_L40_E256_R8.npz:ep_g`, or put it in `placements/` (the file name gives
+layers, experts and ranks). The census needs about 70 GiB of host memory for Qwen3.8-Flash-Next and about 31 GiB for
+Qwen4-35B-A3B.
 
 ## Runtime changes to vllm-neuron that this package applies
 
