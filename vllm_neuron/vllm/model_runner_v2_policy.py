@@ -54,7 +54,12 @@ _V2_DEFAULT_MOE_ARCHITECTURES = frozenset({"GptOssForCausalLM"})
 # serving mode that V2 does not support is recorded unsupported and routes to
 # V1. Any other multimodal architecture stays unsupported.
 V2_MULTIMODAL_ARCHITECTURES = frozenset(
-    {"Qwen3VLForConditionalGeneration", "Qwen3ASRForConditionalGeneration"}
+    {
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3ASRForConditionalGeneration",
+        # contrib/models/indic_transcribe (needs the V2 M-RoPE channel)
+        "IndicCanaryForConditionalGeneration",
+    }
 )
 
 # Neuron component data-parallel fields. These shard attention/embedding/MLP/LM-head work across cores
