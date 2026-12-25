@@ -35,6 +35,9 @@ import torch
 
 __all__ = [
     "attention_cte_kernel",
+    "attention_segmented_cte_kernel",
+    "global_segmented_supported",
+    "prefill_attention_segmented",
     "prefill_attention",
     "prefill_kernel_supported",
     "trailing_window_blocks",
@@ -57,6 +60,91 @@ try:
     attention_cte_kernel = nki.jit()(_attention_cte)
 except ImportError:  # pragma: no cover - no nki in this environment
     attention_cte_kernel = None
+
+try:
+    from nkilib.core.attention.attention_segmented_cte import (
+        attention_segmented_cte as _attention_segmented_cte,
+    )
+
+    attention_segmented_cte_kernel = nki.jit()(_attention_segmented_cte)
+except ImportError:  # pragma: no cover - no nki / older nkilib
+    attention_segmented_cte_kernel = None
+
+# Global-layer (full-attention) segmented chunks through nkilib attention_segmented_cte instead of attention_cte with the
+# whole-table prior. attention_cte's work is set by the STATIC prior width (the block table's): every chunk of a long prompt
+# pays for the whole table, the first one included. attention_segmented_cte walks the prior in segments with a runtime trip
+# count (prior_used_len), so a chunk pays for the tokens cached so far. Measured standalone on trn2 (one global layer, one
+# rank): TP4 4096-token chunk at a 63488-token table 33.6 ms with attention_cte at any cached length vs 3.6 ms (4K cached) with
+# the segmented kernel; TP32 8192-token chunk at a 65536-token table, 24K cached: 10.4 vs 4.2 ms.
+# GEMMA4_PREFILL_GLOBAL_SEG: "1" on, "0" off (default until the in-model A/B is in the README).
+_GLOBAL_SEG = os.environ.get("GEMMA4_PREFILL_GLOBAL_SEG", "0").strip() == "1"
+# The gathered sequence is handed to the kernel as pages of _SEG_BLOCK tokens with an identity block table (any cache
+# page size works: chunk starts are multiples of 128); the kernel reads _SEG_SIZE prior tokens per iteration (2048 is its
+# limit at head_dim > 256).
+_SEG_BLOCK = 128
+_SEG_SIZE = 2048
+
+
+def global_segmented_supported(head_dim: int, tokens: int, width: int) -> bool:
+    """Static check for the segmented global-layer path (``GEMMA4_PREFILL_GLOBAL_SEG``); width = gathered tokens."""
+    return (
+        _GLOBAL_SEG
+        and attention_segmented_cte_kernel is not None
+        and head_dim <= MAX_HEAD_DIM
+        and head_dim % 128 == 0
+        and tokens % _SEG_BLOCK == 0
+        and width % _SEG_BLOCK == 0
+        and width >= tokens
+    )
+
+
+def prefill_attention_segmented(launch, q, k_all, v_all, prior_used_len, scale: float):
+    """Causal full attention of one chunk through ``attention_segmented_cte`` over a gathered, contiguous sequence.
+
+    launch: ``wrap_nki(attention_segmented_cte_kernel)[lnc]`` (``nki.simulate(...)`` in tests).
+    q: ``[Nh, T, d]`` (heads kv-major). k_all, v_all: ``[Nkv, P, d]``, the request's cache rows in sequence order, gathered
+    after this step's cache write: the earlier tokens at ``[0, prior_used_len)``, this chunk's own rows at
+    ``[prior_used_len, prior_used_len + T)``, anything after is never read unmasked. prior_used_len: ``[1]`` int32, a
+    multiple of 128 (segmented-prefill chunk starts are). The kernel computes over the cached tokens only (runtime trip
+    count over 2048-token prior segments) and reads the chunk's K/V from page ``prior_used_len // 128``; the chunk is
+    processed in 2048-query slices (see below). Returns
+    ``[Nh, T, d]`` in q's dtype.
+    """
+    if scale != 1.0:
+        q = q * scale
+    nkv, width, d = k_all.shape
+    nb = width // _SEG_BLOCK
+
+    def pages(t):
+        return t.reshape(nkv, nb, _SEG_BLOCK, d).transpose(0, 1).contiguous()
+
+    table = torch.arange(nb, dtype=torch.int32, device=q.device).reshape(1, nb)
+    kp, vp = pages(k_all), pages(v_all)
+    base = prior_used_len.reshape(1, 1).to(torch.int32)
+    tokens = q.shape[1]
+    # One call per _SEG_SIZE queries: nkilib 2.34 attention_segmented_cte is wrong (no assert) when the query length
+    # exceeds prior_seg_size (simulator, d 512: T 2560 / 3072 / 4096 give wrong rows; T <= 2048 exact at any prior).
+    # Slice s sees the chunk's earlier slices as prior (prior_tokens = cached + s), so the result is the same causal
+    # attention over [prior; chunk].
+    outs = []
+    for s in range(0, tokens, _SEG_SIZE):
+        outs.append(
+            launch(
+                q=q[:, s : s + _SEG_SIZE].contiguous(),
+                k_cache=kp,
+                v_cache=vp,
+                block_tables=table,
+                prior_tokens=base + s,
+                block_size=_SEG_BLOCK,
+                prior_seg_size=_SEG_SIZE,
+                scale=1.0,
+                tp_q=True,
+                tp_out=False,
+                sliding_window=None,
+                num_q_heads=q.shape[0],  # query heads per batch item (head h reads kv head h * Nkv // Nh)
+            )
+        )
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
 
 def prefill_kernel_supported(

@@ -1055,6 +1055,50 @@ class Gemma4Attention(nn.Module):
         # The kernel takes one prior length: one request per prefill step (the vLLM-Neuron scheduler default).
         return not kv_segment_size or block_table.shape[0] == 1
 
+    def _global_prefill_segmented(
+        self, q, block_table, block_size, cached_seq_len, token, lnc
+    ):
+        """Full-attention segmented chunk through ``attention_segmented_cte`` (``GEMMA4_PREFILL_GLOBAL_SEG``), or None.
+
+        The whole block-table row is gathered (after this step's write, so it holds the chunk's own rows too) and handed
+        to the kernel as one contiguous sequence; the kernel computes over the cached tokens only (runtime trip count),
+        where ``attention_cte`` would compute over the whole static table width.
+        """
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.prefill_attention import (
+            attention_segmented_cte_kernel,
+            global_segmented_supported,
+            prefill_attention_segmented,
+            prior_block_ids,
+        )
+
+        tokens = q.shape[1]
+        bt = self.kv_block_tokens if self.global_layout else block_size
+        width = block_table.shape[1] * bt
+        if not global_segmented_supported(self.head_dim, tokens, width):
+            return None
+        if self.global_layout:
+            k_all, v_all, used = self._global_prefill_prior(
+                block_table[0], cached_seq_len, token
+            )
+        else:
+            ids, used = prior_block_ids(block_table[0], cached_seq_len, block_size, None)
+            k_blocks, v_blocks = gather_kv(
+                self.kv_flat, ids, self.kv_dims, after=token, split=self.kv_split
+            )
+            nkh = self.num_key_value_heads_per_rank
+            k_all = k_blocks.permute(1, 0, 2, 3).reshape(nkh, width, self.head_dim)
+            v_all = v_blocks.permute(1, 0, 2, 3).reshape(nkh, width, self.head_dim)
+        return prefill_attention_segmented(
+            wrap_nki(attention_segmented_cte_kernel)[lnc],
+            q.contiguous(),
+            k_all.contiguous(),
+            v_all.contiguous(),
+            used,
+            self.scaling,
+        )
+
     def _prefill_kernel(
         self,
         q,
@@ -1089,6 +1133,12 @@ class Gemma4Attention(nn.Module):
 
         lnc = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
         k_prior = v_prior = used = None
+        if kv_segment_size and self.sliding_window is None:
+            seg = self._global_prefill_segmented(
+                q, block_table, block_size, cached_seq_len, token, lnc
+            )
+            if seg is not None:
+                return seg
         if kv_segment_size and self.global_layout:
             k_prior, v_prior, used = self._global_prefill_prior(
                 block_table[0], cached_seq_len, token
