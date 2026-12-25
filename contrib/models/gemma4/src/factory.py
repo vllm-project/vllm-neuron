@@ -29,6 +29,9 @@ class Gemma4ForConditionalGeneration(nn.Module):
     """
 
     is_text_generation_model = True
+    # Packed prefill (plugins that support it, VLLM_NEURON_MAX_PREFILLS_PER_BATCH > 1): the full-prefill attention reads
+    # the per-token packed_bound_min / packed_bound_max segment bounds, and the MoE padding mask reads packed_real_tokens.
+    supports_packed_prefill = True
 
     def __init__(
         self,
@@ -99,8 +102,8 @@ class Gemma4ForConditionalGeneration(nn.Module):
         if reasons:
             # These checkpoints load and then produce wrong output, so fail here instead.
             raise ValueError(
-                "This Gemma 4 variant is not supported by the gemma4 contrib model (only the dense Gemma 4 31B "
-                "layout is implemented): " + "; ".join(reasons)
+                "This Gemma 4 variant is not supported by the gemma4 contrib model (the dense layouts are "
+                "implemented: 31B, E2B, E4B, 26B-A4B): " + "; ".join(reasons)
             )
         if _model_type(hf_config) in GEMMA3_MODEL_TYPES:
             cls._validate_gemma3(Gemma4Config.from_configs(hf_config))

@@ -1,57 +1,121 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Integration test for Gemma 4 31B (text), served through vLLM on Neuron (Trn2).
+"""Integration test for Gemma 4 31B, E4B and E2B (text), served through vLLM on Neuron (Trn2).
 
-Serves the real checkpoint with the minimal configuration from the README (one
-Trainium2 chip, TP=4, logical NeuronCore config 2) and checks a factual answer,
-arithmetic, greedy determinism, a long prompt and strict-JSON structured output.
-The head_dim 256 NKI decode attention runs with its default (``GEMMA4_D256_DECODE``
-on); export ``GEMMA4_D256_DECODE=0`` to test the PyTorch path instead.
+Serves the real checkpoints with the README configurations and the default flags (prefill attention kernel, head_dim 256
+NKI decode attention, and at TP >= 8 the fused QKV projection, the LNC-split KV kernels and global-layer decode context
+parallelism) and checks a factual answer, arithmetic, greedy determinism, a long prompt and strict-JSON structured output.
+
+- ``GEMMA4_TEST_MODELS``: comma-separated variants, run one after the other in the same session; ``31b`` (default),
+  ``e4b``, ``e2b``. Each variant's engine is shut down before the next one starts.
+- ``GEMMA4_TEST_TP``: tensor parallel degree for 31B (default 4: one ``trn2.3xlarge``). 16 and 32 use the TP >= 8 recipe
+  below on 4 / 8 Trainium2 devices of a ``trn2.48xlarge``; set ``NEURON_VISIBLE_DEVICES`` to the cores to use. E4B / E2B
+  always run at TP=4.
+- ``GEMMA4_MODEL_PATH`` / ``GEMMA4_E4B_MODEL_PATH`` / ``GEMMA4_E2B_MODEL_PATH``: local copies of the checkpoints
+  (default: the Hub names).
 
 Install the package so that the TP worker processes see the model too:
 
     pip install -e contrib/models/gemma4
-    NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 \
+    NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 GEMMA4_TEST_MODELS=31b,e4b,e2b \
         pytest contrib/models/gemma4/test/integration/test_model.py -v -s --timeout=7200
 
-Starting the engine compiles the graphs (about 9 to 10 minutes cold on a trn2.3xlarge with vLLM Neuron 0.32,
+    # 31B at TP=16 on a trn2.48xlarge:
+    NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 NEURON_VISIBLE_DEVICES=0-15 GEMMA4_TEST_TP=16 \
+        pytest contrib/models/gemma4/test/integration/test_model.py -v -s --timeout=7200
+
+Starting an engine compiles the graphs (31B at TP=4: about 9 to 10 minutes cold on a trn2.3xlarge with vLLM Neuron 0.32,
 see the README). Use a fresh ``VLLM_CACHE_ROOT`` when switching ``GEMMA4_*`` flags.
 """
 
+import gc
 import glob
 import json
 import os
 
 import pytest
 
-MODEL_PATH = os.environ.get("GEMMA4_MODEL_PATH", "google/gemma-4-31B-it")
-
 pytestmark = pytest.mark.skipif(
     not glob.glob("/dev/neuron*"), reason="needs Neuron devices (Trn2)"
 )
 
+TP = int(os.environ.get("GEMMA4_TEST_TP", "4"))
+VARIANTS = [
+    v.strip().lower()
+    for v in os.environ.get("GEMMA4_TEST_MODELS", "31b").split(",")
+    if v.strip()
+]
 
-@pytest.fixture(scope="module")
-def llm():
+# Minimal configuration of the README (one trn2.3xlarge, TP=4).
+_MINIMAL = dict(
+    max_model_len=12288,
+    max_num_seqs=4,
+    max_num_batched_tokens=512,
+    gpu_memory_utilization=0.70,
+    buckets=[512],
+)
+# TP >= 8 (trn2.48xlarge): 4096-token prefill chunks, the configuration the decode context parallelism was measured with.
+_WIDE = dict(
+    max_model_len=16384,
+    max_num_seqs=4,
+    max_num_batched_tokens=4096,
+    gpu_memory_utilization=0.90,
+    buckets=[4096],
+)
+# README "Gemma 4 E2B / E4B" configuration.
+_E = dict(
+    max_model_len=8192,
+    max_num_seqs=4,
+    max_num_batched_tokens=512,
+    gpu_memory_utilization=0.70,
+    buckets=[512],
+)
+
+CONFIGS = {
+    "31b": (
+        os.environ.get("GEMMA4_MODEL_PATH", "google/gemma-4-31B-it"),
+        TP,
+        _MINIMAL if TP <= 4 else _WIDE,
+    ),
+    "e4b": (os.environ.get("GEMMA4_E4B_MODEL_PATH", "google/gemma-4-E4B-it"), 4, _E),
+    "e2b": (os.environ.get("GEMMA4_E2B_MODEL_PATH", "google/gemma-4-E2B-it"), 4, _E),
+}
+unknown = set(VARIANTS) - set(CONFIGS)
+if unknown:
+    raise ValueError(
+        f"GEMMA4_TEST_MODELS: unknown {sorted(unknown)}, use {sorted(CONFIGS)}"
+    )
+
+
+@pytest.fixture(scope="module", params=VARIANTS)
+def llm(request):
     from vllm import LLM
 
-    return LLM(
-        model=MODEL_PATH,
-        tensor_parallel_size=4,
-        max_model_len=12288,
-        max_num_seqs=4,
-        max_num_batched_tokens=512,
-        gpu_memory_utilization=0.70,
+    path, tp, cfg = CONFIGS[request.param]
+    engine = LLM(
+        model=path,
+        tensor_parallel_size=tp,
+        max_model_len=cfg["max_model_len"],
+        max_num_seqs=cfg["max_num_seqs"],
+        max_num_batched_tokens=cfg["max_num_batched_tokens"],
+        gpu_memory_utilization=cfg["gpu_memory_utilization"],
         enable_prefix_caching=True,
         async_scheduling=False,
+        limit_mm_per_prompt={"image": 0, "audio": 0},
         additional_config={
             "neuron_config": {
-                "num_batched_tokens_buckets": [512],
+                "num_batched_tokens_buckets": cfg["buckets"],
                 "num_seqs_buckets": [1, 4],
                 "enable_structured_outputs": True,
                 "on_device_sampling_config": {"all_greedy": True},
             }
         },
     )
+    print(f"\n== {request.param}: {path}, TP={tp}, {cfg}")
+    yield engine
+    # The NeuronCores stay held until the engine processes exit; shut them down before the next variant starts.
+    engine.llm_engine.engine_core.shutdown()
+    del engine
+    gc.collect()
 
 
 def _chat(llm, prompt, max_tokens=64, **sp_kwargs):
@@ -62,7 +126,7 @@ def _chat(llm, prompt, max_tokens=64, **sp_kwargs):
         SamplingParams(temperature=0.0, max_tokens=max_tokens, **sp_kwargs),
     )
     text = out[0].outputs[0].text.strip()
-    print(f"Q: {prompt!r} -> {text!r}")
+    print(f"Q: {prompt[:80]!r} -> {text!r}")
     return text
 
 
@@ -83,12 +147,23 @@ def test_greedy_is_deterministic(llm):
 
 
 def test_long_prompt_segmented_prefill(llm):
-    # ~3k tokens: several 512-token prefill segments, crossing the 1024 sliding window.
+    # ~6.4k tokens: several 512-token (TP >= 8: 4096-token) prefill segments, crossing the sliding window.
     filler = " ".join(f"item{i}" for i in range(1500))
     prompt = (
         f"Here is a list: {filler}\nThe secret word is BANANA. What is the secret word?"
     )
     assert "banana" in _chat(llm, prompt, max_tokens=16).lower()
+
+
+def test_needle_before_window(llm):
+    # ~7k tokens with the answer at the start, far outside the sliding window: only the global layers see it, and every
+    # configuration prefills it in several segments.
+    filler = " ".join(f"item{i}" for i in range(1700))
+    prompt = (
+        f"The secret word is MANGO. Here is a list: {filler}\n"
+        "What is the secret word? Answer in one word."
+    )
+    assert "mango" in _chat(llm, prompt, max_tokens=16).lower()
 
 
 def test_structured_json(llm):

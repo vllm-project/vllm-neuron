@@ -14,6 +14,8 @@ are skipped. The write kernel returns a small token that completes after the wri
 adds ``0 * token`` to its indices so the read is ordered after the write.
 """
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -30,6 +32,16 @@ _TILE = 128  # rows per indirect DMA (one per SBUF partition)
 # The compiler pins the dynamic-DMA scratch at SBUF [0, 16 KB); user tiles start above it.
 _SBUF_BASE = 17 * 1024
 _MAX_ROW_BYTES = 8192
+# Row tiles in flight per core (index tile + 128-row staging buffer each; GEMMA4_KV_DMA_BUFS, 2-4).
+_N_BUF = max(2, min(4, int(os.environ.get("GEMMA4_KV_DMA_BUFS", "2"))))
+
+
+def _program_share(split):
+    """``(n, id)`` of this SPMD program on grid axis 0 (``(1, 0)`` without a grid or with ``split`` off). Each LNC core
+    handles tiles ``t`` with ``t % n == id``, so an LNC=2 launch moves each row once instead of once per core."""
+    if not split or nl.program_ndim() == 0:
+        return 1, 0
+    return nl.num_programs(axes=0), nl.program_id(axis=0)
 
 
 def _elem_bytes(dtype) -> int:
@@ -37,7 +49,7 @@ def _elem_bytes(dtype) -> int:
 
 
 @nki.jit
-def _kv_rows_write_kernel(pool, rows, row_index):
+def _kv_rows_write_kernel(pool, rows, row_index, split: bool = False):
     """Write ``rows[128 * t + p]`` to row ``row_index[p, t]`` of ``pool`` viewed as ``[R, width]``.
 
     Args:
@@ -49,6 +61,7 @@ def _kv_rows_write_kernel(pool, rows, row_index):
     Returns:
         ``(pool, done)``: ``pool`` with the rows written (alias of the input) and a ``[128, 1]``
         zero token that completes after the writes.
+        split: at LNC=2, each core takes every other row tile (else both cores move every row).
     """
     parts, tiles = row_index.shape
     width = rows.shape[1]
@@ -63,7 +76,10 @@ def _kv_rows_write_kernel(pool, rows, row_index):
     done = nl.ndarray((_TILE, 1), dtype=nl.int32, buffer=nl.shared_hbm)
     idx_bytes = (tiles * 4 + 63) // 64 * 64
     at_base = _SBUF_BASE + idx_bytes
-    buf_base = at_base + 256
+    # [at_base, +64 * n_buf): index tiles, then the zero / edge tiles, then the row buffers (the 2-buffer layout is the
+    # original one, byte for byte)
+    aux = at_base + (128 if _N_BUF <= 2 else 256)
+    buf_base = at_base + (256 if _N_BUF <= 2 else 512)
 
     idx = nl.ndarray(
         (_TILE, tiles),
@@ -73,7 +89,8 @@ def _kv_rows_write_kernel(pool, rows, row_index):
         address=(0, _SBUF_BASE),
     )
     nisa.dma_copy(dst=idx, src=row_index)
-    n_buf = min(2, tiles)
+    n_prg, prg = _program_share(split)
+    n_buf = min(_N_BUF, tiles)
     ats = [
         nl.ndarray(
             (_TILE, 1),
@@ -94,8 +111,8 @@ def _kv_rows_write_kernel(pool, rows, row_index):
         )
         for k in range(n_buf)
     ]
-    for t in range(tiles):
-        at, buf = ats[t % 2], bufs[t % 2]
+    for j, t in enumerate(range(prg, tiles, n_prg)):
+        at, buf = ats[j % n_buf], bufs[j % n_buf]
         # The DMA index must come from an engine-written tile, not straight from a DMA load.
         nisa.tensor_scalar(dst=at, data=idx[0:_TILE, t : t + 1], op0=nl.add, operand0=0)
         nisa.dma_copy(dst=buf, src=rows[nl.ds(t * _TILE, _TILE), :])
@@ -116,7 +133,7 @@ def _kv_rows_write_kernel(pool, rows, row_index):
         dtype=nl.int32,
         buffer=nl.sbuf,
         name="kvw_zero",
-        address=(0, at_base + 128),
+        address=(0, aux),
     )
     nisa.tensor_scalar(dst=zero, data=idx[0:_TILE, 0:1], op0=nl.multiply, operand0=0)
     nisa.dma_copy(dst=done, src=zero)
@@ -137,7 +154,7 @@ def _no_token(like):
 
 
 @nki.jit
-def _kv_rows_gather_kernel(pool, row_index, after, width: int):
+def _kv_rows_gather_kernel(pool, row_index, after, width: int, split: bool = False):
     """``out[128 * t + p] = pool_view[row_index[p, t]]`` with ``pool`` viewed as ``[R, width]``.
 
     One indirect DMA per tile of 128 rows. Read-only on ``pool``. Indices must be in range.
@@ -155,7 +172,10 @@ def _kv_rows_gather_kernel(pool, row_index, after, width: int):
     out = nl.ndarray((_TILE * tiles, width), dtype=pool.dtype, buffer=nl.shared_hbm)
     idx_bytes = (tiles * 4 + 63) // 64 * 64
     at_base = _SBUF_BASE + idx_bytes
-    buf_base = at_base + 256
+    # [at_base, +64 * n_buf): index tiles, then the zero / edge tiles, then the row buffers (the 2-buffer layout is the
+    # original one, byte for byte)
+    aux = at_base + (128 if _N_BUF <= 2 else 256)
+    buf_base = at_base + (256 if _N_BUF <= 2 else 512)
 
     idx = nl.ndarray(
         (_TILE, tiles),
@@ -170,7 +190,7 @@ def _kv_rows_gather_kernel(pool, row_index, after, width: int):
         dtype=nl.int32,
         buffer=nl.sbuf,
         name="kvg_edge",
-        address=(0, at_base + 128),
+        address=(0, aux),
     )
     nisa.dma_copy(dst=edge, src=after)
     zero = nl.ndarray(
@@ -178,10 +198,11 @@ def _kv_rows_gather_kernel(pool, row_index, after, width: int):
         dtype=nl.int32,
         buffer=nl.sbuf,
         name="kvg_zero",
-        address=(0, at_base + 192),
+        address=(0, aux + 64),
     )
     nisa.tensor_scalar(dst=zero, data=edge, op0=nl.multiply, operand0=0)
-    n_buf = min(2, tiles)
+    n_prg, prg = _program_share(split)
+    n_buf = min(_N_BUF, tiles)
     ats = [
         nl.ndarray(
             (_TILE, 1),
@@ -202,8 +223,8 @@ def _kv_rows_gather_kernel(pool, row_index, after, width: int):
         )
         for k in range(n_buf)
     ]
-    for t in range(tiles):
-        at, buf = ats[t % 2], bufs[t % 2]
+    for j, t in enumerate(range(prg, tiles, n_prg)):
+        at, buf = ats[j % n_buf], bufs[j % n_buf]
         nisa.tensor_tensor(dst=at, data1=idx[0:_TILE, t : t + 1], data2=zero, op=nl.add)
         nisa.dma_copy(
             dst=buf,
@@ -226,7 +247,7 @@ def _row_width(block_elems: int, elem_bytes: int) -> int:
     return width
 
 
-def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims):
+def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims, split=False):
     """Write new K and V rows into the flat cache in place; return the ordering token.
 
     ``flat`` is the 1-D tensor over a shared buffer (K plane, then V plane) and ``dims`` is
@@ -247,8 +268,21 @@ def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims):
     rows_k = cache_row_index(block_idx, pos_idx, num_kv_heads, heads, block_size)
     rows = torch.cat([rows_k, rows_k + n_blocks * heads * block_size])
     values = torch.cat([k_rows, v_rows])
+    return write_kv_rows(flat, rows, values, head_dim, split=split, skip_oob=False)
+
+
+def write_kv_rows(flat, rows, values, head_dim, split=False, skip_oob=True):
+    """Write ``values[i]`` (``head_dim`` wide) to flat row ``rows[i]`` in place; return the ordering token.
+
+    A row index outside the cache writes nothing (the global-layer DCP layout routes tokens owned by another rank there;
+    the kernel skips them, the CPU path drops them when ``skip_oob``).
+    """
     if not can_run_kernel(flat):
-        flat.view(-1, head_dim).index_copy_(0, rows, values)
+        view = flat.view(-1, head_dim)
+        if skip_oob:
+            keep = (rows >= 0) & (rows < view.shape[0])
+            rows, values = rows[keep], values[keep]
+        view.index_copy_(0, rows, values)
         return _no_token(flat)
 
     n = rows.shape[0]
@@ -259,12 +293,15 @@ def write_kv(flat, k_rows, v_rows, block_idx, pos_idx, num_kv_heads, dims):
     index = index.view(tiles, _TILE).t().contiguous()
     grid = 1 if envs.VLLM_NEURON_CPU_MODE else get_logical_nc_config()
     _, token = wrap_nki(_kv_rows_write_kernel)[grid](
-        pool=flat, rows=F.pad(values, (0, 0, 0, pad)), row_index=index
+        pool=flat,
+        rows=F.pad(values, (0, 0, 0, pad)),
+        row_index=index,
+        split=bool(split),
     )
     return token
 
 
-def gather_kv(flat, block_ids, dims, after=None):
+def gather_kv(flat, block_ids, dims, after=None, split=False):
     """Return ``(k_blocks, v_blocks)``, each ``[len(block_ids), heads, block_size, head_dim]``.
 
     Reads with indirect DMA, ordered after the write that produced ``after``. In a decode graph
@@ -295,7 +332,7 @@ def gather_kv(flat, block_ids, dims, after=None):
     if after is None:
         after = _no_token(flat)
     out = wrap_nki(_kv_rows_gather_kernel)[grid](
-        pool=flat, row_index=index, after=after, width=width
+        pool=flat, row_index=index, after=after, width=width, split=bool(split)
     )
     out = out[:n].view(2, nb, heads, block_size, head_dim)
     return out[0], out[1]
