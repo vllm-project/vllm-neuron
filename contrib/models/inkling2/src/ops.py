@@ -168,8 +168,14 @@ def relative_bias_shift(rel_logits: torch.Tensor, q_start: torch.Tensor, kv_len:
         key_pos = key_pos + kv_start.view(-1, 1)
     col = key_pos - (q_start.view(-1, 1) - E + 1)                                                       # [B, L]
     col = torch.where((col >= 0) & (col < E + S - 1), col, torch.full_like(col, E + S - 1))
-    out = torch.stack([f[b].index_select(-1, col[b]) for b in range(B)]) if B > 1 else f.index_select(-1, col[0])
-    return out
+    if B == 1:
+        return f.index_select(-1, col[0])
+    # one gather for the whole batch (a per-row loop lowers to B serial gathers): rows side by side on the last dim,
+    # each row's columns offset by its start in that dim
+    W = f.shape[-1]
+    flat = f.permute(1, 2, 0, 3).reshape(h, S, B * W)
+    idx = (col + torch.arange(B, device=col.device).view(-1, 1) * W).reshape(-1)
+    return flat.index_select(-1, idx).view(h, S, B, kv_len).permute(2, 0, 1, 3)
 
 
 def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel_logits: torch.Tensor,
@@ -192,7 +198,12 @@ def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel_logits
         keep = keep & (dist < window)
     neg = torch.finfo(torch.float32).min
     logits = logits.float().masked_fill(~keep.unsqueeze(1), neg)
-    p = torch.softmax(torch.cat([logits, sink.float().unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+    # softmax over [logits, sink] with the sink column dropped, without concatenating it (a cat is a full copy of
+    # the logits): the sink only enters the max and the denominator
+    s = sink.float().unsqueeze(-1)
+    m = torch.maximum(logits.amax(dim=-1, keepdim=True), s)
+    e = torch.exp(logits - m)
+    p = e / (e.sum(dim=-1, keepdim=True) + torch.exp(s - m))
     return torch.matmul(p.to(q.dtype), v)
 
 
