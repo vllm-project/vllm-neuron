@@ -425,7 +425,7 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 | `GEMMA4_MLP_CTE231` | `auto` | Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (`src/kernels/mlp_cte_231.py`) instead of the plugin's `NF.mlp` (nki-library 2.34). `auto`: dense Gemma 4 layers (not 26B-A4B, not the KV-sharing E2B / E4B, not Gemma 3) with a per-rank MLP width of at most 672 (31B at TP=32), where it is 5 % faster per layer; at TP=16 (width 1344) it is slower, so off. `1`: every Gemma 4 layer (not Gemma 3) that fits one kernel call; `0`: off. |
 | `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 8 (faster there; at TP=8 decode TPOT at 8 sequences 47.4 vs 52.0 ms), off below (slower at TP=4: 1.001 vs 0.934 s TTFT at 4K). `1` / `0` force it. |
 | `GEMMA4_KV_DMA_BUFS` | `2` | Row tiles in flight per core in the KV-cache write / gather kernels (2-4). |
-| `GEMMA4_GATHER_SPREAD` | `0` | Decode KV gather of the PyTorch global-layer path (and the PyTorch decode fallback): `1` points the unallocated block-table entries at distinct cache blocks instead of all at block 0. The gathered rows of those entries are masked, so the result is unchanged. Opt-in until measured. |
+| `GEMMA4_GATHER_SPREAD` | `0` | Decode KV gather of the PyTorch global-layer path (and the PyTorch decode fallback): `1` points the unallocated block-table entries at distinct cache blocks instead of all at block 0. The gathered rows of those entries are masked, so the result is unchanged. Measured on Trn2 (31B, TP=8, DCP on): no throughput change (157.6 vs 156.6 tok/s at 13 sequences, 175.8 vs 175.9 at 28; greedy rows unchanged), so it stays off. |
 
 Not covered (PyTorch prefill is used): an FP8 KV cache on a segmented chunk, and a segmented step that holds more than one
 request (the kernel takes one prior length; vLLM Neuron prefills one request per step by default).
@@ -443,6 +443,37 @@ for several sequences at TP=16 / TP=32 are under [Performance](#gemma-4-31b-vllm
 | Short prompts, TP=16 / TP=32 (`trn2.48xlarge`) | 16384 | 16384 | `[4096, 8192, 16384]` | 0.10 | One graph per bucket; a prompt runs in one step |
 | Long prompts, TP=16 / TP=32 | 63488 (65536 at TP=32) | 8192 | `[8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072` |
 | Long prompts, TP=4 | 63488 | 4096 | `[4096]` | 0.22 | A single 8192 bucket compiles but fails to load (`status=4 Allocation Failure`) |
+
+**Serving several sequences: size `--max-model-len` and the prefill buckets to the traffic.** The plugin admits at most
+floor(KV tokens / `--max-model-len`) sequences, and every prompt runs in the smallest prefill bucket that holds it. Both are set by
+the serving configuration, not by the model code. Measured on a `trn2.48xlarge` (vLLM Neuron 0.32.0.1.3.0, random prompts of
+1,024 or 4,000 tokens, 128 output tokens, chat endpoint, concurrency doubled until the output rate stops rising; peak output tok/s):
+
+| Configuration (TP=8, 2 devices, KV cap 0.60, gmu 0.90, DCP on) | KV tokens / sequences admitted | 1024 / 128 | 4000 / 128 |
+|---|---|---:|---:|
+| `--max-model-len 8192`, buckets `[4096, 8192]`, `--max-num-seqs 13` (earlier recipe) | 123,100 / 13 | 156.6 | 154.8 |
+| `--max-model-len 5120`, buckets `[4096]`, `--max-num-batched-tokens 4096`, `--max-num-seqs 24` | 122,839 / 23 | 168.5 | 167.3 |
+| `--max-model-len 4352`, buckets `[4096]`, `--max-num-seqs 28` | 122,717 / 28 | 175.9 | 175.7 |
+| `--max-model-len 5120`, buckets `[1024, 4096]`, `--max-num-seqs 24` | 23 | 320.9 | 168.4 |
+| **`--max-model-len 4352`, buckets `[1024, 4096]`, `--max-num-seqs 28`** | 28 | **354.0** | **173.6** |
+| `--max-model-len 8192`, buckets `[1024, 4096, 8192]`, `--max-num-seqs 13` | 13 | 262.0 | 154.9 |
+
+With a 1,024-token bucket, a 1k prompt takes its own graph instead of the 4096 one (TTFT p50 at 4 clients 1.12 -> 0.38 s); 4k
+prompts are unchanged. The same pattern holds at the other sizes: TP=16 (4 devices, KV cap 0.70) `--max-model-len 5120`,
+buckets `[1024, 4096]`, `--max-num-seqs 32`, `num_seqs_buckets` [1, 8, 16, 24, 32]: **566.6 / 314.2** tok/s (the
+`--max-model-len 8192` recipe below: 281.6 / 277.6); TP=4 (1 device, KV cap 0.22) `--max-model-len 5120`, buckets `[1024, 2048]`:
+**83.2 / 57.4** (`--max-model-len 8192`, `[2048]`: 65.9 / 52.5). Eight TP=8 servers with the `[1024, 4096]` / 4352 configuration on
+the 16 devices of one `trn2.48xlarge`, measured at the same time: 2,825 tok/s at 1024 / 128 and 1,410 at 4000 / 128 (176.5 and 88.1
+per device, the same as one server alone). Prompt plus output must fit `--max-model-len` (4352 holds a 4,000-token prompt with up
+to 352 output tokens); keep a larger-`--max-model-len` server for longer requests. Changing the prefill buckets changes the batch
+composition of the compiled graphs, so greedy outputs differ from the earlier recipe at near-ties: 105 of 208 rows diverge
+somewhere in 128 tokens (control: 1), and at the first divergence Hugging Face FP32 rates the two tokens within 0.36 nats in 23 of
+24 rows checked (max 0.56) and prefers neither side (16 / 8). The chat-template gate against Hugging Face BF16 gives 332/336 on the
+7 gate prompts that fit 4,352 tokens (the earlier recipe: 330/336 on the same prompts).
+
+Gemma 4 26B-A4B (TP=4, 1 device, KV cap 0.30) with the same approach: `--max-model-len 8192`, `--max-num-seqs 24`,
+`num_seqs_buckets` [1, 4, 8, 16, 24] gives 182.8 / 141.2 tok/s against 150.9 / 120.6 for the 16384 / 8-sequence recipe (greedy rows
+unchanged, 2/208 against 0/208 for the control; chat gate 419/432, the same as before).
 
 Compile time grows with each bucket (about 1.5 to 3 minutes per prefill graph at TP=4). Check the KV line in the vLLM log
 (`Maximum concurrency for ... tokens per request`) after a cap change.
