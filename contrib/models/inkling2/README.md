@@ -247,11 +247,18 @@ images sharing blocks).
   an expert's `gate_up` as `[128, 18 x 288]` (one contiguous 10 KB run a partition) and its `down` rows with hardware
   descriptor generation, the expert id in a register; gate/up, the softcapped activation, the routing weight and
   down run in SBUF / PSUM, the token's 8 experts accumulating in PSUM. Rows the runner padded skip their loads.
-- `src/kernels/attn_decode.py` (opt-in, `INKLING2_NKI_ATTN=1`): the decode attention core as one NKI kernel:
+- `src/kernels/moe_decode_grouped.py` (on by default from 8 decode rows; `INKLING2_NKI_MOE_GROUPED=0` turns it off,
+  `INKLING2_NKI_MOE_GROUPED_MIN_ROWS` sets the threshold): the decode MoE grouped by expert. Each expert any row
+  routed to is loaded once a call and multiplies all rows together (rows it was not routed to get weight 0), instead
+  of once per (row, expert) slot; the fp8 codes stay the matmul's moving tile. At 32 rows it cut the decode step from
+  294 to 190 ms (device profile). Below 8 rows the 2-row `moe_decode_hw` chunks are faster.
+- `src/kernels/attn_decode.py` (on by default at one KV head a rank, i.e. TP=8; `INKLING2_NKI_ATTN=0` turns it off): the decode attention core as one NKI kernel:
   logits, the relative-position bias row read at a runtime offset, the causal and window mask (`range_select`
   against per-row bounds), the softmax with the per-token sink, and the value sum. The bias row's DMA uses software
   descriptors: with hardware ones, this kernel and the MoE kernel in one decode graph hung on the dynamic DMA
-  queues. In the server it is slower than the torch core (see Results), so it is off by default.
+  queues. With the batched relative-bias gather and the grouped MoE it measured 28.6 -> 24.6 ms a token at one client
+  and 140.7 -> 180.5 output tokens/s at 32 clients (the torch core's per-row relative-bias gather was the largest
+  remaining cost at 32 rows).
 - `src/kernels/moe_prefill_grouped.py` (experimental, off; `INKLING2_NKI_MOE_PREFILL=1`): the prefill MoE grouped by
   expert (each expert over its routed tokens in tiles of 32, a gather and a scatter-add); see Limitations.
 

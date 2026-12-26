@@ -386,18 +386,19 @@ class Inkling2ForCausalLM(nn.Module):
             self.sampler = Sampler(self.on_device_sampling_config, process_group=self.tp_group.device_group)
         # padded LM-head rows (past the unpadded vocab) never win; filled in load_weights
         self.register_buffer("vocab_mask", torch.zeros(c.lm_rows_per_rank, dtype=F32), persistent=False)
-        # NKI kernels: the decode MoE (kernels/moe_decode_hw.py) by default, INKLING2_NKI_MOE=0 for the torch one;
-        # opt-in: the decode attention core (INKLING2_NKI_ATTN=1, kernels/attn_decode.py; slower in the server) and
-        # the grouped prefill MoE (INKLING2_NKI_MOE_PREFILL=1, kernels/moe_prefill_grouped.py; experimental)
+        # NKI kernels, on by default: the decode MoE (kernels/moe_decode_hw.py; INKLING2_NKI_MOE=0 for the torch
+        # one), the expert-grouped decode MoE from 8 rows (kernels/moe_decode_grouped.py; INKLING2_NKI_MOE_GROUPED=0
+        # to turn off) and the decode attention core at one KV head a rank (kernels/attn_decode.py;
+        # INKLING2_NKI_ATTN=0). Opt-in: the grouped prefill MoE (INKLING2_NKI_MOE_PREFILL=1; experimental)
 
         self.moe_kernel = os.environ.get("INKLING2_NKI_MOE", "1") != "0"
-        self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN") == "1"
+        self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN", "1") != "0"
         self.moe_prefill_kernel = os.environ.get("INKLING2_NKI_MOE_PREFILL") == "1"
         # decode buckets above 2 rows: the kernel in 2-row chunks. Default: on with fp8 experts, off with bf16.
         chunk = os.environ.get("INKLING2_NKI_MOE_CHUNK")
         self.moe_kernel_chunk = None if chunk is None else chunk == "1"
-        # decode buckets above 2 rows: the expert-grouped kernel (kernels/moe_decode_grouped.py), opt-in
-        self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED") == "1"
+        # decode buckets of 8 rows and more: the expert-grouped kernel (kernels/moe_decode_grouped.py)
+        self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED", "1") != "0"
         self.moe_grouped_min_rows = int(os.environ.get("INKLING2_NKI_MOE_GROUPED_MIN_ROWS", "8"))
         self.kv_cache = None
         self._expert_formats = {}
