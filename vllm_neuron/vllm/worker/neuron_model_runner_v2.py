@@ -3055,13 +3055,15 @@ class NeuronModelRunnerV2:
                 separate dense K/V buffer.
 
         Returns:
-            The ``data_ptr`` of each carrier storage that needs zeroing.
+            The storage key of each carrier that needs zeroing.
         """
+        from .neuron_cache_page_copy import cache_storage_key
+
         pool_dtypes: dict[int, set[torch.dtype]] = {}
         for name, spec in spec_by_layer.items():
             if name in recurrent_specs or name in dense_attention_pages:
                 continue
-            storage = raw_by_layer[name].untyped_storage().data_ptr()
+            storage = cache_storage_key(raw_by_layer[name])
             pool_dtypes.setdefault(storage, set()).add(spec.dtype)
         return {storage for storage, dtypes in pool_dtypes.items() if len(dtypes) > 1}
 
@@ -8026,7 +8028,10 @@ class NeuronModelRunnerV2:
             prepare_mamba_state_cache,
         )
 
-        from .neuron_cache_page_copy import attention_cache_carrier
+        from .neuron_cache_page_copy import (
+            attention_cache_carrier,
+            cache_storage_key,
+        )
 
         if self._kv_cache_config is None:
             raise RuntimeError(
@@ -8075,14 +8080,11 @@ class NeuronModelRunnerV2:
                     # key-only carrier has one cache, so its blocks are first.
                     carrier = attention_cache_carrier(entry[0])
                     block_axis = 1 if len(entry) == 2 else 0
-                storage = carrier.untyped_storage()
+                storage_key = cache_storage_key(carrier)
                 carrier_offset = carrier.storage_offset() * carrier.element_size()
                 carrier_length = carrier.numel() * carrier.element_size()
                 if raw is not None:
-                    if (
-                        not raw.is_contiguous()
-                        or raw.untyped_storage().data_ptr() != storage.data_ptr()
-                    ):
+                    if not raw.is_contiguous() or cache_storage_key(raw) != storage_key:
                         raise ValueError(
                             "The cache layer span must share its storage carrier."
                         )
@@ -8115,7 +8117,7 @@ class NeuronModelRunnerV2:
                 span = (offset - carrier_offset, length)
                 key = (
                     carrier.device,
-                    storage.data_ptr(),
+                    storage_key,
                     carrier_offset,
                     carrier_length,
                 )
@@ -8301,6 +8303,8 @@ class NeuronModelRunnerV2:
         Use the same storage carriers as the model.
         Copy every layer span through its existing typed carrier.
         """
+        from .neuron_cache_page_copy import cache_storage_key
+
         pending_copies = list(
             getattr(scheduler_output, "kv_cache_block_copies", None) or ()
         )
@@ -8356,8 +8360,7 @@ class NeuronModelRunnerV2:
         layouts = [
             layout
             for layout in self._cached_kv_cache_page_copy_layouts()
-            if zero_storages is None
-            or layout[0].untyped_storage().data_ptr() in zero_storages
+            if zero_storages is None or cache_storage_key(layout[0]) in zero_storages
         ]
         if not layouts:
             return
