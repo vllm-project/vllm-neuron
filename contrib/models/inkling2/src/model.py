@@ -392,13 +392,15 @@ class Inkling2ForCausalLM(nn.Module):
         # INKLING2_NKI_ATTN=0). Opt-in: the grouped prefill MoE (INKLING2_NKI_MOE_PREFILL=1; experimental)
 
         self.moe_kernel = os.environ.get("INKLING2_NKI_MOE", "1") != "0"
-        self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN", "1") != "0"
+        # CPU mode without the NKI simulator runs no NKI kernel, so the new kernels default off there
+        on_cpu = os.environ.get("VLLM_NEURON_CPU_MODE") == "1" and os.environ.get("NKI_SIMULATOR") != "1"
+        self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN", "0" if on_cpu else "1") != "0"
         self.moe_prefill_kernel = os.environ.get("INKLING2_NKI_MOE_PREFILL") == "1"
         # decode buckets above 2 rows: the kernel in 2-row chunks. Default: on with fp8 experts, off with bf16.
         chunk = os.environ.get("INKLING2_NKI_MOE_CHUNK")
         self.moe_kernel_chunk = None if chunk is None else chunk == "1"
         # decode buckets of 8 rows and more: the expert-grouped kernel (kernels/moe_decode_grouped.py)
-        self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED", "1") != "0"
+        self.moe_grouped = os.environ.get("INKLING2_NKI_MOE_GROUPED", "0" if on_cpu else "1") != "0"
         self.moe_grouped_min_rows = int(os.environ.get("INKLING2_NKI_MOE_GROUPED_MIN_ROWS", "8"))
         self.kv_cache = None
         self._expert_formats = {}
