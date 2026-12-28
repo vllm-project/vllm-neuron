@@ -150,7 +150,14 @@ shapes); with the default it is within a few bf16 ulps of it and has the same er
   mainline fix "Run every flash-attention section in segmented CTE", backported to tag 2.34. Fork branch:
   `github.com/jimburtoft/nki-library` `segmented-cte-long-query` (base tag `2.34`); the kernel diff is
   `nkilib_segcte/patches/segmented-cte-all-sections.on-2.34.patch`.
-- **How the model calls it:** one call per chunk (`GEMMA4_PREFILL_SEG_KERNEL=vendored`, the default). With
+- **How the model calls it:** one call per chunk (`GEMMA4_PREFILL_SEG_KERNEL=vendored`, the default), up to the copy's SBUF
+  limit. Its per-call buffers grow with the query count: at head_dim 512 a call holds at most 6144 queries (8192 when one
+  folded head at LNC2 takes the kernel's sequence split, i.e. TP32), then the allocator runs past the 212,984 bytes per
+  partition (simulator high-water 197-210 KB at 6144-8192 queries; on trn2 the TP16 long-tier chunk, 2 q heads x 8192 queries,
+  fails to compile with `NCC_INLA001 Allocated memory out of bound scratch_sb (128x234720)`). Longer chunks go in equal query
+  slices (`segmented_query_step`, slice `s` sees `cached + s` prior tokens): TP16 8192 -> 2 x 4096 (trn2 standalone at prior 55,296: compiles,
+  same max error vs an fp32 reference as the stock kernel's 4 x 2048 slices, 1.3e-4). The limit table is `_SEG_MAX_QUERIES` in
+  `prefill_attention.py`, pinned by `test_fixed_kernel_sbuf_limit`. With
   `GEMMA4_PREFILL_SEG_KERNEL=stock` the installed kernel is used instead, one call per 2048-query slice (slice `s` sees
   `cached + s` prior tokens), which keeps every span inside one section and gives the same result.
 - **Simulator:** at the failing shapes (head_dim 512, chunk 3072 / 4096 / 8192, prior 0 to 55,296, LNC 1 and 2) the copy matches

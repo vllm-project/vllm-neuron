@@ -45,6 +45,7 @@ __all__ = [
     "prefill_attention",
     "prefill_kernel_for",
     "prefill_kernel_supported",
+    "segmented_query_step",
     "trailing_window_blocks",
     "prior_block_ids",
 ]
@@ -142,6 +143,28 @@ _GLOBAL_SEG = os.environ.get("GEMMA4_PREFILL_GLOBAL_SEG", "1").strip() == "1"
 # limit at head_dim > 256).
 _SEG_BLOCK = 128
 _SEG_SIZE = 2048
+# SBUF budget of the fixed copy: its buffers grow with the queries of one call, and at head_dim 512 a call over 6144
+# queries overflows the 212,984 bytes per partition (simulator allocator high-water, test_prefill_global_seg_sim.py; on
+# trn2 the TP16 8192-query chunk fails to compile with NCC_INLA001 "Allocated memory out of bound scratch_sb"). One folded
+# head at LNC2 (TP32) takes the kernel's sequence-split path, which fits 8192. Longer chunks are called in equal query
+# slices (slice s sees cached + s prior tokens, as the stock path does), which gives the same causal attention.
+# head_dim -> (max queries per call, the same for one folded head at LNC2).
+_SEG_MAX_QUERIES = {128: (16384, 16384), 256: (8192, 16384), 512: (6144, 8192)}
+
+
+def segmented_query_step(
+    tokens: int, head_dim: int, num_q_heads: int, lnc: int, fixed: bool | None = None
+) -> int:
+    """Query-slice length of one ``attention_segmented_cte`` call (``tokens`` = one call per chunk)."""
+    fixed = _SEG_USE_FIXED if fixed is None else fixed
+    if not fixed:
+        return _SEG_SIZE
+    multi, single = _SEG_MAX_QUERIES[max(128, -(-head_dim // 128) * 128)]
+    limit = single if (lnc == 2 and num_q_heads == 1) else multi
+    if tokens <= limit:
+        return tokens
+    n = -(-tokens // limit)
+    return -(-tokens // (n * _SEG_BLOCK)) * _SEG_BLOCK
 
 
 def global_segmented_supported(head_dim: int, tokens: int, width: int) -> bool:
@@ -158,7 +181,14 @@ def global_segmented_supported(head_dim: int, tokens: int, width: int) -> bool:
 
 
 def prefill_attention_segmented(
-    launch, q, k_all, v_all, prior_used_len, scale: float, slice_queries=None
+    launch,
+    q,
+    k_all,
+    v_all,
+    prior_used_len,
+    scale: float,
+    slice_queries=None,
+    lnc: int = 2,
 ):
     """Causal full attention of one chunk through ``attention_segmented_cte`` over a gathered, contiguous sequence.
 
@@ -169,10 +199,9 @@ def prefill_attention_segmented(
     multiple of 128 (segmented-prefill chunk starts are). The kernel computes over the cached tokens only (runtime trip
     count over 2048-token prior segments) and reads the chunk's K/V from page ``prior_used_len // 128``. slice_queries:
     None = follow the selected kernel (one call per chunk for the vendored fixed kernel, 2048-query slices for the stock
-    one); True / False force it (tests). Returns ``[Nh, T, d]`` in q's dtype.
+    one); True / False force 2048-query slices / one call per chunk (tests). lnc: the launch's logical core count (the
+    fixed kernel's per-call query limit depends on it, see ``segmented_query_step``). Returns ``[Nh, T, d]`` in q's dtype.
     """
-    if slice_queries is None:
-        slice_queries = not _SEG_USE_FIXED
     if scale != 1.0:
         q = q * scale
     nkv, width, d = k_all.shape
@@ -187,8 +216,11 @@ def prefill_attention_segmented(
     tokens = q.shape[1]
     # Stock kernel: one call per _SEG_SIZE queries keeps every K/V span within one flash section (see the note at the
     # imports). Slice s sees the chunk's earlier slices as prior (prior_tokens = cached + s), so the result is the same
-    # causal attention over [prior; chunk]. Fixed kernel: one call per chunk.
-    step = _SEG_SIZE if slice_queries else tokens
+    # causal attention over [prior; chunk]. Fixed kernel: one call per chunk, or equal slices above its SBUF limit.
+    if slice_queries is None:
+        step = segmented_query_step(tokens, d, q.shape[0], lnc)
+    else:
+        step = _SEG_SIZE if slice_queries else tokens
     outs = []
     for s in range(0, tokens, step):
         outs.append(

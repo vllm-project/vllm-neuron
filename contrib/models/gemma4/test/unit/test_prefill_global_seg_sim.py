@@ -78,7 +78,7 @@ def _run(nq, nkv, T, used, width, lnc, kernel, slice_queries):
 
     used_t = torch.tensor([used], dtype=torch.int32)
     out = m.prefill_attention_segmented(
-        launch, q, k_all, v_all, used_t, scale, slice_queries=slice_queries
+        launch, q, k_all, v_all, used_t, scale, slice_queries=slice_queries, lnc=lnc
     ).float()
     kk = k_all[:, : used + T].float()
     vv = v_all[:, : used + T].float()
@@ -128,6 +128,93 @@ def test_stock_single_shot_is_wrong(nq, nkv, T, used, width, lnc):
         nq, nkv, T, used, width, lnc, "attention_segmented_cte_stock_kernel", False
     )
     assert err > 0.05, err
+
+
+@pytest.mark.parametrize(
+    "nq, nkv, T, used, width, lnc",
+    [
+        (
+            2,
+            1,
+            8192,
+            2048,
+            12288,
+            2,
+        ),  # TP16 long-tier chunk: over the SBUF limit single-shot -> 2 x 4096
+        (
+            1,
+            1,
+            8192,
+            2048,
+            12288,
+            2,
+        ),  # TP32: one folded head, LNC2 sequence split, one call
+    ],
+)
+def test_fixed_default_slicing_matches_dense(nq, nkv, T, used, width, lnc):
+    """Vendored kernel with the default slicing (``segmented_query_step``), as the model calls it."""
+    err = _run(
+        nq, nkv, T, used, width, lnc, "attention_segmented_cte_fixed_kernel", None
+    )
+    assert err < 0.02, err
+
+
+def test_segmented_query_step():
+    m, _, _ = _mods()
+    step = m.segmented_query_step
+    assert step(8192, 512, 2, 2, fixed=True) == 4096  # TP16 (2 q heads per rank)
+    assert step(8192, 512, 1, 2, fixed=True) == 8192  # TP32 (LNC2 sequence split)
+    assert step(4096, 512, 8, 2, fixed=True) == 4096  # TP4
+    assert step(6144, 512, 2, 2, fixed=True) == 6144
+    assert step(16384, 512, 2, 2, fixed=True) == 5504  # 3 equal slices, multiple of 128
+    assert step(8192, 512, 1, 1, fixed=True) == 4096  # LNC1: no sequence split
+    assert step(8192, 256, 2, 2, fixed=True) == 8192
+    assert step(8192, 512, 2, 2, fixed=False) == 2048  # stock kernel
+
+
+@pytest.mark.parametrize(
+    "nq, T, lnc, fits",
+    [
+        (2, 6144, 2, True),
+        (8, 6144, 2, True),
+        (2, 8192, 2, False),
+        (4, 8192, 2, False),
+        (1, 8192, 2, True),
+        (1, 8192, 1, False),
+    ],
+)
+def test_fixed_kernel_sbuf_limit(nq, T, lnc, fits):
+    """The SBUF limit behind ``segmented_query_step`` (head_dim 512): one call of the vendored kernel fits up to 6144
+    queries, 8192 for one folded head at LNC2; above that the allocator runs past the 212,984 bytes per partition (on
+    trn2 the TP16 8192-query chunk fails to compile, NCC_INLA001). Pins the table if the kernel's buffers change."""
+    import nki
+    import numpy as np
+    import ml_dtypes
+
+    m, _, _ = _mods()
+    d, bs = 512, 128
+    nb = (2048 + T + 2048) // bs
+    bf = ml_dtypes.bfloat16
+    rng = np.random.default_rng(1)
+    kw = dict(
+        q=(rng.standard_normal((nq, T, d)) * 0.05).astype(bf),
+        k_cache=rng.standard_normal((nb, 1, bs, d)).astype(bf),
+        v_cache=rng.standard_normal((nb, 1, bs, d)).astype(bf),
+        block_tables=np.arange(nb, dtype=np.int32).reshape(1, nb),
+        prior_tokens=np.array([[2048]], np.int32),
+        block_size=bs,
+        prior_seg_size=2048,
+        scale=1.0,
+        tp_q=True,
+        tp_out=False,
+        sliding_window=None,
+        num_q_heads=nq,
+    )
+    assert (m.segmented_query_step(T, d, nq, lnc, fixed=True) == T) == fits
+    if fits:
+        return  # the fitting shapes run end to end in the tests above
+    with pytest.raises(Exception, match="bytes per partition"):
+        nki.simulate(m.attention_segmented_cte_fixed_kernel)[lnc](**kw)
 
 
 def test_installed_kernel_still_needs_the_copy():

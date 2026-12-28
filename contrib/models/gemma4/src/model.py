@@ -1099,6 +1099,7 @@ class Gemma4Attention(nn.Module):
             v_all.contiguous(),
             used,
             self.scaling,
+            lnc=lnc,
         )
 
     def _prefill_kernel(
