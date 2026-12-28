@@ -23,7 +23,8 @@ This module holds the router and the experts.
   sum; the layer reduces it together with the dense MLP's.
 - Decode: ``NF.moe_tkg`` with the GELU-tanh gate and POST_SCALE affinities; selective (only the routed experts are
   loaded) while ``T * K / E`` is below ``GEMMA4_MOE_SELECTIVE_THRESHOLD`` (default 1.0, the threshold of the plugin's
-  MoE models), all experts above it.
+  MoE models), all experts above it. Opt-in ``GEMMA4_MOE_DECODE=sel``: ``kernels/moe_sel_decode.py``, which loads
+  only the routed experts at every T up to 128 (each expert once per step, however many tokens share it).
 - Prefill: ``NF.build_blockwise_mapping`` + the vendored GELU-tanh ``moe_cte`` shard_on_block kernel
   (``kernels/moe_prefill.py``; nkilib 2.34 ``moe_cte`` has no GELU branch and returns NaN). Block size 128 up to 1024
   tokens, 256 above.
@@ -61,7 +62,8 @@ logger = logging.getLogger(__name__)
 # Prefill experts: "auto" (the GELU moe_cte kernel where it applies, else torch), "cte", "tkg" (NF.moe_tkg, all experts on
 # every token; about 16x the expert compute of cte at top-8 of 128) or "torch".
 MOE_PREFILL = os.environ.get("GEMMA4_MOE_PREFILL", "auto").strip().lower()
-# Decode experts: "auto" (NF.moe_tkg where it applies, else torch), "tkg" or "torch".
+# Decode experts: "auto" (NF.moe_tkg where it applies, else torch), "tkg", "torch" or "sel" (opt-in:
+# kernels/moe_sel_decode.py, only the routed experts at every decode T up to 128, where it applies, else as "auto").
 MOE_DECODE = os.environ.get("GEMMA4_MOE_DECODE", "auto").strip().lower()
 # T * K / E at or above which decode runs every expert instead of the routed ones.
 MOE_SELECTIVE_THRESHOLD = float(os.environ.get("GEMMA4_MOE_SELECTIVE_THRESHOLD", "1.0"))
@@ -76,7 +78,7 @@ MOE_ROUTER = os.environ.get("GEMMA4_MOE_ROUTER", "fp32").strip().lower()
 MOE_CTE_ACC = os.environ.get("GEMMA4_MOE_CTE_ACC", "fp32").strip().lower()
 
 _PREFILL_CHOICES = ("auto", "cte", "tkg", "torch")
-_DECODE_CHOICES = ("auto", "tkg", "torch")
+_DECODE_CHOICES = ("auto", "tkg", "torch", "sel")
 _ROUTER_CHOICES = ("fp32", "hf")
 # Selective moe_tkg (routed experts only) takes at most 128 tokens; the all-expert mode tiles any T (simulator: T 512).
 _TKG_SELECTIVE_MAX_TOKENS = 128
@@ -236,6 +238,20 @@ class Gemma4MoE(nn.Module):
             and self.padded_intermediate_size >= 128
         )
 
+    def _sel_kernel_ok(self, x: torch.Tensor) -> bool:
+        from .kernels.moe_sel_decode import supported
+
+        return (
+            can_run_kernel(x)
+            and self.down_proj_weight.dtype == torch.bfloat16
+            and supported(
+                x.shape[0],
+                self.padded_hidden_size,
+                self.padded_intermediate_size,
+                self.num_experts,
+            )
+        )
+
     def _cte_kernel_ok(self, x: torch.Tensor) -> bool:
         return (
             can_run_kernel(x)
@@ -268,6 +284,8 @@ class Gemma4MoE(nn.Module):
         return "torch"
 
     def decode_path(self, x: torch.Tensor) -> str:
+        if MOE_DECODE == "sel" and self._sel_kernel_ok(x):
+            return "sel"
         if MOE_DECODE != "torch" and self._tkg_kernel_ok(x):
             return "tkg"
         if MOE_DECODE != "auto" or can_run_kernel(x):
@@ -284,12 +302,14 @@ class Gemma4MoE(nn.Module):
         is_prefill: bool,
         positions: torch.Tensor | None = None,
         real_tokens: torch.Tensor | None = None,
+        token_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """This rank's partial expert output ``[T, H]``.
 
         ``residual``: the raw residual (router input), ``expert_input``: ``pre_feedforward_layernorm_2(residual)``; both
         hold every token (the layer all-gathers the prefill shard first). ``positions``: ``[T]`` positions of those
-        tokens (prefill).
+        tokens (prefill). ``token_valid``: ``[T]`` bool, False on decode bucket padding rows (passed only with
+        ``GEMMA4_MOE_DECODE=sel``).
 
         On the ``moe_cte`` prefill path, bucket padding rows get zero affinities (``prefill_padding_mask``), so they
         take no expert block, as the plugin's gpt-oss model does with ``padding_mask``. Routed like real rows, the
@@ -306,7 +326,26 @@ class Gemma4MoE(nn.Module):
             x = nn.functional.pad(x, (0, self.padded_hidden_size - self.hidden_size))
 
         path = self.prefill_path(x) if is_prefill else self.decode_path(x)
-        if path == "cte":
+        if path == "sel":
+            from .kernels.moe_sel_decode import moe_sel_decode, zero_padding_rows
+
+            if token_valid is not None:
+                # Padding rows route to no expert, so they load no expert weights.
+                affinities = zero_padding_rows(affinities, token_valid)
+
+            # Every rank holds all experts (I-sharding), so the expert group is 0. The affinities are passed
+            # in bf16 (moe_tkg takes them in float32).
+            rank_id = torch.zeros((1, 1), dtype=torch.int32, device=x.device)
+            out = moe_sel_decode(
+                x,
+                self.gate_up_proj_weight,
+                self.down_proj_weight,
+                affinities,
+                rank_id,
+                self.top_k,
+                self._lnc(),
+            )
+        elif path == "cte":
             if real_tokens is not None:
                 # Packed prefill: the first real_tokens rows are real, the rest is bucket padding.
                 rows = torch.arange(
