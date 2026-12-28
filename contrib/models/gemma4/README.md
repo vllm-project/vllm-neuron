@@ -421,6 +421,7 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 | `GEMMA4_PREFILL_KERNEL` | `1` | `1`: prefill attention through `attention_cte` for every model (validated on Trn2 for Gemma 4 31B, E2B, E4B, 26B-A4B and Gemma 3 1B / 4B / 12B / 27B). `all` is accepted as a synonym (the earlier opt-in spelling). `0`: the PyTorch prefill of earlier versions (dense fp32 attention single-shot; `NF.segmented_attention`'s PyTorch path, which reads the whole padded table, for later chunks). |
 | `GEMMA4_PREFILL_GLOBAL_SEG` | `1` | Full-attention (global) layers on a later chunk of a segmented prefill: `1` runs nki-library `attention_segmented_cte` over the gathered sequence, so a chunk computes over the tokens cached so far (runtime trip count) instead of the whole block table. `0`: `attention_cte` with the whole block table as the prior, whose work is set by the static prior width (`--max-model-len`) on every chunk. The installed nki-library 2.34 `attention_segmented_cte` gives wrong rows (no error) at head_dim 512 for a chunk longer than 2560 tokens (every row from 2048 on: it runs only the first 2048-key flash-attention section of the chunk), so the model calls a fixed copy (`src/kernels/nkilib_segcte/`, see [src/kernels/README.md](src/kernels/README.md#segmented-global-prefill-nkilib_segcte)), one call per chunk. TTFT and accuracy: "Segmented global prefill" under [Performance](#gemma-4-31b-vllm-neuron-032-sdk-234) and [Accuracy](#accuracy). |
 | `GEMMA4_PREFILL_SEG_KERNEL` | `vendored` | Kernel of the `GEMMA4_PREFILL_GLOBAL_SEG` path. `vendored`: the fixed copy, one call per chunk up to its SBUF limit (head_dim 512: 6144 queries per call, 8192 for one folded head at LNC=2, e.g. TP=32), longer chunks in equal query slices (TP=16 with 8192-token chunks: 2 x 4096; single-shot that chunk fails to compile with `NCC_INLA001`). `stock`: the installed nki-library kernel, one call per 2048-query slice (slice `s` sees `cached + s` prior tokens), which keeps it inside its correct range; same result and TTFT within 1 %. Also the fallback when the copy cannot be imported. |
+| `GEMMA4_SWA_PREFILL_KERNEL` | `vendored` | Sliding-window layers' prefill attention. `vendored`: a patched copy of the nki-library 2.34 `attention_cte` (`src/kernels/nkilib_swa_cte/`, see [src/kernels/README.md](src/kernels/README.md#sliding-window-prefill-nkilib_swa_cte-gemma4_swa_prefill_kernel)) that does per-section work only where the 1024-token window reaches and skips prior tiles the window cannot see; the kernel is 12-45 % faster, TTFT 1-6 % lower (Performance). `stock`: the installed kernel. Full-attention layers are not affected. |
 | `GEMMA4_PREFILL_SWA_WINDOW` | `1` | `1`: sliding layers read only the trailing window of the prior. `0`: they read the whole block table (same result, more data). |
 | `GEMMA4_PREFILL_QKV` | `auto` | Gemma 4 31B only (the other checkpoints keep the PyTorch projections). Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 8 (faster there; TP=8 together with the KV split: TTFT 4K/16K 0.449/1.975 s vs 0.462/2.034 s), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
 | `GEMMA4_PREFILL_OPROJ` | `0` | Gemma 4 31B only. `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
@@ -634,6 +635,11 @@ prompt above 512 tokens runs the segmented kernel path with the windowed prior):
 | current defaults (at TP=4 the KV split and QKV fusion are off; vendored 2.31 MLP code present, not used at TP=4), re-run | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
 | + `GEMMA4_KV_LNC_SPLIT=1` | 427/432, max margin 0.50 | 426/432, max margin 0.205 |
 
+**Sliding-window prefill kernel (`GEMMA4_SWA_PREFILL_KERNEL=vendored`, default).** Same chat-template gate, HF BF16 (32
+threads), servers of the TTFT runs above: TP=4 short tier vendored 426/432, max margin 0.25, stock 426/432, max margin 0.25,
+and the two servers' greedy tokens are identical on 9/9 prompts; TP=16 long tier vendored 427/432, max margin 0.50; TP=32 long
+tier vendored 429/432, max margin 0.50 (tokens identical to stock on 9/9). Every mismatch is a near-tie.
+
 **Segmented global prefill (`GEMMA4_PREFILL_GLOBAL_SEG=1` with the fixed copy, default).** Same chat-template gate, HF BF16
 (32 threads), TP=4 servers of the TTFT runs (4096-token chunks, so the 3,547- and 7,067-token prompts run the global segmented
 path): `--max-model-len 63488` 428/432, max margin 0.50; `--max-model-len 16384` 430/432, max margin 0.25. Every mismatch is a
@@ -825,6 +831,32 @@ TP=16 and TP=32 (4 and 8 Trainium2 devices of one `trn2.48xlarge`, LNC=2, long t
 
 The gain is largest at 16-32K: with `=0` every chunk's global layers compute over the whole 63-65K table; with `=1` a chunk
 pays only for the tokens cached so far. At 63K the last chunks attend most of the table either way.
+
+**Sliding-window prefill kernel (`GEMMA4_SWA_PREFILL_KERNEL=vendored`, default).** Same method (chat, 8 output tokens, 5
+warm-up and 30 measured requests, TTFT p50 in seconds), `stock` = the installed nki-library kernel, all other settings default.
+TP=4 on one `trn2.3xlarge` (lanes in the order stock, vendored, vendored, stock); TP=16 / TP=32 on one `trn2.48xlarge`, LNC=2,
+long tier (`--max-model-len` 63488 / 65536, buckets [8192], KV cap 0.10). Every server passed `check_serving.py` 7/7, and
+`verify_kernels.py` found the copy in every vendored NEFF and not in the stock ones.
+
+| Configuration | Prompt | stock | **vendored** | change |
+|---|---|---:|---:|---:|
+| TP=4, `--max-model-len 16384`, buckets [4096], KV cap 0.15 | 4,000 | 0.820 | **0.801** | -2.3 % |
+| | 8,000 | 1.652 | **1.614** | -2.3 % |
+| | 16,000 | 3.432 | **3.373** | -1.7 % |
+| TP=4, `--max-model-len 63488`, buckets [4096], KV cap 0.22 | 16,000 | 3.456 | **3.381** | -2.2 % |
+| | 32,000 | 8.496 | **8.276** | -2.6 % |
+| | 63,000 | 20.537 | **20.224** | -1.5 % |
+| TP=16, long tier | 16,000 | 1.125 | **1.096** | -2.6 % |
+| | 32,000 | 2.404 | **2.314** | -3.7 % |
+| | 63,000 | 5.991 | **5.640** | -5.9 % |
+| TP=32, long tier | 16,000 | 0.857 | **0.846** | -1.3 % |
+| | 32,000 | 1.758 | **1.729** | -1.6 % |
+| | 63,000 | 3.751 | **3.663** | -2.3 % |
+
+The kernel itself is 12-45 % faster ([src/kernels/README.md](src/kernels/README.md#sliding-window-prefill-nkilib_swa_cte-gemma4_swa_prefill_kernel));
+sliding-window attention is a small share of the prefill, so TTFT moves by 1-6 %. At TP=16 the global segmented path calls
+the fixed copy in 2 x 4096-query slices per 8192-token chunk (its SBUF limit, see `GEMMA4_PREFILL_SEG_KERNEL`); with the
+stock kernel's 4 x 2048 slices the same server is 1.116 / 2.377 / 5.793 s.
 
 **Serving throughput with the prefill kernel** (`vllm bench serve`, random prompts, chat endpoint, 128 output tokens, concurrency
 doubled until the output rate stops rising; KV cap 0.40, `--max-num-seqs 32`, gmu 0.90; per device = divided by the Trainium2 devices):

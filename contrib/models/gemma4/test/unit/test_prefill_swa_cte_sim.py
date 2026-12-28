@@ -180,3 +180,15 @@ def test_no_cap_is_bit_identical_to_stock(monkeypatch):
     assert torch.equal(
         _run(stock, 2, q, k, v, kp, vp, used), _run(vend, 2, q, k, v, kp, vp, used)
     )
+
+
+def test_default_dispatch_is_vendored_for_sliding_layers():
+    """``GEMMA4_SWA_PREFILL_KERNEL`` default: sliding-window layers call the copy, full-attention layers the installed kernel."""
+    from test_prefill_attention_sim import _mods
+
+    m = _mods()[0]
+    if os.environ.get("GEMMA4_SWA_PREFILL_KERNEL", "vendored") != "vendored":
+        pytest.skip("GEMMA4_SWA_PREFILL_KERNEL overridden")
+    assert m.prefill_kernel_for(1024) is m.attention_cte_swa_kernel
+    assert m.prefill_kernel_for(None) is m.attention_cte_kernel
+    assert m.prefill_kernel_for(0) is m.attention_cte_kernel

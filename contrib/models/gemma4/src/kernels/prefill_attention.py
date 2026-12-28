@@ -9,8 +9,8 @@ kernel itself takes head_dim up to 512 (d-tiled QK, flash sections of ``8192 // 
 the causal and sliding-window masks, and a prior K/V with a runtime length (its prefix-caching inputs). This module
 calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
 ``softmax_dtype=float32``), without patching the plugin. The global-layer segmented path (``GEMMA4_PREFILL_GLOBAL_SEG``)
-calls a vendored, fixed copy of ``attention_segmented_cte`` (``nkilib_segcte/``); with ``GEMMA4_SWA_PREFILL_KERNEL=vendored``
-the sliding-window layers call ``nkilib_swa_cte/``; everything else is the installed nkilib.
+calls a vendored, fixed copy of ``attention_segmented_cte`` (``nkilib_segcte/``); the sliding-window layers call
+``nkilib_swa_cte/`` (``GEMMA4_SWA_PREFILL_KERNEL``, default ``vendored``); everything else is the installed nkilib.
 
 Three uses:
 
@@ -67,11 +67,12 @@ try:
 except ImportError:  # pragma: no cover - no nki in this environment
     attention_cte_kernel = None
 
-# Sliding-window layers: nkilib_swa_cte/ is the 2.34 attention_cte with two sliding-window changes (see kernels/README.md,
+# Sliding-window layers: nkilib_swa_cte/ is the 2.34 attention_cte with sliding-window changes (see kernels/README.md,
 # "Sliding-window prefill"): per (Q group, flash section) work only where the window has a key in the section, prior tiles
-# skipped for queries past the window, and one range_select for the window mask. Same output bit for bit (simulator).
-# GEMMA4_SWA_PREFILL_KERNEL: "stock" (default, the installed kernel) or "vendored". Full-attention layers always use stock.
-_SWA_KERNEL = os.environ.get("GEMMA4_SWA_PREFILL_KERNEL", "stock").strip().lower()
+# skipped for queries past the window, one range_select for the window mask, static Q/K/V load descriptors and the
+# causal-diagonal cap (the only change that rounds differently: a few bf16 ulps, simulator).
+# GEMMA4_SWA_PREFILL_KERNEL: "vendored" (default) or "stock" (the installed kernel). Full-attention layers always use stock.
+_SWA_KERNEL = os.environ.get("GEMMA4_SWA_PREFILL_KERNEL", "vendored").strip().lower()
 if _SWA_KERNEL not in ("vendored", "stock"):
     raise ValueError(
         f"GEMMA4_SWA_PREFILL_KERNEL must be 'vendored' or 'stock', got {_SWA_KERNEL!r}"

@@ -10,7 +10,7 @@
 | `nkilib_g4_kt/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (partitioned K load by one indirect DMA transpose); the sliding-window path calls it with `GEMMA4_SWA_KT=1` (default) / `all` |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
 | `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). The global-layer segmented path (`GEMMA4_PREFILL_GLOBAL_SEG`) calls `nkilib_segcte/` below. |
-| `nkilib_swa_cte/attention_cte.py` | nki-library 2.34 `core/attention/attention_cte.py` with sliding-window prefill changes (see "Sliding-window prefill" below). Called for the sliding-window layers' prefill when `GEMMA4_SWA_PREFILL_KERNEL=vendored`. |
+| `nkilib_swa_cte/attention_cte.py` | nki-library 2.34 `core/attention/attention_cte.py` with sliding-window prefill changes (see "Sliding-window prefill" below). Called for the sliding-window layers' prefill (`GEMMA4_SWA_PREFILL_KERNEL=vendored`, the default). |
 | `nkilib_segcte/` | nki-library 2.34 `core/attention/attention_segmented_cte.py` and its two dependencies `fused_segmented_attention.py` / `attention_cte.py`, with the fix that runs every flash-attention section (see "Segmented global prefill" below). Only `prefill_attention_segmented` calls it. |
 | `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers) from aws-neuron/nki-library tag `2.31` (see Provenance), directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
 | `mlp_cte_231.py` | `@nki.jit` entry point for that copy: the CTE branch of 2.31 `core/mlp/mlp.py` (TKG and MX dropped, `force_cte_mode`). `GEMMA4_MLP_CTE231` (default `auto` = per-rank MLP width <= 672, the 31B at TP=32). Using the 2.31 kernel here is Armin Agha-Ebrahim's choice (see the top-level README, Attribution); the TP=32 profile is in [src/README.md](../README.md#nki-prefill-attention). |
@@ -114,7 +114,7 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
 
 | Env | Default | Effect |
 |---|---|---|
-| `GEMMA4_SWA_PREFILL_KERNEL` | `stock` | `vendored`: the sliding-window layers' prefill attention calls `nkilib_swa_cte/attention_cte.py`; `stock`: the installed nki-library kernel. Full-attention layers always use the installed kernel (or the segmented path). |
+| `GEMMA4_SWA_PREFILL_KERNEL` | `vendored` | `vendored`: the sliding-window layers' prefill attention calls `nkilib_swa_cte/attention_cte.py`; `stock`: the installed nki-library kernel (also the fallback when the copy cannot be imported). Full-attention layers always use the installed kernel (or the segmented path). |
 
 At head_dim 256 the installed 2.34 `attention_cte` splits a K range above 5120 keys into flash-attention sections of 4096 keys
 (16 K tokens: 4 sections). It skips fully masked K tiles inside a section (causal and sliding window), but its per-section
@@ -135,7 +135,24 @@ Changes in the copy (each behind a trace-time switch read from the environment; 
 
 With `G4_SWA_CTE_CAP=0` the output equals the installed kernel's bit for bit in the simulator (every switch combination, 15
 shapes); with the default it is within a few bf16 ulps of it and has the same error against an fp32 reference
-(`test/unit/test_prefill_swa_cte_sim.py`). Standalone times on trn2 and the in-model results are in the top-level README.
+(`test/unit/test_prefill_swa_cte_sim.py`).
+
+Kernel time on trn2 (standalone, one rank of Gemma 4 31B, LNC2, neuron-explorer capture with real inputs, mean of 2 runs, us):
+
+| Shape (q heads / kv heads per rank) | installed 2.34 | copy | change |
+|---|---:|---:|---:|
+| 8 / 4 (TP4), 16384 queries | 4312 | 2473 | -43 % |
+| 8 / 4, 8192 | 1569 | 1185 | -24 % |
+| 8 / 4, 4096 | 617 | 545 | -12 % |
+| 8 / 4, 8192-query chunk + 1056-token windowed prior | 2513 | 1380 | -45 % |
+| 8 / 4, 4096-query chunk + prior | 1106 | 746 | -33 % |
+| 2 / 1 (TP16), 16384 | 1087 | 635 | -42 % |
+| 2 / 1, 8192-query chunk + prior | 651 | 369 | -43 % |
+| 1 / 1 (TP32), 16384 | 487 | 328 | -33 % |
+| 1 / 1, 8192-query chunk + prior | 321 | 199 | -38 % |
+
+Sliding-window attention is a small part of the time to first token, so in the model the gain is 1-6 % (top-level README,
+Performance and Accuracy).
 
 ## Segmented global prefill (`nkilib_segcte/`)
 
