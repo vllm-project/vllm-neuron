@@ -1128,8 +1128,8 @@ class Gemma4Attention(nn.Module):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         from .kernels.prefill_attention import (
-            attention_cte_kernel,
             prefill_attention,
+            prefill_kernel_for,
             prior_block_ids,
         )
 
@@ -1159,7 +1159,7 @@ class Gemma4Attention(nn.Module):
             k_prior = k_blocks.permute(1, 0, 2, 3).reshape(nkh, span, self.head_dim)
             v_prior = v_blocks.permute(1, 0, 2, 3).reshape(nkh, span, self.head_dim)
         return prefill_attention(
-            wrap_nki(attention_cte_kernel)[lnc],
+            wrap_nki(prefill_kernel_for(self.sliding_window))[lnc],
             q.contiguous(),
             k.contiguous(),
             v.contiguous(),

@@ -10,6 +10,7 @@
 | `nkilib_g4_kt/attention_tkg.py` | Patched copy of nkilib `models/gemma4/attention/attention_tkg.py` (partitioned K load by one indirect DMA transpose); the sliding-window path calls it with `GEMMA4_SWA_KT=1` (default) / `all` |
 | `swa_decode.py` | Sliding-window decode attention on precomputed Q/K/V: an NKI kernel (d-tiled Q/K transpose, then an nkilib `attention_tkg` on the flat KV buffer) and its torch-side input/output layout. Called by `model.py` for the head_dim 256 layers (`GEMMA4_D256_DECODE`, on by default) and, with `GEMMA4_D512_DECODE=1`, for the head_dim 512 global layers. |
 | `prefill_attention.py` | Prefill attention: `nki.jit` + `wrap_nki` call of the **installed** nki-library 2.34 `core/attention/attention_cte` (head_dim <= 512, native GQA, causal / sliding-window mask, prior K/V with a runtime length), as the plugin wrapper calls it but without its head_dim 128 cap. Armin Agha-Ebrahim's approach (see the top-level README, Attribution). The global-layer segmented path (`GEMMA4_PREFILL_GLOBAL_SEG`) calls `nkilib_segcte/` below. |
+| `nkilib_swa_cte/attention_cte.py` | nki-library 2.34 `core/attention/attention_cte.py` with sliding-window prefill changes (see "Sliding-window prefill" below). Called for the sliding-window layers' prefill when `GEMMA4_SWA_PREFILL_KERNEL=vendored`. |
 | `nkilib_segcte/` | nki-library 2.34 `core/attention/attention_segmented_cte.py` and its two dependencies `fused_segmented_attention.py` / `attention_cte.py`, with the fix that runs every flash-attention section (see "Segmented global prefill" below). Only `prefill_attention_segmented` calls it. |
 | `nkilib_mlp_cte_231/` | Unmodified copy of the nki-library **2.31** CTE MLP files (`core/mlp/mlp_cte/*`, `core/mlp/mlp_parameters.py`, nine `core/utils` helpers) from aws-neuron/nki-library tag `2.31` (see Provenance), directory layout kept so the relative imports resolve inside the copy. Only the prefill path uses it. |
 | `mlp_cte_231.py` | `@nki.jit` entry point for that copy: the CTE branch of 2.31 `core/mlp/mlp.py` (TKG and MX dropped, `force_cte_mode`). `GEMMA4_MLP_CTE231` (default `auto` = per-rank MLP width <= 672, the 31B at TP=32). Using the 2.31 kernel here is Armin Agha-Ebrahim's choice (see the top-level README, Attribution); the TP=32 profile is in [src/README.md](../README.md#nki-prefill-attention). |
@@ -109,6 +110,33 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
 - Padding rows of a prefill bucket must reach the kernel with zero routing weights; `moe.py` masks them (see
   [src/README.md](../README.md#gemma-4-26b-a4b-mixture-of-experts)).
 
+## Sliding-window prefill (`nkilib_swa_cte/`, `GEMMA4_SWA_PREFILL_KERNEL`)
+
+| Env | Default | Effect |
+|---|---|---|
+| `GEMMA4_SWA_PREFILL_KERNEL` | `stock` | `vendored`: the sliding-window layers' prefill attention calls `nkilib_swa_cte/attention_cte.py`; `stock`: the installed nki-library kernel. Full-attention layers always use the installed kernel (or the segmented path). |
+
+At head_dim 256 the installed 2.34 `attention_cte` splits a K range above 5120 keys into flash-attention sections of 4096 keys
+(16 K tokens: 4 sections). It skips fully masked K tiles inside a section (causal and sliding window), but its per-section
+decision for a Q group is causal only: every 128-query group runs its Q load, memsets, max and sum reductions, the output store
+and the next section's output reload and flash merge in every section that lies before it, even when the 1024-token window puts
+none of its keys there. Prior K/V tiles (a later chunk of a segmented prefill) are never skipped either, although only the first
+`window - 1` queries of a chunk can see a prior key. Profiled on trn2 at the 31B TP4 16K shape, GpSimd was the busiest engine
+(71 %, descriptor generation for those output stores and reloads), the tensor engine 42 %.
+
+Changes in the copy (each behind a trace-time switch read from the environment; the defaults are the measured configuration):
+
+| Switch | Default | Change |
+|---|---|---|
+| `G4_SWA_CTE_SKIP` | `1` | A Q group does per-section work only in sections where one of its K tiles has a visible key (the kernel's own tile test), and the flash merge uses the group's own first / last compute section instead of section 0 / the causal last one. Prior tiles are skipped at trace time for Q groups starting at or after `window - 1`, for any runtime `prior_used_len`. The `mm2_sb` memset is dropped where PV accumulates in PSUM. |
+| `G4_SWA_CTE_RSEL` | `1` | The window mask through the kernel's existing range_select path (one Vector instruction per tile, reading PSUM) at any window size; stock uses it only for windows <= 128 and copies + two affine_selects above. |
+| `G4_SWA_CTE_DGE` | `loads` | Static Q / K / V loads with `dge_mode=none` (descriptors built before execution instead of by GpSimd). `none` also moves the output store and reload; `hwdge` / `mixed` / `default` are the other measured settings. The fp32 -> bf16 output store cannot use hardware DGE (`NCC_IBIR098`). |
+| `G4_SWA_CTE_CAP` | `1` | On the causal-diagonal K tile, compute only up to the last causally visible key, as the stock kernel already does without a window. This drops masked keys from MM1 / exp / transpose, so it changes rounding (the only switch that does). |
+
+With `G4_SWA_CTE_CAP=0` the output equals the installed kernel's bit for bit in the simulator (every switch combination, 15
+shapes); with the default it is within a few bf16 ulps of it and has the same error against an fp32 reference
+(`test/unit/test_prefill_swa_cte_sim.py`). Standalone times on trn2 and the in-model results are in the top-level README.
+
 ## Segmented global prefill (`nkilib_segcte/`)
 
 - **Issue in the installed nki-library 2.34 `attention_segmented_cte`:** `attention_cte` splits a K range longer than
@@ -183,6 +211,11 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `nkilib.core.utils` (sibling imports stay relative). Vendored files: `attention_segmented_cte.py` `229f92c553f6c9c80be935298ce763a4`,
   `fused_segmented_attention.py` `7c365e498bade8c0c20bb5d624f50097`, `attention_cte.py` `729961b1b303ee4788409d393c57b875`.
 
+- `nkilib_swa_cte/`: base tag **2.34**, `core/attention/attention_cte.py` `febb82ac51f193ccbd5f11b41aa80dea` (equal to the installed
+  copy). Vendoring edits: a two-line provenance header and `..utils` imports rewritten to `nkilib.core.utils`; kernel changes are
+  marked `gemma4 contrib` (helpers `_g4_*` at the end of the file). Vendored file md5: `0ab705625b643cb2779b7ee5cb3798d4`. Delete the directory once a
+  released nki-library skips sliding-window flash sections per Q group.
+
 - `nkilib_mlp_cte_231/`: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.31** (a lightweight tag on
   commit `ee20d3f23edf62ff29781e778ffcc70d51873e44`, from `git ls-remote https://github.com/aws-neuron/nki-library.git
   refs/tags/2.31`), files under `src/nkilib_src/nkilib/` of the tag. The 21 kernel files are **unmodified**: each md5 below
@@ -228,6 +261,8 @@ flat buffer, at LNC1/LNC2, batch 1/3/4, both kernels, trimmed frame with nonzero
 640-token frame, 1 or 2 KV heads, head_dim 512 with V != K) and the DMA guard over their serving buckets.
 `test/unit/test_moe_kernels_sim.py` runs the vendored MoE prefill kernel and the stock `moe_tkg` with GELU-tanh at the 26B-A4B
 TP=4 rank shape (H 3072, 128 experts, top-8, I 176) against NumPy, and checks the SiLU output against the stock kernel.
+`test/unit/test_prefill_swa_cte_sim.py` runs the vendored sliding-window `attention_cte` against the installed kernel and an fp32
+reference at the 31B TP4 / TP16 / TP32 sliding-layer shapes (single-shot, multi-section, chunk with a windowed prior, LNC1 / LNC2).
 `test/unit/test_d256_kernels_sim.py` runs on the NKI CPU simulator (`NKI_SIMULATOR=1`, target trn2) and skips otherwise. It needs
 `nki` and `nkilib` but not vLLM (`pytest --noconftest`). Simulator results are development evidence only; correctness and
 performance still have to be shown on trn2 hardware.

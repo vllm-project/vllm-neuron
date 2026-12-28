@@ -9,7 +9,8 @@ kernel itself takes head_dim up to 512 (d-tiled QK, flash sections of ``8192 // 
 the causal and sliding-window masks, and a prior K/V with a runtime length (its prefix-caching inputs). This module
 calls the installed kernel the way the plugin wrapper does (``nki.jit`` + ``wrap_nki``, scale folded into Q,
 ``softmax_dtype=float32``), without patching the plugin. The global-layer segmented path (``GEMMA4_PREFILL_GLOBAL_SEG``)
-calls a vendored, fixed copy of ``attention_segmented_cte`` (``nkilib_segcte/``); everything else is the installed nkilib.
+calls a vendored, fixed copy of ``attention_segmented_cte`` (``nkilib_segcte/``); with ``GEMMA4_SWA_PREFILL_KERNEL=vendored``
+the sliding-window layers call ``nkilib_swa_cte/``; everything else is the installed nkilib.
 
 Three uses:
 
@@ -36,11 +37,13 @@ import torch
 
 __all__ = [
     "attention_cte_kernel",
+    "attention_cte_swa_kernel",
     "attention_segmented_cte_kernel",
     "attention_segmented_cte_stock_kernel",
     "global_segmented_supported",
     "prefill_attention_segmented",
     "prefill_attention",
+    "prefill_kernel_for",
     "prefill_kernel_supported",
     "trailing_window_blocks",
     "prior_block_ids",
@@ -62,6 +65,34 @@ try:
     attention_cte_kernel = nki.jit()(_attention_cte)
 except ImportError:  # pragma: no cover - no nki in this environment
     attention_cte_kernel = None
+
+# Sliding-window layers: nkilib_swa_cte/ is the 2.34 attention_cte with two sliding-window changes (see kernels/README.md,
+# "Sliding-window prefill"): per (Q group, flash section) work only where the window has a key in the section, prior tiles
+# skipped for queries past the window, and one range_select for the window mask. Same output bit for bit (simulator).
+# GEMMA4_SWA_PREFILL_KERNEL: "stock" (default, the installed kernel) or "vendored". Full-attention layers always use stock.
+_SWA_KERNEL = os.environ.get("GEMMA4_SWA_PREFILL_KERNEL", "stock").strip().lower()
+if _SWA_KERNEL not in ("vendored", "stock"):
+    raise ValueError(
+        f"GEMMA4_SWA_PREFILL_KERNEL must be 'vendored' or 'stock', got {_SWA_KERNEL!r}"
+    )
+try:
+    from .nkilib_swa_cte.attention_cte import attention_cte as _attention_cte_swa
+
+    attention_cte_swa_kernel = nki.jit()(_attention_cte_swa)
+except ImportError:  # pragma: no cover - no nki / nkilib
+    attention_cte_swa_kernel = None
+
+
+def prefill_kernel_for(sliding_window):
+    """The attention_cte kernel a layer calls: the vendored sliding-window copy when selected, else the installed one."""
+    if (
+        sliding_window
+        and _SWA_KERNEL == "vendored"
+        and attention_cte_swa_kernel is not None
+    ):
+        return attention_cte_swa_kernel
+    return attention_cte_kernel
+
 
 # attention_segmented_cte: the installed nkilib 2.34 copy computes only the first flash-attention section of a K/V span
 # that is longer than 10240 // ceil(d / 128) keys (sections of 8192 // ceil(d / 128): 2048 keys at d 512), with no assert;
