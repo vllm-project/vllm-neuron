@@ -1726,6 +1726,7 @@ class Gemma4DecoderLayer(nn.Module):
         is_prefill: bool,
         positions: torch.Tensor | None = None,
         real_tokens: torch.Tensor | None = None,
+        token_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``post_ffn_1(mlp(pre_ffn(x))) + post_ffn_2(experts(pre_ffn_2(x), router(x)))`` (Gemma 4 MoE layers).
 
@@ -1751,6 +1752,7 @@ class Gemma4DecoderLayer(nn.Module):
             is_prefill=is_prefill,
             positions=positions,
             **({"real_tokens": real_tokens} if real_tokens is not None else {}),
+            **({"token_valid": token_valid} if token_valid is not None else {}),
         )
         hidden = dense.shape[-1]
         both = torch.cat([dense, experts.to(dense.dtype)], dim=-1)
@@ -1809,6 +1811,16 @@ class Gemma4DecoderLayer(nn.Module):
                 "packed_real_tokens"
             )
             packed = {"real_tokens": real_tokens} if real_tokens is not None else {}
+            from .moe import MOE_DECODE
+
+            if is_decode and MOE_DECODE == "sel":
+                from .kernels.moe_sel_decode import token_valid_from_slots
+
+                # Decode bucket padding rows (null-block slots) get zero affinities on the sel kernel path.
+                meta = attn_metadata[self.self_attn.attn_layer_name]
+                packed["token_valid"] = token_valid_from_slots(
+                    meta["slot_mapping"].reshape(-1), meta["block_size"]
+                )
             hidden_states = self._dense_and_experts(
                 residual, is_prefill=not is_decode, positions=positions, **packed
             )

@@ -55,6 +55,9 @@ Later additions, on top of that work and without changing its structure:
 - Gemma 4 26B-A4B: the mixture-of-experts block (`src/moe.py`): float32 router, decode through the plugin's `moe_tkg`, prefill
   through a vendored nki-library `moe_cte` copy with a GELU-tanh gate (`src/kernels/nkilib_moe_gelu/`), and a PyTorch path;
   tested on Trn2 and Trn3.
+- Gemma 4 26B-A4B: an opt-in selective decode MoE NKI kernel (`src/kernels/moe_sel_decode.py`, `GEMMA4_MOE_DECODE=sel`). Its
+  static slot loop with out-of-range-skipped expert DMAs follows the pattern of TrnRT (RunanywhereAI/trnrt, Apache-2.0); the
+  code is written for these GeGLU experts (provenance in [src/kernels/README.md](src/kernels/README.md)).
 - NKI prefill attention for every model (`src/kernels/prefill_attention.py`, on by default): nki-library `attention_cte` at head_dim
   128, 256 and 512, with the sliding-window layers reading only the trailing window of the prompt's earlier chunks. **The approach is
   Armin Agha-Ebrahim's**: calling the installed `attention_cte` kernel at head_dim 256 and 512, and windowing the prior of the
@@ -511,7 +514,7 @@ configuration. The same cache note applies: use a fresh `VLLM_CACHE_ROOT` when y
 | Variable | Default | Effect |
 |---|---|---|
 | `GEMMA4_MOE_PREFILL` | `auto` | Prefill experts. `auto` / `cte`: the vendored GELU-tanh `moe_cte` kernel where it applies (LNC=2, BF16), else PyTorch with a one-time warning. `tkg`: the plugin's `moe_tkg` with every expert on every token (correct, about 16x the expert compute of `cte` at top-8 of 128; a fallback if `moe_cte` does not compile). `torch`: PyTorch, every expert on every token (debugging only: 5.2 tok/s at 1 client, see [Performance](#performance)). |
-| `GEMMA4_MOE_DECODE` | `auto` | Decode experts. `auto` / `tkg`: `moe_tkg` where it applies (BF16), else PyTorch with a one-time warning. `torch`: PyTorch, every expert. |
+| `GEMMA4_MOE_DECODE` | `auto` | Decode experts. `auto` / `tkg`: `moe_tkg` where it applies (BF16), else PyTorch with a one-time warning. `torch`: PyTorch, every expert. `sel` (opt-in): `src/kernels/moe_sel_decode.py`, only the routed experts at every decode batch up to 128 tokens (each expert read once per step), else as `auto`; see [Performance](#selective-decode-moe-kernel-gemma4_moe_decodesel). |
 | `GEMMA4_MOE_SELECTIVE_THRESHOLD` | `1.0` | Decode runs only the routed experts while tokens x top-k / experts is below this value (up to 15 tokens per step at 1.0), every expert above it. |
 | `GEMMA4_MOE_ROUTER` | `fp32` | `fp32`: router in float32 (the router weights are BF16 in the checkpoint, so they are held exactly). `hf`: round the intermediates to BF16 as transformers does in a BF16 model. Only `fp32` was run on hardware. |
 | `GEMMA4_MOE_HIDDEN_TILE` | `512` | H padding of the expert weights. `512`: 2816 -> 3072, which the prefill kernel needs (it reads whole 512-column tiles). `128`: no padding (8 % fewer expert bytes), but prefill can then not use `moe_cte`. Not run on hardware. |
@@ -740,6 +743,22 @@ greedy tokens each. Pass: at least about 426/432 and a max margin of about 1 log
 | **default** (`moe_cte` prefill with a float32 expert sum, `moe_tkg` decode, head_dim 256 NKI decode) | **427/432, max 0.50** | **426/432, max 1.25** | **424/432, max 0.33** | pass |
 | default with `GEMMA4_MOE_CTE_ACC=bf16` (expert sum rounded to BF16 after every expert) | 416/432, max 1.94 | 421/432, max 1.38 | 423/432, max 0.79 | fails on count |
 | every MoE and attention path on PyTorch (debugging) | 419/432, max 2.00 | 422/432, max 1.00 | 417/432, max 1.39 | fails on count |
+
+`GEMMA4_MOE_DECODE=sel` against the default, the same 9 prompts and method, measured on another setup (one device of a
+`trn2.48xlarge` at `c41ae72` with this kernel, the configuration of [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts),
+Hugging Face scored on that instance's host CPUs with transformers 5.17, 32 threads):
+
+| Configuration (Trn2, `c41ae72`, other setup) | HF BF16, 32 threads | HF FP32 |
+|---|---|---|
+| default | 417/432, max 1.44 | 427/432, max 0.96 |
+| default with `GEMMA4_SWA_KT=0` (greedy tokens identical to the default, 9/9) | 417/432, max 1.44 | 427/432, max 0.96 |
+| `sel` | 419/432, max 1.13 | 424/432, max 0.59 |
+| `sel`, second server (`--max-num-seqs 32`, `num_seqs_buckets` [1, 4, 8, 16, 32]) | 421/432, max 1.13 | 424/432, max 1.24 |
+
+On that setup the default path scores 417/432 BF16 instead of the 427/432 of the table above, with the same code paths and
+every mismatch a near-tie (<= 1.44); the Hugging Face BF16 reference depends on the host (it already moves with the
+thread count above). `sel` is within the spread of the default there: BF16 419 / 421 against 417, FP32 424 against 427,
+all margins <= 1.24. Two `sel` servers already differ on all 9 greedy dumps (from position 13 to 190). `sel` stays opt-in.
 
 The float32 sum over a token's 8 routed experts in the prefill kernel (`src/kernels/README.md`) is what closes the gap: with a
 BF16 running sum, each token's sum is rounded once per expert, and over 30 layers that moves the output enough to flip
@@ -1023,6 +1042,55 @@ until the output rate stopped rising (every row reached the plateau at the 8-seq
   re-measured after it: E4B 8k TTFT 0.336 s (0.337 s before), 26B-A4B TTFT 0.220 / 0.443 / 0.876 s (1k / 4k / 8k) and peak 149 tok/s (unchanged), serving check 7/7.
 - Not measured: prompts above 8k tokens and larger prefill buckets for these models, Trn3 timings.
 
+### Selective decode MoE kernel (`GEMMA4_MOE_DECODE=sel`)
+
+Gemma 4 26B-A4B, the serving configuration of [Gemma 4 26B-A4B](#gemma-4-26b-a4b-mixture-of-experts) with
+`GEMMA4_MOE_DECODE=sel` against the default, same session, interleaved
+repeats, a fresh `VLLM_CACHE_ROOT` per configuration, `vllm bench serve` random prompts with `--ignore-eos`.
+Measured on one Trainium2 device of a `trn2.48xlarge` (TP=4, LNC=2) with the server pinned to 12 host CPUs on the device's
+NUMA node, because no `trn2.3xlarge` was available: the default path runs about 4 ms slower per token there than in the
+[Trn2 table](#gemma-4-e2b-e4b-and-26b-a4b-vllm-neuron-032-sdk-234), so compare the columns with each other, not with that table. Median TPOT.
+
+On `c41ae72` with this kernel (NKI prefill attention and the sliding-window K load on, their defaults), 1024 / 128, `--max-num-seqs 32`,
+`num_seqs_buckets` [1, 4, 8, 16, 32], 2 interleaved repeats (default, default with `GEMMA4_MOE_SELECTIVE_THRESHOLD=4.0`,
+`sel`), mean of the repeats (the repeats agree within 0.3 ms):
+
+| c | default TPOT | default, threshold 4.0 | `sel` TPOT | `sel` vs default | tok/s default -> `sel` |
+|---:|---:|---:|---:|---|---|
+| 16 | 89.10 ms | 80.89 ms | 73.83 ms | -15.27 ms (-17.1 %); -7.06 ms (-8.7 %) against threshold 4.0 | 154.6 -> 181.1 |
+| 32 | 122.94 ms | 143.24 ms | 105.07 ms | -17.87 ms (-14.5 %) | 211.7 -> 239.9 |
+
+`GEMMA4_MOE_SELECTIVE_THRESHOLD` keeps its default (1.0) for the default path; it was not tuned. At 4.0 `moe_tkg` stays
+selective up to 63 tokens per step: faster at 16 sequences, slower at 32. `sel` is faster than both settings at both batch sizes.
+
+Earlier, at `2268ba8` (before NKI prefill attention became the default), interleaved repeats (default, `sel`); the range is
+the min / max of the per-repeat difference:
+
+| Input / output | c | default TPOT | `sel` TPOT | Difference | tok/s default -> `sel` | Repeats |
+|---|---:|---:|---:|---|---|---:|
+| 1024 / 128 | 1 | 22.54 ms | 21.33 ms | -1.21 ms [-1.32, -1.12] (-5.4 %) | 37.8 -> 39.7 | 3 |
+| 1024 / 128 | 4 | 35.15 ms | 34.20 ms | -0.95 ms [-1.02, -0.88] (-2.7 %) | 89.4 -> 91.3 | 3 |
+| 4096 / 128 | 1 | 22.51 ms | 21.32 ms | -1.18 ms [-1.31, -1.09] (-5.2 %) | 27.5 -> 28.4 | 3 |
+| 4096 / 128 | 4 | 46.94 ms | 45.86 ms | -1.08 ms [-1.18, -0.93] (-2.3 %) | 50.4 -> 51.0 | 3 |
+| 1024 / 128 | 16 | 106.62 ms | 91.49 ms | -15.12 ms [-15.15, -15.10] (-14.2 %) | 114.5 -> 128.2 | 2 |
+| 1024 / 128 | 32 | 159.31 ms | 142.20 ms | -17.11 ms [-17.21, -17.00] (-10.7 %) | 142.8 -> 154.5 | 2 |
+
+- In that table c = 16 / 32 use `--max-num-seqs 32` and `num_seqs_buckets` [1, 4, 16, 32]. From 16 tokens per step
+  `moe_tkg` runs every expert (`GEMMA4_MOE_SELECTIVE_THRESHOLD`), while `sel` still reads only the routed ones: most of the
+  gain is there.
+- The decode graphs differ only in the MoE kernel (`moe_tkg` / `moe_sel_decode`); the prefill graph is byte-identical.
+- Greedy chat completions (9 prompts x 48 tokens, `ignore_eos`) agree on 431 of 432 tokens between the two paths; the one
+  difference is a near-tie (top-1 / top-2 logprob gap 0.042) after the end of turn.
+- Gate on the folder's own 9 prompts: see [Gemma 4 26B-A4B accuracy](#gemma-4-26b-a4b-accuracy) (`sel` within the spread
+  of the default on the same setup).
+- An earlier teacher-forced gate (48 greedy tokens on 9 chat-templated prompts of 23 to 7,025 tokens; the three short
+  prompts of `test_model_gemma4_moe.py` plus six with a longer context, not the gate's own prompt set): Hugging Face BF16 (32 threads) 424/432 for both the default and `sel`,
+  Hugging Face FP32 424/432 (default) and 426/432 (`sel`). The largest margin (2.28 BF16, 2.82 FP32) is the same token on
+  both paths (a 521-token prompt, position 5). Two greedy runs of the default path on the same prompts already differ on 2 of
+  9 prompts (prefix-cache hits on the second run); `sel` and the default differ on 3 of 9, from position 27 on.
+- `test_model_gemma4_moe.py` passes (5/5) with `GEMMA4_MOE_DECODE=sel` and with the default on Trn2.
+- `sel` stays opt-in.
+
 ### Gemma 4 31B, vLLM Neuron 0.29 (SDK 2.33), original contrib
 
 Minimal configuration, PyTorch attention.
@@ -1219,6 +1287,7 @@ NKI_SIMULATOR=1 pytest --noconftest \
 | `test_dma_descriptor_guard.py` | the trace-time check that keeps kernel DMA descriptors under 64 KiB (verdicts checked against neuronx-cc 2.29 compiles) |
 | `test_e_variants_decode_sim.py` | head_dim 256 / 512 decode kernels at the E2B / E4B per-rank shapes (window 512, 1 or 2 KV heads, V != K on the global layers) |
 | `test_moe_kernels_sim.py` | the vendored GELU-tanh `moe_cte` prefill (T 128 / 512 / 2048) and the stock `moe_tkg` decode at the 26B-A4B TP=4 rank shape; the float32 expert sum closer to FP32 than the BF16 sum; SiLU output bitwise equal to the stock kernel; a canary that fails once the installed nki-library has its own GELU branch |
+| `test_moe_sel_decode.py` | the opt-in selective decode MoE kernel at the 26B-A4B TP=4 rank shape (T 1 - 32, padding rows): on CPU, that skipping unrouted experts drops nothing (bitwise against `geglu_experts_torch`, with a negative control), the kernel arithmetic within 1.2x of the PyTorch BF16 error against FP32, the slot count, that decode padding rows carrying top-k affinities are zeroed and route to no expert, the SBUF budget check and the `kernel_rev()` fallback; with `NKI_SIMULATOR=1`, the same bound in `nki.simulate`, no NaN, exact zeros on padding rows and padded H columns, and the difference to `emulate()` bounded per element and against the output norm |
 
 Simulator results are development evidence only. Correctness and performance are shown on Trainium hardware (Accuracy,
 Performance and the integration tests below).
@@ -1249,6 +1318,8 @@ With `NKI_SIMULATOR=1` it also runs the model with the MoE kernels (`moe_tkg` de
 ```bash
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/gemma4/test/unit/test_moe_model_cpu.py -v
 NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_kernels_sim.py -v
+pytest --noconftest contrib/models/gemma4/test/unit/test_moe_sel_decode.py -v                  # CPU part
+NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_sel_decode.py -v  # + simulator
 ```
 
 ### Integration tests (Trn2)
@@ -1337,7 +1408,10 @@ python contrib/models/gemma4/test/integration/check_serving.py --url http://127.
 - The plugin's head_dim 128 kernels for gemma-3-27b.
 - Test other TP degrees, and data parallelism for E2B / E4B (for example four TP=1 servers per chip).
 - 26B-A4B levers not yet measured: expert parallelism instead of sharding the expert intermediate dimension, the selective
-  decode threshold, `GEMMA4_MOE_HIDDEN_TILE=128` for decode, and larger decode batches.
+  decode threshold, `GEMMA4_MOE_HIDDEN_TILE=128` for decode, and larger decode batches (with the default path; `sel`: see
+  Performance).
+- `GEMMA4_MOE_DECODE=sel`: run the strict accuracy gate on the reference setup of the table above, and measure on
+  `trn2.3xlarge` and Trn3, before considering it as a default.
 - Drop the vendored `moe_cte` copy once a released nki-library handles GELU in `moe_cte` (see `src/kernels/README.md`).
 - Drop the vendored nki-library 2.31 CTE MLP (`src/kernels/nkilib_mlp_cte_231/`) once the installed CTE MLP is as fast at
   small per-rank widths (TP=32: weight loads on the Sync queue, see `src/README.md`).

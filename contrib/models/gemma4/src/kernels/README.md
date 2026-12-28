@@ -18,6 +18,7 @@
 | `nkilib_moe_gelu/moe_cte_utils.py` | Patched copy of nkilib `core/moe/moe_cte/moe_cte_utils.py`: `compute_intermediate_states` gets a GELU / GELU-tanh gate |
 | `nkilib_moe_gelu/bwmm_shard_on_block.py` | Patched copy of nkilib `core/moe/moe_cte/bwmm_shard_on_block.py`: absolute imports, so it calls the patched `compute_intermediate_states`, and an `output_dtype` argument (float32 running sum over a token's experts) |
 | `moe_prefill.py` | `@nki.jit` entry point and `wrap_nki` call of the vendored `bwmm_shard_on_block` (Gemma 4 26B-A4B prefill experts, `moe.py`) |
+| `moe_sel_decode.py` | Opt-in selective decode MoE kernel (Gemma 4 26B-A4B, `GEMMA4_MOE_DECODE=sel`): reads only the routed experts, each once per step, at every decode batch up to 128 tokens; its `emulate()` torch statement and helpers. Not a vendored copy (see Provenance). |
 
 The plugin's `NF.attention_decode` binds the installed nkilib kernel when it is imported. It cannot reach these copies, and it
 must not be monkeypatched. That is why `decode.py` has its own `@nki.jit` entry point. Every helper the two files do not change
@@ -102,7 +103,15 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   Accuracy) at unchanged throughput. In the simulator at the 26B-A4B rank shape it lowers the relative L2 error against
   float32 from 4.3e-3 to 2.7e-3 (`test_moe_kernels_sim.py::test_prefill_fp32_accumulation`). The same change is proposed
   upstream.
-- Decode uses the stock `moe_tkg` (`NF.moe_tkg`), which already maps GELU-tanh through `get_nl_act_fn_from_type`.
+- Decode uses the stock `moe_tkg` (`NF.moe_tkg`), which already maps GELU-tanh through `get_nl_act_fn_from_type`. Opt-in
+  `GEMMA4_MOE_DECODE=sel` uses `moe_sel_decode.py` instead: an on-chip plan (routed flags, prefix count, slot matrix) picks the
+  routed experts of the step, each slot's weights come by DMA at a runtime offset and an empty slot's DMA is skipped
+  (`oob_mode=skip`), so only routed experts are read whatever the batch. Contract: bf16, `gate_up [E_L, H_p, 2, I_p]`,
+  `down [E_L, I_p, H_p]`, `H_p % 256 == 0`, `I_p <= 2048`, `E_L <= 128`, T <= 128, and the shape within the SBUF budget
+  (`sbuf_bytes() <= 192 KiB` per partition, an upper bound over all tiles: 88.6 KiB at the 26B-A4B TP 4 shape, 158.2 KiB at
+  EP 4; `I_p` 2048 at `H_p` 3072 needs 370 KiB, so `supported()` is False and the layer falls back to the default path),
+  bf16 affinities `[T, E]` (POST_SCALE, zero rows route to nothing; on the `sel` path `moe.py` zeroes decode padding rows),
+  LNC 1 or 2. Design, NaN-safety argument and measured error in the module docstring.
 - Hardware: compiled and ran unchanged on Trn2 (`trn2.3xlarge`) and Trn3 (`trn3-dev1.48xlarge`) with neuronx-cc 2.29, inside the
   26B-A4B model (accuracy and throughput in the top-level README). Standalone on Trn2 it is bitwise deterministic and within
   4.3e-3 relative L2 of an FP32 reference at the 26B-A4B rank shape.
@@ -174,6 +183,11 @@ GELU-tanh no branch runs, the intermediate tile is never written, and every bf16
   `compute_intermediate_states` calls `get_nl_act_fn_from_type` (`test_moe_kernels_sim.py::test_installed_kernel_has_no_gelu`
   then fails) and whose `bwmm_shard_on_block` can accumulate in float32; until the second change is released, keep at least
   the `bwmm_shard_on_block` copy.
+- `moe_sel_decode.py` is not a copy of a library kernel. Its static slot loop with out-of-range-skipped expert DMAs follows the
+  pattern of TrnRT ([RunanywhereAI/trnrt](https://github.com/RunanywhereAI/trnrt), Apache-2.0, commit `0633bf3`:
+  `trnrt/kernels/moe_dedupe.py` `moe_tiles_pairs_v1` and `trnrt/kernels/shell.py` `dma_slot`, `kernel_rev`); the code is
+  written for the Gemma 4 GeGLU experts. `kernel_rev()` (a CRC of the module source) is passed as a static kernel argument so
+  that an edit of the file changes the compiled kernel's cache entry.
 
 - `nkilib_segcte/`: base tag **2.34**. md5 of the unmodified 2.34 files (equal to the installed copies):
   `core/attention/attention_segmented_cte.py` `2373e15d4e23a8f436b355eefd4735fe`, `core/attention/fused_segmented_attention.py`
