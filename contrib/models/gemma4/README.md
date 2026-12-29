@@ -447,8 +447,8 @@ for several sequences at TP=16 / TP=32 are under [Performance](#gemma-4-31b-vllm
 | Short prompts, TP=4 (1 `trn2.3xlarge`) | 16384 | 4096 | `[1024, 2048, 4096]` | 0.15 | One sequence. The small buckets take the last part of a chunked prompt (below). `[4096, 8192]` at cap 0.20 also works and is no faster; a 16384 bucket does not fit 24 GB per core (`NCC_EOOM001`) |
 | Several sequences, TP=4 | 8192 | 2048 | `[2048]` | 0.22 | `--max-num-seqs 8`, `num_seqs_buckets` [1, 4, 8], gmu 0.90; 4 sequences admitted |
 | Short prompts, TP=16 / TP=32 (`trn2.48xlarge`) | 16384 | 16384 | `[4096, 8192, 16384]` | 0.10 | One graph per bucket; a prompt runs in one step |
-| Long prompts, TP=16 | 63488 | 8192 | `[2048, 8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072` |
-| Long prompts, TP=32 | 65536 | 16384 | `[2048, 8192, 16384]` | 0.10 | Also `"kv_segment_size_buckets": [8192]` in `neuron_config` (16384 is not a supported segment size) and the RDH variable above |
+| Long prompts, TP=16 | 63488 | 8192 | `[2048, 4096, 6144, 8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072`. `[2048, 8192]` is the smaller option (two graphs, same TTFT when the prompt or its last chunk is under 2048 or close to 8192 tokens) |
+| Long prompts, TP=32 | 65536 | 16384 | `[2048, 4096, 6144, 8192, 12288, 16384]` | 0.10 | Also `"kv_segment_size_buckets": [8192]` in `neuron_config` (16384 is not a supported segment size) and the RDH variable above. `[2048, 8192, 16384]` is the smaller option |
 | Long prompts, TP=4 | 63488 | 4096 | `[1024, 2048, 4096]` | 0.22 | A single 8192 bucket compiles but fails to load (`status=4 Allocation Failure`); the small buckets load |
 
 **Remainder buckets for chunked prompts.** A prompt longer than `--max-num-batched-tokens` is prefilled in chunks of that size,
@@ -476,8 +476,31 @@ TP=4 rows up to 15,995 tokens are the short tier, the others the long tier (both
 At TP=4 a 2048 bucket matters for remainders above 1024 (5,998 tokens: `[1024, 4096]` 1.607 s, `[1024, 2048, 4096]` 1.226 s).
 At TP=32, `--max-num-batched-tokens 16384` (16384-token chunks, KV segment 8192) is 3-5 % faster on every chunked prompt; with
 the 2048 bucket on top it is the fastest configuration in every row. At TP=16 `[2048, 4096, 8192]` measured the same as
-`[2048, 8192]`. Prompts that end exactly on a chunk boundary (8,000, 31,998) do not change. Greedy outputs: the extra graphs change
+`[2048, 8192]` at the lengths of this table except 3,996 tokens (0.297 s: the prompt runs single-shot in the 4096 graph); the
+intermediate-bucket table below covers the lengths in between. Prompts that end exactly on a chunk boundary (8,000, 31,998) do not change. Greedy outputs: the extra graphs change
 which graph a short prompt or the last chunk runs in, so tokens can differ at near-ties (Accuracy).
+
+**Intermediate buckets on the TP=16 / TP=32 long tiers.** The 2048 bucket covers last chunks up to 2048 tokens; prompts (or
+last chunks) of 3-7K tokens still ran in the 8192 graph, and at TP=32 those of 9-15K in the 16384 graph. Intermediate buckets
+fix that. Same harness, one `trn2.48xlarge`, the long-tier settings above, TTFT p50 in seconds (prompt tokens as counted by the
+server, chat template included):
+
+| Prompt tokens | TP=16 `[2048, 8192]` | TP=16 `[2048, 4096, 6144, 8192]` | TP=32 `[2048, 8192, 16384]` | TP=32 `[2048, 4096, 6144, 8192, 12288, 16384]` |
+|---:|---:|---:|---:|---:|
+| 3,996 | 0.530 | **0.293** | 0.412 | **0.240** |
+| 5,998 | 0.538 | **0.416** | 0.420 | **0.335** |
+| 8,000 | 0.543 | 0.541 | 0.425 | 0.421 |
+| 11,991 | 1.088 | **0.839** | 0.794 | **0.623** |
+| 15,995 | 1.098 | 1.100 | 0.804 | 0.801 |
+| 19,999 | 1.675 | **1.410** | 1.228 | **1.042** |
+| 31,998 | 2.312 | 2.326 | 1.646 | 1.643 |
+| 62,990 | 5.597 | 5.460 | 3.488 | 3.482 |
+
+Every server `check_serving.py` 7/7 (also with a prompt whose last chunk lands in a small bucket); KV capacity unchanged (TP=16
+123,576 tokens, TP=32 81,792). The extra graphs add compile and warm-up time with a cold cache (TP=16 791 s vs 641 s to ready, TP=32 1,001 s vs 691 s).
+HF BF16 chat gate (11 prompts x 48 positions, both servers of each pair in the same job): TP=16 522/528 (max margin 0.75) vs
+523/528 (0.50); TP=32 523/528 (0.50) vs 523/528 (0.50), greedy tokens identical on 11/11 prompts at TP=32 and on 5/11 at TP=16
+(the others part at near-ties, as with the 2048 bucket above).
 
 **Serving several sequences: size `--max-model-len` and the prefill buckets to the traffic.** The plugin admits at most
 floor(KV tokens / `--max-model-len`) sequences, and every prompt runs in the smallest prefill bucket that holds it. Both are set by
