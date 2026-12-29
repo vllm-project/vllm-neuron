@@ -39,6 +39,8 @@ from vllm_neuron.functional.attention.attention_decode import (
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.parallel.neuron_parallel_state import shard_select
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.dtype_utils import (
     FP8_CLAMP_MAX,
     validate_fp8_segmented_supported,
@@ -57,7 +59,7 @@ from vllm_neuron.nn.sampler import Sampler
 import vllm_neuron.nn as neuron_nn
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 
-from . import fp8_mlp
+from . import attn_tkg_bs, fp8_mlp
 from .config import MistralConfig
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,8 @@ logger = logging.getLogger(__name__)
 # one mask geometry across layers (true for llama3's single full-attention group;
 # a hybrid/SWA model with per-group block_size/window would need a per-group key).
 _DECODE_MASK_CACHE_KEY = "_cached_decode_mask"
+# MISTRAL_ATTN_TKG_BATCH_SHARD: the layer-invariant K/V gather table, built once per step.
+_DECODE_BS_TABLE_CACHE_KEY = "_cached_decode_bs_block_table"
 
 
 def _validate_dcp_prefill_kv_cache(
@@ -868,9 +872,43 @@ class MistralAttention(nn.Module):
             dcp_active_mask = (owner == R).float()
 
         pos_ids = positions.view(1, B_local * S_decode)
+        # MISTRAL_ATTN_TKG_BATCH_SHARD: one exact config runs the vendored batch-sharded
+        # decode attention; its mask (block 8 layout) is built under the same guard.
+        batch_shard = attn_tkg_bs.use_batch_shard(
+            enabled=attn_tkg_bs.attn_tkg_batch_shard(),
+            B=B,
+            S_tkg=S_decode,
+            H=hidden,
+            q_heads=mask_q_heads,
+            kv_heads=self.v_cache.shape[1] if self.v_cache.dim() == 4 else 1,
+            d_head=self.head_dim,
+            S_ctx=S_ctx,
+            block_len=block_size,
+            lnc=get_logical_nc_config(),
+            x_dtype=X.dtype,
+            weight_dtype=self.qkv_proj_weight.dtype,
+            kv_dtype=self.k_cache.dtype,
+            fp8_packed=self.fp8_packed,
+            has_k_scale=self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2],
+            has_norm=ln_w is not None,
+            attention_dp=self.attention_dp_size,
+            dcp_size=self.dcp_size if dcp_decode_active else 1,
+            kv_needs_a2a=self.kv_needs_a2a,
+            on_device=can_run_kernel(X),
+        )
         # Layer-invariant here too: mask_q_heads/local_filled/dcp_active_mask are
         # __init__ constants + per-request positions. Cache/reuse (see key def).
         attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None and batch_shard:
+            attention_mask = attn_tkg_bs.gen_decode_mask(
+                pos_ids.to(torch.float32),
+                bs=B_local,
+                q_head=mask_q_heads,
+                s_active=S_decode,
+                s_prior=S_ctx,
+                block_len=block_size,
+            )
+            attn_metadata[_DECODE_MASK_CACHE_KEY] = attention_mask
         if attention_mask is None:
             attention_mask = NF.gen_attention_decode_mask(
                 pos_ids=pos_ids.to(torch.float32),
@@ -894,6 +932,36 @@ class MistralAttention(nn.Module):
         # the layout is fixed by config, and a packed config must use a bucket
         # geometry the kernel can pack (even decode batch >= 2 so the resized
         # block_len stays >= 2).
+
+        if batch_shard:
+            kernel_block_table = attn_metadata.get(_DECODE_BS_TABLE_CACHE_KEY)
+            if kernel_block_table is None:
+                kernel_block_table = attn_tkg_bs.build_kernel_block_table(
+                    active_blocks_table,
+                    kv_heads=self.v_cache.shape[1],
+                    block_len=block_size,
+                    num_cache_blocks=self.v_cache.shape[0],
+                )
+                attn_metadata[_DECODE_BS_TABLE_CACHE_KEY] = kernel_block_table
+            output = attn_tkg_bs.attention_decode(
+                X=X,
+                X_hidden_dim_actual=self.hidden_size,
+                rmsnorm_X_eps=eps,
+                rmsnorm_X_gamma=ln_w.view(1, -1),
+                W_qkv=self.qkv_proj_weight,
+                cos=cos_kernel,
+                sin=sin_kernel,
+                active_blocks_table=active_blocks_table,
+                K_cache=self.k_cache,
+                V_cache=self.v_cache,
+                attention_mask=attention_mask,
+                softmax_scale=self.scaling / self.k_scale_float,
+                kv_cache_update_idx=slot_mapping.view(B_local, S_decode).to(torch.uint32),
+                W_out=self.o_proj_weight / self.v_scale_float,
+                kernel_block_table=kernel_block_table,
+            )
+            self.attn_tp_group.all_reduce(output)
+            return output
 
         # >>> PARALLELISM: Fused megakernel with TP-sharded weights <<<
         # In-kernel KV cache update (update_cache=True): the kernel writes K/V

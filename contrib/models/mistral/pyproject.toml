@@ -19,4 +19,4 @@ mistral_neuron = "mistral_neuron.plugin:register"
 
 [tool.setuptools]
 package-dir = {"mistral_neuron" = "src"}
-packages = ["mistral_neuron"]
+packages = ["mistral_neuron", "mistral_neuron.kernels", "mistral_neuron.kernels.mlp_tkg_row_t8", "mistral_neuron.kernels.attn_tkg_bs", "mistral_neuron.kernels.mlp_cte_row_p"]
