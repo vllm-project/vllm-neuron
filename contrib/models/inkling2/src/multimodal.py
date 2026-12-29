@@ -338,7 +338,7 @@ class Inkling2MMForCausalLM(Inkling2ForCausalLM):
         m, mf = d.merge, d.merge * d.merge
         tokens = [vit_rows(r, c, m) for r, c in grids]
         block_sizes = enc.get_attention_block_sizes()
-        buckets = enc.num_encoder_input_buckets
+        buckets = encoder_buckets(enc)
         by_size = enc.get_buckets_by_block_size()
 
         # encode in runs that each fit one compiled graph, before any cache block is allocated
@@ -409,10 +409,18 @@ class Inkling2MMForCausalLM(Inkling2ForCausalLM):
                      len(tokens), sum(tokens), nb, bs, (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3)
 
 
+def encoder_buckets(encoder_neuron_config) -> list[int] | None:
+    """The raw-token capacities of the compiled encoder graphs: ``num_encoder_input_buckets`` (vLLM Neuron
+    0.32.0.1.4.0), or ``encoder_buckets`` from ``encoder_graph_shapes`` (newer releases)."""
+    if hasattr(encoder_neuron_config, "num_encoder_input_buckets"):
+        return encoder_neuron_config.num_encoder_input_buckets
+    return getattr(encoder_neuron_config, "encoder_buckets", None)
+
+
 def max_image_tokens(encoder_neuron_config: EncoderNeuronConfig, merge: int = 2) -> int | None:
     """The largest image (in language-model tokens) the compiled encoder takes: its ViT rows fit one attention
     block of the largest size and the largest bucket."""
-    buckets = encoder_neuron_config.num_encoder_input_buckets
+    buckets = encoder_buckets(encoder_neuron_config)
     if not buckets:
         return None
     largest = min(max(encoder_neuron_config.get_attention_block_sizes()), max(buckets))
