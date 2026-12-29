@@ -171,10 +171,12 @@ def _write_rows_without_kv(base, row_index, rows, *, width):
 
 def _plugin_shares_state_buffers() -> bool:
     """The plugin lets an attention layer keep a buffer it shares with recurrent pages (a vLLM Neuron change that
-    is not in 0.32.0.1.4.0); without it every attention layer has its own dense K/V buffer."""
+    is not in 0.32.0.1.4.0, on with ``VLLM_NEURON_SHARED_STATE_PAGES=1``); without it every attention layer has its
+    own dense K/V buffer."""
     from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
 
-    return hasattr(NeuronModelRunnerV2, "_attention_layers_matching_recurrent_pages")
+    return (hasattr(NeuronModelRunnerV2, "_attention_layers_matching_recurrent_pages")
+            and os.environ.get("VLLM_NEURON_SHARED_STATE_PAGES", "0") not in ("0", "", "false", "False"))
 
 
 @pytest.mark.skipif(not _plugin_shares_state_buffers(), reason="needs the plugin's shared recurrent/attention buffers")

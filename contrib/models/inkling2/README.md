@@ -110,7 +110,9 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /models/Inkling-2-Mini-bf16 --served-model
                         "num_seqs_buckets": [2, 4, 8, 16, 32, 64], "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
-Model Runner V2 only, `--block-size 128`, no prefix caching (one state record per request). Measured on one trn2
+Model Runner V2 only, `--block-size 128`, no prefix caching (one state record per request). With the plugin change
+below, add `VLLM_NEURON_SHARED_STATE_PAGES=1` and use a KV cap of 0.30 (`VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`;
+0.40 does not leave room for the prefill graph's scratchpad). Measured on one trn2
 device (TP=8, LNC=1, fp8 experts, random 1024-token prompts, 1024 output tokens):
 
 | plugin | KV cap | KV pool | TPOT, 1 client | output tokens/s (clients) | GSM8K-100 |
@@ -121,8 +123,9 @@ device (TP=8, LNC=1, fp8 experts, random 1024-token prompts, 1024 output tokens)
 
 On the released plugin the platform gives every attention layer that shares a pool buffer with a recurrent layer its
 own dense K/V buffer, which cuts the KV pool to a third. A plugin change that lets such a layer keep the shared
-buffer when its page equals the state page (`NeuronModelRunnerV2._attention_layers_matching_recurrent_pages`, not yet
-in a release; available on the `inkling2-swa-state-plugin` branch of `jimburtoft/vllm-neuron`) gives the larger pool.
+buffer when its page equals the state page (`NeuronModelRunnerV2._attention_layers_matching_recurrent_pages`, opt-in
+with `VLLM_NEURON_SHARED_STATE_PAGES=1`; not yet in a release, available on the `inkling2-swa-state-plugin` branch of
+`jimburtoft/vllm-neuron`) gives the larger pool.
 With it, the model writes the new K and V rows of those layers into the shared buffer with the same in-place row
 kernel (one call per buffer a decode step, `INKLING2_KV_DEFER=0` for one a layer): a torch indexed write into an
 overlapping view of the shared storage costs a whole-buffer copy (347 ms a token measured). The model detects the
