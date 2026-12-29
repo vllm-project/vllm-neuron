@@ -48,6 +48,7 @@ __all__ = [
     "segmented_query_step",
     "trailing_window_blocks",
     "prior_block_ids",
+    "resolved_switches",
 ]
 
 # Kernel limits we rely on (nkilib 2.34 core/attention/attention_cte.py: _MAX_HEAD_DIM = 512; batch here is the
@@ -151,6 +152,22 @@ _SEG_SIZE = 2048
 # slices (slice s sees cached + s prior tokens, as the stock path does), which gives the same causal attention.
 # head_dim -> (max queries per call, the same for one folded head at LNC2).
 _SEG_MAX_QUERIES = {128: (16384, 16384), 256: (8192, 16384), 512: (6144, 8192)}
+
+
+def resolved_switches() -> str:
+    """The trace-time prefill kernel switches as resolved in this process, for the startup log. ``G4_SWA_CTE_*`` and
+    ``_SEG_MAX_QUERIES`` are read when the kernels are traced and are not part of the compile-cache key: after changing
+    them, start from a fresh ``VLLM_CACHE_ROOT`` (kernels/README.md)."""
+    swa = "unavailable"
+    if attention_cte_swa_kernel is not None:
+        from .nkilib_swa_cte import attention_cte as _m
+
+        swa = f"SKIP={int(_m._G4_SWA_SKIP)} RSEL={int(_m._G4_SWA_RSEL)} DGE={_m._G4_SWA_DGE} CAP={int(_m._G4_SWA_CAP)}"
+    return (
+        f"swa_kernel={_SWA_KERNEL} G4_SWA_CTE[{swa}] seg_kernel={_SEG_KERNEL}"
+        f"{'' if _SEG_USE_FIXED or _SEG_KERNEL == 'stock' else ' (vendored unavailable: stock)'}"
+        f" global_seg={int(_GLOBAL_SEG)} seg_max_queries={_SEG_MAX_QUERIES}"
+    )
 
 
 def segmented_query_step(

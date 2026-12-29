@@ -474,11 +474,14 @@ class Gemma4Attention(nn.Module):
         )
         self.use_oproj_kernel = _PREFILL_OPROJ and validated
         if layer_idx == 0 and _PREFILL_KERNEL != "0":
+            from .kernels.prefill_attention import resolved_switches
+
             logger.info(
                 "Gemma: prefill attention uses nkilib attention_cte where it applies (GEMMA4_PREFILL_KERNEL=%s, "
-                "sliding-window prior trimmed: %s)",
+                "sliding-window prior trimmed: %s); trace-time switches (not in the compile-cache key): %s",
                 _PREFILL_KERNEL,
                 _PREFILL_SWA_WINDOW,
+                resolved_switches(),
             )
 
         if self.use_swa_decode_kernel and layer_idx == 0:

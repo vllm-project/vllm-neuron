@@ -142,6 +142,12 @@ Changes in the copy (each behind a trace-time switch read from the environment; 
 | `G4_SWA_CTE_DGE` | `loads` | Static Q / K / V loads with `dge_mode=none` (descriptors built before execution instead of by GpSimd). `none` also moves the output store and reload; `hwdge` / `mixed` / `default` are the other measured settings. The fp32 -> bf16 output store cannot use hardware DGE (`NCC_IBIR098`). |
 | `G4_SWA_CTE_CAP` | `1` | On the causal-diagonal K tile, compute only up to the last causally visible key, as the stock kernel already does without a window. This drops masked keys from MM1 / exp / transpose, so it changes rounding (the only switch that does). |
 
+These switches are read when the kernel is traced and are **not part of the compile-cache key** (neither is
+`_SEG_MAX_QUERIES` in `prefill_attention.py`): a server started with a different setting reuses the NEFFs compiled under the
+old one. After changing any of them, start from a fresh `VLLM_CACHE_ROOT` and check that the prefill NEFF md5 changed. The
+resolved set is logged once at startup ("trace-time switches (not in the compile-cache key): ...", from
+`prefill_attention.resolved_switches()`).
+
 With `G4_SWA_CTE_CAP=0` the output equals the installed kernel's bit for bit in the simulator (every switch combination, 15
 shapes); with the default it is within a few bf16 ulps of it and has the same error against an fp32 reference
 (`test/unit/test_prefill_swa_cte_sim.py`).

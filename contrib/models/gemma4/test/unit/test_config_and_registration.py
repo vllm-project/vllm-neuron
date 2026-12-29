@@ -282,3 +282,16 @@ def test_kv_lnc_split_auto(flag, tp, dense, expected):
     from gemma4_neuron.model import kv_split_enabled
 
     assert kv_split_enabled(flag, tp, dense) is expected
+
+
+def test_prefill_resolved_switches_logged():
+    """The trace-time prefill switches (outside the compile-cache key) are reported as resolved for the startup log."""
+    from gemma4_neuron.kernels.prefill_attention import resolved_switches
+
+    s = resolved_switches()
+    assert (
+        "swa_kernel=" in s
+        and "seg_kernel=" in s
+        and "G4_SWA_CTE[" in s
+        and "seg_max_queries=" in s
+    )
