@@ -253,3 +253,32 @@ def test_flat_kv_is_one_object_for_swa_and_global_views():
     a = Gemma4ForCausalLM._flat_kv(sw[0], sw[1], cache)
     b = Gemma4ForCausalLM._flat_kv(gl[0], gl[1], cache)
     assert a is b and a.numel() == raw.numel() and a._base is not None
+
+
+@pytest.mark.parametrize(
+    "flag, tp, dense, expected",
+    [
+        (
+            "auto",
+            4,
+            True,
+            True,
+        ),  # dense 31B at TP 4: on (measured: TTFT -3 %, greedy tokens unchanged)
+        ("auto", 2, True, False),
+        (
+            "auto",
+            4,
+            False,
+            False,
+        ),  # E2B / E4B / 26B-A4B / Gemma 3 at TP 4: not measured, stays off
+        ("auto", 8, False, True),
+        ("auto", 32, True, True),
+        ("0", 16, True, False),
+        ("1", 1, False, True),
+    ],
+)
+def test_kv_lnc_split_auto(flag, tp, dense, expected):
+    pytest.importorskip("vllm_neuron")
+    from gemma4_neuron.model import kv_split_enabled
+
+    assert kv_split_enabled(flag, tp, dense) is expected

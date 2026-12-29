@@ -156,11 +156,23 @@ if _MLP_CTE231 not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_MLP_CTE231={_MLP_CTE231!r}: use 0, 1 or auto")
 _MLP_CTE231_MAX_I = 672
 # KV-cache write / gather kernels (kv_write.py): at LNC=2 split the row tiles across the two cores instead of having both
-# move every row. "auto" (default): on at TP >= _KV_LNC_SPLIT_MIN_TP (faster at TP 8 / 16 / 32, slower at TP 4); "1" / "0".
+# move every row. "auto" (default): on at TP >= 8 for every model (faster at TP 8 / 16 / 32), and at TP 4 for the dense
+# Gemma 4 31B (TTFT -3 % at 4k-32k, greedy tokens unchanged; the other checkpoints were not measured at TP 4); "1" / "0".
 _KV_LNC_SPLIT = os.environ.get("GEMMA4_KV_LNC_SPLIT", "auto").strip().lower()
 if _KV_LNC_SPLIT not in ("0", "1", "auto"):
     raise ValueError(f"GEMMA4_KV_LNC_SPLIT={_KV_LNC_SPLIT!r}: use 0, 1 or auto")
 _KV_LNC_SPLIT_MIN_TP = 8
+_KV_LNC_SPLIT_MIN_TP_31B = 4
+
+
+def kv_split_enabled(flag: str, world_size: int, dense_gemma4: bool) -> bool:
+    """``GEMMA4_KV_LNC_SPLIT``: whether the KV write / gather kernels split row tiles across the two LNC=2 cores."""
+    if flag != "auto":
+        return flag == "1"
+    min_tp = _KV_LNC_SPLIT_MIN_TP_31B if dense_gemma4 else _KV_LNC_SPLIT_MIN_TP
+    return world_size >= min_tp
+
+
 # Global-layer KV layout (global_dcp.py), Gemma 4 K=V global layers (31B, 26B-A4B) only:
 # GEMMA4_GLOBAL_DCP: decode context parallelism over the ranks that hold the same global KV head. "auto" (default)
 # D = replicas of a global KV head (TP / global KV heads: 31B TP8 -> 2, TP16 -> 4, TP32 -> 8; TP4 -> 1 = off), N = that
@@ -266,9 +278,13 @@ class Gemma4Attention(nn.Module):
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
         self.rank = self.tp_group.rank_in_group
-        self.kv_split = _KV_LNC_SPLIT == "1" or (
-            _KV_LNC_SPLIT == "auto" and self.world_size >= _KV_LNC_SPLIT_MIN_TP
+        # Dense Gemma 4 (31B): not Gemma 3, no MoE block, no KV sharing (the measured TP 4 configuration).
+        dense_gemma4 = not (
+            self.is_gemma3
+            or config.enable_moe_block
+            or (config.num_kv_shared_layers or 0)
         )
+        self.kv_split = kv_split_enabled(_KV_LNC_SPLIT, self.world_size, dense_gemma4)
 
         # Head sharding
         self.num_attention_heads_per_rank = self.num_attention_heads // self.world_size
