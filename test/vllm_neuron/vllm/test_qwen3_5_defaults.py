@@ -87,6 +87,37 @@ def test_explicit_values_win(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("form", ["separate", "joined"])
+def test_values_from_a_config_file_win(monkeypatch, tmp_path, form):
+    # ART's serve.sh passes its serving profile with --config. vLLM reads the file into its
+    # parser, so these values are not in sys.argv.
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("max-num-seqs: 16\nmax_num_batched_tokens: 2048\n")
+    config = (
+        ["--config", str(profile)] if form == "separate" else [f"--config={profile}"]
+    )
+    monkeypatch.setattr(sys, "argv", ["vllm", "serve", "m", *config])
+    cfg = _vllm_config(
+        max_model_len=65536, max_num_seqs=16, max_num_batched_tokens=2048
+    )
+    nc = {"num_batched_tokens_buckets": [256, 512, 1024, 2048]}
+    NeuronPlatform._apply_qwen3_5_defaults(cfg, nc)
+    assert cfg.scheduler_config.max_num_seqs == 16
+    assert cfg.scheduler_config.max_num_batched_tokens == 2048
+    assert nc["num_batched_tokens_buckets"] == [256, 512, 1024, 2048]
+
+
+def test_an_unreadable_config_file_sets_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys, "argv", ["vllm", "serve", "m", "--config", str(tmp_path / "missing.yaml")]
+    )
+    cfg = _vllm_config(
+        max_model_len=65536, max_num_seqs=256, max_num_batched_tokens=2048
+    )
+    NeuronPlatform._apply_qwen3_5_defaults(cfg, {})
+    assert cfg.scheduler_config.max_num_seqs == NeuronPlatform._QWEN3_5_MAX_NUM_SEQS
+
+
 @pytest.mark.parametrize(
     "max_model_len, expected",
     [

@@ -270,8 +270,41 @@ _llm_init_explicit_kwargs: frozenset[str] = frozenset()
 _llm_init_patched = False
 
 
+def _config_file_flags(argv: list[str]) -> frozenset[str]:
+    """Return the CLI flags that the ``--config`` YAML file sets, e.g. ``--max-num-seqs``.
+
+    vLLM reads that file into its argument parser, not into ``sys.argv``, so a
+    value set there is as explicit as one on the command line.
+
+    Args:
+        argv: The command line, ``sys.argv``.
+
+    Example:
+        >>> _config_file_flags(["vllm", "serve", "m"])
+        frozenset()
+    """
+    path = None
+    for index, arg in enumerate(argv):
+        if arg == "--config" and index + 1 < len(argv):
+            path = argv[index + 1]
+        elif arg.startswith("--config="):
+            path = arg.split("=", 1)[1]
+    if path is None:
+        return frozenset()
+    import yaml
+
+    try:
+        with open(path) as config_file:
+            config = yaml.safe_load(config_file)
+    except (OSError, yaml.YAMLError):
+        return frozenset()
+    if not isinstance(config, dict):
+        return frozenset()
+    return frozenset("--" + str(key).replace("_", "-") for key in config)
+
+
 def _explicitly_set(cli_flag: str, kwarg: str) -> bool:
-    """Return True when the caller set an engine argument on the CLI or in `LLM()`.
+    """Return True when the caller set an engine argument (CLI, ``--config`` file or `LLM()`).
 
     Args:
         cli_flag: The CLI flag, e.g. ``--max-num-seqs``.
@@ -282,7 +315,8 @@ def _explicitly_set(cli_flag: str, kwarg: str) -> bool:
         False
     """
     in_argv = any(a == cli_flag or a.startswith(cli_flag + "=") for a in sys.argv)
-    return in_argv or kwarg in _llm_init_explicit_kwargs
+    in_config = cli_flag in _config_file_flags(sys.argv)
+    return in_argv or in_config or kwarg in _llm_init_explicit_kwargs
 
 
 def _patch_llm_init_optimization_level():
@@ -926,9 +960,9 @@ class NeuronPlatform(Platform):
         makes native compiles flaky, so the native route compiles at O2.
         The XLA route keeps its O1 default.
 
-        An explicit level is always honored: `--optimization-level` (CLI) or
-        the offline `LLM(optimization_level=...)` API (detected via
-        `_llm_init_explicit_optimization_level`).
+        An explicit level is always honored: `--optimization-level` (CLI or
+        ``--config`` file) or the offline `LLM(optimization_level=...)` API
+        (detected via `_llm_init_explicit_optimization_level`).
 
         TODO: address the -O1 issue so the native route does not need a
         different default.
@@ -937,6 +971,7 @@ class NeuronPlatform(Platform):
 
         explicit = (
             any(a.startswith("--optimization-level") for a in sys.argv)
+            or "--optimization-level" in _config_file_flags(sys.argv)
             or _llm_init_explicit_optimization_level
         )
         # Record the signal for the model runner. An explicit level from the
@@ -2997,9 +3032,10 @@ class NeuronPlatform(Platform):
         """Default the Qwen3.5 serving configuration to the measured one.
 
         A plain ``vllm serve <model> --tensor-parallel-size 4`` then needs no
-        --additional-config. An explicit value always wins: a CLI flag or `LLM()`
-        kwarg for the batch limits, any bucket key for the buckets, and
-        VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS for the snapshot rows.
+        --additional-config. An explicit value always wins: a CLI flag, a
+        ``--config`` file value or an `LLM()` kwarg for the batch limits, any
+        bucket key for the buckets, and VLLM_NEURON_BACKEND_DELTANET_SNAPSHOT_ROWS
+        for the snapshot rows.
 
         - ``max_num_seqs`` 32 and ``max_num_batched_tokens`` 8192. vLLM's defaults
           (256 sequences, 2048 tokens) would size a 256-row DeltaNet state and a
