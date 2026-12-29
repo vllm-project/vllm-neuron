@@ -353,25 +353,26 @@ def _top_k_filter(
 def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     """Apply nucleus (top-p) filtering with per-row p values to sorted probs.
 
-    A row removes each token whose mass, the token included, is above p. vLLM
-    removes a token only when the mass before it reaches p, so vLLM keeps one more
-    token. The first token always stays. A row with p >= 1 keeps all tokens, so
-    float32 rounding of the mass cannot remove a token at top_p 1.
+    A row removes each token when the mass before it reaches p, as vLLM does. The
+    kept set is the smallest set with a mass of p or more. The first token always
+    stays. A row with p >= 1 keeps all tokens, so float32 rounding of the mass
+    cannot remove a token at top_p 1.
 
     Examples:
         >>> probs = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
         >>> _top_p_filter(probs, torch.tensor([[0.8]]))
-        tensor([[0.5714, 0.4286, 0.0000, 0.0000]])
+        tensor([[0.4444, 0.3333, 0.2222, 0.0000]])
     """
     # probs are already sorted from _top_k_filter
     sorted_probs = probs
     vocab_size = sorted_probs.shape[-1]
 
-    # Cumsum via matmul with upper triangular matrix (Neuron-compatible)
-    triu = torch.triu(probs.new_ones((vocab_size, vocab_size)))
-    cumsum_sorted = sorted_probs @ triu
+    # Mass before each token, via matmul with a strictly upper triangular matrix
+    # (Neuron-compatible)
+    triu = torch.triu(probs.new_ones((vocab_size, vocab_size)), diagonal=1)
+    mass_before = sorted_probs @ triu
 
-    sorted_mask = (cumsum_sorted > p) & (p < 1.0)
+    sorted_mask = (mass_before >= p) & (p < 1.0)
     sorted_mask[..., 0] = False  # Always keep at least one token
     sorted_probs = sorted_probs.masked_fill(sorted_mask, 0.0)
 
