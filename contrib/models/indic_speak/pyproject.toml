@@ -1,0 +1,22 @@
+# Installs `src/` as the importable package `indic_speak_neuron`:
+#
+#   pip install -e contrib/models/indic_speak
+#
+# There is no `vllm.general_plugins` entry point. The language model of the
+# checkpoint is a `LlamaForCausalLM`, which vllm-neuron already registers.
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-neuron-contrib-indic-speak"
+version = "0.1.0"
+description = "Streaming SNAC text to speech with a Llama language model on vLLM Neuron (contrib model)"
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE-SNAC"]
+requires-python = ">=3.10"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+[tool.setuptools]
+package-dir = {"indic_speak_neuron" = "src"}
+packages = ["indic_speak_neuron"]
