@@ -429,7 +429,7 @@ the wrapper does, and needs no plugin patch. The kernel handles GQA, the causal 
 | `GEMMA4_PREFILL_QKV` | `auto` | Gemma 4 31B only (the other checkpoints keep the PyTorch projections). Prefill QKV projection through the plugin's `NF.qkv_proj` (matmul, QK RMS-norm and RoPE fused; V-norm stays in PyTorch) on layers whose fused width fits the kernel (sliding layers at TP=4, every layer at TP >= 8). `auto`: on at TP >= 8 (faster there; TP=8 together with the KV split: TTFT 4K/16K 0.449/1.975 s vs 0.462/2.034 s), off below (4 % slower at TP=4). `1` / `0` force it. See [Performance](#performance). |
 | `GEMMA4_PREFILL_OPROJ` | `0` | Gemma 4 31B only. `1`: prefill output projection through `NF.o_proj` (the wrapper keeps PyTorch where the kernel does not apply). Opt-in; see [Performance](#performance). |
 | `GEMMA4_MLP_CTE231` | `auto` | Prefill MLP through the vendored nki-library 2.31 CTE MLP kernel (`src/kernels/mlp_cte_231.py`) instead of the plugin's `NF.mlp` (nki-library 2.34). `auto`: dense Gemma 4 layers (not 26B-A4B, not the KV-sharing E2B / E4B, not Gemma 3) with a per-rank MLP width of at most 672 (31B at TP=32), where it is 5 % faster per layer; at TP=16 (width 1344) it is slower, so off. `1`: every Gemma 4 layer (not Gemma 3) that fits one kernel call; `0`: off. |
-| `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 8 (faster there; at TP=8 decode TPOT at 8 sequences 47.4 vs 52.0 ms), off below (slower at TP=4: 1.001 vs 0.934 s TTFT at 4K). `1` / `0` force it. |
+| `GEMMA4_KV_LNC_SPLIT` | `auto` | KV-cache write / gather kernels (`src/kv_write.py`, prefill and decode, every model): at LNC=2 split the 128-row tiles across the two cores of a logical core. `auto`: on at TP >= 8 for every model (at TP=8 decode TPOT at 8 sequences 47.4 vs 52.0 ms), and at TP=4 for Gemma 4 31B (one `trn2.3xlarge`, off / on / off / on on one instance: TTFT 3,996 / 8,000 / 15,995 tokens 0.800 / 1.612 / 3.306 s off, 0.775 / 1.562 / 3.211 s on, -3 %; decode ITL p50 at 4 sequences 45.0 -> 42.9 ms; greedy tokens identical on the 11 gate prompts). Off for the other checkpoints at TP=4 (not measured there). `1` / `0` force it. An earlier TP=4 run on a shared instance had measured the split slower (1.001 vs 0.934 s at 4K); the single-tenant A/B above replaces it. |
 | `GEMMA4_KV_DMA_BUFS` | `2` | Row tiles in flight per core in the KV-cache write / gather kernels (2-4). |
 | `GEMMA4_GATHER_SPREAD` | `0` | Decode KV gather of the PyTorch global-layer path (and the PyTorch decode fallback): `1` points the unallocated block-table entries at distinct cache blocks instead of all at block 0. The gathered rows of those entries are masked, so the result is unchanged. Measured on Trn2 (31B, TP=8, DCP on): no throughput change (157.6 vs 156.6 tok/s at 13 sequences, 175.8 vs 175.9 at 28; greedy rows unchanged), so it stays off. |
 
@@ -444,16 +444,63 @@ for several sequences at TP=16 / TP=32 are under [Performance](#gemma-4-31b-vllm
 
 | Tier | `--max-model-len` | `--max-num-batched-tokens` | `num_batched_tokens_buckets` | KV cap (`VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION`) | Notes |
 |---|---|---|---|---|---|
-| Short prompts, TP=4 (1 `trn2.3xlarge`) | 16384 | 4096 | `[4096]` | 0.15 | One sequence. `[4096, 8192]` at cap 0.20 also works and is no faster; a 16384 bucket does not fit 24 GB per core (`NCC_EOOM001`) |
+| Short prompts, TP=4 (1 `trn2.3xlarge`) | 16384 | 4096 | `[1024, 2048, 4096]` | 0.15 | One sequence. The small buckets take the last part of a chunked prompt (below). `[4096, 8192]` at cap 0.20 also works and is no faster; a 16384 bucket does not fit 24 GB per core (`NCC_EOOM001`) |
 | Several sequences, TP=4 | 8192 | 2048 | `[2048]` | 0.22 | `--max-num-seqs 8`, `num_seqs_buckets` [1, 4, 8], gmu 0.90; 4 sequences admitted |
 | Short prompts, TP=16 / TP=32 (`trn2.48xlarge`) | 16384 | 16384 | `[4096, 8192, 16384]` | 0.10 | One graph per bucket; a prompt runs in one step |
-| Long prompts, TP=16 / TP=32 | 63488 (65536 at TP=32) | 8192 | `[8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072` |
-| Long prompts, TP=4 | 63488 | 4096 | `[4096]` | 0.22 | A single 8192 bucket compiles but fails to load (`status=4 Allocation Failure`) |
+| Long prompts, TP=16 | 63488 | 8192 | `[2048, 8192]` | 0.10 | Also set `NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE=704643072` |
+| Long prompts, TP=32 | 65536 | 16384 | `[2048, 8192, 16384]` | 0.10 | Also `"kv_segment_size_buckets": [8192]` in `neuron_config` (16384 is not a supported segment size) and the RDH variable above |
+| Long prompts, TP=4 | 63488 | 4096 | `[1024, 2048, 4096]` | 0.22 | A single 8192 bucket compiles but fails to load (`status=4 Allocation Failure`); the small buckets load |
+
+**Remainder buckets for chunked prompts.** A prompt longer than `--max-num-batched-tokens` is prefilled in chunks of that size,
+and the last, partial chunk runs in the smallest bucket that holds it. With a single bucket the last chunk pays for a full one:
+at TP=4 with `[4096]` a 4,152-token prompt costs two 4096 graphs, the same as an 8,000-token prompt. Adding small buckets fixes
+that. Time to first token (chat endpoint, one client, streaming, 8 output tokens, 5 warm-up and 30 measured requests, 20 on the
+TP=4 long tier; prompt tokens as counted by the server, chat template included; TTFT p50 in seconds; every
+column on one instance; a repeat of each single-bucket arm on the same instance agreed within 1 % (2 % at 62,990 tokens); every server `check_serving.py` 7/7, also with a prompt whose
+last chunk lands in the small bucket):
+
+| Prompt tokens | TP=4 `[4096]` | TP=4 `[1024, 2048, 4096]` | TP=16 `[8192]` | TP=16 `[2048, 8192]` | TP=32 `[8192]` | TP=32 MNBT 16384 `[2048, 8192, 16384]` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3,996 | 0.799 | 0.800 | 0.531 | 0.533 | 0.410 | 0.413 |
+| 4,152 | 1.603 | **1.037** | 0.532 | 0.533 | 0.411 | 0.415 |
+| 5,998 | 1.606 | **1.226** | | | | |
+| 8,000 | 1.609 | 1.609 | 0.543 | 0.546 | 0.425 | 0.427 |
+| 8,299 | 2.435 | **1.855** | 1.075 | **0.707** | 0.819 | **0.778** |
+| 15,995 | 3.336 | 3.342 | 1.099 | 1.102 | 0.842 | **0.806** |
+| 16,489 | 4.313 (long tier) | **3.667** (long tier) | 1.672 | **1.275** | 1.253 | **0.950** |
+| 31,998 | 7.714 (long tier) | 7.738 (long tier) | 2.357 | 2.330 | 1.729 | **1.644** |
+| 32,999 | 9.084 (long tier) | **8.167** (long tier) | 3.032 | **2.524** | 2.175 | **1.799** |
+| 62,990 | 20.05 (long tier) | 19.34 (long tier) | 5.881 | 5.785 | 3.656 | **3.487** |
+
+TP=4 rows up to 15,995 tokens are the short tier, the others the long tier (both tiers: the same TTFT at 15,995 within 1 %).
+At TP=4 a 2048 bucket matters for remainders above 1024 (5,998 tokens: `[1024, 4096]` 1.607 s, `[1024, 2048, 4096]` 1.226 s).
+At TP=32, `--max-num-batched-tokens 16384` (16384-token chunks, KV segment 8192) is 3-5 % faster on every chunked prompt; with
+the 2048 bucket on top it is the fastest configuration in every row. At TP=16 `[2048, 4096, 8192]` measured the same as
+`[2048, 8192]`. Prompts that end exactly on a chunk boundary (8,000, 31,998) do not change. Greedy outputs: the extra graphs change
+which graph a short prompt or the last chunk runs in, so tokens can differ at near-ties (Accuracy).
 
 **Serving several sequences: size `--max-model-len` and the prefill buckets to the traffic.** The plugin admits at most
 floor(KV tokens / `--max-model-len`) sequences, and every prompt runs in the smallest prefill bucket that holds it. Both are set by
-the serving configuration, not by the model code. Measured on a `trn2.48xlarge` (vLLM Neuron 0.32.0.1.3.0, random prompts of
-1,024 or 4,000 tokens, 128 output tokens, chat endpoint, concurrency doubled until the output rate stops rising; peak output tok/s):
+the serving configuration, not by the model code. **Size the buckets to the prompt as the server counts it, chat template
+included:** a 1,024-token user message is 1,037 tokens through the Gemma 4 chat template, so a `[1024, 4096]` server runs it in
+the 4096 graph. Measured on a `trn2.48xlarge` (vLLM Neuron 0.32.0.1.3.0, TP=8 = 2 devices, KV cap 0.60, gmu 0.90, DCP on,
+`--max-model-len 4352`, `--max-num-seqs 28`, 28 sequences admitted; 128 output tokens, concurrency doubled until the output rate
+stops rising; peak output tok/s):
+
+| Prefill buckets | Chat endpoint, 1,024-token message (1,037 prompt tokens) | Chat endpoint, 4,000-token message (4,013 tokens) | `/v1/completions`, 1,024 random token ids |
+|---|---:|---:|---:|
+| `[1024, 4096]` | 179 | 179 | **361** |
+| **`[1152, 4096]`** | **342** (repeat 343; 346 at 256 clients) | 189 | 342 |
+| `[1280, 4096]` | 336 | | 337 |
+
+For chat traffic of about 1k tokens use `[1152, 4096]` (TTFT p50 at one client 0.167 s against 0.455 s); for raw-token
+completions of exactly 1,024 tokens `[1024, 4096]` is 5 % faster. KV cap 0.70 with `--max-num-seqs 32` (30 admitted) measured
+341-347 tok/s, the same as 28 sequences. The 4,000-token column is in the 4096 graph for every configuration; the two values
+(179 / 189) are two servers on different devices of the same instance; the `[1024, 4096]` server measured 189 / 188 at chat 1k / 4k
+in an earlier run on another instance, so the 4k difference is device-to-device spread, not the bucket.
+
+Earlier measurement of the same approach, all on `/v1/completions` with random token-id prompts of exactly 1,024 or 4,000 tokens
+(the prompt fits the 1024 bucket; not the chat endpoint), peak output tok/s:
 
 | Configuration (TP=8, 2 devices, KV cap 0.60, gmu 0.90, DCP on) | KV tokens / sequences admitted | 1024 / 128 | 4000 / 128 |
 |---|---|---:|---:|
@@ -461,15 +508,16 @@ the serving configuration, not by the model code. Measured on a `trn2.48xlarge` 
 | `--max-model-len 5120`, buckets `[4096]`, `--max-num-batched-tokens 4096`, `--max-num-seqs 24` | 122,839 / 23 | 168.5 | 167.3 |
 | `--max-model-len 4352`, buckets `[4096]`, `--max-num-seqs 28` | 122,717 / 28 | 175.9 | 175.7 |
 | `--max-model-len 5120`, buckets `[1024, 4096]`, `--max-num-seqs 24` | 23 | 320.9 | 168.4 |
-| **`--max-model-len 4352`, buckets `[1024, 4096]`, `--max-num-seqs 28`** | 28 | **354.0** | **173.6** |
+| `--max-model-len 4352`, buckets `[1024, 4096]`, `--max-num-seqs 28` | 28 | 354.0 | 173.6 |
 | `--max-model-len 8192`, buckets `[1024, 4096, 8192]`, `--max-num-seqs 13` | 13 | 262.0 | 154.9 |
 
-With a 1,024-token bucket, a 1k prompt takes its own graph instead of the 4096 one (TTFT p50 at 4 clients 1.12 -> 0.38 s); 4k
-prompts are unchanged. The same pattern holds at the other sizes: TP=16 (4 devices, KV cap 0.70) `--max-model-len 5120`,
+With a 1,024-token bucket, a 1,024-token prompt takes its own graph instead of the 4096 one (TTFT p50 at 4 clients 1.12 -> 0.38 s); 4k
+prompts are unchanged. The same pattern holds at the other sizes (same raw-token client): TP=16 (4 devices, KV cap 0.70) `--max-model-len 5120`,
 buckets `[1024, 4096]`, `--max-num-seqs 32`, `num_seqs_buckets` [1, 8, 16, 24, 32]: **566.6 / 314.2** tok/s (the
 `--max-model-len 8192` recipe below: 281.6 / 277.6); TP=4 (1 device, KV cap 0.22) `--max-model-len 5120`, buckets `[1024, 2048]`:
-**83.2 / 57.4** (`--max-model-len 8192`, `[2048]`: 65.9 / 52.5). Eight TP=8 servers with the `[1024, 4096]` / 4352 configuration on
-the 16 devices of one `trn2.48xlarge`, measured at the same time: 2,825 tok/s at 1024 / 128 and 1,410 at 4000 / 128 (176.5 and 88.1
+**83.2 / 57.4** (`--max-model-len 8192`, `[2048]`: 65.9 / 52.5). For chat traffic, raise the small bucket above the templated
+prompt length as in the TP=8 table above (not re-measured at TP=16 / TP=4). Eight TP=8 servers with the `[1024, 4096]` / 4352 configuration on
+the 16 devices of one `trn2.48xlarge`, measured at the same time (raw-token client): 2,825 tok/s at 1024 / 128 and 1,410 at 4000 / 128 (176.5 and 88.1
 per device, the same as one server alone). Prompt plus output must fit `--max-model-len` (4352 holds a 4,000-token prompt with up
 to 352 output tokens); keep a larger-`--max-model-len` server for longer requests. Changing the prefill buckets changes the batch
 composition of the compiled graphs, so greedy outputs differ from the earlier recipe at near-ties: 105 of 208 rows diverge
@@ -484,14 +532,14 @@ unchanged, 2/208 against 0/208 for the control; chat gate 419/432, the same as b
 Compile time grows with each bucket (about 1.5 to 3 minutes per prefill graph at TP=4). Check the KV line in the vLLM log
 (`Maximum concurrency for ... tokens per request`) after a cap change.
 
-Example, long prompts on one `trn2.3xlarge` (63k-token prompt: 22.6 s to first token):
+Example, long prompts on one `trn2.3xlarge` (62,990-token prompt: 19.3 s to first token):
 
 ```bash
 export NEURON_LOGICAL_NC_CONFIG=2 NEURON_SKIP_EFA_AFFINITY=1 VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION=0.22
 vllm serve google/gemma-4-31B-it --served-model-name gemma4 --tensor-parallel-size 4 \
     --max-model-len 63488 --max-num-seqs 1 --max-num-batched-tokens 4096 \
     --no-enable-prefix-caching --async-scheduling --limit-mm-per-prompt '{"image":0,"audio":0}' \
-    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [4096], "num_seqs_buckets": [1],
+    --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [1024, 2048, 4096], "num_seqs_buckets": [1],
                           "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
@@ -651,6 +699,17 @@ gate gave 418/432 with a 30-logit margin, which is why the model does not call t
 
 The two default arms generate identical tokens on 6 of 9 prompts; the other 3 part at near-ties (positions 6, 22 and 37). The
 long-context gate of the timing runs (needle at 5 / 50 / 95 % of 16k- and 63k-token prompts) passed on every server, TP=4 to 32.
+
+**Remainder prefill buckets and the KV split at TP=4.** Same chat-template gate, HF BF16, 32 threads, every server of one
+comparison scored in the same job on one host, with two extra prompts (4,412 and 8,506 tokens) whose last chunk runs in a small
+bucket (11 prompts x 48 = 528 positions). TP=4: `[4096]` 526/528 (max margin 0.125), `[1024, 4096]` and `[1024, 2048, 4096]`
+526/528 (0.25), long tier `[4096]` and `[1024, 2048, 4096]` both 523/528 (0.50); KV split off / on 526/528 each, greedy tokens
+identical on 11/11 prompts. TP=16 long tier `[8192]` 526/528 (0.25), `[2048, 8192]` 522/528 (0.75), `[2048, 4096, 8192]` 522/528
+(0.50); TP=32 `[8192]` 524/528, `[2048, 8192]` 523/528, `--max-num-batched-tokens 16384` `[8192, 16384]` 524/528 and
+`[2048, 8192, 16384]` 523/528 (all 0.50). TP=8 (`--max-model-len 4352`, 7 prompts that fit, 336 positions): `[1024, 4096]`
+331/336 (0.75), `[1152, 4096]` 333/336 (0.50). The extra graphs change the graph that short prompts and last chunks run in, so
+some prompts part at near-ties (6 to 11 of 11 identical against the single-bucket server); every mismatch has a margin of 0.75 or
+less, and the two remainder-bucket prompts score 47-48 of 48 on every server.
 
 **Global-layer decode context parallelism (Gemma 4 31B, `GEMMA4_GLOBAL_DCP=auto`).** Same chat-template gate, HF BF16, on a
 `trn2.48xlarge`: TP=8 (`--max-model-len 8192`, buckets [4096, 8192], 13 sequences) **425/432, max margin 0.375** (the same
@@ -877,6 +936,22 @@ sliding-window attention is a small share of the prefill, so TTFT moves by 1-6 %
 the fixed copy in 2 x 4096-query slices per 8192-token chunk (its SBUF limit, see `GEMMA4_PREFILL_SEG_KERNEL`); with the
 stock kernel's 4 x 2048 slices the same server is 1.116 / 2.377 / 5.793 s.
 
+**KV split at TP=4 (`GEMMA4_KV_LNC_SPLIT`, now on for 31B at TP=4).** One `trn2.3xlarge`, lanes off / on / off / on (fresh
+compile cache per setting), short tier (`--max-model-len 16384`, buckets [4096], KV cap 0.15), same TTFT method (chat, 8 output
+tokens, 5 + 30 requests, p50 s; prompt tokens as counted by the server):
+
+| Prompt tokens | split off | split on | change |
+|---:|---:|---:|---:|
+| 3,996 | 0.800 / 0.800 | **0.774 / 0.775** | -3.2 % |
+| 8,000 | 1.612 / 1.612 | **1.561 / 1.563** | -3.1 % |
+| 15,995 | 3.305 / 3.307 | **3.213 / 3.209** | -2.9 % |
+
+Long tier (`--max-model-len 63488`, [4096], cap 0.22, 20 requests): 15,995 tokens 3.345 -> 3.228 s (-3.5 %); 31,998 tokens
+7.052 -> 7.233 s, a series that drifts over the run on every configuration (minimum 7.04 -> 6.90 s). Decode (TP=4,
+`--max-model-len 8192`, [2048], `--max-num-seqs 8`, chat 1,037-token prompts, 256 output tokens, off / on / on / off): ITL p50
+at 1 client 34.39 / 34.41 -> 33.88 / 33.89 ms, at 4 clients 45.03 / 45.01 -> 42.90 / 42.89 ms. Greedy tokens of the 11-prompt
+chat gate are identical with and without the split.
+
 **Serving throughput with the prefill kernel** (`vllm bench serve`, random prompts, chat endpoint, 128 output tokens, concurrency
 doubled until the output rate stops rising; KV cap 0.40, `--max-num-seqs 32`, gmu 0.90; per device = divided by the Trainium2 devices):
 
@@ -913,7 +988,7 @@ nki-library 2.31 MLP; see [src/README.md](src/README.md#nki-prefill-attention) f
 | 32,000 | 2.165 | **2.061** | 3.228 | **3.162** | 13.62 | 11.0-14.2 (noisy) |
 | 63,000 | 4.321 | **4.089** | 7.763 | **7.757** | 28.18 | 27.3-29.3 (noisy) |
 
-TP=4 is unchanged by design (the new defaults switch on at TP >= 8; the KV split measured 7 % slower at TP=4). The TP=4 and TP=16
+TP=4 is unchanged by design (these defaults switched on at TP >= 8; this shared-instance run measured the KV split 7 % slower at TP=4, which a later single-tenant A/B did not reproduce: -3 %, so the split is now on at TP=4 for 31B, see `GEMMA4_KV_LNC_SPLIT`). The TP=4 and TP=16
 long-tier rows on this shared instance are slower than the single-tenant numbers above; compare within a column. Loaded
 serving, TP=16, 4000 / 128, KV cap 0.40, `--max-num-seqs 32` (15 admitted): peak 205 tok/s (51.3 per device) against 179 (44.8)
 before, TPOT p50 at 16 clients 52.0 ms against 61.5 ms (decode uses the same KV kernels). The HF argmax gate at TP=4 (minimal
@@ -1424,8 +1499,8 @@ python contrib/models/gemma4/test/integration/check_serving.py --url http://127.
 - FP8 KV cache: implement the packed FP8 layout (write, gather and prefill) so that segmented prefill and prefix caching keep working.
 - Decode step growth with the batch (profiled on 0.32, see Performance): context buckets address the global layers at short
   contexts. Remaining work:
-  - split the KV write / gather across the two physical cores at TP=4 as well (done at TP >= 8, `GEMMA4_KV_LNC_SPLIT`;
-    at TP=4 the split measured 7 % slower TTFT, cause not yet profiled);
+  - the KV write / gather split across the two physical cores at TP=4 for the E2B / E4B / 26B-A4B checkpoints (on for 31B
+    at TP >= 4 and for every model at TP >= 8, `GEMMA4_KV_LNC_SPLIT`);
   - reduce the fixed cost of the head_dim 512 kernel so that it also wins at short contexts;
   - reduce the transpose and vector work of the sliding-window kernel at 8 sequences.
 - Prefill kernel on Trn3: HF argmax gates and timings (the integration tests pass), and prompts above 8k tokens for the models other
@@ -1434,7 +1509,8 @@ python contrib/models/gemma4/test/integration/check_serving.py --url http://127.
   PyTorch decode path; the K-only read cost is why it is opt-in); validate DCP on 26B-A4B (`GEMMA4_GLOBAL_DCP_MOE=1`) on hardware;
   a segmented prefill that merges per-rank partial attention instead of all-gathering the prior (smaller transient at 56K+).
 - Prefill kernel for segmented steps with several requests (packed prefill: one prior length per request).
-- A TP=4 63k-token prefill bucket of 8192 (compiles, fails to load with `Allocation Failure`; 4096 is used).
+- A TP=4 63k-token prefill bucket of 8192 (compiles, fails to load with `Allocation Failure`; 4096 is used, with 1024 / 2048
+  remainder buckets).
 - Reserve per-graph scratch in the KV sizing, so that larger KV caches do not fail with `Allocation Failure`.
 - Re-test asynchronous scheduling with structured outputs on 0.32.
 - The plugin's head_dim 128 kernels for gemma-3-27b.
