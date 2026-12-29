@@ -161,3 +161,65 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsSp
 
 
 register_processor(Inkling2ForConditionalGeneration)
+
+
+#: The architecture name that selects ``state_mode="swa_state"`` (``--hf-overrides`` sets it, see the README).
+SWA_STATE_ARCH = "Inkling2SwaStateForCausalLM"
+
+
+class Inkling2SwaStateForCausalLM(Inkling2ForConditionalGeneration):
+    """Inkling 2 with ``state_mode="swa_state"``: the 40 sliding-window visits as sliding-window KV layers and the
+    short-convolution windows as recurrent-state pages (``RecurrentLayerSpec``), read and written in place by the
+    plugin's row kernels.
+
+    vLLM reads ``is_hybrid`` from the registered class to give the model a recurrent-state cache (served by Model
+    Runner V2), so this mode has its own architecture name; the other modes keep the base class. The state pages
+    have the attention page's size, so the platform keeps the requested ``--block-size``. Prefix caching is not
+    supported (the record is one state per request, mamba cache mode ``none``)."""
+
+    is_hybrid: ClassVar[bool] = True
+    has_inner_state: ClassVar[bool] = True
+
+    @classmethod
+    def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig | None = None, **kwargs):
+        import os
+
+        os.environ["INKLING2_STATE_MODE"] = "swa_state"
+        cfg = _current_vllm_config()
+        cache = getattr(cfg, "cache_config", None)
+        if cache is not None and getattr(cache, "enable_prefix_caching", False):
+            raise ValueError("Inkling 2 swa_state keeps one conv-state record per request; serve with "
+                             "--no-enable-prefix-caching")
+        return super().from_configs(hf_config, neuron_config, **kwargs)
+
+    @classmethod
+    def get_mamba_specs_from_config(cls, vllm_config) -> list:
+        """The per-rank state pages; the platform aligns the attention block with the largest page."""
+        from vllm.v1.kv_cache_interface import MambaAttentionBackendEnum, MambaSpec
+
+        from .config import Inkling2Config
+        from .model import DTYPE, swa_state_specs
+
+        cfg = Inkling2Config.from_hf(vllm_config.model_config.hf_config)
+        cfg.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        block = int(vllm_config.cache_config.block_size or 128)
+        return [MambaSpec(block_size=-1, shapes=s.state_shapes, dtypes=(DTYPE,),
+                          mamba_type=MambaAttentionBackendEnum.SHORT_CONV)
+                for s in swa_state_specs(cfg, block)]
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config):
+        return cls.get_mamba_specs_from_config(vllm_config)[0].shapes
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, vllm_config):
+        return cls.get_mamba_specs_from_config(vllm_config)[0].dtypes
+
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
+
+        return MambaStateCopyFuncCalculator.short_conv_state_copy_func()
+
+
+register_processor(Inkling2SwaStateForCausalLM)

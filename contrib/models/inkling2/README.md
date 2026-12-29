@@ -94,6 +94,40 @@ vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
                         "on_device_sampling_config": {"all_greedy": true}}}'
 ```
 
+### `swa_state`: sliding-window KV at decode speed (experimental)
+
+A fourth layout keeps the 40 sliding-window visits as sliding-window KV layers (as `sliding`) and stores the
+short-convolution windows as recurrent-state pages (`RecurrentLayerSpec`), read and written in place with the plugin's
+recurrent-state row kernels instead of per-layer scatters. It needs vLLM's hybrid-model interface, which vLLM reads
+from the registered class, so it has its own architecture name:
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /models/Inkling-2-Mini-bf16 --served-model-name inkling \
+  --hf-overrides '{"architectures": ["Inkling2SwaStateForCausalLM"]}' \
+  --tensor-parallel-size 8 --max-model-len 4096 --max-num-seqs 64 --max-num-batched-tokens 256 \
+  --block-size 128 --gpu-memory-utilization 0.90 --no-enable-prefix-caching --optimization-level 3 \
+  --additional-config '{"neuron_config": {"num_batched_tokens_buckets": [256], "kv_segment_size_buckets": [512],
+                        "num_seqs_buckets": [2, 4, 8, 16, 32, 64], "on_device_sampling_config": {"all_greedy": true}}}'
+```
+
+Model Runner V2 only, `--block-size 128`, no prefix caching (one state record per request). Measured on one trn2
+device (TP=8, LNC=1, fp8 experts, random 1024-token prompts, 1024 output tokens):
+
+| plugin | KV cap | KV pool | TPOT, 1 client | output tokens/s (clients) | GSM8K-100 |
+|---|---|---|---|---|---|
+| vLLM Neuron 0.32.0.1.4.0 | 0.40 | 51,732 tokens | 22.5 ms | 135.6 (8; 12 requests fit) | 0.910 |
+| with shared recurrent/attention buffers (below) | 0.30 | 271,769 tokens | 24.9 ms | 202.5 (64) | 0.900 |
+| for comparison: `hybrid` | 0.40 | 154,368 tokens | 24.6 ms | 180.4 (32) | 0.920 |
+
+On the released plugin the platform gives every attention layer that shares a pool buffer with a recurrent layer its
+own dense K/V buffer, which cuts the KV pool to a third. A plugin change that lets such a layer keep the shared
+buffer when its page equals the state page (`NeuronModelRunnerV2._attention_layers_matching_recurrent_pages`, not yet
+in a release; available on the `inkling2-swa-state-plugin` branch of `jimburtoft/vllm-neuron`) gives the larger pool.
+With it, the model writes the new K and V rows of those layers into the shared buffer with the same in-place row
+kernel (one call per buffer a decode step, `INKLING2_KV_DEFER=0` for one a layer): a torch indexed write into an
+overlapping view of the shared storage costs a whole-buffer copy (347 ms a token measured). The model detects the
+shared buffers itself and falls back to its plain K/V writes on the released plugin.
+
 ### `fp8_experts`: half the expert memory
 
 `"fp8_experts": true` in the `neuron_config` (or `INKLING2_FP8_EXPERTS=1`) stores the MoE experts as e4m3, requantized
@@ -371,6 +405,9 @@ pytest contrib/models/inkling2/test/unit/
   24-layer checkpoint with the real structure, against Hugging Face fp32: chunked prefill past the window, decode,
   batch 1 and 2, for every `state_mode`, bf16 and fp8 experts (max |logit diff| / logit range 0.012 to 0.036, argmax
   12 of 12 on every prompt). Zeroing the convolution windows makes it fail, so the state path is exercised.
+  `swa_state` on Model Runner V2: 0.0111 / 0.0112, 0.0124 / 0.0139 (batch 1 / batch 2 / 20 tokens), argmax 12 of 12;
+  dropping the state-page write fails it (0.750), and with the shared-buffer plugin dropping the K/V row writes fails
+  it too (1.09).
 - `test_tiny_e2e_mm.py` (`VLLM_NEURON_CPU_MODE=1`): images through vLLM against Hugging Face (see
   [Images](#images)), on the default runner and V2; a negative control without the merge; the multimodal checkpoint
   without an `encoder_neuron_config` serves text only on both runners.

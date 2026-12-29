@@ -25,7 +25,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.distributed.parallel_state import get_tp_group
 
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, RecurrentLayerSpec, paged_slot_indices
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
@@ -132,7 +132,16 @@ class StateLayout:
         self.block_size = block_size
         self.mode = getattr(cfg, "state_mode", "sliding")
         self.window = 2 * block_size
-        if self.mode == "sliding":
+        if self.mode == "swa_state":
+            # the record as recurrent-state pages (RecurrentLayerSpec, one page per request each, read and written in
+            # place by the plugin's row kernels) of the attention page's size, so vLLM keeps one page size and the
+            # attention block (and the sliding-window block freeing) unchanged
+            self.page = swa_state_page_elems(cfg, block_size)
+            self.n_layers = -(-self.total // self.page)
+            self.plane = self.page
+            self.head_size = cfg.head_dim
+            self.num_kv_heads = cfg.kv_heads_per_rank
+        elif self.mode == "sliding":
             # narrow sliding-window layers sharing the attention page geometry; last-token-block addressed, so the
             # runner frees blocks outside the window and prefix caching stays viable
             self.plane = cfg.kv_heads_per_rank * block_size * cfg.head_dim   # one block, one plane
@@ -158,6 +167,23 @@ class StateLayout:
 
 def state_name(j: int) -> str:
     return f"state.{j}"
+
+
+def swa_state_page_elems(cfg: Inkling2Config, block_size: int) -> int:
+    """Elements of one ``swa_state`` recurrent page: the attention page (K and V of one block)."""
+    return 2 * cfg.kv_heads_per_rank * block_size * cfg.head_dim
+
+
+def swa_state_specs(cfg: Inkling2Config, block_size: int) -> list:
+    """The ``swa_state`` conv record as ``RecurrentLayerSpec`` pages (one ``[page]`` bf16 state each)."""
+    from vllm.v1.kv_cache_interface import MambaAttentionBackendEnum
+
+    page = swa_state_page_elems(cfg, block_size)
+    kv_ch, H = cfg.kv_heads_per_rank * cfg.head_dim, cfg.hidden_size
+    total = cfg.cache_layers * ops.CONV_WINDOW * (2 * kv_ch + 2 * H)
+    return [RecurrentLayerSpec(name=state_name(j), state_shapes=((page,),), state_dtypes=(DTYPE,),
+                               state_names=("conv",), state_backend_type=MambaAttentionBackendEnum.SHORT_CONV)
+            for j in range(-(-total // page))]
 
 
 class _Group:
@@ -195,6 +221,7 @@ class PagedIO(ops.LayerIO):
         self.valid_rows = (full.slots.reshape(B, S)[:, 0] > 0) if decode else None
         self._read_state()
         self.new = {}
+        self.kv_pending = {}
 
     def group(self, name) -> _Group:
         # memoized by layer name (a dict identity would become a dynamo guard); layers of one group share one
@@ -222,6 +249,9 @@ class PagedIO(ops.LayerIO):
     def _read_state(self):
         L = self.m.state_layout
         pos0 = self.positions[:, 0]
+        if L.mode == "swa_state":
+            self.rec = self._read_recurrent()[:, :L.total]
+            return
         prev = pos0 - 1                                   # the request's last processed token
         parts = []
         for j in range(L.n_layers):
@@ -237,6 +267,40 @@ class PagedIO(ops.LayerIO):
         rec = torch.cat(parts, dim=1)[:, :L.total]
         # a request's first chunk starts from zero windows
         self.rec = rec * (pos0 > 0).to(rec.dtype).view(-1, 1)
+
+    def _recurrent_meta(self, j: int):
+        md = self._md[state_name(j)]
+        return md["recurrent_state_read_page_ids"].to(torch.int32), md["recurrent_state_cold"].to(torch.bool)
+
+    def _read_recurrent(self) -> torch.Tensor:
+        """``swa_state``: every page of every request in one row-kernel read per physical state base (a cold
+        request and a padding row read zeros)."""
+        from vllm_neuron.functional.recurrent_state import read_mamba_state_pages_grouped
+
+        m = self.m
+        pages = [None] * m.state_layout.n_layers
+        for bases, js in m.state_groups:
+            reads = []
+            for j in js:
+                ids, cold = self._recurrent_meta(j)
+                reads.append((m.state_layouts[j], ids, cold))
+            for j, (state,) in zip(js, read_mamba_state_pages_grouped(bases, tuple(reads)), strict=True):
+                pages[j] = state.reshape(self.B, -1)
+        return torch.cat(pages, dim=1)
+
+    def _write_recurrent(self, rec: torch.Tensor) -> None:
+        """``swa_state``: the record's pages in one row-kernel write per physical state base (a padding row
+        writes the null page, which the kernel drops)."""
+        from vllm_neuron.functional.recurrent_state import write_mamba_state_pages_grouped
+
+        m, L = self.m, self.m.state_layout
+        for bases, js in m.state_groups:
+            updates = []
+            for j in js:
+                ids = self._md[state_name(j)]["recurrent_state_write_page_ids"].to(torch.int32)
+                chunk = rec[:, j * L.page:(j + 1) * L.page].to(DTYPE).contiguous()
+                updates.append((m.state_layouts[j], ids, (chunk,)))
+            write_mamba_state_pages_grouped(bases, tuple(updates))
 
     def window(self, c, slot):
         L = self.m.state_layout
@@ -256,6 +320,10 @@ class PagedIO(ops.LayerIO):
         parts = [self.new[(c, s)].reshape(self.B, -1) for c in range(self.m.config.cache_layers) for s in range(4)]
         rec = torch.cat(parts, dim=1)
         rec = torch.cat([rec, rec.new_zeros(self.B, L.n_layers * L.page - L.total)], dim=1)
+        if L.mode == "swa_state":
+            self._write_pending_kv()
+            self._write_recurrent(rec)
+            return
         last = self.positions[:, 0] + (self.valid - 1 if not isinstance(self.valid, int) else self.valid - 1)
         for j in range(L.n_layers):
             kc, vc = self.m.state_cache[j]
@@ -275,10 +343,12 @@ class PagedIO(ops.LayerIO):
         g = self.group(cache_name(c))
         n, hkv, block, d = self.m.kv_dims[c]
         blk, pos = paged_slot_indices(g.slots, block, n)
+        if self.m.kv_carrier[c] is not None:
+            return self._kv_carrier(c, g, k, v, window, blk, pos)
         kc, vc = self.m.kv_cache[c]
         kc[blk, :, pos] = k.permute(0, 2, 1, 3).reshape(-1, hkv, d).to(kc.dtype)
         vc[blk, :, pos] = v.permute(0, 2, 1, 3).reshape(-1, hkv, d).to(vc.dtype)
-        if window is None or g.trimmed or self.m.config.state_mode != "sliding":
+        if window is None or g.trimmed or self.m.config.state_mode not in ("sliding", "swa_state"):
             # a global layer reads its whole table; a sliding layer's decode table is already trimmed to its window;
             # in wide/hybrid mode every attention layer is full-attention, so there is no window to apply
             blocks, first = g.table, g.offset
@@ -299,6 +369,70 @@ class PagedIO(ops.LayerIO):
             v_ctx = v_ctx.view(self.B, nr, hkv, block, d).permute(0, 2, 1, 3, 4).reshape(self.B, hkv, nr * block, d).to(v.dtype)
         kv_pos = first.view(-1, 1) + torch.arange(nr * block, device=k.device).view(1, -1)
         return k_ctx, v_ctx, kv_pos
+
+    def _kv_carrier(self, c, g, k, v, window, blk, pos):
+        """``swa_state`` attention layer that shares its buffer with recurrent state pages: the new K and V rows go
+        into the state carrier (the exact base object the state row kernels use) with the plugin's in-place row
+        kernel, one ``head_dim``-element row per token, plane and KV head; the context is read with ``index_select``
+        on a block-major view of the same carrier. No torch indexed write touches a view of the shared storage, so
+        the graph sees one mutated input per buffer and no whole-buffer copy."""
+        from vllm_neuron.functional.recurrent_state import write_cache_rows
+
+        carrier, off = self.m.kv_carrier[c]
+        n, hkv, block, d = self.m.kv_dims[c]
+        page = hkv * block * d
+        dev = k.device
+        T = g.slots.shape[0]
+        # int32 row arithmetic without division (a carrier has far fewer than 2^31 rows; int64 index math here
+        # failed neuronx-cc's int64 legalization, NCC_ESFH001): row = off/d + blk*2*hkv*block + plane*hkv*block
+        # + head*block + pos
+        i32 = torch.int32
+        ok = (g.slots >= 0) & (g.slots < n * block)                # padding tokens: skipped by the kernel
+        first = blk.to(i32) * (2 * hkv * block) + pos.to(i32) + off // d                          # [T], K plane
+        plane = (torch.arange(2, dtype=i32, device=dev) * (hkv * block)).view(1, 2, 1)
+        head = (torch.arange(hkv, dtype=i32, device=dev) * block).view(1, 1, hkv)
+        idx = first.view(T, 1, 1) + plane + head                                                  # [T, 2, hkv]
+        idx = torch.where(ok.view(T, 1, 1), idx, torch.full_like(idx, -1))
+        rows = torch.stack([k.permute(0, 2, 1, 3).reshape(T, hkv, d), v.permute(0, 2, 1, 3).reshape(T, hkv, d)],
+                           dim=1).to(carrier.dtype)                                                 # [T, 2, hkv, d]
+        defer = self.S == 1 and self.m.kv_defer
+        if defer:
+            # decode: every layer's rows of one physical base go in ONE row-kernel call in publish() (a kernel call
+            # a cache layer costs ~0.5 ms at one row); this step's token is put into the context below instead
+            idxs, rws = self.kv_pending.setdefault(id(carrier), (carrier, [], []))[1:]
+            idxs.append(idx.reshape(-1))
+            rws.append(rows.reshape(-1, d))
+        else:
+            write_cache_rows(carrier, idx.reshape(-1), rows.reshape(-1, d), width=d)
+        if window is None or g.trimmed:
+            blocks, first_pos = g.table, g.offset
+        else:
+            blocks, first_pos = ops.window_blocks(g.table, self.positions[:, 0], self.S, window, block)
+        nr = blocks.shape[1]
+        full = carrier.view(-1)[off:off + n * 2 * page].view(n, 2, hkv, block, d)
+        kv_ctx = full.index_select(0, blocks.reshape(-1))
+        k_ctx, v_ctx = kv_ctx[:, 0], kv_ctx[:, 1]
+        if hkv == 1:
+            k_ctx = k_ctx.reshape(self.B, nr * block, d).unsqueeze(1).to(k.dtype)
+            v_ctx = v_ctx.reshape(self.B, nr * block, d).unsqueeze(1).to(v.dtype)
+        else:
+            k_ctx = k_ctx.view(self.B, nr, hkv, block, d).permute(0, 2, 1, 3, 4).reshape(self.B, hkv, nr * block, d).to(k.dtype)
+            v_ctx = v_ctx.view(self.B, nr, hkv, block, d).permute(0, 2, 1, 3, 4).reshape(self.B, hkv, nr * block, d).to(v.dtype)
+        kv_pos = first_pos.view(-1, 1) + torch.arange(nr * block, device=dev).view(1, -1)
+        if defer:
+            # the cache does not hold this step's token yet: take it from k, v (rounded to the cache dtype, as read)
+            here = (kv_pos == self.positions[:, :1]).view(self.B, 1, nr * block, 1)
+            k_ctx = torch.where(here, k.to(carrier.dtype).to(k.dtype), k_ctx)
+            v_ctx = torch.where(here, v.to(carrier.dtype).to(v.dtype), v_ctx)
+        return k_ctx, v_ctx, kv_pos
+
+    def _write_pending_kv(self) -> None:
+        """Decode: the deferred K/V rows of every attention layer, one row-kernel call per physical base."""
+        from vllm_neuron.functional.recurrent_state import write_cache_rows
+
+        for carrier, idxs, rws in self.kv_pending.values():
+            write_cache_rows(carrier, torch.cat(idxs), torch.cat(rws), width=rws[0].shape[1])
+        self.kv_pending = {}
 
     def moe_decode(self, x, idx, w, gate_up, down, gu_scale=None, dn_scale=None):
         """The decode MoE: the NKI kernel (kernels/moe_decode_hw.py) unless INKLING2_NKI_MOE=0, else torch. With
@@ -406,6 +540,11 @@ class Inkling2ForCausalLM(nn.Module):
         self._expert_formats = {}
         self.state_layout = None
         self.state_cache = None
+        self.kv_full = None
+        self.kv_carrier = None
+        # swa_state shared-buffer decode: the K/V rows of all layers in one row-kernel call per buffer at the end of
+        # the step (INKLING2_KV_DEFER=0: one call a layer)
+        self.kv_defer = os.environ.get("INKLING2_KV_DEFER", "1") != "0"
         self.block_size = None
         self._capture_block_size()
 
@@ -422,8 +561,8 @@ class Inkling2ForCausalLM(nn.Module):
         mode = os.environ.get("INKLING2_STATE_MODE")
         if mode is None:
             mode = getattr(neuron_config, "state_mode", None) or getattr(cfg, "state_mode", "sliding")
-        if mode not in ("sliding", "wide", "hybrid"):
-            raise ValueError(f"INKLING2_STATE_MODE must be sliding|wide|hybrid, got {mode!r}")
+        if mode not in ("sliding", "wide", "hybrid", "swa_state"):
+            raise ValueError(f"INKLING2_STATE_MODE must be sliding|wide|hybrid|swa_state, got {mode!r}")
         cfg.state_mode = mode
         fp8 = os.environ.get("INKLING2_FP8_EXPERTS")
         if fp8 is not None:
@@ -471,12 +610,14 @@ class Inkling2ForCausalLM(nn.Module):
             raise RuntimeError("the Inkling 2 model was built outside a vLLM engine config")
         self.state_layout = L = StateLayout(c, self.block_size)
         akw = dict(num_kv_heads=c.kv_heads_per_rank, head_size=c.head_dim, dtype=DTYPE)
-        sliding_attn = L.mode == "sliding"
+        sliding_attn = L.mode in ("sliding", "swa_state")
         layers = [LayerSpec(name=cache_name(i),
                             sliding_window_size=(None if (c.cache_is_full(i) or not sliding_attn) else c.window),
                             **akw)
                   for i in range(c.cache_layers)]
-        if L.mode == "sliding":
+        if L.mode == "swa_state":
+            layers += swa_state_specs(c, self.block_size)
+        elif L.mode == "sliding":
             layers += [LayerSpec(name=state_name(j), sliding_window_size=L.window, **akw) for j in range(L.n_layers)]
         else:
             # one wide full-attention state layer (num_kv_heads 1, large head_size holds the whole record)
@@ -487,11 +628,29 @@ class Inkling2ForCausalLM(nn.Module):
     def bind_kv_cache(self, kv_caches: dict) -> None:
         if self.state_layout is None:
             self.get_kv_spec()
-        self.kv_cache, self.kv_dims = [], []
+        self.kv_cache, self.kv_dims, self.kv_full = [], [], []
         for i in range(self.config.cache_layers):
             k, v = kv_caches[cache_name(i)]
             self.kv_cache.append((k, v))
+            # a block-major K/V view (the plugin's layout for an attention layer that shares its buffer with
+            # recurrent pages): K block b and V block b are adjacent, so (blocks, 2, ...) is a plain view of the base
+            n_, hkv_, blk_, d_ = k.shape
+            page = hkv_ * blk_ * d_
+            full = None
+            if (not k.is_contiguous() and k.stride(0) == 2 * page and v.stride(0) == 2 * page
+                    and v.storage_offset() - k.storage_offset() == page and k[0].is_contiguous()):
+                root = k
+                while root._base is not None and root._base.dtype == k.dtype:
+                    root = root._base
+                if root.is_contiguous():
+                    full = root.view(-1)[k.storage_offset() - root.storage_offset():][:n_ * 2 * page].view(
+                        n_, 2, hkv_, blk_, d_)
+            self.kv_full.append(full)
             self.kv_dims.append(tuple(int(x) for x in k.shape))     # (n_blocks, hkv, block, head_dim)
+        self.kv_carrier = [None] * len(self.kv_full)
+        if self.state_layout.mode == "swa_state":
+            self._bind_recurrent_state(kv_caches)
+            return
         # state layers keep their [N, 1, block, d] views (the conv record is written with index_copy_, off the
         # decode-attention critical path)
         self.state_cache = [(kv_caches[state_name(j)][0], kv_caches[state_name(j)][1])
@@ -499,6 +658,44 @@ class Inkling2ForCausalLM(nn.Module):
         k0 = self.state_cache[0][0]
         if k0[0].numel() != self.state_layout.plane:
             raise ValueError(f"state cache block {tuple(k0.shape[1:])}, expected {self.state_layout.plane} elements")
+
+    def _bind_recurrent_state(self, kv_caches: dict) -> None:
+        """``swa_state``: one row-kernel layout per state page; pages that share a physical base are read and written
+        with one call (``state_groups``)."""
+        from vllm_neuron.functional.recurrent_state import prepare_mamba_state_cache_access, prewarm_mamba_state_access
+
+        L = self.state_layout
+        self.state_layouts, groups, self.state_groups = [], {}, []
+        for j in range(L.n_layers):
+            views = kv_caches[state_name(j)]
+            if len(views) != 1 or tuple(views[0].shape[1:]) != (L.page,) or views[0].dtype != DTYPE:
+                raise ValueError(f"state page {j}: {[tuple(v.shape) for v in views]}, expected one [N, {L.page}] "
+                                 f"{DTYPE} view")
+            bases, layout = prepare_mamba_state_cache_access(views)
+            self.state_layouts.append(layout)
+            key = tuple((b.device, b.untyped_storage()._cdata) for b in bases)
+            if key not in groups:
+                groups[key] = len(self.state_groups)
+                self.state_groups.append((tuple(bases), []))
+            self.state_groups[groups[key]][1].append(j)
+        # attention layers that share a state base (block-major K/V): read and write them through the carrier
+        carriers = {(b.device, b.untyped_storage()._cdata): b for bases, _ in self.state_groups for b in bases}
+        self.kv_carrier = []
+        for full in self.kv_full:
+            car = None if full is None else carriers.get((full.device, full.untyped_storage()._cdata))
+            if car is not None and car.dtype == full.dtype and car.is_contiguous():
+                # the base object itself (a view made here would be a second graph input on the same storage)
+                car = (car, full.storage_offset() - car.storage_offset())
+            else:
+                car = None
+            self.kv_carrier.append(car)
+        # build the head_dim-wide row kernels (PagedIO._kv_carrier) before the graph is traced
+        d = self.config.head_dim
+        for car in {id(cv[0]): cv[0] for cv in self.kv_carrier if cv is not None}.values():
+            prewarm_mamba_state_access([car], ((0, car.dtype, (car.numel() // d, d), (d, 1), 0),))
+        logger.info("Inkling 2 swa_state: %d conv-state pages of %d elements in %d physical bases; %d attention "
+                    "layers through a state carrier", L.n_layers, L.page, len(self.state_groups),
+                    sum(c is not None for c in self.kv_carrier))
 
     # -- forward --
 

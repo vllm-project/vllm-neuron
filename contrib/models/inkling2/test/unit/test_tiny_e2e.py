@@ -106,3 +106,90 @@ def test_tiny_greedy_matches_hf(ckpt, lens, state_mode, fp8):
         print(f"len {len(p)}: max |logit diff| / range = {err:.4f}, argmax "
               f"{sum(int(a == b) for a, b in zip(toks, lg.argmax(-1).tolist()))}/{len(toks)}", file=sys.stderr)
     assert max(worst) < 0.08, worst
+
+
+@pytest.mark.parametrize("lens", [(150,), (150, 90), (20,)], ids=["batch1", "batch2", "short20"])
+def test_tiny_swa_state_matches_hf(ckpt, lens):
+    """``state_mode="swa_state"`` (the ``Inkling2SwaStateForCausalLM`` architecture: sliding-window KV layers and the
+    conv windows as recurrent-state pages) on Model Runner V2, against HF fp32."""
+    from vllm import LLM, SamplingParams
+
+    path, ref = ckpt
+    prompts = [_prompt(n, n) for n in lens]
+    env = dict(_ENV, INKLING2_FP8_EXPERTS="0", VLLM_USE_V2_MODEL_RUNNER="1")
+    env.pop("INKLING2_STATE_MODE", None)
+    with _env(env):
+        import inkling2_neuron
+        inkling2_neuron.register()
+        llm = LLM(model=path, dtype="bfloat16", max_num_seqs=len(lens), max_model_len=MAX_MODEL_LEN,
+                  max_num_batched_tokens=CHUNK, tensor_parallel_size=TP, enable_prefix_caching=False,
+                  skip_tokenizer_init=True, block_size=BLOCK, num_gpu_blocks_override=512, max_logprobs=-1,
+                  logprobs_mode="raw_logits", async_scheduling=False,
+                  hf_overrides={"architectures": ["Inkling2SwaStateForCausalLM"]},
+                  additional_config={"logical_nc_config": 1, "neuron_config": {
+                      "num_batched_tokens_buckets": [CHUNK], "kv_segment_size_buckets": [512],
+                      "num_seqs_buckets": [len(lens)], "on_device_sampling_config": {"all_greedy": True}}})
+        try:
+            outs = llm.generate([{"prompt_token_ids": p} for p in prompts],
+                                SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True,
+                                               logprobs=LOGPROBS))
+        finally:
+            llm.llm_engine.engine_core.shutdown()
+    worst = []
+    for p, o in zip(prompts, outs):
+        toks = list(o.outputs[0].token_ids)
+        with torch.no_grad():
+            lg = ref(torch.tensor([p + toks])).logits[0, len(p) - 1:len(p) - 1 + len(toks)].float()
+        errs = []
+        for s, step in enumerate(o.outputs[0].logprobs):
+            ids_ = torch.tensor(list(step))
+            got = torch.tensor([step[i].logprob for i in ids_.tolist()])
+            errs.append((got - lg[s, ids_]).abs().max().item())
+        err = max(errs) / lg.abs().max().item()
+        worst.append(err)
+        print(f"swa_state len {len(p)}: max |logit diff| / range = {err:.4f}, argmax "
+              f"{sum(int(a == b) for a, b in zip(toks, lg.argmax(-1).tolist()))}/{len(toks)}", file=sys.stderr)
+    assert max(worst) < 0.08, worst
+
+
+def test_tiny_swa_state_negative_control(ckpt, monkeypatch):
+    """Dropping the recurrent-state write (every chunk then starts from zero conv windows) must fail the comparison,
+    so the test above sees the state pages."""
+    from inkling2_neuron import model as Mod
+
+    monkeypatch.setattr(Mod.PagedIO, "_write_recurrent", lambda self, rec: None)
+    with pytest.raises(AssertionError):
+        test_tiny_swa_state_matches_hf(ckpt, (150,))
+
+
+def _write_rows_without_kv(base, row_index, rows, *, width):
+    # the shared-buffer K/V rows are head_dim (128) wide; the state pages use wider rows
+    if width == TC.TEXT["head_dim"]:
+        return None
+    return _WRITE_CACHE_ROWS(base, row_index, rows, width=width)
+
+
+def _plugin_shares_state_buffers() -> bool:
+    """The plugin lets an attention layer keep a buffer it shares with recurrent pages (a vLLM Neuron change that
+    is not in 0.32.0.1.4.0); without it every attention layer has its own dense K/V buffer."""
+    from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
+
+    return hasattr(NeuronModelRunnerV2, "_attention_layers_matching_recurrent_pages")
+
+
+@pytest.mark.skipif(not _plugin_shares_state_buffers(), reason="needs the plugin's shared recurrent/attention buffers")
+def test_tiny_swa_state_kv_write_negative_control(ckpt, monkeypatch):
+    """Dropping the K/V row writes into the shared state carrier (``PagedIO._kv_carrier``) must fail the comparison,
+    so the test above runs that write path."""
+    global _WRITE_CACHE_ROWS
+    import vllm_neuron.functional.recurrent_state as R
+
+    _WRITE_CACHE_ROWS = R.write_cache_rows
+    monkeypatch.setattr(R, "write_cache_rows", _write_rows_without_kv)
+    with pytest.raises(AssertionError):
+        test_tiny_swa_state_matches_hf(ckpt, (150,))
+
+
+_WRITE_CACHE_ROWS = None
+
+
