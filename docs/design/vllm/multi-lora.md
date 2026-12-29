@@ -64,9 +64,9 @@ arguments, as vLLM on GPU does. No LoRA key is in `neuron_config`.
    support. It collects all problems into one `ValueError`: decode-context
    parallelism, attention or MLP data parallelism, speculative decoding,
    jump-forward decoding, and pooling models.
-3. The model factory checks its own limits. The Llama factory rejects a
-   quantized model, a model dtype other than bfloat16, and a LoRA dtype other
-   than bfloat16.
+3. The model factory checks its own limits. The Llama and Qwen3 factories
+   reject a quantized model, a model dtype other than bfloat16, and a LoRA
+   dtype other than bfloat16.
 4. `build_lora_model_config` runs on the built model, before the weight load.
    It calls `check_model_supports_lora`, which requires vLLM's `SupportsLoRA`
    and the Neuron method `get_lora_layout()`. Then it resolves
@@ -77,9 +77,9 @@ arguments, as vLLM on GPU does. No LoRA key is in `neuron_config`.
    moves to the device.
 
 `get_lora_layout()` lists the base weights whose kernels apply LoRA. For
-Llama, these are `qkv_proj_weight`, `o_proj_weight`, `gate_proj_weight`,
-`up_proj_weight`, and `down_proj_weight`. The framework derives the rest of the
-LoRA plan from the model:
+Llama and Qwen3, these are `qkv_proj_weight`, `o_proj_weight`,
+`gate_proj_weight`, `up_proj_weight`, and `down_proj_weight`. The framework
+derives the rest of the LoRA plan from the model:
 
 - The weight loader of each base weight gives the tensor-parallel split.
 - `packed_modules_mapping` gives the PEFT projection names of a fused weight,
@@ -226,6 +226,12 @@ LoRA contribution run in the same kernel call.
   kernel gets `lora_shared_adapter=True`, because all tokens use one adapter.
   The `o_proj` LoRA runs in PyTorch: it selects the `A` and `B` of the slot
   once and does two dense matrix multiplications.
+- **Prefill with QK-norm (Qwen3):** The prefill QKV kernel rejects LoRA with a
+  fused QK-norm, because it would add the LoRA delta after the norm. With LoRA
+  weights, Qwen3 calls the kernel for the projection and the LoRA delta only,
+  and runs the pre-RoPE QK-norm and the RoPE in PyTorch. The decode attention
+  block adds the delta before its QK-norm, so Qwen3 decode keeps the fused
+  kernel.
 
 Above 128 tokens, the decode attention block computes the LoRA in blocks of
 128 tokens. Thus multi-LoRA sets no limit on the number of sequences in one

@@ -1355,7 +1355,8 @@ own model, see
 
 ### Supported models
 
-Multi-LoRA supports BF16 Llama models (`LlamaForCausalLM`). To add LoRA to
+Multi-LoRA supports BF16 Llama models (`LlamaForCausalLM`) and BF16 dense
+Qwen3 models (`Qwen3ForCausalLM`). To add LoRA to
 your own model, see
 [Add LoRA to a custom model](../model-dev/onboarding-models.md#1g-optional-add-lora-to-a-custom-model).
 
@@ -1363,7 +1364,8 @@ your own model, see
 |---|---|---|---|
 | Llama 3.1 8B (BF16) | ✅ | Trn2: TP 8, 16, and 32. Trn3: TP 8. | Accuracy, mixed-adapter batches, eviction, and performance. |
 | Llama 3.1 70B (BF16) | ✅ | Trn2: TP 64 at LNC 2. | Set `logical_nc_config` to 2. See [Multi-LoRA fails to compile at LNC 1 on 70B models](#multi-lora-fails-to-compile-at-lnc-1-on-70b-models). |
-| Other in-tree models, for example Qwen2, Qwen3, GPT-OSS, and Qwen3-VL | ❌ | | They do not declare `SupportsLoRA`. Startup fails. |
+| Qwen3 dense (BF16) | ✅ | Not yet. | Same LoRA modules and limits as Llama. The MXFP8 Qwen3 model is not supported. |
+| Other in-tree models, for example Qwen2, GPT-OSS, and Qwen3-VL | ❌ | | They do not declare `SupportsLoRA`. Startup fails. |
 | MoE expert weights, and quantized or packed (MX) base weights | ❌ | | Not supported on in-tree or custom models. |
 
 ### Enable multi-LoRA

@@ -124,8 +124,8 @@ vLLM Neuron reads the vLLM LoRA arguments. None of them is nested under
 | `--max-loras` | int | 1 | Number of adapter slots in HBM, not including slot 0 (the base model). Also the largest number of different adapters in one step. |
 | `--max-lora-rank` | int | 16 | Rank of the adapter slot tensors. Must be equal to or larger than the rank of each adapter. Accepted values: 1, 8, 16, 32, 64, 128, 256, 320, 512. |
 | `--lora-modules` | `name=path` list | -- | Adapters to register at startup. `path` is a local adapter directory or a Hugging Face Hub repo ID. |
-| `--lora-target-modules` | list[str] | all LoRA modules | LoRA modules that get LoRA weights. For Llama: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`. One projection of a packed module selects all of its projections. |
-| `--lora-dtype` | str | auto | Dtype of the LoRA weights. Llama accepts `auto` and `bfloat16`. |
+| `--lora-target-modules` | list[str] | all LoRA modules | LoRA modules that get LoRA weights. For Llama and Qwen3: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`. One projection of a packed module selects all of its projections. |
+| `--lora-dtype` | str | auto | Dtype of the LoRA weights. Llama and Qwen3 accept `auto` and `bfloat16`. |
 
 ```bash
 vllm serve meta-llama/Llama-3.1-8B \
