@@ -296,6 +296,11 @@ images sharing blocks).
   queues. With the batched relative-bias gather and the grouped MoE it measured 28.6 -> 24.6 ms a token at one client
   and 140.7 -> 180.5 output tokens/s at 32 clients (the torch core's per-row relative-bias gather was the largest
   remaining cost at 32 rows).
+  By default the kernel also computes the relative bias itself (`INKLING2_ATTN_RELFOLD=1`; `=0` for the bias-table
+  form): it takes the clipped relative states `[B, hq, 16]` and a flipped, zero-padded copy of `r_proj` built once
+  at load time, and per row runs one `[16, L]` offset DMA and one small matmul instead of the torch `r @ r_proj`, the
+  `[B, hq, E + 2L]` table and its DMA. Measured on one trn2 device (hybrid, 1024/1024): 24.6 -> 20.9 ms a token at
+  one client (device step 24.61 -> 20.92 ms), device step at 32 rows 139.3 -> 136.5 ms, GSM8K-100 0.92 (unchanged).
 - `src/kernels/moe_prefill_grouped.py` (experimental, off; `INKLING2_NKI_MOE_PREFILL=1`): the prefill MoE grouped by
   expert (each expert over its routed tokens in tiles of 32, a gather and a scatter-add); see Limitations.
 
