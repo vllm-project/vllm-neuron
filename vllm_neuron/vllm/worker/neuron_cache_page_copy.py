@@ -283,6 +283,31 @@ class NeuronCachePageCopy(torch.nn.Module):
         rows.index_copy_(0, rows_of(destination_ids), source_pages)
 
 
+def cache_storage_key(tensor: torch.Tensor) -> int:
+    """Return a number that identifies the storage allocation of a cache tensor.
+
+    In CPU compile mode the cache is on the meta device. A meta storage has no
+    memory, so its ``data_ptr()`` is 0 and does not identify it. Use the
+    identity of the storage object there. All views of one storage share it.
+
+    Args:
+        tensor: A cache tensor or a view of one.
+
+    Returns:
+        The storage address, or the storage identity on the meta device. Keys
+        are valid only while the storage exists.
+
+    Example:
+        >>> a, b = (torch.empty(8, device="meta") for _ in range(2))
+        >>> cache_storage_key(a) == cache_storage_key(b)
+        False
+        >>> cache_storage_key(a) == cache_storage_key(a[4:])
+        True
+    """
+    storage = tensor.untyped_storage()
+    return storage._cdata if storage.device.type == "meta" else storage.data_ptr()
+
+
 def attention_cache_carrier(cache: torch.Tensor) -> torch.Tensor:
     """Return the existing contiguous typed base of an attention cache view.
 
