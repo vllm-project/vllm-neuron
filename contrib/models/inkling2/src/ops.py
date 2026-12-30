@@ -356,9 +356,17 @@ def attention(p: dict, cfg, full: bool, xq, xk, xv, c: int, io: LayerIO):
     v = rms(v_c.view(B, S, hkv, d), cfg.eps).to(xq.dtype).transpose(1, 2)
     k_ctx, v_ctx, kv_pos = io.kv(c, k, v, None if full else cfg.window)
     r = head_clip(r_lin.reshape(B * S, hq, cfg.d_rel), p["r_scale"], cfg.rel_clip, tau, xq.dtype)
-    rel = (r @ p["r_proj"]).view(B, S, hq, -1).transpose(1, 2)                  # [B, hq, S, extent]
     sink = sink_lin.transpose(1, 2)                                          # [B, hq, S]
     kernel = getattr(io, "attn_decode", None) if S == 1 and hkv == 1 else None   # an NKI decode core, if any
+    # the decode core with the relative-bias projection inside it (needs the caller's flipped, padded r_proj)
+    fold = getattr(io, "attn_decode_relfold", None) if kernel is not None and "r_tab" in p else None
+    if fold is not None:
+        o = fold(q.reshape(B, hq, d), k_ctx.reshape(B, -1, d), v_ctx.reshape(B, -1, d), r.view(B, hq, cfg.d_rel),
+                 p["r_tab"], cfg.rel_extent, sink.reshape(B, hq), pos[:, 0], kv_pos[:, 0],
+                 None if full else cfg.window).reshape(B, S, hq * d)
+        o = (o.float() * torch.sigmoid(gate_lin.float())).to(xq.dtype)
+        return io.all_reduce((o @ p["wo"]).float()).to(xq.dtype)
+    rel = (r @ p["r_proj"]).view(B, S, hq, -1).transpose(1, 2)                  # [B, hq, S, extent]
     if kernel is not None:
         o = kernel(q.reshape(B, hq, d), k_ctx.reshape(B, -1, d), v_ctx.reshape(B, -1, d), rel.reshape(B, hq, -1),
                    sink.reshape(B, hq), pos[:, 0], kv_pos[:, 0], None if full else cfg.window).reshape(B, S, hq * d)

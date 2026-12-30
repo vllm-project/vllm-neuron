@@ -485,6 +485,15 @@ class PagedIO(ops.LayerIO):
         from .kernels import attn_decode as K4
         return lambda *a: K4.attn_decode(_nki, *a)
 
+    @property
+    def attn_decode_relfold(self):
+        """The decode attention core with the relative-bias projection folded in (INKLING2_ATTN_RELFOLD, default
+        on with the attention kernel): the layer's ``r_tab`` must have been built at load time."""
+        if not (self.m.attn_kernel and self.m.attn_relfold):
+            return None
+        from .kernels import attn_decode as K4
+        return lambda *a: K4.attn_decode_relfold(_nki, *a)
+
     def all_reduce(self, x):
         tp = self.m.tp_group
         return tp.all_reduce(x) if tp.world_size > 1 else x
@@ -529,6 +538,9 @@ class Inkling2ForCausalLM(nn.Module):
         # CPU mode without the NKI simulator runs no NKI kernel, so the new kernels default off there
         on_cpu = os.environ.get("VLLM_NEURON_CPU_MODE") == "1" and os.environ.get("NKI_SIMULATOR") != "1"
         self.attn_kernel = os.environ.get("INKLING2_NKI_ATTN", "0" if on_cpu else "1") != "0"
+        # the decode attention kernel computes the relative bias itself from the clipped relative states and a
+        # flipped, padded r_proj (kernels/attn_decode.py inkling2_attn_decode_relfold); =0 for the bias-table kernel
+        self.attn_relfold = os.environ.get("INKLING2_ATTN_RELFOLD", "1") != "0"
         self.moe_prefill_kernel = os.environ.get("INKLING2_NKI_MOE_PREFILL") == "1"
         # decode buckets above 2 rows: the kernel in 2-row chunks. Default: on with fp8 experts, off with bf16.
         chunk = os.environ.get("INKLING2_NKI_MOE_CHUNK")
@@ -595,6 +607,19 @@ class Inkling2ForCausalLM(nn.Module):
             self.block_size = int(get_current_vllm_config().cache_config.block_size)
         except Exception:  # noqa: BLE001 (no engine config, e.g. host tests)
             pass
+
+    def _relfold_pad(self) -> int:
+        """Zero columns each side of the relfold kernel's ``r_tab``: at least the longest context a decode reads
+        (the block table's width in keys, ``ceil(max_model_len / block) * block``) plus two blocks of margin. A
+        longer context falls back to the bias-table kernel (``attn_decode_relfold``)."""
+        try:
+            from vllm.config import get_current_vllm_config
+
+            n = int(get_current_vllm_config().model_config.max_model_len)
+        except Exception:  # noqa: BLE001
+            n = 4096
+        block = self.block_size or 128
+        return (-(-n // block) + 2) * block
 
     def get_kv_spec(self) -> KVSpec:
         """The attention KV layers and the conv-window state layer(s), by ``state_mode``:
@@ -872,6 +897,13 @@ class Inkling2ForCausalLM(nn.Module):
         for lay in self.layers:
             f = ops.fuse_projections({n: t for n, t in lay.named_parameters()})
             lay.fused = {k: f[k] for k in ("w_qside", "qside_sizes", "w_kv", "gate_qkv", "kv_conv") if k in f}
+        if self.attn_kernel and self.attn_relfold and self.config.kv_heads_per_rank == 1:
+            # the relfold decode kernel's r_proj, flipped and zero-padded by the longest context a decode reads
+            from .kernels import attn_decode as K4
+            pad = self._relfold_pad()
+            for lay in self.layers:
+                lay.fused["r_tab"] = K4.rel_table(lay.r_proj, pad)
+            logger.info("Inkling 2: relative-bias projection in the decode attention kernel (r_tab pad %d)", pad)
         # built here: the runner constructs the module on the meta device
         c = self.config
         mask = torch.zeros(c.lm_rows_per_rank, dtype=F32)

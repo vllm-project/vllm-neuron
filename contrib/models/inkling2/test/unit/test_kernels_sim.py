@@ -101,6 +101,72 @@ def test_attn_decode_matches_core(L, window, q_pos, kv0):
     assert (out - ref).abs().max() <= 1e-2 * ref.abs().max()
 
 
+def _relfold_case(B, L, window, q_pos, kv0, seed, pad=None):
+    g = torch.Generator().manual_seed(seed)
+    hq, d, d_rel, ext = 3, 128, 16, 1024
+    q = (torch.randn(B, hq, d, generator=g) * 0.3).bfloat16()
+    k = (torch.randn(B, L, d, generator=g) * 0.3).bfloat16()
+    v = torch.randn(B, L, d, generator=g).bfloat16()
+    r = (torch.randn(B, hq, d_rel, generator=g) * 0.5).bfloat16()
+    r_proj = (torch.randn(d_rel, ext, generator=g) * 0.5).bfloat16()
+    sink = torch.randn(B, hq, generator=g)
+    qp, ks = torch.tensor(q_pos), torch.tensor(kv0)
+    kv_pos = ks.view(-1, 1) + torch.arange(L).view(1, -1)
+    rel = r @ r_proj                                                  # [B, hq, E] bf16, as ops.attention
+    ref = ops.attention_core(q.unsqueeze(2), k.unsqueeze(1), v.unsqueeze(1), rel.unsqueeze(2), sink.unsqueeze(-1),
+                             qp.view(-1, 1), kv_pos, window, ext).squeeze(2).float()
+    # the fp32 bias (no bf16 rounding of r @ r_proj): what the folded kernel computes
+    ref32 = ops.attention_core(q.unsqueeze(2), k.unsqueeze(1), v.unsqueeze(1),
+                               (r.float() @ r_proj.float()).unsqueeze(2), sink.unsqueeze(-1), qp.view(-1, 1), kv_pos,
+                               window, ext).squeeze(2).float()
+    pad = L if pad is None else pad
+    rtab = K4.rel_table(r_proj, pad)
+    start, bounds = K4.prepare_fold(qp, ks, L, window, ext, pad)
+    out = torch.as_tensor(nki.simulate(K4.inkling2_attn_decode_relfold)(
+        q, k, v, r, rtab, start, bounds.contiguous(), sink.float())).float()
+    # the table kernel on the same inputs (the path this one replaces)
+    relp, st0, b0 = K4.prepare(rel, qp, ks, L, window)
+    old = torch.as_tensor(nki.simulate(K4.inkling2_attn_decode)(q, k, v, relp, st0, b0, sink.float())).float()
+    return out, ref, ref32, old
+
+
+# q positions near 0, near the extent (1024) and past it; windowed (sliding) and full layers
+@pytest.mark.parametrize("B,L,window,q_pos,kv0", [
+    (1, 256, None, [3], [0]),
+    (1, 256, 1024, [250], [0]),
+    (2, 1024, None, [1023, 5], [0, 0]),
+    (2, 1024, 1024, [1030, 1500], [256, 512]),
+    (4, 1024, None, [0, 1, 700, 1023], [0, 0, 0, 0]),
+    (1, 2048, None, [2047], [0]),
+    (2, 2048, None, [1100, 2000], [0, 0]),
+    (4, 2048, 1024, [1024, 3000, 1500, 2047], [0, 1024, 256, 0]),
+    (4, 2048, None, [1022, 1023, 1024, 1025], [0, 0, 0, 0]),
+])
+def test_attn_decode_relfold_matches_core(B, L, window, q_pos, kv0):
+    out, ref, ref32, old = _relfold_case(B, L, window, q_pos, kv0, seed=7 + B + L)
+    d, rr = _err(out, ref)
+    d32, r32 = _err(out, ref32)
+    do, ro = _err(old, ref)
+    dk = (out - old).abs().max().item()
+    print(f"relfold B={B} L={L} win={window} q={q_pos}: vs core {d:.3e} (rel {rr:.3e}); vs fp32-bias core "
+          f"{d32:.3e} (rel {r32:.3e}); table kernel vs core {do:.3e} (rel {ro:.3e}); vs table kernel {dk:.3e}")
+    # the same bf16 bias as the table kernel: equal to it up to an output rounding, and as close to the core
+    assert dk <= 4e-3 * old.abs().max().item()
+    assert rr <= max(1.5e-2, 1.1 * ro) and r32 <= 1.5e-2
+
+
+def test_attn_decode_relfold_wide_pad():
+    """A table padded past the context (the model pads by max_model_len): the start clamps, and keys beyond the
+    extent or in the far past read zero columns."""
+    out, ref, _, old = _relfold_case(2, 1024, None, [5000, 1200], [3900, 0], seed=3, pad=4608)
+    d, rr = _err(out, ref)
+    _, ro = _err(old, ref)
+    dk = (out - old).abs().max().item()
+    print(f"relfold wide pad: vs core {d:.3e} (rel {rr:.3e}); table kernel rel {ro:.3e}; vs table kernel {dk:.3e}")
+    assert dk <= 4e-3 * old.abs().max().item()
+    assert rr <= max(1.5e-2, 1.1 * ro)
+
+
 def _routing(T, E_, mode, g):
     """``[T, K]`` expert ids: ``random`` (distinct per row), ``skewed`` (every row shares experts 0-3, the other 4
     random), ``distinct`` (no expert in two rows; needs ``T * K <= E_``)."""
