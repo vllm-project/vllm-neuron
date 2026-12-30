@@ -1,0 +1,25 @@
+{
+ "description": "Decode MoE kernel time per layer (us per call) on one trn2 logical core (LNC = 2) vs n, the number of distinct routed experts on the rank, for a T = 4 token verify step of Qwen3.8-Flash-Next FP8 experts. dynamic: the kernel this package runs (loop over the routed experts); static3: a variant with three static expert slots (the Qwen3.8 TP 32 table was trained against it).",
+ "arms": {
+  "dynamic": {
+   "0": 52.99,
+   "1": 77.3,
+   "2": 82.68,
+   "3": 108.59,
+   "4": 113.48,
+   "5": 138.52,
+   "6": 143.49,
+   "7": 168.91
+  },
+  "static3": {
+   "0": 87.41,
+   "1": 87.78,
+   "2": 87.59,
+   "3": 87.85,
+   "4": 118.71,
+   "5": 140.93,
+   "6": 163.15,
+   "7": 185.83
+  }
+ }
+}
