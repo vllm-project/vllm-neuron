@@ -1,0 +1,536 @@
+{
+ "tp64": {
+  "mk_common": "batched/mk_common.py",
+  "mk_compress": "batched/mk_compress.py",
+  "mk_moe": "batched/mk_moe.py",
+  "mk_mx": "batched/mk_mx.py"
+ },
+ "tp64.draft_decode": {
+  "blockquant": "blockquant.py"
+ },
+ "tp64.fused.layers_decode_L08_L15_tp64.r2_decode": {
+  "__init__": "tp64/r2_decode/__init__.py",
+  "blockquant": "blockquant.py"
+ },
+ "tp64.fused.layers_decode_L08_L15_tp64.r2_src_idx_decode": {
+  "__init__": "tp64/r2_src_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_common.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L08_L15_tp64.r2_src_idx_e_decode": {
+  "__init__": "tp64/r2_src_idx_e_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l0": {
+  "__init__": "tp64/fused/layers_decode_L08_L15_tp64/__init__.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l0.r2_decode": {
+  "__init__": "tp64/r2_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/r2_decode.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l0.r2_src_idx_decode": {
+  "__init__": "tp64/r2_src_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_src_idx_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/r2_src_idx_decode.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l0.r2_src_idx_e_decode": {
+  "__init__": "tp64/r2_src_idx_e_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_e_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_src_idx_e_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_e_decode/r2_src_idx_e_decode.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l1": {
+  "__init__": "tp64/fused/layers_decode_L16_L23_tp64/__init__.py",
+  "fused_member": "tp64/fused/layers_decode_L08_L23_tp64/l0/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l1.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py",
+  "r1_decode": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/r1_decode.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l1.r1_src_idx_decode": {
+  "__init__": "tp64/r1_src_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py",
+  "r1_src_idx_decode": "tp64/fused/layers_decode_L16_L23_tp64/r1_src_idx_decode/r1_src_idx_decode.py"
+ },
+ "tp64.fused.layers_decode_L08_L23_tp64.l1.r2_decode": {
+  "__init__": "tp64/r2_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/r2_decode.py"
+ },
+ "tp64.fused.layers_decode_L16_L23_tp64": {
+  "fused_member": "tp64/fused/layers_decode_L08_L15_tp64/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L16_L23_tp64.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py"
+ },
+ "tp64.fused.layers_decode_L16_L23_tp64.r1_src_idx_decode": {
+  "__init__": "tp64/r1_src_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L16_L23_tp64.r2_decode": {
+  "__init__": "tp64/r2_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/r2_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L31_tp64": {
+  "fused_member": "tp64/fused/layers_decode_L08_L15_tp64/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L24_L31_tp64.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py",
+  "r1_decode": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/r1_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L31_tp64.r1_idx_decode": {
+  "__init__": "tp64/r1_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64": {
+  "__init__": "tp64/fused/layers_decode_L08_L23_tp64/__init__.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l0": {
+  "__init__": "tp64/fused/layers_decode_L24_L31_tp64/__init__.py",
+  "fused_member": "tp64/fused/layers_decode_L08_L23_tp64/l0/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l0.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py",
+  "r1_decode": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/r1_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l0.r1_idx_decode": {
+  "__init__": "tp64/r1_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L16_L23_tp64/r1_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/mk_mx.py",
+  "r1_idx_decode": "tp64/fused/layers_decode_L24_L31_tp64/r1_idx_decode/r1_idx_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l1": {
+  "__init__": "tp64/fused/layers_decode_L32_L39_head_tp64/__init__.py",
+  "fused_member": "tp64/fused/layers_decode_L08_L23_tp64/l0/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l1.head": {
+  "__init__": "tp64/fused/layers_decode_L32_L39_head_tp64/head/__init__.py",
+  "blockquant": "blockquant.py",
+  "head_kernel": "tp64/fused/layers_decode_L32_L39_head_tp64/head/head_kernel.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_compress.py",
+  "mk_mx": "batched/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l1.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_mx.py",
+  "r1_decode": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/r1_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l1.r1_idx_decode": {
+  "__init__": "tp64/r1_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_mx.py",
+  "r1_idx_decode": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_idx_decode/r1_idx_decode.py"
+ },
+ "tp64.fused.layers_decode_L24_L39_head_tp64.l1.r1_tap_decode": {
+  "__init__": "tp64/r1_tap_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_mx.py",
+  "r1_tap_decode": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_tap_decode/r1_tap_decode.py"
+ },
+ "tp64.fused.layers_decode_L32_L39_head_tp64": {
+  "fused_member": "tp64/fused/layers_decode_L08_L15_tp64/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_L32_L39_head_tp64.head": {
+  "blockquant": "blockquant.py",
+  "mk_mx": "batched/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L32_L39_head_tp64.r1_decode": {
+  "__init__": "tp64/r1_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_compress.py"
+ },
+ "tp64.fused.layers_decode_L32_L39_head_tp64.r1_idx_decode": {
+  "__init__": "tp64/r1_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_common.py",
+  "mk_moe": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_L32_L39_head_tp64.r1_tap_decode": {
+  "__init__": "tp64/r1_tap_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L16_L23_tp64/r1_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L32_L39_head_tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64": {
+  "fused_member": "tp64/fused/layers_decode_L08_L15_tp64/fused_member.py",
+  "moe_tp": "tp64/fused/layers_decode_L08_L15_tp64/moe_tp.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64.head": {
+  "__init__": "tp64/fused/layers_decode_L32_L39_head_tp64/head/__init__.py",
+  "blockquant": "blockquant.py",
+  "head_kernel": "tp64/head_kernel.py",
+  "mk_common": "tp64/fused/layers_decode_L32_L39_head_tp64/head/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_mx": "batched/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64.r0_decode": {
+  "__init__": "tp64/r0_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64.r0_e_decode": {
+  "__init__": "tp64/r0_e_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64.r2_decode": {
+  "__init__": "tp64/r2_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/r2_decode.py"
+ },
+ "tp64.fused.layers_decode_embed_L00_L07_tp64.r2_src_idx_decode": {
+  "__init__": "tp64/r2_src_idx_decode/__init__.py",
+  "b1": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1.py",
+  "b1attn": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1attn.py",
+  "b1eng": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1eng.py",
+  "b1idx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1idx.py",
+  "b1moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1moe.py",
+  "b1src": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/b1src.py",
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/fused/layers_decode_L16_L23_tp64/r2_decode/mk_common.py",
+  "mk_compress": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/mk_compress.py",
+  "mk_moe": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_moe.py",
+  "mk_mx": "tp64/fused/layers_decode_L08_L15_tp64/r2_decode/mk_mx.py",
+  "r2_src_idx_decode": "tp64/fused/layers_decode_L08_L15_tp64/r2_src_idx_decode/r2_src_idx_decode.py"
+ },
+ "tp64.r0_decode": {
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py"
+ },
+ "tp64.r0_e_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_decode/mk_moe.py",
+  "mk_mx": "tp64/r0_decode/mk_mx.py"
+ },
+ "tp64.r0_e_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py"
+ },
+ "tp64.r0_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r1_decode": {
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py"
+ },
+ "tp64.r1_idx_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.r1_idx_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r1_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r1_src_idx_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/r1_idx_prefill/mk_compress.py",
+  "mk_moe": "tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.r1_src_idx_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/r1_idx_prefill/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r1_tap_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r1_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r1_decode/mk_moe.py",
+  "mk_mx": "tp64/r1_decode/mk_mx.py"
+ },
+ "tp64.r1_tap_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r2_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_decode/mk_moe.py",
+  "mk_mx": "tp64/r0_decode/mk_mx.py"
+ },
+ "tp64.r2_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py"
+ },
+ "tp64.r2_src_idx_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_decode/mk_moe.py",
+  "mk_mx": "tp64/r0_decode/mk_mx.py"
+ },
+ "tp64.r2_src_idx_e_decode": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_decode/mk_common.py",
+  "mk_compress": "tp64/draft_decode/mk_compress.py",
+  "mk_moe": "tp64/r0_decode/mk_moe.py",
+  "mk_mx": "tp64/r0_decode/mk_mx.py"
+ },
+ "tp64.r2_src_idx_e_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/r1_idx_prefill/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ },
+ "tp64.r2_src_idx_prefill": {
+  "blockquant": "blockquant.py",
+  "mk_common": "tp64/r0_e_prefill/mk_common.py",
+  "mk_compress": "tp64/r1_idx_prefill/mk_compress.py",
+  "mk_moe": "tp64/r0_e_prefill/mk_moe.py",
+  "mk_mx": "tp64/r0_e_prefill/mk_mx.py"
+ }
+}
