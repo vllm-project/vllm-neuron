@@ -898,11 +898,13 @@ class Inkling2ForCausalLM(nn.Module):
             f = ops.fuse_projections({n: t for n, t in lay.named_parameters()})
             lay.fused = {k: f[k] for k in ("w_qside", "qside_sizes", "w_kv", "gate_qkv", "kv_conv") if k in f}
         if self.attn_kernel and self.attn_relfold and self.config.kv_heads_per_rank == 1:
-            # the relfold decode kernel's r_proj, flipped and zero-padded by the longest context a decode reads
+            # the relfold decode kernel's r_proj, flipped and zero-padded by the longest context a decode reads.
+            # Built on the CPU: an eager F.pad on the neuron device gave a wrong table (max |diff| 4.5 against the CPU,
+            # GSM8K 0.01; measured 2026-12-30), torch.flip alone matched
             from .kernels import attn_decode as K4
             pad = self._relfold_pad()
             for lay in self.layers:
-                lay.fused["r_tab"] = K4.rel_table(lay.r_proj, pad)
+                lay.fused["r_tab"] = K4.rel_table(lay.r_proj.detach().cpu(), pad).to(lay.r_proj.device)
             logger.info("Inkling 2: relative-bias projection in the decode attention kernel (r_tab pad %d)", pad)
         # built here: the runner constructs the module on the meta device
         c = self.config
