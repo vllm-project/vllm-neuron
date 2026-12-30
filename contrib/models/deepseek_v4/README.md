@@ -154,11 +154,12 @@ for the `VLLM_NEURON_*` environment variables.
 
 | Instance / SDK version | 2.34 (vLLM Neuron 0.32.0.1.3.0) | 2.33 and earlier |
 | ---------------------- | ------------------------------- | ---------------- |
-| Trn3                   | Not tested | Not tested |
+| Trn3                   | Working (one trn3.48xlarge, TP 64 with EP 64, LNC 2; tested on vLLM Neuron 0.32.0.1.4.0) | Not tested |
 | Trn2                   | Working (TP 64 with EP 64, LNC 2) | Not tested |
 
-The code in this folder targets vLLM Neuron 0.32.0.1.3.0 only. Everything
-outside the tested cell is untested, not known-broken.
+The code in this folder targets vLLM Neuron 0.32.0.1.3.0; the Trn3 cell was
+tested on 0.32.0.1.4.0 with the same code. Everything outside the tested cells
+is untested, not known-broken.
 
 ## Example Checkpoints
 
@@ -261,6 +262,36 @@ transformers run in CPU mode in `test/unit/`.
 
 ## Validation report
 
+### Trn3, vLLM Neuron 0.32.0.1.4.0 (2026-12-19)
+
+The code and tests in this folder are unchanged. One `trn3.48xlarge`, image
+`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04`
+(Neuron SDK 2.34.1, neuronx-cc 2.29.40821.0, Neuron runtime 2.36.47,
+transformers 5.19.0), TP 64
+with EP 64, LNC 2 (`NEURON_LOGICAL_NC_CONFIG=2` and `"logical_nc_config": 2`),
+`deepseek-ai/DeepSeek-V4-Flash-0731` at revision
+`7872f01b1d1fe23eabc4c98b48bffcef5a386062`.
+
+| Test | Result |
+|---|---|
+| CPU unit tests, `test/unit/` (`pytest-timeout` installed, `--shm-size=4g`) | 17 passed, 0 failed, 0 skipped |
+| `test_model_accuracy[1-2048]` | PASSED (σ-ratio 0.6042; `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3) |
+| `test_model_accuracy[4-2048]` | PASSED (σ-ratio 0.6326; `pp_max_linf_1.5x` and `pp_max_l2_1.5x` 3/3) |
+| `vllm serve` smoke, the serve command under Usage with `NEURON_LOGICAL_NC_CONFIG=2` | Passed (3/3 prompts); the first 60 characters of each output equal the outputs below |
+| `vllm serve` long-prompt smoke | Passed: 1,816 prompt tokens, 128 completion tokens, `finish_reason` `length` |
+| GSM8K, first 50 test questions, against the same server (method below) | 48 / 50 |
+
+GSM8K method: `test.jsonl` and `train.jsonl` of `openai/grade-school-math`.
+Each request to `/v1/completions` is a 5-shot plain-completion prompt: the
+first five train examples as `Question: {question}\nAnswer: {answer}\n\n`,
+then `Question: {question}\nAnswer:`, with `temperature` 0, `max_tokens` 320
+and `stop` `["\n\nQuestion:", "Question:"]`. The answer is the number after
+`####` in the completion (the last number if it has no `####`), compared numerically with the number after `####` in
+the reference.
+
+On the first, compiling start, the ranks that wait for the rank compiling a
+graph log `Waiting for the lock` for 20 minutes or more; that is expected.
+
 ### vLLM Neuron 0.32.0.1.3.0 (2026-12-03)
 
 #### Environment
@@ -334,12 +365,13 @@ completion starts `' The ledger contains 69 records. The following is a summary 
 - Prompts 1 and 3 are over the two-way top-K bounds in both cases, and prompt
   2 is over K5 in `[4-2048]` (0.0310 > 0.03).
 - Only TP 64 with EP 64 at LNC 2 ran on Neuron; other TP sizes (TP 4 and 2 on
-  CPU only), LNC 1, multi-node, Trn3 and other plugin versions are untested.
+  CPU only), LNC 1, multi-node and other plugin versions are untested.
 - Model lengths above 2048 are refused (the Lightning Indexer never runs), other
   lengths untested; logits cover 16 tokens at batch 1 and 4, one prompt per batch.
 - Untested on Neuron: chunked prefill (CPU unit tests only), non-greedy sampling
   and asynchronous scheduling.
 - Refused: prefix caching, speculative decoding and multi-token prediction,
   pipeline, data and decode context parallelism, `inputs_embeds`. No LoRA code.
-- Untested: quantized serving, the FP8 KV cache, a dataset evaluation, the chat
+- Untested: quantized serving, the FP8 KV cache, a full dataset evaluation (only
+  the first 50 GSM8K test questions ran, on Trn3), the chat
   endpoint, and vLLM's `deepseek_v4` tokenizer mode against transformers'.
