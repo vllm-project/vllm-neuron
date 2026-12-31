@@ -168,8 +168,14 @@ def relative_bias_shift(rel_logits: torch.Tensor, q_start: torch.Tensor, kv_len:
         key_pos = key_pos + kv_start.view(-1, 1)
     col = key_pos - (q_start.view(-1, 1) - E + 1)                                                       # [B, L]
     col = torch.where((col >= 0) & (col < E + S - 1), col, torch.full_like(col, E + S - 1))
-    out = torch.stack([f[b].index_select(-1, col[b]) for b in range(B)]) if B > 1 else f.index_select(-1, col[0])
-    return out
+    if B == 1:
+        return f.index_select(-1, col[0])
+    # one gather for the whole batch (a per-row loop lowers to B serial gathers): rows side by side on the last dim,
+    # each row's columns offset by its start in that dim
+    W = f.shape[-1]
+    flat = f.permute(1, 2, 0, 3).reshape(h, S, B * W)
+    idx = (col + torch.arange(B, device=col.device).view(-1, 1) * W).reshape(-1)
+    return flat.index_select(-1, idx).view(h, S, B, kv_len).permute(2, 0, 1, 3)
 
 
 def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel_logits: torch.Tensor,
@@ -192,7 +198,12 @@ def attention_core(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel_logits
         keep = keep & (dist < window)
     neg = torch.finfo(torch.float32).min
     logits = logits.float().masked_fill(~keep.unsqueeze(1), neg)
-    p = torch.softmax(torch.cat([logits, sink.float().unsqueeze(-1)], dim=-1), dim=-1)[..., :-1]
+    # softmax over [logits, sink] with the sink column dropped, without concatenating it (a cat is a full copy of
+    # the logits): the sink only enters the max and the denominator
+    s = sink.float().unsqueeze(-1)
+    m = torch.maximum(logits.amax(dim=-1, keepdim=True), s)
+    e = torch.exp(logits - m)
+    p = e / (e.sum(dim=-1, keepdim=True) + torch.exp(s - m))
     return torch.matmul(p.to(q.dtype), v)
 
 
@@ -224,26 +235,47 @@ def _act(gu: torch.Tensor, inter: int, gate_cap: float, up_cap: float) -> torch.
     return (softcap(gate, gate_cap) * torch.sigmoid(gate) * softcap(up, up_cap)).to(gu.dtype)
 
 
-def moe_gather(x, idx, w, gate_up, down, gate_cap, up_cap):
-    """Each token's top-k experts only (decode): ``gate_up [E, H, 2I_r]``, ``down [E, I_r, H]``. fp32 partial sum."""
+def moe_gather(x, idx, w, gate_up, down, gate_cap, up_cap, gu_scale=None, dn_scale=None):
+    """Each token's top-k experts only (decode): ``gate_up [E, H, 2I_r]``, ``down [E, I_r, H]``. fp32 partial sum.
+
+    fp8 experts (``gu_scale [E, 1, 2I_r]`` per output column, ``dn_scale [E, I_r, 1]`` per input row): the scales
+    multiply the gate/up result and the activation, never the weights. The routed experts' codes are gathered in
+    their stored dtype and the batched matmuls read them as such (the compiler widens inside the matmul), so no bf16
+    copy of the gathered experts is formed either."""
     T, k = idx.shape
     inter, H = down.shape[1], down.shape[2]
     f = idx.reshape(-1)
-    gu = torch.bmm(x.repeat_interleave(k, 0).unsqueeze(1), gate_up.index_select(0, f)).squeeze(1)       # [T*k, 2I]
-    y = torch.bmm(_act(gu, inter, gate_cap, up_cap).unsqueeze(1), down.index_select(0, f)).squeeze(1)    # [T*k, H]
+    xr = x.repeat_interleave(k, 0).unsqueeze(1)
+    if gu_scale is None:
+        gu = torch.bmm(xr, gate_up.index_select(0, f)).squeeze(1)                                     # [T*k, 2I]
+        a = _act(gu, inter, gate_cap, up_cap)
+        y = torch.bmm(a.unsqueeze(1), down.index_select(0, f)).squeeze(1)                              # [T*k, H]
+    else:
+        gu = torch.bmm(xr, gate_up.index_select(0, f).to(x.dtype)).squeeze(1)
+        gu = gu * gu_scale.index_select(0, f).squeeze(1).to(gu.dtype)
+        a = _act(gu, inter, gate_cap, up_cap) * dn_scale.index_select(0, f).squeeze(-1).to(gu.dtype)
+        y = torch.bmm(a.unsqueeze(1), down.index_select(0, f).to(x.dtype)).squeeze(1)
     return (y.float().view(T, k, H) * w.unsqueeze(-1)).sum(1)
 
 
-def moe_dense(x, idx, w, gate_up, down, gate_cap, up_cap, group: int = 32):
+def moe_dense(x, idx, w, gate_up, down, gate_cap, up_cap, group: int = 32, gu_scale=None, dn_scale=None):
     """Every expert on every token, weighted by the router (prefill): static shapes, experts in groups so no
-    ``[T, E, H]`` tensor is formed. fp32 partial sum."""
+    ``[T, E, H]`` tensor is formed. fp32 partial sum. fp8 experts: each group's codes are widened to bf16 and the
+    scales applied to the gate/up result and the activation (as in ``moe_gather``)."""
     E, inter, H = gate_up.shape[0], down.shape[1], down.shape[2]
     combine = torch.zeros(x.shape[0], E, dtype=torch.float32, device=x.device).scatter_add(1, idx, w)
     out = torch.zeros(x.shape[0], H, dtype=torch.float32, device=x.device)
     for g0 in range(0, E, group):
-        gu = torch.einsum("th,eho->teo", x, gate_up[g0:g0 + group])
-        a = (_act(gu, inter, gate_cap, up_cap).float() * combine[:, g0:g0 + group, None]).to(x.dtype)
-        out = out + torch.einsum("tei,eih->th", a, down[g0:g0 + group]).float()
+        gu_w, dn_w = gate_up[g0:g0 + group], down[g0:g0 + group]
+        if gu_scale is not None:
+            gu_w, dn_w = gu_w.to(x.dtype), dn_w.to(x.dtype)
+        gu = torch.einsum("th,eho->teo", x, gu_w)
+        if gu_scale is not None:
+            gu = gu * gu_scale[g0:g0 + group, 0].to(gu.dtype)
+        a = _act(gu, inter, gate_cap, up_cap).float() * combine[:, g0:g0 + group, None]
+        if dn_scale is not None:
+            a = a * dn_scale[g0:g0 + group, :, 0].float()
+        out = out + torch.einsum("tei,eih->th", a.to(x.dtype), dn_w).float()
     return out
 
 
@@ -324,9 +356,17 @@ def attention(p: dict, cfg, full: bool, xq, xk, xv, c: int, io: LayerIO):
     v = rms(v_c.view(B, S, hkv, d), cfg.eps).to(xq.dtype).transpose(1, 2)
     k_ctx, v_ctx, kv_pos = io.kv(c, k, v, None if full else cfg.window)
     r = head_clip(r_lin.reshape(B * S, hq, cfg.d_rel), p["r_scale"], cfg.rel_clip, tau, xq.dtype)
-    rel = (r @ p["r_proj"]).view(B, S, hq, -1).transpose(1, 2)                  # [B, hq, S, extent]
     sink = sink_lin.transpose(1, 2)                                          # [B, hq, S]
     kernel = getattr(io, "attn_decode", None) if S == 1 and hkv == 1 else None   # an NKI decode core, if any
+    # the decode core with the relative-bias projection inside it (needs the caller's flipped, padded r_proj)
+    fold = getattr(io, "attn_decode_relfold", None) if kernel is not None and "r_tab" in p else None
+    if fold is not None:
+        o = fold(q.reshape(B, hq, d), k_ctx.reshape(B, -1, d), v_ctx.reshape(B, -1, d), r.view(B, hq, cfg.d_rel),
+                 p["r_tab"], cfg.rel_extent, sink.reshape(B, hq), pos[:, 0], kv_pos[:, 0],
+                 None if full else cfg.window).reshape(B, S, hq * d)
+        o = (o.float() * torch.sigmoid(gate_lin.float())).to(xq.dtype)
+        return io.all_reduce((o @ p["wo"]).float()).to(xq.dtype)
+    rel = (r @ p["r_proj"]).view(B, S, hq, -1).transpose(1, 2)                  # [B, hq, S, extent]
     if kernel is not None:
         o = kernel(q.reshape(B, hq, d), k_ctx.reshape(B, -1, d), v_ctx.reshape(B, -1, d), rel.reshape(B, hq, -1),
                    sink.reshape(B, hq), pos[:, 0], kv_pos[:, 0], None if full else cfg.window).reshape(B, S, hq * d)
@@ -342,12 +382,14 @@ def moe(p: dict, cfg, x: torch.Tensor, io: LayerIO, dense: bool) -> torch.Tensor
     B, S, H = x.shape
     flat = x.reshape(B * S, H)
     idx, w = route(flat, p["router"], p["router_bias"], cfg.top_k, cfg.route_scale)
-    kernel = getattr(io, "moe_prefill" if dense else "moe_decode", None)   # an NKI MoE, when the caller has one
+    gate_up, down = p["gate_up"], p["down"]
+    gu_scale, dn_scale = p.get("gate_up_scale"), p.get("down_scale")        # present iff fp8_experts
+    kernel = getattr(io, "moe_prefill" if dense else "moe_decode", None)    # an NKI MoE, when the caller has one
     if kernel is not None:
-        out = kernel(flat, idx, w, p["gate_up"], p["down"]).float()
+        out = kernel(flat, idx, w, gate_up, down, gu_scale, dn_scale).float()
     else:
         fn = moe_dense if dense else moe_gather
-        out = fn(flat, idx, w, p["gate_up"], p["down"], cfg.gate_cap, cfg.up_cap)
+        out = fn(flat, idx, w, gate_up, down, cfg.gate_cap, cfg.up_cap, gu_scale=gu_scale, dn_scale=dn_scale)
     return io.all_reduce(out.view(B, S, H)).to(x.dtype)
 
 
