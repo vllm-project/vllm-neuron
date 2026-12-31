@@ -183,24 +183,27 @@ try:
     def inkling2_moe_decode_ws(x, idx, w, gate_up, down, gu_scale=None, dn_scale=None):
         """Weight-stationary variant of ``inkling2_moe_decode_hw`` (same inputs, same output).
 
-        The expert weights are the matmuls' stationary tiles ([128, <=128], a fast LoadStationary) and the token's
-        hidden column / activation column is the 1-column moving tile, so the results land with the output channel
-        on partitions:
+        The expert weights are the matmuls' stationary tiles (a fast LoadStationary) and the token's hidden column /
+        activation column is the 1-column moving tile, so the results land with the output channel on partitions.
+        The intermediate dim is split in two halves of ``IH = I / 2`` (72): channel ``i = q * IH + p`` sits on
+        partition ``p``, column ``q``::
 
-            gu[2I on partitions, 1] = sum_j  W_gu[block j]^T @ x^T[block j]     # 18 H blocks x 4 column slices
-            a [I on partitions, 1]  = per-partition activation (scales and routing weight are [P, 1] scalars)
-            y [H on partitions, 1] += sum_i W_dn[i part]^T @ a[i part]           # 18 H slices x 2 I parts
+            gu[p, s]  = sum_j W_gu[block j][:, s * IH + p]^T x^T[block j]   # 18 H blocks x 4 slices (gate q0/q1, up q0/q1)
+            a [p, q]  = per-partition activation of gate [p, q] and up [p, 2 + q] (scales, routing weight per [p, q])
+            y [h, t] += sum_q W_dn[q * IH:(q + 1) * IH, h-slice]^T a[:, q]   # 18 H slices x 2 halves, K = IH
 
-        Gate / up column slices: gate 0:128, gate 128:I, up I:I+128, up I+128:2I, so gate and up channel c sit on
-        the same partition (main slices on 128 partitions, tails on I - 128). ``y`` accumulates over the token's k
-        experts in one PSUM tile ``[128, H1, T]`` and is transposed once at the end to ``out [T, H]``."""
+        With that split the down codes of an expert are one DMA (``[IH, 2, H]``), and each scale tensor one DMA
+        (``[IH, 4]`` / ``[IH, 2]``): 4 DMAs an expert. ``y`` accumulates over the token's k experts in one PSUM tile
+        ``[128, T * H1]`` (``out[t, c * 128 + p]`` at ``[p, t * H1 + c]``), transposed once at the end. The program
+        order is software-pipelined: the gate/up matmuls of slot n + 1 come before the activation and down matmuls
+        of slot n, so the tensor engine is not left waiting on the activation chain."""
         T, H = x.shape
         TK = idx.shape[1]
         K = TK // T
         E, _, I2 = gate_up.shape
         I = I2 // 2
+        IH = I // 2
         H1 = H // P
-        IT = I - P                       # tail of I past the first 128 channels (16 for I = 144)
         out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
         fp8 = gu_scale is not None
         mm_dt = x.dtype
@@ -213,111 +216,104 @@ try:
         idx_sb = nl.ndarray((1, TK), dtype=idx.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=idx_sb, src=idx)
         # routing weights on every partition (the activation is per-partition now)
-        w_bc = nl.ndarray((P, TK), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=w_bc, src=w[0:1, 0:TK].broadcast(0, P))
+        w_bc = nl.ndarray((IH, TK), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=w_bc, src=w[0:1, 0:TK].broadcast(0, IH))
 
-        # same weight landing layout as inkling2_moe_decode_hw: gate_up partition p holds rows p*H1 .. p*H1+H1-1
+        # same gate_up landing layout as inkling2_moe_decode_hw: partition p holds rows p*H1 .. p*H1+H1-1
         gu_view = gate_up.reshape((E, P, H1 * I2))
-        i_parts = [(0, P), (P, IT)]
         wgu = [nl.ndarray((P, H1 * I2), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(RING)]
-        wd = [[nl.ndarray((P, H), dtype=down.dtype, buffer=nl.sbuf) for _ in i_parts] for _ in range(RING)]
+        wd = [nl.ndarray((IH, 2, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(RING)]
         if fp8 and not FP8_DIRECT:
             wgu_b = [nl.ndarray((P, H1 * I2), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RING)]
-            wd_b = [[nl.ndarray((P, H), dtype=mm_dt, buffer=nl.sbuf) for _ in i_parts] for _ in range(RING)]
+            wd_b = [nl.ndarray((IH, 2, H), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RING)]
         else:
             wgu_b, wd_b = wgu, wd
         if fp8:
-            gs_view = gu_scale.reshape((E, I2, 1))                      # one scale a gate/up channel, on partitions
-            gs_r = [nl.ndarray((P, 4), dtype=gu_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
-            ds_r = [nl.ndarray((P, 2), dtype=dn_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
-        # gate/up PSUM: [:, 0] gate 0:128, [0:IT, 1] gate tail, [:, 2] up 0:128, [0:IT, 3] up tail. The tail slots'
-        # partitions IT.. are never written by a matmul: zero them once so the activation over [P, 2] stays finite.
-        gu_ps = [nl.ndarray((P, 4), dtype=nl.float32, buffer=nl.psum) for _ in range(RING)]
-        y_ps = nl.ndarray((P, T * H1), dtype=nl.float32, buffer=nl.psum)   # out[t, c * 128 + p] at [p, t * H1 + c]
+            gs_r = [nl.ndarray((IH, 4), dtype=gu_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
+            ds_r = [nl.ndarray((IH, 2), dtype=dn_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
+        gu_ps = [nl.ndarray((IH, 4), dtype=nl.float32, buffer=nl.psum) for _ in range(RING)]
+        y_ps = nl.ndarray((P, T * H1), dtype=nl.float32, buffer=nl.psum)
 
         # a skipped (padding) expert computes on whatever its buffer holds: start them at zero (finite output)
         for r in range(RING):
             nisa.memset(dst=wgu[r], value=0.0)
-            for t_ in wd[r]:
-                nisa.memset(dst=t_, value=0.0)
-            nisa.memset(dst=gu_ps[r], value=0.0)
+            nisa.memset(dst=wd[r], value=0.0)
             if fp8:
                 nisa.memset(dst=gs_r[r], value=0.0)
                 nisa.memset(dst=ds_r[r], value=0.0)
             if fp8 and not FP8_DIRECT:
                 nisa.memset(dst=wgu_b[r], value=0.0)
-                for t_ in wd_b[r]:
-                    nisa.memset(dst=t_, value=0.0)
+                nisa.memset(dst=wd_b[r], value=0.0)
 
-        # gate/up column slices of one H block: (column offset, width, PSUM slot, partitions)
-        gu_slices = [(0, P, 0), (P, IT, 1), (I, P, 2), (I + P, IT, 3)]
-
-        for t in range(T):
-            for k in range(K):
-                n = t * K + k
+        for n in range(TK + 1):
+            if n < TK:
+                # slot n: its expert's 4 DMAs, then its gate/up matmuls
+                t = n // K
                 slot = n % RING
                 reg = nisa.register_alloc()
                 nisa.register_load(reg, idx_sb[0:1, n:n + 1])
                 nisa.dma_copy(dst=wgu[slot], src=gu_view.select(0, reg), dge_mode=nisa.dge_mode.hwdge,
                               oob_mode=nisa.oob_mode.skip)
-                d_e = down.select(0, reg)                     # [I, H]
-                for pi, (s, sz) in enumerate(i_parts):
-                    nisa.dma_copy(dst=wd[slot][pi][0:sz, :], src=d_e[s:s + sz, :], dge_mode=nisa.dge_mode.hwdge,
-                                  oob_mode=nisa.oob_mode.skip)
+                # down [I, H] -> [IH, 2, H]: row q * IH + p at (p, q)
+                nisa.dma_copy(dst=wd[slot], src=down.ap(pattern=[[H, IH], [IH * H, 2], [1, H]], offset=0,
+                                                        scalar_offset=reg, indirect_dim=0),
+                              dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
                 if fp8:
-                    gs_e = gs_view.select(0, reg)             # [2I, 1]
-                    for (c0, csz, q) in gu_slices:
-                        nisa.dma_copy(dst=gs_r[slot][0:csz, q:q + 1], src=gs_e[c0:c0 + csz, :],
-                                      dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
-                    ds_e = dn_scale.select(0, reg)            # [I, 1]
-                    for pi, (s, sz) in enumerate(i_parts):
-                        nisa.dma_copy(dst=ds_r[slot][0:sz, pi:pi + 1], src=ds_e[s:s + sz, :],
-                                      dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
+                    # gate/up scale [1, 2I] -> [IH, 4] (channel s * IH + p at (p, s)); down scale [I, 1] -> [IH, 2]
+                    nisa.dma_copy(dst=gs_r[slot], src=gu_scale.ap(pattern=[[1, IH], [IH, 4]], offset=0,
+                                                                  scalar_offset=reg, indirect_dim=0),
+                                  dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
+                    nisa.dma_copy(dst=ds_r[slot], src=dn_scale.ap(pattern=[[1, IH], [IH, 2]], offset=0,
+                                                                  scalar_offset=reg, indirect_dim=0),
+                                  dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
                     if not FP8_DIRECT:
                         nisa.tensor_copy(dst=wgu_b[slot], src=wgu[slot])
-                        for pi, (s, sz) in enumerate(i_parts):
-                            nisa.tensor_copy(dst=wd_b[slot][pi][0:sz, :], src=wd[slot][pi][0:sz, :])
-
-                # gate / up: weight block [128, <=128] stationary, token column x^T [128, 1] moving
-                g_ps = gu_ps[slot]
+                        nisa.tensor_copy(dst=wd_b[slot], src=wd[slot])
+                # gate / up: weight block [128, IH] stationary, token column x^T [128, 1] moving
                 for j in range(H1):
-                    for (c0, csz, q) in gu_slices:
-                        nisa.nc_matmul(dst=g_ps[0:csz, q:q + 1], stationary=wgu_b[slot][:, j * I2 + c0:j * I2 + c0 + csz],
+                    for sl in range(4):
+                        c0 = j * I2 + sl * IH
+                        nisa.nc_matmul(dst=gu_ps[slot][:, sl:sl + 1], stationary=wgu_b[slot][:, c0:c0 + IH],
                                        moving=xT[:, j, t:t + 1], accumulate=(j > 0))
+            if n >= 1:
+                # slot m = n - 1: activation, then its down matmuls into the token's PSUM columns
+                m_ = n - 1
+                t = m_ // K
+                k = m_ % K
+                slot = m_ % RING
                 if fp8:
-                    # per-channel scale, now a per-partition one: x @ (codes * s) == (x @ codes) * s
-                    gsc = nl.ndarray((P, 4), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=gsc, data1=g_ps, data2=gs_r[slot], op=nl.multiply)
+                    # per-channel scale, now per (partition, column): x @ (codes * s) == (x @ codes) * s
+                    gsc = nl.ndarray((IH, 4), dtype=nl.float32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=gsc, data1=gu_ps[slot], data2=gs_r[slot], op=nl.multiply)
                     src_ = gsc
                 else:
-                    src_ = g_ps
-                sig = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
-                tg = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
-                tu = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
+                    src_ = gu_ps[slot]
+                sig = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
+                tg = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
+                tu = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.activation(dst=sig, op=nl.sigmoid, data=src_[:, 0:2])
                 nisa.activation(dst=tg, op=nl.tanh, data=src_[:, 0:2], scale=1.0 / GATE_CAP)
                 nisa.activation(dst=tu, op=nl.tanh, data=src_[:, 2:4], scale=1.0 / UP_CAP)
-                # m = (GATE_CAP * UP_CAP) * tanh(g / 4) * sigmoid(g)
-                m = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.scalar_tensor_tensor(dst=m, data=tg, op0=nl.multiply, operand0=GATE_CAP * UP_CAP,
+                # mg = (GATE_CAP * UP_CAP) * tanh(g / 4) * sigmoid(g)
+                mg = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.scalar_tensor_tensor(dst=mg, data=tg, op0=nl.multiply, operand0=GATE_CAP * UP_CAP,
                                           op1=nl.multiply, operand1=sig)
-                a = nl.ndarray((P, 2), dtype=mm_dt, buffer=nl.sbuf)
+                a = nl.ndarray((IH, 2), dtype=mm_dt, buffer=nl.sbuf)
                 if fp8:
                     # routing weight and down's per-row scale: (a * s) @ codes == a @ (s * codes)
-                    tuc = nl.ndarray((P, 2), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.scalar_tensor_tensor(dst=tuc, data=tu, op0=nl.multiply, operand0=w_bc[:, n:n + 1],
+                    tuc = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
+                    nisa.scalar_tensor_tensor(dst=tuc, data=tu, op0=nl.multiply, operand0=w_bc[:, m_:m_ + 1],
                                               op1=nl.multiply, operand1=ds_r[slot])
-                    nisa.tensor_tensor(dst=a, data1=tuc, data2=m, op=nl.multiply)
+                    nisa.tensor_tensor(dst=a, data1=tuc, data2=mg, op=nl.multiply)
                 else:
-                    nisa.scalar_tensor_tensor(dst=a, data=tu, op0=nl.multiply, operand0=w_bc[:, n:n + 1],
-                                              op1=nl.multiply, operand1=m)
-
-                # down: weight [I part, 128 H columns] stationary, activation column a [I part, 1] moving
+                    nisa.scalar_tensor_tensor(dst=a, data=tu, op0=nl.multiply, operand0=w_bc[:, m_:m_ + 1],
+                                              op1=nl.multiply, operand1=mg)
+                # down: weight [IH, 128 H columns] stationary, activation column a [IH, 1] moving
                 for c in range(H1):
-                    for pi, (s, sz) in enumerate(i_parts):
-                        col = t * H1 + c
-                        nisa.nc_matmul(dst=y_ps[:, col:col + 1], stationary=wd_b[slot][pi][0:sz, c * P:(c + 1) * P],
-                                       moving=a[0:sz, pi:pi + 1], accumulate=not (k == 0 and pi == 0))
+                    col = t * H1 + c
+                    for q in range(2):
+                        nisa.nc_matmul(dst=y_ps[:, col:col + 1], stationary=wd_b[slot][:, q, c * P:(c + 1) * P],
+                                       moving=a[:, q:q + 1], accumulate=not (k == 0 and q == 0))
 
         # [128, T * H1] -> out [T, H]: one PE transpose to [T * H1, 128] (row t * H1 + c is
         # out[t, c * 128:(c + 1) * 128]), then one contiguous store
