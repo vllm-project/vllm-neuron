@@ -39,9 +39,10 @@ GATE_CAP, UP_CAP = 4.0, 25.0
 # fp8 experts: the e4m3 codes go to the tensor engine as the moving tile (bf16 stationary), with no bf16 copy in SBUF.
 # Measured 31.0 against 31.9 ms a token (1 client) for widening first; INKLING2_FP8_DIRECT=0 widens.
 FP8_DIRECT = os.environ.get("INKLING2_FP8_DIRECT", "1") != "0"
-# INKLING2_MOE_WS=1: the weight-stationary kernel (inkling2_moe_decode_ws: expert weight tiles stationary, the token
-# column moving) instead of inkling2_moe_decode_hw (token column stationary, expert weights moving)
-MOE_WS = os.environ.get("INKLING2_MOE_WS", "0") == "1"
+# the weight-stationary kernel (inkling2_moe_decode_ws: expert weight tiles stationary, the token column moving) by
+# default: 20.9 -> 19.85 ms a decode step at one row; INKLING2_MOE_WS=0 runs inkling2_moe_decode_hw (token column
+# stationary, expert weights moving)
+MOE_WS = os.environ.get("INKLING2_MOE_WS", "1") != "0"
 # ws kernel program order: 1 issues slot n + 1's gate/up matmuls before slot n's activation and down (default)
 MOE_WS_PIPE = os.environ.get("INKLING2_MOE_WS_PIPE", "1") != "0"
 # ws kernel: expert buffers in flight (10 KB a partition each with fp8 experts), and whether the down codes / scale

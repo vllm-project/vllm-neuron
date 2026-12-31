@@ -284,6 +284,9 @@ images sharing blocks).
   an expert's `gate_up` as `[128, 18 x 288]` (one contiguous 10 KB run a partition) and its `down` rows with hardware
   descriptor generation, the expert id in a register; gate/up, the softcapped activation, the routing weight and
   down run in SBUF / PSUM, the token's 8 experts accumulating in PSUM. Rows the runner padded skip their loads.
+  Two variants in one file: `inkling2_moe_decode_ws` (the default) keeps each expert's weight tile stationary and
+  streams the token column, `inkling2_moe_decode_hw` (`INKLING2_MOE_WS=0`) keeps the token column stationary. At one
+  row the weight-stationary one cut the decode step from 20.9 to 19.85 ms (device profile).
 - `src/kernels/moe_decode_grouped.py` (on by default from 8 decode rows; `INKLING2_NKI_MOE_GROUPED=0` turns it off,
   `INKLING2_NKI_MOE_GROUPED_MIN_ROWS` sets the threshold): the decode MoE grouped by expert. Each expert any row
   routed to is loaded once a call and multiplies all rows together (rows it was not routed to get weight 0), instead
