@@ -42,6 +42,12 @@ FP8_DIRECT = os.environ.get("INKLING2_FP8_DIRECT", "1") != "0"
 # INKLING2_MOE_WS=1: the weight-stationary kernel (inkling2_moe_decode_ws: expert weight tiles stationary, the token
 # column moving) instead of inkling2_moe_decode_hw (token column stationary, expert weights moving)
 MOE_WS = os.environ.get("INKLING2_MOE_WS", "0") == "1"
+# ws kernel program order: 1 issues slot n + 1's gate/up matmuls before slot n's activation and down (default)
+MOE_WS_PIPE = os.environ.get("INKLING2_MOE_WS_PIPE", "1") != "0"
+# ws kernel: expert buffers in flight (10 KB a partition each with fp8 experts), and whether the down codes / scale
+# DMAs are triggered from the Scalar queue (the second hardware DGE) while gate/up ones stay on Sync
+WS_RING = int(os.environ.get("INKLING2_MOE_WS_RING", "8"))
+WS_DMA2 = os.environ.get("INKLING2_MOE_WS_DMA2", "1") != "0"
 P = 128
 N_TILE = 512          # PSUM bank: 512 fp32 a partition
 ROW = 32              # PSUM partition of token t: t * ROW (matmul column tiling of 32)
@@ -207,6 +213,9 @@ try:
         out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
         fp8 = gu_scale is not None
         mm_dt = x.dtype
+        # expert buffers in flight: WS_RING with fp8 codes (~10 KB a partition each), at most 4 with bf16 (~20 KB)
+        RW = WS_RING if (fp8 and FP8_DIRECT) else min(WS_RING, 4)
+        RP = 4                                   # gate/up PSUM tiles in flight (the pipeline holds 2)
 
         # x^T with hidden h = p * H1 + j on (partition p, block j): xT[:, j, t] is token t's block-j column
         x_raw = nl.ndarray((P, T, H1), dtype=x.dtype, buffer=nl.sbuf)
@@ -221,21 +230,21 @@ try:
 
         # same gate_up landing layout as inkling2_moe_decode_hw: partition p holds rows p*H1 .. p*H1+H1-1
         gu_view = gate_up.reshape((E, P, H1 * I2))
-        wgu = [nl.ndarray((P, H1 * I2), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(RING)]
-        wd = [nl.ndarray((IH, 2, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(RING)]
+        wgu = [nl.ndarray((P, H1 * I2), dtype=gate_up.dtype, buffer=nl.sbuf) for _ in range(RW)]
+        wd = [nl.ndarray((IH, 2, H), dtype=down.dtype, buffer=nl.sbuf) for _ in range(RW)]
         if fp8 and not FP8_DIRECT:
-            wgu_b = [nl.ndarray((P, H1 * I2), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RING)]
-            wd_b = [nl.ndarray((IH, 2, H), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RING)]
+            wgu_b = [nl.ndarray((P, H1 * I2), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RW)]
+            wd_b = [nl.ndarray((IH, 2, H), dtype=mm_dt, buffer=nl.sbuf) for _ in range(RW)]
         else:
             wgu_b, wd_b = wgu, wd
         if fp8:
-            gs_r = [nl.ndarray((IH, 4), dtype=gu_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
-            ds_r = [nl.ndarray((IH, 2), dtype=dn_scale.dtype, buffer=nl.sbuf) for _ in range(RING)]
-        gu_ps = [nl.ndarray((IH, 4), dtype=nl.float32, buffer=nl.psum) for _ in range(RING)]
+            gs_r = [nl.ndarray((IH, 4), dtype=gu_scale.dtype, buffer=nl.sbuf) for _ in range(RW)]
+            ds_r = [nl.ndarray((IH, 2), dtype=dn_scale.dtype, buffer=nl.sbuf) for _ in range(RW)]
+        gu_ps = [nl.ndarray((IH, 4), dtype=nl.float32, buffer=nl.psum) for _ in range(RP)]
         y_ps = nl.ndarray((P, T * H1), dtype=nl.float32, buffer=nl.psum)
 
         # a skipped (padding) expert computes on whatever its buffer holds: start them at zero (finite output)
-        for r in range(RING):
+        for r in range(RW):
             nisa.memset(dst=wgu[r], value=0.0)
             nisa.memset(dst=wd[r], value=0.0)
             if fp8:
@@ -245,11 +254,17 @@ try:
                 nisa.memset(dst=wgu_b[r], value=0.0)
                 nisa.memset(dst=wd_b[r], value=0.0)
 
-        for n in range(TK + 1):
-            if n < TK:
+        # program order: stage 0 = slot n's DMAs + gate/up matmuls, stage 1 = slot n's activation + down matmuls
+        if MOE_WS_PIPE:
+            order = [(0, 0)] + [st for n_ in range(1, TK) for st in ((0, n_), (1, n_ - 1))] + [(1, TK - 1)]
+        else:
+            order = [st for n_ in range(TK) for st in ((0, n_), (1, n_))]
+        eng2 = nisa.engine.scalar if WS_DMA2 else nisa.engine.sync
+        for (stage, n) in order:
+            if stage == 0:
                 # slot n: its expert's 4 DMAs, then its gate/up matmuls
                 t = n // K
-                slot = n % RING
+                slot = n % RW
                 reg = nisa.register_alloc()
                 nisa.register_load(reg, idx_sb[0:1, n:n + 1])
                 nisa.dma_copy(dst=wgu[slot], src=gu_view.select(0, reg), dge_mode=nisa.dge_mode.hwdge,
@@ -257,7 +272,7 @@ try:
                 # down [I, H] -> [IH, 2, H]: row q * IH + p at (p, q)
                 nisa.dma_copy(dst=wd[slot], src=down.ap(pattern=[[H, IH], [IH * H, 2], [1, H]], offset=0,
                                                         scalar_offset=reg, indirect_dim=0),
-                              dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
+                              dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip, engine=eng2)
                 if fp8:
                     # gate/up scale [1, 2I] -> [IH, 4] (channel s * IH + p at (p, s)); down scale [I, 1] -> [IH, 2]
                     nisa.dma_copy(dst=gs_r[slot], src=gu_scale.ap(pattern=[[1, IH], [IH, 4]], offset=0,
@@ -265,7 +280,7 @@ try:
                                   dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
                     nisa.dma_copy(dst=ds_r[slot], src=dn_scale.ap(pattern=[[1, IH], [IH, 2]], offset=0,
                                                                   scalar_offset=reg, indirect_dim=0),
-                                  dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
+                                  dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip, engine=eng2)
                     if not FP8_DIRECT:
                         nisa.tensor_copy(dst=wgu_b[slot], src=wgu[slot])
                         nisa.tensor_copy(dst=wd_b[slot], src=wd[slot])
@@ -273,21 +288,21 @@ try:
                 for j in range(H1):
                     for sl in range(4):
                         c0 = j * I2 + sl * IH
-                        nisa.nc_matmul(dst=gu_ps[slot][:, sl:sl + 1], stationary=wgu_b[slot][:, c0:c0 + IH],
+                        nisa.nc_matmul(dst=gu_ps[n % RP][:, sl:sl + 1], stationary=wgu_b[slot][:, c0:c0 + IH],
                                        moving=xT[:, j, t:t + 1], accumulate=(j > 0))
-            if n >= 1:
-                # slot m = n - 1: activation, then its down matmuls into the token's PSUM columns
-                m_ = n - 1
+            else:
+                # slot m: activation, then its down matmuls into the token's PSUM columns
+                m_ = n
                 t = m_ // K
                 k = m_ % K
-                slot = m_ % RING
+                slot = m_ % RW
                 if fp8:
                     # per-channel scale, now per (partition, column): x @ (codes * s) == (x @ codes) * s
                     gsc = nl.ndarray((IH, 4), dtype=nl.float32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=gsc, data1=gu_ps[slot], data2=gs_r[slot], op=nl.multiply)
+                    nisa.tensor_tensor(dst=gsc, data1=gu_ps[m_ % RP], data2=gs_r[slot], op=nl.multiply)
                     src_ = gsc
                 else:
-                    src_ = gu_ps[slot]
+                    src_ = gu_ps[m_ % RP]
                 sig = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
                 tg = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
                 tu = nl.ndarray((IH, 2), dtype=nl.float32, buffer=nl.sbuf)
