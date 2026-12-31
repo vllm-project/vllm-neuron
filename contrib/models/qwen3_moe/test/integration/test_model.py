@@ -104,10 +104,17 @@ TOL_MAP = {
     "all": (1e-5, 0.09),
 }
 
+# Topology name -> (tensor-parallel size, enable_expert_parallel).
 # 32 query heads and 4 KV heads: TP 16 gives each rank 2 query heads and 1 KV
 # head. With enable_expert_parallel, the 128 experts are split over the same
-# 16 ranks: 8 complete experts per rank.
-TENSOR_PARALLEL_SIZE = 16
+# 16 ranks: 8 complete experts per rank, and decode runs the all-expert kernel.
+# TP 4 without EP gives each rank all 128 experts with a 192-column shard of the
+# expert intermediate dimension (above the 128-column minimum of the prefill
+# kernel), and decode reads only the routed experts while tokens x 8 < 128.
+TOPOLOGIES = {
+    "tp16_ep16": (16, True),
+    "tp4": (4, False),
+}
 
 # LNC 2: the BF16 kernels of the MoE prefill (``moe_cte``) and of the MoE
 # decode block (``moe_block_tkg``) need two cores. At LNC 1, the default of
@@ -242,10 +249,12 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
     return generate_fn
 
 
-# Batch 1 and batch 4 at a 2048-token model length. Batch 4 runs four copies of
-# each prompt and checks the batched decode graph. Each pair compiles its own
-# graphs.
+# Batch 1 and batch 4 at a 2048-token model length, for each topology. Batch 4
+# runs four copies of each prompt and checks the batched decode graph. Each case
+# compiles its own graphs. Select one topology with ``-k tp4`` or
+# ``-k tp16_ep16``; TP 4 needs 4 logical NeuronCores, TP 16 needs 16.
 @pytest.mark.integration
+@pytest.mark.parametrize("topology", list(TOPOLOGIES))
 @pytest.mark.parametrize(
     "batch_size, seq_len",
     [
@@ -253,10 +262,12 @@ def _full_vocab_generate_fn(llm, output_length: int, vocab_size: int):
         (4, 2048),
     ],
 )
-def test_model_accuracy(batch_size: int, seq_len: int) -> None:
+def test_model_accuracy(topology: str, batch_size: int, seq_len: int) -> None:
     """Serve the contributed model through vLLM and validate its logits.
 
     Args:
+        topology: Key of ``TOPOLOGIES``: the tensor-parallel size and whether
+            expert parallelism is on.
         batch_size: Number of prompts to run in a single batch.
         seq_len: Maximum model (context + generation) length to configure.
     """
@@ -269,7 +280,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
         multi_prompt_logit_validation,
     )
 
-    print(f"Testing model with parameters: {batch_size=}, {seq_len=}")
+    tensor_parallel_size, enable_expert_parallel = TOPOLOGIES[topology]
+    print(f"Testing model with parameters: {topology=}, {batch_size=}, {seq_len=}")
 
     for name, value in _COMPILE_TIMEOUTS.items():
         os.environ.setdefault(name, value)
@@ -311,8 +323,8 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     # decode batch this case uses.
     llm = LLM(
         model=checkpoint,
-        tensor_parallel_size=TENSOR_PARALLEL_SIZE,
-        enable_expert_parallel=True,
+        tensor_parallel_size=tensor_parallel_size,
+        enable_expert_parallel=enable_expert_parallel,
         dtype="bfloat16",
         max_model_len=seq_len,
         max_num_batched_tokens=seq_len,
@@ -352,4 +364,4 @@ def test_model_accuracy(batch_size: int, seq_len: int) -> None:
     finally:
         llm.llm_engine.engine_core.shutdown()
 
-    print(f"Test passed for parameters: {batch_size=}, {seq_len=}")
+    print(f"Test passed for parameters: {topology=}, {batch_size=}, {seq_len=}")

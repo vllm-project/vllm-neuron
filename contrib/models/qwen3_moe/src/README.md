@@ -26,7 +26,7 @@ The output of each MoE block is `sum_k(p_k * down_k(silu(gate_k(x)) * up_k(x)))`
 over the top-8 experts, where `p_k` are the renormalized softmax probabilities,
 as in HF `Qwen3MoeSparseMoeBlock`.
 
-## Kernel paths (TP 16 with EP 16 on Trn2)
+## Kernel paths (Trn2: TP 16 with EP 16, and TP 4 without EP)
 
 | Phase | Operation | Path |
 |---|---|---|
@@ -36,7 +36,7 @@ as in HF `Qwen3MoeSparseMoeBlock`.
 | Prefill | Router | `softmax_topk_renorm_router` of `router.py`: the `router_topk` NKI kernel on Trn2, a PyTorch path of the same math otherwise |
 | Prefill | Experts | `NF.build_blockwise_mapping` and `NF.moe_cte` (`shard_on_block`, block size 256) |
 | Decode | Attention | `NF.attention_decode` (QKV, Q/K norm, RoPE, attention and output projection in one kernel) |
-| Decode | RMSNorm, router, experts | `NF.moe_block_tkg` (all-expert mode, BF16 router matmul) |
+| Decode | RMSNorm, router, experts | `NF.moe_block_tkg`, BF16 router matmul: all-expert mode with EP, or while a step routes at least as many expert slots as there are local experts; otherwise selective mode (only the routed experts) |
 
 In prefill the router runs on the sequence-parallel shard. The block then
 all-gathers the hidden states and the routing weights, keeps the weights of
@@ -45,7 +45,13 @@ runs the experts, and reduce-scatters the result back to the shard. Bucket
 padding tokens get no expert work: the runner pads a prefill at the last real
 position, so the first maximum of the positions marks the last real token.
 Decode runs the fused RMSNorm + router + experts kernel on the full batch on
-each rank and all-reduces the partial sums of the local experts.
+each rank and all-reduces the partial sums of the local experts. Without EP,
+when `tokens × top_k < local experts` (batch × 8 < 128 for this model), the
+kernel runs in selective mode: it reads the weight shards of the routed experts
+only, instead of all 128 and a zero weight for the unrouted ones. This is the
+switch of the GPT-OSS model in `vllm_neuron/model/gpt_oss/`. With EP, decode
+keeps the all-expert mode, which masks the experts of other ranks with
+`rank_id`.
 
 The BF16 kernels of `NF.moe_cte` and `NF.moe_block_tkg` need two cores, so the
 tested setup runs at LNC 2. At LNC 1 the plugin runs a PyTorch fallback for
@@ -91,8 +97,9 @@ NKI library and vLLM's public APIs, and no other model package.
 
 ## Parallelism
 
-- Use `--tensor-parallel-size 16 --enable-expert-parallel`. This gives EP 16
-  over the TP group, and each rank holds 8 complete experts. With EP the
+- Use `--tensor-parallel-size 16 --enable-expert-parallel`, or TP 4 without
+  EP. TP 16 with EP gives EP 16 over the TP group, and each rank holds 8
+  complete experts. With EP the
   expert-parallel degree must equal the TP size; the model refuses another
   `ep_degree`.
 - Attention: TP head sharding. At TP 16 each rank holds 2 query heads and 1
@@ -111,7 +118,8 @@ NKI library and vLLM's public APIs, and no other model package.
 - Without EP, each rank holds all experts with a TP shard of the expert
   intermediate dim. At TP 16 this gives 48 columns per rank. This shard is
   smaller than the minimum of the prefill MoE kernel (128), so prefill then
-  uses the PyTorch MoE path, and the model logs a warning. Use EP.
+  uses the PyTorch MoE path, and the model logs a warning; use EP at TP 16.
+  At TP 4 the shard is 192 columns and prefill uses the kernel.
 - The embedding and the LM head are sharded on the vocabulary dimension.
 - Data parallelism is not supported; the model refuses `--data-parallel-size`
   other than 1.
@@ -119,14 +127,15 @@ NKI library and vLLM's public APIs, and no other model package.
 ## Feature status
 
 Each row names the test that covers the path. The validation report in the
-folder's `README.md` has the results (vLLM Neuron 0.32.0.1.3.0, one
-trn2.48xlarge, TP 16 with EP 16, LNC 2).
+folder's `README.md` has the results (vLLM Neuron 0.32.0.1.3.0 and
+0.32.0.1.4.0, one trn2.48xlarge, LNC 2).
 
 | Feature | Status |
 |---|---|
 | BF16 checkpoint and compute | Integration test and serve smokes (TP 16 with EP 16, LNC 2); CPU unit tests |
 | TP 16 with EP 16, one node, LNC 2 | Integration test and serve smokes |
-| TP 2 with EP 2 and without EP | CPU unit tests (tiny checkpoints) |
+| TP 4 without EP, LNC 2 (selective-expert decode) | Integration test, serve smoke and benchmark (0.32.0.1.4.0) |
+| TP 2 with EP 2 and without EP | CPU unit tests (tiny checkpoints), including selective-expert decode |
 | Other TP sizes, TP 16 without EP | Implemented, not run on device |
 | LNC 1 (PyTorch fallback of the MoE kernels) | Implemented in the plugin, untested |
 | Short prompts at a 2048-token model length, prefill in one step (flash attention) | Integration test (prompts of 6 and 11 tokens plus 16 generated tokens) |
@@ -165,7 +174,7 @@ The tests are in the folder above this one:
   router, the padding-slot KV writes, the MoE block and a tiny full model
   against HF.
 - `test/integration/test_model.py`: serves the model through vLLM on Neuron at
-  TP 16 with EP 16 and LNC 2 and compares the raw logits with a HuggingFace
+  TP 16 with EP 16 and at TP 4 without EP, LNC 2, and compares the raw logits with a HuggingFace
   golden reference, with a top-5 bound of 0.04 (see the validation report in
   the folder's `README.md`).
 

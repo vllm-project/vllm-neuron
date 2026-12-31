@@ -17,7 +17,11 @@ the HF ``Qwen3MoeSparseMoeBlock`` of transformers in FP32 and BF16
   the real rows are compared.
 - Decode (batch 4): each rank gets the residual stream and the RMSNorm
   weight. ``NF.moe_block_tkg`` applies the RMSNorm, the router and the
-  experts, and the ranks all-reduce.
+  experts, and the ranks all-reduce. Batch 4 routes 4 x 2 = 8 expert slots
+  over 8 local experts, so it runs the all-expert path.
+- Decode (batch 1): 1 x 2 = 2 expert slots over 8 local experts, so without
+  EP the block runs the selective-expert path (``is_all_expert=False``). With
+  EP it still runs the all-expert path.
 
 In CPU mode (without ``NKI_SIMULATOR=1``) every NKI op runs its torch
 fallback, so the test checks the model code and the layouts, not the
@@ -65,7 +69,7 @@ pytestmark = pytest.mark.skipif(
 LAYER_IDX = 0
 PREFILL_TOKENS = 256
 PREFILL_PADDING = 16
-DECODE_BATCH = 4
+DECODE_BATCH = {"decode": 4, "decode_b1": 1}
 SEEDS = (0, 1)
 
 
@@ -134,7 +138,7 @@ def _hf_outputs(checkpoint: str, inputs: list[torch.Tensor], decode: bool):
 
 
 @pytest.mark.parametrize("ep", [True, False], ids=["ep2", "tp2"])
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("phase", ["prefill", "decode", "decode_b1"])
 def test_moe_block_vs_hf(tiny_checkpoint, ep: bool, phase: str):
     """Three-way: the MoE block at TP 2 (with and without EP) against HF."""
     from vllm_neuron.utils.executor import MPExecutor
@@ -168,7 +172,7 @@ def test_moe_block_vs_hf(tiny_checkpoint, ep: bool, phase: str):
             [f"model.layers.{LAYER_IDX}.post_attention_layernorm.weight"],
         ).popitem()[1]
         for seed in SEEDS:
-            x = _sample(seed, DECODE_BATCH, hidden)
+            x = _sample(seed, DECODE_BATCH[phase], hidden)
             executor.dispatch_per_rank([(x, None, True, gamma)] * TINY_TP)
             outputs = [torch.as_tensor(o) for o in executor.collect(COLLECT_TIMEOUT_S)]
             # The all-reduce gives every rank the same full output.
@@ -176,11 +180,11 @@ def test_moe_block_vs_hf(tiny_checkpoint, ep: bool, phase: str):
                 torch.testing.assert_close(
                     out, outputs[0], rtol=0, atol=0, msg=f"rank {rank}"
                 )
-            assert outputs[0].shape == (DECODE_BATCH, hidden)
+            assert outputs[0].shape == (DECODE_BATCH[phase], hidden)
             inputs.append(x)
             actual.append(outputs[0].float())
 
-    baseline, expected = _hf_outputs(tiny_checkpoint, inputs, phase == "decode")
+    baseline, expected = _hf_outputs(tiny_checkpoint, inputs, phase != "prefill")
     assert_close_three_way(
         baseline=baseline,
         expected=expected,

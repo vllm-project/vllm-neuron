@@ -216,7 +216,7 @@ def test_checkpoint_is_pinned_revision():
     # The tolerance map has the four keys, and the argmax bound stays 1e-5.
     assert set(integration.TOL_MAP) == {"5", "50", "1000", "all"}
     assert all(atol == 1e-5 for atol, _ in integration.TOL_MAP.values())
-    assert integration.TENSOR_PARALLEL_SIZE == 16
+    assert integration.TOPOLOGIES == {"tp16_ep16": (16, True), "tp4": (4, False)}
     assert integration.OUTPUT_LENGTH == 16
     assert len(integration.PROMPTS) == 2
 
