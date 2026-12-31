@@ -81,6 +81,49 @@ def test_moe_decode_hw_skips_padding_rows():
     assert torch.isfinite(out[1]).all()
 
 
+@pytest.mark.parametrize("T", [1, 2])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_moe_decode_ws_matches_gather(T, fp8):
+    """The weight-stationary kernel against the torch MoE and the token-stationary kernel, with one padding expert
+    id (= E: its loads are skipped and its routing weight is 0)."""
+    from inkling2_neuron import weights as W
+    x, idx, w, gate_up, down = _moe_inputs(T, seed=5)
+    idx = idx.clone()
+    w = w.clone()
+    idx[0, K - 1] = E
+    w[0, K - 1] = 0.0
+    args = (x, idx.reshape(1, -1).to(torch.int32), w.reshape(1, -1).float())
+    if fp8:
+        gc, gs = W.to_fp8_e4m3(gate_up, "out")
+        dc, ds = W.to_fp8_e4m3(down, "in")
+        wts, scl = (gc, dc), (gs, ds)
+    else:
+        wts, scl = (gate_up, down), ()
+    ref_idx = idx.clamp(max=E - 1)                 # the padding slot has w = 0: any expert gives the same sum
+    ref = ops.moe_gather(x, ref_idx, w, *wts, 4.0, 25.0, **(dict(gu_scale=scl[0], dn_scale=scl[1]) if fp8 else {}))
+    out = torch.as_tensor(nki.simulate(K2.inkling2_moe_decode_ws)(*args, *wts, *scl)).float()
+    assert torch.isfinite(out).all()
+    assert (out - ref).abs().max() <= 1e-2 * ref.abs().max()
+    old = torch.as_tensor(nki.simulate(K2.inkling2_moe_decode_hw)(*args, *wts, *scl)).float()
+    assert (out - old).abs().max() <= 1e-2 * old.abs().max()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_moe_decode_ws_all_padding_is_zero(fp8):
+    from inkling2_neuron import weights as W
+    x, idx, w, gate_up, down = _moe_inputs(2, seed=4)
+    pad = torch.full_like(idx, E)
+    if fp8:
+        gc, gs = W.to_fp8_e4m3(gate_up, "out")
+        dc, ds = W.to_fp8_e4m3(down, "in")
+        extra = (gc, dc, gs, ds)
+    else:
+        extra = (gate_up, down)
+    out = torch.as_tensor(nki.simulate(K2.inkling2_moe_decode_ws)(
+        x, pad.reshape(1, -1).to(torch.int32), torch.zeros(1, 2 * K), *extra)).float()
+    assert torch.equal(out, torch.zeros_like(out))
+
+
 @pytest.mark.parametrize("L,window,q_pos,kv0", [(1280, 1024, [3000, 1100], [2048, 256]),
                                                 (1280, 1024, [5, 700], [0, 0]),
                                                 (2048, None, [2047, 900], [0, 0])])
