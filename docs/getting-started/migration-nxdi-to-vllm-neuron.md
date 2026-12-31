@@ -56,7 +56,7 @@ Determine which features of NxDI your deployment uses:
 | Data parallelism                 | Native vLLM data parallel support                                  | Server configuration changed     |
 | Expert parallelism                 | Native vLLM expert parallel support                                 | Server configuration changed      |
 | Decode bucketing                 | vLLM Neuron buckets decode by num_seqs by default. Decode context length bucketing is supported via `decode_context_length_buckets`      | Server configuration changed      |
-| Multi-LoRA | `--enable-lora`, `--max-loras`, `--max-lora-rank`, and `--lora-modules` | `--lora-modules` (or the `lora_path` of a request) replaces `override_neuron_config.lora_ckpt_json`. BF16 Llama family models and models that declare `SupportsLoRA`. NxDI also served LoRA on Qwen2 and Qwen3. vLLM Neuron does not support LoRA on these models yet. A quantized base model is not supported. See [Multi-LoRA](../guides/features-guide.md#multi-lora) |
+| Multi-LoRA | `--enable-lora`, `--max-loras`, `--max-lora-rank`, and `--lora-modules` | `--lora-modules` (or the `lora_path` of a request) replaces `override_neuron_config.lora_ckpt_json`. BF16 Llama family models, BF16 dense Qwen3 models, and models that declare `SupportsLoRA`. NxDI also served LoRA on Qwen2. vLLM Neuron does not support LoRA on Qwen2 yet. A quantized base model is not supported. See [Multi-LoRA](../guides/features-guide.md#multi-lora) |
 
 ### 2. Map API and parameters
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Factory for Qwen3 model selection based on platform and configuration."""
 
+import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
 
@@ -66,15 +67,22 @@ class Qwen3ForCausalLM(nn.Module):
         return Model.from_configs(hf_config, neuron_config)
 
     @staticmethod
+    def _hf_quantization_config(hf_config: PretrainedConfig | None) -> dict | None:
+        """Return the ``quantization_config`` of the checkpoint, or None."""
+        if hf_config is None:
+            return None
+        quant_cfg = getattr(hf_config, "quantization_config", None)
+        if quant_cfg is None and hasattr(hf_config, "to_dict"):
+            quant_cfg = hf_config.to_dict().get("quantization_config")
+        return quant_cfg
+
+    @classmethod
     def _get_quantization_spec(
-        hf_config: PretrainedConfig | None,
+        cls, hf_config: PretrainedConfig | None
     ) -> QuantizationSpec | None:
-        quant_cfg = None
-        if hf_config is not None:
-            quant_cfg = getattr(hf_config, "quantization_config", None)
-            if quant_cfg is None and hasattr(hf_config, "to_dict"):
-                quant_cfg = hf_config.to_dict().get("quantization_config")
-        return QuantizationSpec.from_hf_quantization_config(quant_cfg)
+        return QuantizationSpec.from_hf_quantization_config(
+            cls._hf_quantization_config(hf_config)
+        )
 
     @staticmethod
     def _get_generative_model_cls(
@@ -100,6 +108,9 @@ class Qwen3ForCausalLM(nn.Module):
 
         Qwen3-32B dense supports BF16 checkpoints and compressed-tensors MXFP8
         checkpoints for the kernel-enabled POC path.
+
+        Also rejects LoRA on a configuration that the Qwen3 LoRA kernels do
+        not support. See :meth:`_validate_lora`.
         """
         quantization = neuron_config.quantization if neuron_config else None
         if quantization not in (None, "bf16", "mxfp8"):
@@ -109,6 +120,54 @@ class Qwen3ForCausalLM(nn.Module):
             )
 
         cls._get_quantization_spec(hf_config)
+        cls._validate_lora(hf_config, neuron_config)
+
+    @classmethod
+    def _validate_lora(
+        cls, hf_config: PretrainedConfig | None, neuron_config: NeuronConfig | None
+    ) -> None:
+        """Reject LoRA on a model that the Qwen3 LoRA kernels do not support.
+
+        The Qwen3 LoRA path supports only an unquantized bfloat16 model with
+        bfloat16 LoRA weights, as the Llama path does. The MXFP8 model has no
+        LoRA weights. The prefill QKV LoRA kernel keeps its LoRA intermediate in
+        bfloat16, and the o_proj prefill LoRA multiplies the bfloat16
+        activations by the LoRA weights directly. Do nothing when LoRA is not
+        enabled in vLLM.
+
+        Raises:
+            ValueError: If LoRA is enabled and one of these is true: the
+                checkpoint has a ``quantization_config``,
+                ``neuron_config.quantization`` is not None or ``bf16``, the
+                model dtype is not bfloat16, or the LoRA dtype is not bfloat16.
+        """
+        from vllm.config import get_current_vllm_config
+
+        # This needs a vLLM config context. NeuronWorker.load_model sets it.
+        vllm_config = get_current_vllm_config()
+        lora_config = vllm_config.lora_config
+        if lora_config is None:
+            return
+        problems = []
+        if cls._hf_quantization_config(hf_config) is not None:
+            problems.append("the checkpoint has a quantization_config")
+        quantization = neuron_config.quantization if neuron_config else None
+        if quantization not in (None, "bf16"):
+            problems.append(f"neuron_config.quantization is {quantization!r}")
+        dtype = vllm_config.model_config.dtype
+        if dtype != torch.bfloat16:
+            problems.append(f"the model dtype is {dtype}")
+        # vLLM sets --lora-dtype auto to the model dtype, so check the LoRA
+        # dtype only for a bfloat16 model.
+        elif lora_config.lora_dtype != torch.bfloat16:
+            problems.append(f"the LoRA dtype is {lora_config.lora_dtype}")
+        if problems:
+            raise ValueError(
+                "Multi-LoRA on Qwen3 supports only an unquantized bfloat16 "
+                f"model with bfloat16 LoRA weights, but {'; '.join(problems)}. "
+                "Use an unquantized bfloat16 model with --dtype bfloat16 and "
+                "--lora-dtype bfloat16, or disable LoRA."
+            )
 
 
 class DFlashQwen3ForCausalLM(nn.Module):

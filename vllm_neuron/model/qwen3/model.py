@@ -23,7 +23,7 @@ import torch
 from torch import nn
 from vllm.distributed.parallel_state import get_tp_group
 from transformers import PretrainedConfig
-from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsLoRA
 
 import vllm_neuron.functional as NF
 from nkilib.core.utils.common_types import NormType
@@ -42,11 +42,74 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 import vllm_neuron.nn as neuron_nn
+from vllm_neuron.vllm.lora.model import compute_lora_contribution_single_select
 from vllm_neuron.vllm.spec_decode.decorator import async_speculative_decoding
 from ..kv_cache import paged_slot_indices, scatter_new_kv
 from .config import Qwen3Config
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Section 0: Multi-LoRA helpers
+# <-- MODEL-SPECIFIC: the per-slot LoRA weights of the attention and MLP modules.
+#     The framework names them from Qwen3ForCausalLM.get_lora_layout(), the
+#     weight loaders and packed_modules_mapping
+#     (vllm_neuron.vllm.lora.model.lora_plan).
+# =============================================================================
+
+_LORA_PARAM_NAMES = (
+    "lora_q_A",
+    "lora_k_A",
+    "lora_v_A",
+    "lora_qkv_B",
+    "lora_o_A",
+    "lora_o_B",
+    "lora_gate_A",
+    "lora_gate_B",
+    "lora_up_A",
+    "lora_up_B",
+    "lora_down_A",
+    "lora_down_B",
+)
+
+
+def _lora_kwargs(adapter_ids: torch.Tensor | None) -> dict:
+    """Return the LoRA keyword arguments for an attention or MLP call.
+
+    Return an empty dict when ``adapter_ids`` is None. The MXFP8 attention and
+    MLP classes do not accept ``adapter_ids``, and LoRA is not supported with
+    MXFP8.
+    """
+    return {} if adapter_ids is None else {"adapter_ids": adapter_ids}
+
+
+def _kernel_adapter_ids(
+    module: nn.Module, adapter_ids: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Return ``adapter_ids`` in the kernel layout, int32 [T, 1].
+
+    Return None when ``adapter_ids`` is None or when ``module`` has no LoRA
+    weights, so that a kernel call without LoRA weights gets no adapter ids.
+    """
+    if adapter_ids is None:
+        return None
+    if not any(getattr(module, name, None) is not None for name in _LORA_PARAM_NAMES):
+        return None
+    return adapter_ids.to(torch.int32).reshape(-1, 1)
+
+
+def _decode_lora_o_A(module: nn.Module) -> torch.Tensor | None:
+    """Return the o_proj LoRA A for the decode kernel.
+
+    The decode attention output carries the FP8 V-cache scale, so the decode
+    kernel gets ``W_out / v_scale_float``. The o_proj LoRA reads the same
+    attention output, so its A is divided by the same value.
+    """
+    lora_o_A = getattr(module, "lora_o_A", None)
+    if lora_o_A is None or module.v_scale_float == 1.0:
+        return lora_o_A
+    return lora_o_A / module.v_scale_float
 
 
 # =============================================================================
@@ -108,6 +171,13 @@ class Qwen3RotaryEmbedding(nn.Module):
         freqs = (inv_freq_expanded @ positions_expanded).transpose(0, 1)  # [T, Hd/2]
         emb = torch.cat((freqs, freqs), dim=-1)  # [T, Hd]
         return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply the standard (rotate_half) RoPE to ``x`` [T, heads, Dh]."""
+    half = x.shape[-1] // 2
+    rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+    return x * cos + rotated * sin
 
 
 # =============================================================================
@@ -227,6 +297,7 @@ class Qwen3Attention(nn.Module):
         positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ):
         """>>> PARALLELISM: Dispatch to prefill or decode. <<<"""
         layer_name = f"layers.{self.layer_idx}.self_attn"
@@ -235,14 +306,22 @@ class Qwen3Attention(nn.Module):
 
         if max_query_len <= decode_token_threshold:
             return self.forward_decode(
-                hidden_states, positions, position_embeddings, attn_metadata
+                hidden_states,
+                positions,
+                position_embeddings,
+                attn_metadata,
+                adapter_ids=adapter_ids,
             )
         else:
             # >>> PARALLELISM: All-gather from SP <<<
             if self.world_size > 1:
                 hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
             return self.forward_prefill(
-                hidden_states, positions, position_embeddings, attn_metadata
+                hidden_states,
+                positions,
+                position_embeddings,
+                attn_metadata,
+                adapter_ids=adapter_ids,
             )
 
     # ── Prefill path ──────────────────────────────────────────────────────
@@ -253,6 +332,7 @@ class Qwen3Attention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if attn_metadata is None:
             return torch.zeros_like(hidden_states)
@@ -262,26 +342,25 @@ class Qwen3Attention(nn.Module):
 
         # Step 1: Fused QKV projection + pre-RoPE QK-norm + RoPE
         cos, sin = position_embeddings
-        cos_cache = cos.unsqueeze(0)  # [1, T, Dh]
-        sin_cache = sin.unsqueeze(0)  # [1, T, Dh]
-
-        qkv = NF.qkv_proj(
-            hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
-            bias=None,
-            d_head=self.head_dim,
-            cos_cache=cos_cache,
-            sin_cache=sin_cache,
-            num_q_heads=self.num_attention_heads_per_rank,
-            num_kv_heads=self.num_key_value_heads_per_rank,
-            qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
-            qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
-            qk_norm_pre_rope_eps=self.q_norm.variance_epsilon,
-            qk_norm_pre_rope_q_gamma=self.q_norm.weight.view(1, -1),
-            qk_norm_pre_rope_k_gamma=self.k_norm.weight.view(1, -1),
-        ).squeeze(0)
-
-        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        if getattr(self, "lora_q_A", None) is None:
+            qkv = NF.qkv_proj(
+                hidden=hidden_states.unsqueeze(0),
+                qkv_weights=self.qkv_proj_weight,
+                bias=None,
+                d_head=self.head_dim,
+                cos_cache=cos.unsqueeze(0),  # [1, T, Dh]
+                sin_cache=sin.unsqueeze(0),  # [1, T, Dh]
+                num_q_heads=self.num_attention_heads_per_rank,
+                num_kv_heads=self.num_key_value_heads_per_rank,
+                qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
+                qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+                qk_norm_pre_rope_eps=self.q_norm.variance_epsilon,
+                qk_norm_pre_rope_q_gamma=self.q_norm.weight.view(1, -1),
+                qk_norm_pre_rope_k_gamma=self.k_norm.weight.view(1, -1),
+            ).squeeze(0)
+            q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        else:
+            q, k, v = self._qkv_proj_lora_prefill(hidden_states, cos, sin, adapter_ids)
 
         # Reshape to per-head layout: [T, Nh, Dh] → [Nh, T, Dh]
         q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim).transpose(
@@ -374,15 +453,66 @@ class Qwen3Attention(nn.Module):
             )
 
         # Step 5: Output projection
+        lora_o_A = getattr(self, "lora_o_A", None)
+        if lora_o_A is not None:
+            # The o_proj LoRA input: [Nh, Dh, T] -> [T, Nh * Dh].
+            lora_o_input = (
+                attn_output.permute(2, 0, 1).contiguous().view(attn_output.shape[2], -1)
+            )
         attn_output = attn_output.unsqueeze(0)
         attn_output = NF.o_proj(attn_output, self.o_proj_weight, None)
         attn_output = attn_output.squeeze(0)
+
+        if lora_o_A is not None:
+            # Without adapter ids (for example in warmup), use slot 0, the base model.
+            if adapter_ids is None:
+                adapter_ids = torch.zeros(
+                    attn_output.shape[0], dtype=torch.int64, device=attn_output.device
+                )
+            attn_output = attn_output + compute_lora_contribution_single_select(
+                lora_o_input, lora_o_A, self.lora_o_B, adapter_ids
+            )
 
         # >>> PARALLELISM: Reduce-scatter to SP layout <<<
         if self.world_size > 1:
             attn_output = self.tp_group.reduce_scatter(attn_output, dim=0)
 
         return attn_output.contiguous()
+
+    def _qkv_proj_lora_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        adapter_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the prefill Q, K and V, [T, heads * Dh] each, with the QKV LoRA.
+
+        The prefill QKV kernel adds the LoRA delta after its fused QK-norm, and
+        rejects the combination, because norm(base) + delta is not
+        norm(base + delta). So the kernel only projects and adds the LoRA
+        delta, and the pre-RoPE QK-norm and the RoPE run here. The decode
+        kernel adds the delta before its QK-norm and needs no such split.
+        """
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            bias=None,
+            d_head=self.head_dim,
+            num_q_heads=self.num_attention_heads_per_rank,
+            num_kv_heads=self.num_key_value_heads_per_rank,
+            lora_q_A=self.lora_q_A,
+            lora_k_A=getattr(self, "lora_k_A", None),
+            lora_v_A=getattr(self, "lora_v_A", None),
+            lora_qkv_B=getattr(self, "lora_qkv_B", None),
+            adapter_ids=_kernel_adapter_ids(self, adapter_ids),
+        ).squeeze(0)
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        tokens = qkv.shape[0]
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)  # [T, 1, Dh]
+        q = _apply_rope(self.q_norm(q.reshape(tokens, -1, self.head_dim)), cos, sin)
+        k = _apply_rope(self.k_norm(k.reshape(tokens, -1, self.head_dim)), cos, sin)
+        return q.reshape(tokens, -1), k.reshape(tokens, -1), v
 
     # ── Decode path ───────────────────────────────────────────────────────
 
@@ -393,6 +523,7 @@ class Qwen3Attention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
         attention_mask: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ):
         """>>> PARALLELISM: Fused megakernel with TP. <<<
         <-- MODEL-SPECIFIC: QK-norm via rmsnorm_QK_pre_rope_enabled=True.
@@ -494,6 +625,14 @@ class Qwen3Attention(nn.Module):
                 attention_dp_group=None,
                 attention_dp_rank=0,
                 kv_needs_a2a=False,
+                # Per-slot LoRA weights. The kernel selects the slot of each token.
+                lora_qkv_A=getattr(self, "lora_q_A", None),
+                lora_k_A=getattr(self, "lora_k_A", None),
+                lora_v_A=getattr(self, "lora_v_A", None),
+                lora_qkv_B=getattr(self, "lora_qkv_B", None),
+                lora_o_A=_decode_lora_o_A(self),
+                lora_o_B=getattr(self, "lora_o_B", None),
+                adapter_ids=_kernel_adapter_ids(self, adapter_ids),
             )
 
             scatter_new_kv(
@@ -555,6 +694,14 @@ class Qwen3Attention(nn.Module):
             attention_dp_group=None,
             attention_dp_rank=0,
             kv_needs_a2a=False,
+            # Per-slot LoRA weights. The kernel selects the slot of each token.
+            lora_qkv_A=getattr(self, "lora_q_A", None),
+            lora_k_A=getattr(self, "lora_k_A", None),
+            lora_v_A=getattr(self, "lora_v_A", None),
+            lora_qkv_B=getattr(self, "lora_qkv_B", None),
+            lora_o_A=_decode_lora_o_A(self),
+            lora_o_B=getattr(self, "lora_o_B", None),
+            adapter_ids=_kernel_adapter_ids(self, adapter_ids),
         )
 
         # Manual KV cache update
@@ -666,7 +813,12 @@ class Qwen3MLP(nn.Module):
         set_weight_loader(self.up_proj_weight, gate_up_loader)
         set_weight_loader(self.down_proj_weight, down_loader)
 
-    def forward(self, hidden_states: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        is_prefill: bool,
+        adapter_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """>>> PARALLELISM: SP all-gather/reduce-scatter for prefill, all-reduce for decode. <<<"""
         if is_prefill and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
@@ -677,6 +829,17 @@ class Qwen3MLP(nn.Module):
             self.gate_proj_weight,
             self.up_proj_weight,
             self.down_proj_weight,
+            # Per-slot LoRA weights. The kernel selects the slot of each token.
+            lora_gate_A=getattr(self, "lora_gate_A", None),
+            lora_gate_B=getattr(self, "lora_gate_B", None),
+            lora_up_A=getattr(self, "lora_up_A", None),
+            lora_up_B=getattr(self, "lora_up_B", None),
+            lora_down_A=getattr(self, "lora_down_A", None),
+            lora_down_B=getattr(self, "lora_down_B", None),
+            adapter_ids=_kernel_adapter_ids(self, adapter_ids),
+            # A prefill step holds one request (NeuronScheduler admits one prefill
+            # per step), so all its tokens share one adapter.
+            lora_shared_adapter=is_prefill,
         )
 
         if self.world_size > 1:
@@ -724,6 +887,7 @@ class Qwen3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         is_decode = self._is_decode(attn_metadata)
 
@@ -742,12 +906,15 @@ class Qwen3DecoderLayer(nn.Module):
             positions=positions,
             position_embeddings=position_embeddings,
             attn_metadata=attn_metadata,
+            **_lora_kwargs(adapter_ids),
         )
         hidden_states = residual + hidden_states
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states, is_prefill=not is_decode)
+        hidden_states = self.mlp(
+            hidden_states, is_prefill=not is_decode, **_lora_kwargs(adapter_ids)
+        )
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -857,6 +1024,7 @@ class Qwen3Model(nn.Module):
         rank: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         is_token_ids: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         first_layer_name = "layers.0.self_attn"
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
@@ -908,7 +1076,7 @@ class Qwen3Model(nn.Module):
                     "query-width gate should have kept SP off."
                 )
                 aux_hidden_states.append(hidden_states)
-            layer_kwargs = {}
+            layer_kwargs = _lora_kwargs(adapter_ids)
             if sp_partials is not None:
                 layer_kwargs["sp_partials"] = sp_partials
                 sp_partials = None
@@ -949,7 +1117,7 @@ class Qwen3Model(nn.Module):
 
 
 @async_speculative_decoding
-class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
+class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3, SupportsLoRA):
     """Qwen3 model with LM head.
 
     >>> PARALLELISM: Column-parallel LM head. <<<
@@ -960,7 +1128,16 @@ class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
     for an Eagle3 draft head: the backbone collects aux hidden states at the
     configured layers and ``forward`` returns them concatenated. The draft is a
     separate ``Eagle3LlamaForCausalLM`` from the speculator checkpoint.
+
+    ``SupportsLoRA`` lets the runners add the per-slot LoRA weights. The factory
+    rejects LoRA on a quantized or non-bfloat16 model, and LoRA weights that
+    are not bfloat16 (``_validate_lora``).
     """
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
 
     def __init__(self, config: Qwen3Config):
         super().__init__()
@@ -1022,6 +1199,7 @@ class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        adapter_ids: torch.Tensor | None = None,
         **kwargs,  # @async_speculative_decoding injects async-spec args
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         positions = positions.to(torch.int32)
@@ -1048,6 +1226,7 @@ class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
             rank=rank,
             inputs_embeds=inputs_embeds,
             is_token_ids=is_token_ids,
+            adapter_ids=adapter_ids,
         )
 
         # Standard one-token decode is row-aligned by construction. MRv2's
@@ -1140,6 +1319,21 @@ class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
             return preferred
         step = num_layers / 3
         return tuple(int(step * (k + 0.5)) for k in range(3))
+
+    # ── LoRA ──────────────────────────────────────────────────────────────
+    # <-- MODEL-SPECIFIC: the weights whose kernels apply LoRA (qkv_proj and
+    # attention_decode, the prefill o_proj LoRA in forward_prefill, and the mlp
+    # op). The weight loaders give the split, and packed_modules_mapping gives
+    # the PEFT names.
+
+    def get_lora_layout(self) -> tuple[str, ...]:
+        return (
+            "qkv_proj_weight",
+            "o_proj_weight",
+            "gate_proj_weight",
+            "up_proj_weight",
+            "down_proj_weight",
+        )
 
     # ── KV Cache ──────────────────────────────────────────────────────────
 
