@@ -119,6 +119,7 @@ def build_blockwise_mapping(
         T=total_tokens,
         tensor=expert_mask,
         f_len=f_len,
+        block_size=block_size,
     )
     use_kernel_flow = can_use_find_nonzero_kernel and can_use_indexed_flatten_kernel
 
@@ -538,9 +539,15 @@ def _can_use_indexed_flatten_kernel(
     T: int,
     tensor: Tensor,
     f_len: int,
+    block_size: int,
 ) -> bool:
     """Check if indexed_flatten kernel can be used."""
     if not can_run_kernel(tensor):
+        return False
+
+    # row_offsets uses block_size // f_len rows per block. Truncating
+    # this stride would let adjacent experts overwrite each other's tokens.
+    if f_len == 0 or block_size % f_len != 0:
         return False
 
     # T must be divisible by f_len
