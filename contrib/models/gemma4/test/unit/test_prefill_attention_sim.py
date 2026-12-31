@@ -91,7 +91,10 @@ class _Sim:
         m, _ = _mods()
         self.calls += 1
         args = {k: (_np(v) if hasattr(v, "numpy") else v) for k, v in kw.items()}
-        return _torch(nki.simulate(m.attention_cte_kernel)[self.lnc](**args))
+        # The kernel the model calls for this layer (model.py: prefill_kernel_for): the vendored sliding-window copy on
+        # sliding layers by default, the installed kernel otherwise.
+        kernel = m.prefill_kernel_for(kw.get("sliding_window"))
+        return _torch(nki.simulate(kernel)[self.lnc](**args))
 
 
 def _rms(x):
@@ -382,6 +385,10 @@ def test_other_models_single_shot(geom, T):
 _SEG_OTHER = [
     ("e_swa", 512, 512, 64),
     ("e_swa", 3072, 512, 128),
+    # Window 512, chunk >= 1024 (Task 078: the vendored copy lost Q groups 4..7 of such chunks before the fix).
+    ("e_swa", 2048, 2048, 160),
+    ("e_swa", 6144, 1024, 256),
+    ("g3_1b_swa", 2048, 2048, 160),
     ("e_global", 2048, 512, 96),
     ("g3_1b_swa", 1536, 512, 96),
     ("g3_4b_global", 2048, 512, 96),

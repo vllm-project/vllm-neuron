@@ -3,7 +3,8 @@
 
 Serves the real checkpoints with the README configurations and the default flags (prefill attention kernel, head_dim 256
 NKI decode attention, and at TP >= 8 the fused QKV projection, the LNC-split KV kernels and global-layer decode context
-parallelism) and checks a factual answer, arithmetic, greedy determinism, a long prompt and strict-JSON structured output.
+parallelism) and checks a factual answer, arithmetic, greedy determinism, long prompts (a passcode at 5 / 50 / 95 % of a
+~6.5k-token prompt, as ``check_serving.py``) and strict-JSON structured output.
 
 - ``GEMMA4_TEST_MODELS``: comma-separated variants, run one after the other in the same session; ``31b`` (default),
   ``e4b``, ``e2b``. Each variant's engine is shut down before the next one starts.
@@ -31,12 +32,17 @@ import gc
 import glob
 import json
 import os
+import sys
 
 import pytest
 
 pytestmark = pytest.mark.skipif(
     not glob.glob("/dev/neuron*"), reason="needs Neuron devices (Trn2)"
 )
+
+sys.path.insert(
+    0, os.path.dirname(os.path.abspath(__file__))
+)  # check_serving.py (needle prompt)
 
 TP = int(os.environ.get("GEMMA4_TEST_TP", "4"))
 VARIANTS = [
@@ -164,6 +170,24 @@ def test_needle_before_window(llm):
         "What is the secret word? Answer in one word."
     )
     assert "mango" in _chat(llm, prompt, max_tokens=16).lower()
+
+
+def _passcode_prompt(tokens, fraction):
+    # check_serving.py's needle prompt (~14 tokens per filler sentence).
+    from check_serving import needle_prompt
+
+    return needle_prompt(tokens, fraction)
+
+
+@pytest.mark.parametrize("fraction", [0.05, 0.50, 0.95])
+def test_needle_multi_chunk(llm, fraction):
+    # ~6.5k tokens (13 prefill chunks of 512, 2 of 4096 at TP >= 8) with a passcode at 5 / 50 / 95 %: a later chunk's
+    # sliding layers attend over the windowed prior. On the window-512 models (E2B / E4B) a kernel that drops part of a
+    # chunk with a prior loses the passcode (the serving check of the README, as in check_serving.py).
+    from check_serving import PASSCODE
+
+    text = _chat(llm, _passcode_prompt(6500, fraction), max_tokens=32)
+    assert PASSCODE in text
 
 
 def test_structured_json(llm):

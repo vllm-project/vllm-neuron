@@ -137,10 +137,20 @@ Changes in the copy (each behind a trace-time switch read from the environment; 
 
 | Switch | Default | Change |
 |---|---|---|
-| `G4_SWA_CTE_SKIP` | `1` | A Q group does per-section work only in sections where one of its K tiles has a visible key (the kernel's own tile test), and the flash merge uses the group's own first / last compute section instead of section 0 / the causal last one. Prior tiles are skipped at trace time for Q groups starting at or after `window - 1`, for any runtime `prior_used_len`. The `mm2_sb` memset is dropped where PV accumulates in PSUM. |
+| `G4_SWA_CTE_SKIP` | `1` | A Q group does per-section work only in sections where one of its K tiles has a visible key (the kernel's own tile test), and the flash merge uses the group's own first / last compute section instead of section 0 / the causal last one. Prior tiles are skipped at trace time for Q groups starting at or after `window - 1`, for any runtime `prior_used_len` (per PV matmul / K tile; a 2048-key PV tile that also holds active keys is never dropped as a whole, see below). The `mm2_sb` memset is dropped where PV accumulates in PSUM. |
 | `G4_SWA_CTE_RSEL` | `1` | The window mask through the kernel's existing range_select path (one Vector instruction per tile, reading PSUM) at any window size; stock uses it only for windows <= 128 and copies + two affine_selects above. |
 | `G4_SWA_CTE_DGE` | `loads` | Static Q / K / V loads with `dge_mode=none` (descriptors built before execution instead of by GpSimd). `none` also moves the output store and reload; `hwdge` / `mixed` / `default` are the other measured settings. The fp32 -> bf16 output store cannot use hardware DGE (`NCC_IBIR098`). |
 | `G4_SWA_CTE_CAP` | `1` | On the causal-diagonal K tile, compute only up to the last causally visible key, as the stock kernel already does without a window. This drops masked keys from MM1 / exp / transpose, so it changes rounding (the only switch that does). |
+
+**Window-512 fix.** The first version of the copy (md5 `0ab70562...`) also dropped a whole 2048-key PV tile for such a Q group
+when the tile's first keys were prior keys. The prior is padded to 512 keys, so with a prior narrower than 1024 keys (window
+512: the model's trailing prior is 17 blocks of 32 = 544 tokens -> 1024) PV tile 0 holds the prior **and** active keys 0..1023.
+For Q groups 4..7 of every later chunk (queries 512..1023, which see no prior key but active keys in that tile) the tile was
+the last one with PV work, so no tile evicted their PSUM sum: those 512 rows came back wrong in every sliding layer of every
+chunk after the first. Window 1024 (prior 1040-1152 -> 1536) leaves only 512 active keys in tile 0, and every Q group past
+`window - 1` has PV work in a later tile, so it was not affected. The fixed copy gates only the individual prior matmuls
+(no work added: bit-identical to the first version at window 1024 and without a prior, simulator).
+`test_prefill_swa_cte_sim.py::test_window512_chunk_with_trailing_prior_regression` fails on the first version.
 
 These switches are read when the kernel is traced and are **not part of the compile-cache key** (neither is
 `_SEG_MAX_QUERIES` in `prefill_attention.py`): a server started with a different setting reuses the NEFFs compiled under the
@@ -257,7 +267,7 @@ Performance and Accuracy).
 
 - `nkilib_swa_cte/`: base tag **2.34**, `core/attention/attention_cte.py` `febb82ac51f193ccbd5f11b41aa80dea` (equal to the installed
   copy). Vendoring edits: a two-line provenance header and `..utils` imports rewritten to `nkilib.core.utils`; kernel changes are
-  marked `gemma4 contrib` (helpers `_g4_*` at the end of the file). Vendored file md5: `0ab705625b643cb2779b7ee5cb3798d4`. Delete the directory once a
+  marked `gemma4 contrib` (helpers `_g4_*` at the end of the file). Vendored file md5: `5b6212d7366794e33d2cd4dd43eb9527` (before the window-512 fix below: `0ab705625b643cb2779b7ee5cb3798d4`). Delete the directory once a
   released nki-library skips sliding-window flash sections per Q group.
 
 - `nkilib_mlp_cte_231/`: [aws-neuron/nki-library](https://github.com/aws-neuron/nki-library) tag **2.31** (a lightweight tag on

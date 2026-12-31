@@ -4,7 +4,9 @@ fp32 reference, on the NKI CPU simulator.
 
 Run with ``NKI_SIMULATOR=1`` (skipped otherwise): ``NKI_SIMULATOR=1 pytest --noconftest test/unit/test_prefill_swa_cte_sim.py``.
 
-Shapes are the Gemma 4 31B sliding layers (head_dim 256, window 1024) at one rank of TP4 / TP16 / TP32 (8/4, 2/1, 1/1 heads),
+Shapes are the Gemma 4 31B sliding layers (head_dim 256, window 1024) at one rank of TP4 / TP16 / TP32 (8/4, 2/1, 1/1 heads)
+and the window-512 sliding layers of Gemma 4 E2B / E4B and Gemma 3 1B (2/1, 1/1 heads at TP4) with the model's 544-token
+trailing-window prior (a regression test for a chunk whose first PV tile mixes prior and active keys),
 called as ``prefill_attention.py`` calls them: scale folded into Q, K as ``[heads, d, S]``, fp32 softmax. Covered: one and
 several flash-attention sections (a K length above 5120 at head_dim 256), LNC1 and LNC2 (LNC2 with one head shards the
 sequence), a ragged length, and a segmented chunk with a windowed prior at several ``prior_used_len`` values (prior rows past it
@@ -56,7 +58,7 @@ def _bf(t):
     )
 
 
-def _ref(q, k, v, kp, vp, used):
+def _ref(q, k, v, kp, vp, used, w=W):
     import torch
 
     nh, t, _ = q.shape
@@ -65,7 +67,7 @@ def _ref(q, k, v, kp, vp, used):
     vv = torch.cat([vp[:, :used], v], 1) if vp is not None else v
     qpos = torch.arange(t)[:, None] + used
     kpos = torch.arange(kk.shape[1])[None]
-    ok = (kpos <= qpos) & ((qpos - kpos) < W)
+    ok = (kpos <= qpos) & ((qpos - kpos) < w)
     out = []
     for h in range(nh):
         s = (q[h].float() @ kk[h // g].float().T).masked_fill(~ok, float("-inf"))
@@ -73,7 +75,7 @@ def _ref(q, k, v, kp, vp, used):
     return torch.stack(out)
 
 
-def _run(fn, lnc, q, k, v, kp, vp, used):
+def _run(fn, lnc, q, k, v, kp, vp, used, w=W):
     import nki
     import nki.language as nl
     import torch
@@ -84,7 +86,7 @@ def _run(fn, lnc, q, k, v, kp, vp, used):
         v=_bf(v),
         scale=1.0,
         causal_mask=True,
-        sliding_window=W,
+        sliding_window=w,
         tp_q=True,
         tp_k=False,
         tp_out=False,
@@ -113,10 +115,27 @@ CASES = [
     (2, 1, 4096, 1056, 0, 2),  # prior present but empty
     (4, 2, 2048, 1056, 800, 1),
 ]
+# Window 512 (Gemma 4 E2B / E4B, Gemma 3 1B: 2/1 and 1/1 heads per TP4 rank), prior = the model's trailing window
+# (ceil(512 / 32) + 1 = 17 blocks = 544 tokens, or 18 blocks of 32 = 576) with (nh, nkv, T, P, used, lnc, window).
+CASES_W512 = [
+    (2, 1, 2048, 544, 512, 2, 512),
+    (2, 1, 2048, 544, 300, 1, 512),
+    (1, 1, 1024, 544, 512, 2, 512),
+    (1, 1, 4096, 576, 552, 2, 512),
+    (2, 1, 8192, 544, 0, 2, 512),
+    (2, 1, 512, 544, 512, 1, 512),
+    (2, 1, 6144, 0, 0, 2, 512),
+    (2, 1, 2048, 16384, 9000, 2, 512),
+    # Window 1024 with a prior narrower than 512 (not the model's trailing prior, which is >= 1040): the same condition.
+    (2, 1, 2048, 480, 480, 2, 1024),
+]
 
 
-@pytest.mark.parametrize("nh,nkv,T,P,used,lnc", CASES)
-def test_vendored_matches_stock_and_reference(nh, nkv, T, P, used, lnc):
+@pytest.mark.parametrize(
+    "nh,nkv,T,P,used,lnc,w",
+    [c + (W,) for c in CASES] + CASES_W512,
+)
+def test_vendored_matches_stock_and_reference(nh, nkv, T, P, used, lnc, w):
     import torch
     from nkilib.core.attention.attention_cte import attention_cte as stock
 
@@ -130,15 +149,44 @@ def test_vendored_matches_stock_and_reference(nh, nkv, T, P, used, lnc):
         vp = torch.randn(nkv, P, D, generator=g).bfloat16()
         kp[:, used:] = 30.0  # read past prior_used_len would show
         vp[:, used:] = 1e4
-    ref = _ref(q, k, v, kp, vp, used)
-    o_stock = _run(stock, lnc, q, k, v, kp, vp, used)
-    o_vend = _run(_vendored(), lnc, q, k, v, kp, vp, used)
+    ref = _ref(q, k, v, kp, vp, used, w)
+    o_stock = _run(stock, lnc, q, k, v, kp, vp, used, w)
+    o_vend = _run(_vendored(), lnc, q, k, v, kp, vp, used, w)
     assert not o_vend.isnan().any()
     e_stock = (o_stock - ref).abs().max().item()
     e_vend = (o_vend - ref).abs().max().item()
     assert e_vend < 2e-2, e_vend
     assert e_vend <= e_stock * 1.25 + 1e-3, (e_vend, e_stock)
     assert (o_vend - o_stock).abs().max().item() < 4e-3
+
+
+def test_window512_chunk_with_trailing_prior_regression():
+    """Task 078: window 512, a 2048-token chunk after 512 cached tokens, the model's 544-token trailing prior.
+
+    The prior is padded to 1024 keys, so the first 2048-key PV tile holds the prior AND active keys 0..1023. The copy
+    used to drop that tile for Q groups that see no prior key (queries >= 511), so with the PV sum accumulated in PSUM
+    nobody evicted their output: rows 512..1023 came back wrong (max error ~5). Every row must match the reference.
+    """
+    import torch
+
+    g = torch.Generator().manual_seed(78)
+    nh, nkv, T, P, used, w = 2, 1, 2048, 544, 512, 512
+    q = (torch.randn(nh, T, D, generator=g) * D**-0.5 * 2).bfloat16()
+    k = torch.randn(nkv, T, D, generator=g).bfloat16()
+    v = torch.randn(nkv, T, D, generator=g).bfloat16()
+    kp = torch.randn(nkv, P, D, generator=g).bfloat16()
+    vp = torch.randn(nkv, P, D, generator=g).bfloat16()
+    kp[:, used:] = 30.0
+    vp[:, used:] = 1e4
+    ref = _ref(q, k, v, kp, vp, used, w)
+    for lnc in (1, 2):
+        err = (
+            (_run(_vendored(), lnc, q, k, v, kp, vp, used, w) - ref)
+            .abs()
+            .amax(dim=(0, 2))
+        )
+        assert err[512:1024].max().item() < 2e-2, (lnc, err[512:1024].max().item())
+        assert err.max().item() < 2e-2, (lnc, err.max().item())
 
 
 def test_switches_off_is_bit_identical_to_stock(monkeypatch):

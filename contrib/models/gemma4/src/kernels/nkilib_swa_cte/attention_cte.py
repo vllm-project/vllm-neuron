@@ -4469,8 +4469,10 @@ def _pv_mm2_tile_selection(pv_grp: int, large_tile_idx: int, ac: AttnConfig, atp
     loop_reduce_sel = (
         _has_any_compute_causal(pv_grp, k_start_pos_first, ac) if (atp.is_causal and not is_prior_tile_first) else True
     )
-    if is_prior_tile_first and ac.use_swa:
-        loop_reduce_sel = loop_reduce_sel and _g4_prior_visible(pv_grp, ac, atp)
+    # A large tile that starts in the (K-tile padded) prior can end in the active part: at a prior narrower than a large
+    # tile (window 512: 544 -> 1024 padded) large tile 0 also holds active keys 0..1023. Its first tile being an invisible
+    # prior tile says nothing about the rest, so the per-matmul gates below decide (stock: True here). Gating on
+    # _g4_prior_visible dropped the PSUM eviction of Q groups whose last PV work sits in such a tile (gemma4 Task 078).
     if ac.use_swa and atp.is_causal and not is_prior_tile_first:
         loop_reduce_sel = loop_reduce_sel and _has_any_compute_swa(pv_grp, k_start_pos_first, _LARGE_TILE_SZ, ac)
 

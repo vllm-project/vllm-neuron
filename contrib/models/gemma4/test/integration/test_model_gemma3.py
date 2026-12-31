@@ -17,8 +17,13 @@ The checkpoint is gated on the Hugging Face Hub; set ``GEMMA3_MODEL_PATH`` to a 
 import gc
 import glob
 import os
+import sys
 
 import pytest
+
+sys.path.insert(
+    0, os.path.dirname(os.path.abspath(__file__))
+)  # check_serving.py (needle prompt)
 
 MODEL_PATH = os.environ.get("GEMMA3_MODEL_PATH", "google/gemma-3-12b-it")
 
@@ -96,6 +101,15 @@ def _long_prompt(word, n=1500):
 def test_long_prompt_crosses_window(llm):
     # ~3.5k tokens: the answer sits before the 1024-token window, so only the full-attention layers can see it.
     assert "banana" in _chat(llm, _long_prompt("BANANA"), max_tokens=16).lower()
+
+
+@pytest.mark.parametrize("fraction", [0.05, 0.50, 0.95])
+def test_needle_multi_chunk(llm, fraction):
+    # check_serving.py's passcode at 5 / 50 / 95 % of a ~6.5k-token prompt: 13 prefill chunks, each later chunk's sliding
+    # layers over the windowed prior.
+    from check_serving import PASSCODE, needle_prompt
+
+    assert PASSCODE in _chat(llm, needle_prompt(6500, fraction), max_tokens=32)
 
 
 def test_odd_batch_matches_single(llm):
