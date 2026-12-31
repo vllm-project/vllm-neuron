@@ -67,13 +67,15 @@ _WIDE = dict(
     gpu_memory_utilization=0.90,
     buckets=[4096],
 )
-# README "Gemma 4 E2B / E4B" configuration.
+# README "Gemma 4 E2B / E4B" configuration with 2048-token prefill chunks (and a 512 remainder bucket), as the serving guide
+# runs them: a 2048-token chunk after the first one is where the window-512 sliding layers' prefill once lost rows (a
+# 512-token chunk does not reach that case).
 _E = dict(
     max_model_len=8192,
     max_num_seqs=4,
-    max_num_batched_tokens=512,
+    max_num_batched_tokens=2048,
     gpu_memory_utilization=0.70,
-    buckets=[512],
+    buckets=[512, 2048],
 )
 
 CONFIGS = {
@@ -181,9 +183,9 @@ def _passcode_prompt(tokens, fraction):
 
 @pytest.mark.parametrize("fraction", [0.05, 0.50, 0.95])
 def test_needle_multi_chunk(llm, fraction):
-    # ~6.5k tokens (13 prefill chunks of 512, 2 of 4096 at TP >= 8) with a passcode at 5 / 50 / 95 %: a later chunk's
-    # sliding layers attend over the windowed prior. On the window-512 models (E2B / E4B) a kernel that drops part of a
-    # chunk with a prior loses the passcode (the serving check of the README, as in check_serving.py).
+    # ~6.5k tokens (31B TP=4: 13 prefill chunks of 512; E2B / E4B: 4 of 2048; TP >= 8: 2 of 4096) with a passcode at
+    # 5 / 50 / 95 %: a later chunk's sliding layers attend over the windowed prior. On the window-512 models a kernel that
+    # drops part of a chunk with a prior loses the passcode (the serving check of the README, as in check_serving.py).
     from check_serving import PASSCODE
 
     text = _chat(llm, _passcode_prompt(6500, fraction), max_tokens=32)
