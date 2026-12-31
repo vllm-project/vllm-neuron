@@ -1342,6 +1342,19 @@ with `--noconftest` need neither vLLM nor Neuron hardware. Run from the reposito
 | `test_d256_kernels_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_d256_kernels_sim.py -v` |
 | `test_e_variants_decode_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_e_variants_decode_sim.py -v` |
 | `test_moe_kernels_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_kernels_sim.py -v` |
+| `test_moe_sel_decode.py` | torch (+ simulator for the kernel cases) | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_moe_sel_decode.py -v` |
+| `test_prefill_swa_cte_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_prefill_swa_cte_sim.py -v` |
+| `test_swa_kt_sim.py` | simulator | `NKI_SIMULATOR=1 pytest --noconftest contrib/models/gemma4/test/unit/test_swa_kt_sim.py -v` |
+
+Integration files (`test/integration/`, Neuron devices required, skipped elsewhere; commands under
+[Integration tests (Trn2)](#integration-tests-trn2)):
+
+| File | Models | Command (one `trn2.3xlarge`, TP=4) |
+|---|---|---|
+| `test_model.py` | Gemma 4 31B, E4B, E2B (`GEMMA4_TEST_MODELS`); 31B at TP=16 / 32 with `GEMMA4_TEST_TP` | `NEURON_LOGICAL_NC_CONFIG=2 GEMMA4_TEST_MODELS=31b,e4b,e2b pytest contrib/models/gemma4/test/integration/test_model.py -v -s` |
+| `test_model_gemma3.py` | Gemma 3 12B (gated checkpoint) | `NEURON_LOGICAL_NC_CONFIG=2 pytest contrib/models/gemma4/test/integration/test_model_gemma3.py -v -s` |
+| `test_model_gemma4_moe.py` | Gemma 4 26B-A4B (`GEMMA4_MOE_DECODE=sel` for the opt-in decode kernel) | `NEURON_LOGICAL_NC_CONFIG=2 pytest contrib/models/gemma4/test/integration/test_model_gemma4_moe.py -v -s` |
+| `check_serving.py` | any running server (script, not a pytest file) | `python contrib/models/gemma4/test/integration/check_serving.py --url http://127.0.0.1:8000 --model gemma4 --context 16000` |
 
 All of them in vLLM CPU mode (the simulator files run too; the engine and simulator files take several minutes):
 
@@ -1349,7 +1362,7 @@ All of them in vLLM CPU mode (the simulator files run too; the engine and simula
 VLLM_NEURON_CPU_MODE=1 NKI_SIMULATOR=1 pytest contrib/models/gemma4/test/unit/ -v
 ```
 
-The three files added with the prefill kernel and the TP=16 / TP=32 work:
+The files added with the prefill kernels, the sliding-window decode K load and the TP=16 / TP=32 work:
 
 - `test_prefill_attention_sim.py`: `attention_cte` prefill (`src/kernels/prefill_attention.py`) at one TP=4 rank of every
   checkpoint (31B sliding head_dim 256 with 8 / 4 heads, global head_dim 512 with 8 / 1; E2B / E4B window 512; Gemma 3 1B, 4B /
@@ -1361,6 +1374,16 @@ The three files added with the prefill kernel and the TP=16 / TP=32 work:
   [prior; chunk], with the rows past prior + chunk poisoned: the fixed copy one call per chunk, the stock kernel per 2048-query
   slice, and the stock kernel once per chunk as a negative control (must be wrong). A guard fails once the installed nki-library
   carries the fix, so the copy can be deleted.
+- `test_prefill_swa_cte_sim.py`: the vendored sliding-window `attention_cte` copy (`src/kernels/nkilib_swa_cte/`, default
+  `GEMMA4_SWA_PREFILL_KERNEL=vendored`) against the installed kernel and an fp32 reference: the 31B sliding layers (head_dim
+  256, window 1024) at one rank of TP=4 / 16 / 32, and the window-512 layers of E2B / E4B and Gemma 3 1B with the model's
+  544-token trailing-window prior (chunks of 512 to 8192, LNC 1 and 2), including a regression test for a later chunk whose
+  first 2048-key tile holds both prior and active keys; with the skip switches off the copy is bit-identical to the installed
+  kernel.
+- `test_swa_kt_sim.py`: the head_dim 256 sliding-window decode kernel with the indirect DMA-transpose K load
+  (`src/kernels/nkilib_g4_kt/`, `GEMMA4_SWA_KT=1`) against the model's PyTorch decode, at TP=4 / TP=8 rank shapes, about 1k and
+  4k context, batch 1 / 13 / 32 with decode padding rows, LNC 1 and 2; a call-count check that the patched path runs and a
+  layout mutation that must fail.
 - `test_kv_kernels_lnc2_sim.py`: the KV-cache write and gather kernels (`src/kv_write.py`) at LNC 1 and 2, with and without the
   split of the 128-row tiles across the two cores (`GEMMA4_KV_LNC_SPLIT`), against NumPy: every row moved exactly once.
 - `test_mlp_cte_231_sim.py`: the vendored nki-library 2.31 CTE MLP (`src/kernels/mlp_cte_231.py`) at the 31B per-rank widths
@@ -1458,18 +1481,20 @@ The integration tests serve the real checkpoints with the default flags and skip
 fixture shuts its engine down when its file (or variant) is done, so the files run as one pytest session on one chip.
 
 - `test_model.py`: Gemma 4 31B, E4B and E2B, each with its serving configuration above (31B: the minimal configuration; E2B /
-  E4B: the [E2B / E4B](#gemma-4-e2b--e4b) configuration). A factual answer, arithmetic, greedy determinism, a ~6.4k-token
-  prompt in several prefill segments, a ~6.4k-token prompt whose answer lies before the sliding window, and strict JSON
+  E4B: the [E2B / E4B](#gemma-4-e2b--e4b) configuration with 2048-token prefill chunks, buckets `[512, 2048]`). A factual
+  answer, arithmetic, greedy determinism, a ~6.4k-token prompt in several prefill segments, a ~6.4k-token prompt whose answer
+  lies before the sliding window, a passcode at 5 / 50 / 95 % of a ~6.5k-token prompt (as `check_serving.py`), and strict JSON
   output. `GEMMA4_TEST_MODELS` (default `31b`) selects the variants; `GEMMA4_MODEL_PATH`, `GEMMA4_E4B_MODEL_PATH` and
   `GEMMA4_E2B_MODEL_PATH` point at local copies. `GEMMA4_TEST_TP` (default 4) runs 31B at TP=16 or TP=32 on a `trn2.48xlarge`
   with 4096-token prefill chunks and `--max-model-len 16384` (gmu 0.90), the TP >= 8 defaults on (DCP, fused QKV, KV split,
   and at TP=32 the 2.31 MLP).
 - `test_model_gemma3.py`: Gemma 3 12B (the Gemma 3 configuration above; `GEMMA3_MODEL_PATH`, the checkpoint is gated): a
-  factual answer, arithmetic, greedy determinism, a ~3.5k-token prompt whose answer lies before the 1024-token window, and an
-  odd batch of 3 requests that must equal each request decoded alone.
+  factual answer, arithmetic, greedy determinism, a ~3.5k-token prompt whose answer lies before the 1024-token window, the
+  passcode at 5 / 50 / 95 % of a ~6.5k-token prompt, and an odd batch of 3 requests that must equal each request decoded alone.
 - `test_model_gemma4_moe.py`: Gemma 4 26B-A4B (the 26B-A4B recipe above; `GEMMA4_MOE_MODEL_PATH`): a factual answer,
   arithmetic, greedy determinism, a ~3k-token prompt across the window, and the first 12 greedy tokens of three
-  chat-templated prompts of the accuracy gate against tokens recorded on Trn2.
+  chat-templated prompts of the accuracy gate against tokens recorded on Trn2. `GEMMA4_MOE_DECODE=sel` (and a fresh
+  `VLLM_CACHE_ROOT`) runs the same file on the opt-in selective decode kernel.
 
 One `trn2.3xlarge`, all three files in one session:
 
