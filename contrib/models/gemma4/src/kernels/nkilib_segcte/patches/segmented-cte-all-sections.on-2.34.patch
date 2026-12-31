@@ -1,0 +1,208 @@
+diff --git a/src/nkilib_src/nkilib/core/attention/attention_cte.py b/src/nkilib_src/nkilib/core/attention/attention_cte.py
+index f2f2522..aa09b04 100644
+--- a/src/nkilib_src/nkilib/core/attention/attention_cte.py
++++ b/src/nkilib_src/nkilib/core/attention/attention_cte.py
+@@ -1289,6 +1289,14 @@ def _attention_cte_impl(
+ 
+     # Setup static mask for interleaved KV (round-robin block distribution across ranks)
+     if ac.kvp_group_size > 0:
++        # The all-visible check and the internal k_threshold_sb below span one flash-attention
++        # section of keys, so interleaved KV supports a K range of one section only.
++        kernel_assert(
++            atp.num_sections == 1,
++            f"Interleaved KV-parallel attention supports one flash-attention section, got {atp.num_sections} for "
++            f"{(atp.seqlen_k_prior_padded or 0) + atp.seqlen_k_active_updated} keys: at head_dim {ac.d} the K "
++            f"length must be <= {_FLASH_ATTENTION_THRESHOLD // atp.num_d_tiles}",
++        )
+         stride = ac.kvp_group_size * ac.block_size
+         num_blocks_in_section = atp.num_k_tiles_per_section * _K_TILE_SZ // ac.block_size
+         max_k_threshold = (num_blocks_in_section - 1) * stride + ac.block_size - 1 if num_blocks_in_section > 0 else 0
+@@ -1408,7 +1416,16 @@ def _attention_cte_impl(
+ 
+         # Allocate the internal buffers
+         allocator.set_current_address(sbuf_addr_outer)
+-        _allocate_attention_buffers(allocator, ac, atp, bufs, sink, k_cache_sbuf, v_cache_sbuf)
++        # SBUF-resident K/V (k_cache_sbuf) holds every section's tiles, while QK and PV pick K/V
++        # tiles by their index within the section, so give each section its own slice. The SBUF
++        # prefix-caching path (k_prior_sbuf) indexes by key position instead and keeps the full lists.
++        k_section_sbuf, v_section_sbuf = k_cache_sbuf, v_cache_sbuf
++        if atp.num_sections > 1 and k_cache_sbuf and not k_prior_sbuf:
++            k_tiles = atp.num_k_tiles_per_section
++            v_tiles = atp.num_v_tiles_per_section
++            k_section_sbuf = k_cache_sbuf[section_idx * k_tiles : (section_idx + 1) * k_tiles]
++            v_section_sbuf = v_cache_sbuf[section_idx * v_tiles : (section_idx + 1) * v_tiles]
++        _allocate_attention_buffers(allocator, ac, atp, bufs, sink, k_section_sbuf, v_section_sbuf)
+         sbuf_addr = allocator.get_current_address()
+ 
+         # Store HBM position bias reference in bufs for use by _qk_and_max_large_tile_impl
+diff --git a/src/nkilib_src/nkilib/core/attention/fused_segmented_attention.py b/src/nkilib_src/nkilib/core/attention/fused_segmented_attention.py
+index e4afcdf..fbbd6a4 100644
+--- a/src/nkilib_src/nkilib/core/attention/fused_segmented_attention.py
++++ b/src/nkilib_src/nkilib/core/attention/fused_segmented_attention.py
+@@ -102,6 +102,68 @@ def _run_groups(
+         _write_back_impl(grp_end - 1, ac, atp, sp, bufs, o, batch_id)
+ 
+ 
++
++def _run_later_sections(
++    allocator: ModularAllocator,
++    attn_buf_addr: int,
++    ac: AttnConfig,
++    atp: AttnTileParams,
++    bufs: AttnInternalBuffers,
++    alloc_sink: nl.NkiTensor | None,
++    k_cache_sbuf: list[list[nl.NkiTensor]],
++    v_cache_sbuf: list[list[nl.NkiTensor]],
++    n_grps: int,
++    q: nl.NkiTensor,
++    o: nl.NkiTensor,
++    sink: nl.NkiTensor | None = None,
++):
++    """Run flash-attention sections 1.. of a KV segment; a no-op when the segment is one section.
++
++    _compute_tile_parameters splits K into sections of atp.section_len keys (4096 at head_dim 256
++    once K > 5120, 2048 at head_dim 512 once K > 2560), and the caller's _run_groups covers section 0
++    only. Each later section reads its own slice of the SBUF K/V and folds into o and the running
++    stats like a later segment (section_idx 1), with kv_section_idx equal to its index so that its K
++    tiles are masked at their key positions. Its buffers are allocated again at the caller's address,
++    as _attention_cte does per section, so its first MM1/MM2 matmul does not accumulate onto the
++    previous section's PSUM.
++
++    Args:
++        allocator (ModularAllocator): The caller's SBUF allocator.
++        attn_buf_addr (int): SBUF address at which the caller allocated the attention buffers.
++        ac (AttnConfig): Config of the segment, from _make_ac_atp.
++        atp (AttnTileParams): Tile parameters of the segment, from _make_ac_atp.
++        bufs (AttnInternalBuffers): The caller's buffers; the running max and sum carry across sections.
++        alloc_sink (nl.NkiTensor | None): Sink the caller passed to _allocate_attention_buffers.
++        k_cache_sbuf (list[list[nl.NkiTensor]]): SBUF K tiles of the whole segment, 512 keys each, in key order.
++        v_cache_sbuf (list[list[nl.NkiTensor]]): SBUF V tiles of the whole segment, 128 keys each, in key order.
++        n_grps (int): Number of 128-row Q groups.
++        q (nl.NkiTensor): Q in HBM, as the caller passes it to _run_groups.
++        o (nl.NkiTensor): Unnormalized fp32 output in HBM that each section accumulates into.
++        sink (nl.NkiTensor | None): Sink the caller passes to _run_groups; its exp joins the sum in section 0 only.
++            Defaults to None.
++
++    Returns:
++        None. Each later section accumulates into o and into bufs.mm1_running_max and bufs.exp_running_sum.
++    """
++    k_tiles, v_tiles = atp.num_k_tiles_per_section, atp.num_v_tiles_per_section
++    for section_idx in range(1, div_ceil(ac.seqlen_k_active, atp.section_len)):
++        allocator.set_current_address(attn_buf_addr)
++        k_section_sbuf = k_cache_sbuf[section_idx * k_tiles : (section_idx + 1) * k_tiles]
++        v_section_sbuf = v_cache_sbuf[section_idx * v_tiles : (section_idx + 1) * v_tiles]
++        _allocate_attention_buffers(allocator, ac, atp, bufs, alloc_sink, k_section_sbuf, v_section_sbuf)
++        _setup_range_select_bounds(ac, atp, bufs, allocator, None, None, None, None, batch_id=0)
++        section_offset = section_idx * atp.section_len
++        sp = SectionParams(
++            section_idx=1,
++            section_offset=section_offset,
++            section_offset_active=section_offset,
++            next_section_offset_active=section_offset + atp.section_len,
++            section_contains_prefix=False,
++            next_section_contains_prefix=False,
++            kv_section_idx=section_idx,
++        )
++        _run_groups(0, n_grps, ac, atp, sp, bufs, q, 0, o, allocator.get_current_address(), sink=sink)
++
+ # Chunk-level multi-buffering for the tp_out transpose->write pipeline. A chunk's
+ # groups are staged side by side in the free dim and shipped with a SINGLE result-write
+ # DMA per (chunk, d-tile) instead of one per group, cutting descriptor count by the
+@@ -856,6 +918,7 @@ def _run_prior_segment(
+             k_pre_transposed=k_pre_transposed,
+             fp8_packed=fp8_packed,
+         )
++    attn_buf_addr = allocator.get_current_address()
+     _allocate_attention_buffers(
+         allocator,
+         ac_p,
+@@ -984,6 +1047,19 @@ def _run_prior_segment(
+         _setup_range_select_bounds(ac_p, atp_p, bufs, allocator, None, None, None, None, batch_id=0)
+         sbuf_inner_p = allocator.get_current_address()
+         _run_groups(0, n_grps, ac_p, atp_p, sp_prior, bufs, q_hbm[h : h + 1], 0, o_prev_hbm[h : h + 1], sbuf_inner_p)
++        _run_later_sections(
++            allocator=allocator,
++            attn_buf_addr=attn_buf_addr,
++            ac=ac_p,
++            atp=atp_p,
++            bufs=bufs,
++            alloc_sink=sink_list[h] if sink_list is not None else None,
++            k_cache_sbuf=k_cache_sbuf,
++            v_cache_sbuf=v_cache_sbuf,
++            n_grps=n_grps,
++            q=q_hbm[h : h + 1],
++            o=o_prev_hbm[h : h + 1],
++        )
+         # opt5 (peeled): interleave this head's normalize (region C: full prior
+         # segments). After _run_groups the running SUM is in bufs.exp_running_sum
+         # (SBUF) and the accumulated UNnormalized output is in o_prev_hbm[h]. This
+@@ -1508,6 +1584,7 @@ def fused_segmented_attention_impl_multihead(
+                 )
+                 allocator.set_current_address(init_sbuf_addr)
+             else:
++                attn_buf_addr = allocator.get_current_address()
+                 _allocate_attention_buffers(allocator, ac_a, atp_a, bufs, sink_h, k_cache_sbuf, v_cache_sbuf)
+                 _setup_range_select_bounds(ac_a, atp_a, bufs, allocator, None, None, None, None, batch_id=0)
+                 sbuf_inner = allocator.get_current_address()
+@@ -1524,6 +1601,20 @@ def fused_segmented_attention_impl_multihead(
+                     sbuf_inner,
+                     sink=sink_h,
+                 )
++                _run_later_sections(
++                    allocator=allocator,
++                    attn_buf_addr=attn_buf_addr,
++                    ac=ac_a,
++                    atp=atp_a,
++                    bufs=bufs,
++                    alloc_sink=sink_h,
++                    k_cache_sbuf=k_cache_sbuf,
++                    v_cache_sbuf=v_cache_sbuf,
++                    n_grps=n_grps,
++                    q=q_hbm[h : h + 1],
++                    o=o_prev_hbm[h : h + 1],
++                    sink=sink_h,
++                )
+                 # opt4: interleave this head's output normalize into the compute
+                 # loop. On the non-KVP no-partial-prior path, _run_groups leaves the
+                 # final softmax SUM in bufs.exp_running_sum and the UNnormalized
+@@ -2160,6 +2251,20 @@ def fused_segmented_attention_impl(
+             _setup_range_select_bounds(ac_a, atp_a, bufs, allocator, None, None, None, None, batch_id=0)
+             sbuf_inner = allocator.get_current_address()
+             _run_groups(0, n_grps, ac_a, atp_a, sp_active, bufs, q_hbm, 0, o_prev_hbm, sbuf_inner, sink=sink)
++            _run_later_sections(
++                allocator=allocator,
++                attn_buf_addr=sbuf_outer,
++                ac=ac_a,
++                atp=atp_a,
++                bufs=bufs,
++                alloc_sink=sink,
++                k_cache_sbuf=k_cache_sbuf,
++                v_cache_sbuf=v_cache_sbuf,
++                n_grps=n_grps,
++                q=q_hbm,
++                o=o_prev_hbm,
++                sink=sink,
++            )
+ 
+     nl.fori_loop(0, is_not_partial_reg, _attend_full_prior)
+ 
+@@ -2392,6 +2497,19 @@ def fused_segmented_attention_impl(
+             _setup_range_select_bounds(ac_p, atp_p, bufs, allocator, None, None, None, None, batch_id=0)
+             sbuf_inner_p = allocator.get_current_address()
+             _run_groups(0, n_grps, ac_p, atp_p, sp_prior, bufs, q_hbm, 0, o_prev_hbm, sbuf_inner_p)
++            _run_later_sections(
++                allocator=allocator,
++                attn_buf_addr=sbuf_outer,
++                ac=ac_p,
++                atp=atp_p,
++                bufs=bufs,
++                alloc_sink=sink,
++                k_cache_sbuf=k_cache_sbuf,
++                v_cache_sbuf=v_cache_sbuf,
++                n_grps=n_grps,
++                q=q_hbm,
++                o=o_prev_hbm,
++            )
+ 
+         allocator.set_current_address(loop_addr)
+ 

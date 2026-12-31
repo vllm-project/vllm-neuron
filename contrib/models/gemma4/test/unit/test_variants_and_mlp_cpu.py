@@ -149,11 +149,13 @@ def _as_object(d):
     )
 
 
+# Every Gemma 4 Hub layout is implemented (31B; E2B / E4B: KV sharing, per-layer input embeddings, double-width
+# MLP; 26B-A4B: MoE).
 _EXPECT = {
     "gemma-4-31B-it": None,
-    "gemma-4-E2B-it": ["KV sharing", "per-layer input embeddings", "double-width MLP"],
-    "gemma-4-E4B-it": ["KV sharing", "per-layer input embeddings"],
-    "gemma-4-26B-A4B-it": ["MoE"],
+    "gemma-4-E2B-it": None,
+    "gemma-4-E4B-it": None,
+    "gemma-4-26B-A4B-it": None,
 }
 
 
@@ -180,12 +182,40 @@ def test_gemma4_variant_validation(name, as_object):
 
 
 def test_rejection_ignores_layer_override(monkeypatch):
-    """GEMMA4_NUM_LAYERS switches PLE off in the parsed config; the raw HF config still decides."""
+    """GEMMA4_NUM_LAYERS does not change the decision, which reads the raw HF config."""
     monkeypatch.setenv("GEMMA4_NUM_LAYERS", "2")
-    with pytest.raises(ValueError, match="KV sharing"):
-        factory.Gemma4ForConditionalGeneration._validate_config(
-            _hub("gemma-4-E4B-it"), None
-        )
+    factory.Gemma4ForConditionalGeneration._validate_config(
+        _hub("gemma-4-E4B-it"), None
+    )
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"]["top_k_experts"] = 16
+    with pytest.raises(ValueError, match="MoE"):
+        factory.Gemma4ForConditionalGeneration._validate_config(hf, None)
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"top_k_experts": 16}, "top_k_experts"),
+        ({"top_k_experts": 0}, "top_k_experts"),
+        ({"moe_intermediate_size": None}, "moe_intermediate_size"),
+        ({"hidden_activation": "silu"}, "hidden_activation"),
+        ({"enable_moe_block": False}, "experts without the MoE block"),
+    ],
+)
+def test_moe_configs_outside_the_implementation_are_rejected(change, reason):
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"].update(change)
+    with pytest.raises(ValueError, match="not supported") as exc:
+        factory.Gemma4ForConditionalGeneration._validate_config(hf, None)
+    assert reason in str(exc.value)
+
+
+def test_kv_sharing_without_any_source_is_rejected():
+    hf = _hub("gemma-4-E4B-it")
+    hf["text_config"]["num_kv_shared_layers"] = 42
+    with pytest.raises(ValueError, match="no layer computes K/V"):
+        factory.Gemma4ForConditionalGeneration._validate_config(hf, None)
 
 
 def test_gemma3_not_affected():
@@ -317,3 +347,267 @@ def test_replicated_rules_match_plugin_predicate():
                     assert mlp._can_use_kernel(h, w) == ops.mlp_kernel_fits(
                         T, H, inter // 4, lnc
                     )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# E2B / E4B config parsing (Hub config.json text fields, with the Hub layer_types)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _hub_layer_types(n_layers, period):
+    return [
+        "full_attention" if (i + 1) % period == 0 else "sliding_attention"
+        for i in range(n_layers)
+    ]
+
+
+# name: (layers, period of full layers, first shared, sliding source, full source, KV heads, widths by layer range)
+_E_EXPECT = {
+    "gemma-4-E4B-it": (42, 6, 24, 22, 23, 2, {range(0, 42): 10240}),
+    "gemma-4-E2B-it": (
+        35,
+        5,
+        15,
+        13,
+        14,
+        1,
+        {range(0, 15): 6144, range(15, 35): 12288},
+    ),
+}
+
+
+@pytest.mark.parametrize("as_object", [False, True], ids=["dict", "PretrainedConfig"])
+@pytest.mark.parametrize("name", list(_E_EXPECT))
+def test_e_variant_config_parsing(name, as_object):
+    layers, period, first, s_src, f_src, kvh, widths = _E_EXPECT[name]
+    hf = _hub(name)
+    hf["text_config"]["layer_types"] = _hub_layer_types(layers, period)
+    cfg = cfgmod.Gemma4Config.from_configs(_as_object(hf) if as_object else hf)
+    assert cfg.num_hidden_layers == layers and cfg.sliding_window == 512
+    assert (
+        cfg.hidden_size_per_layer_input == 256
+        and cfg.vocab_size_per_layer_input == 262144
+    )
+    assert cfg.first_kv_shared_layer_idx == first
+    for i in range(layers):
+        g = cfg.layer_geometry(i)
+        full = (i + 1) % period == 0
+        assert g.layer_type == ("full_attention" if full else "sliding_attention")
+        # E-variants: no K=V, so the global layers keep num_key_value_heads (transformers per_layer_config).
+        assert (g.head_dim, g.num_kv_heads, g.k_eq_v) == (
+            512 if full else 256,
+            kvh,
+            False,
+        )
+        assert g.kv_shared == (i >= first)
+        assert g.kv_source_layer == ((f_src if full else s_src) if i >= first else i)
+        assert cfg.stores_shared_kv(i) == (i in (s_src, f_src))
+        assert g.intermediate_size == next(w for r, w in widths.items() if i in r)
+
+
+@pytest.mark.parametrize("name", list(_E_EXPECT))
+def test_e_variant_geometry_matches_transformers(name):
+    """Our per-layer geometry == transformers' own Gemma4TextAttention / Gemma4TextMLP on the Hub text config."""
+    from transformers import Gemma4TextConfig
+    from transformers.models.gemma4 import modeling_gemma4 as m
+
+    layers, period = _E_EXPECT[name][:2]
+    text = {k: v for k, v in HUB_TEXT[name].items() if k != "model_type"}
+    text["layer_types"] = _hub_layer_types(layers, period)
+    small = {
+        **text,
+        "hidden_size": 64,
+        "intermediate_size": 32,
+        "vocab_size": 8,
+        "vocab_size_per_layer_input": 8,
+    }
+    tcfg = Gemma4TextConfig(**small)
+    ours = cfgmod.Gemma4Config.from_configs({"model_type": "gemma4_text", **small})
+    for i in range(layers):
+        a = m.Gemma4TextAttention(tcfg, i)
+        g = ours.layer_geometry(i)
+        assert g.kv_shared == a.is_kv_shared_layer
+        assert ours.stores_shared_kv(i) == a.store_full_length_kv
+        assert g.head_dim == a.head_dim
+        assert g.num_kv_heads == tcfg.num_attention_heads // a.num_key_value_groups
+        assert g.intermediate_size == m.Gemma4TextMLP(tcfg, i).intermediate_size
+
+
+def test_31b_and_a4b_global_kv_heads_unchanged():
+    """With attention_k_eq_v the global layers keep num_global_key_value_heads (31B: 4, 26B-A4B: 2)."""
+    for name, want in (("gemma-4-31B-it", 4), ("gemma-4-26B-A4B-it", 2)):
+        hf = _hub(name)
+        n = HUB_TEXT[name]["num_hidden_layers"]
+        hf["text_config"]["layer_types"] = _hub_layer_types(n, 6)
+        cfg = cfgmod.Gemma4Config.from_configs(hf)
+        assert cfg.get_layer_num_kv_heads(5) == want
+        assert cfg.first_kv_shared_layer_idx == n
+        assert not any(cfg.is_kv_shared_layer(i) for i in range(n))
+        assert all(
+            cfg.get_layer_intermediate_size(i) == cfg.intermediate_size
+            for i in range(n)
+        )
+
+
+def test_a4b_config_parsing():
+    """26B-A4B: MoE fields reach Gemma4Config; the geometry per layer type; the per-rank expert sizes at TP 4.
+
+    (A transformers config object without a source path loses num_global_key_value_heads; the real-file test below
+    covers the path through config.json.)"""
+    hf = _hub("gemma-4-26B-A4B-it")
+    hf["text_config"]["layer_types"] = _hub_layer_types(30, 6)
+    cfg = cfgmod.Gemma4Config.from_configs(hf)
+    obj = cfgmod.Gemma4Config.from_configs(_as_object(hf))
+    assert (
+        obj.enable_moe_block,
+        obj.num_experts,
+        obj.top_k_experts,
+        obj.moe_intermediate_size,
+    ) == (True, 128, 8, 704)
+    assert cfg.enable_moe_block is True
+    assert (cfg.num_experts, cfg.top_k_experts, cfg.moe_intermediate_size) == (
+        128,
+        8,
+        704,
+    )
+    assert (cfg.hidden_size, cfg.intermediate_size, cfg.num_hidden_layers) == (
+        2816,
+        2112,
+        30,
+    )
+    assert cfg.attention_k_eq_v and cfg.sliding_window == 1024
+    for i in range(30):
+        g = cfg.layer_geometry(i)
+        if (i + 1) % 6 == 0:
+            assert (g.head_dim, g.num_kv_heads, g.k_eq_v, g.sliding_window) == (
+                512,
+                2,
+                True,
+                None,
+            )
+        else:
+            assert (g.head_dim, g.num_kv_heads, g.k_eq_v, g.sliding_window) == (
+                256,
+                8,
+                False,
+                1024,
+            )
+        assert not g.kv_shared and g.intermediate_size == 2112
+    assert ops.moe_padded_sizes(2816, 704 // 4, 512) == (3072, 176)
+    assert ops.moe_padded_sizes(2816, 704 // 4, 128) == (2816, 176)
+    assert ops.moe_padded_sizes(2816, 704 // 8, 512) == (3072, 128)
+    # Dense MLP alongside: I 2112 / 4 = 528 per rank. Prefill takes the CTE MLP kernel in one chunk; decode at LNC 2
+    # needs H % 256 == 0, and 2816 = 11 x 256.
+    assert ops.mlp_kernel_fits(512, 2816, 528, 2) and ops.mlp_kernel_fits(
+        1, 2816, 528, 2
+    )
+
+
+def test_a4b_config_from_real_hub_file():
+    """The real google/gemma-4-26B-A4B-it config.json (from the local Hugging Face cache; skipped if absent)."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        pytest.skip("huggingface_hub not installed")
+    path = try_to_load_from_cache("google/gemma-4-26B-A4B-it", "config.json")
+    if not isinstance(path, str):
+        pytest.skip(
+            "gemma-4-26B-A4B-it config.json not in the local Hugging Face cache"
+        )
+    import json
+
+    raw = json.load(open(path))
+    assert cfgmod.unsupported_gemma4_reasons(raw) == []
+    factory.Gemma4ForConditionalGeneration._validate_config(raw, None)
+    cfg = cfgmod.Gemma4Config.from_configs(raw)
+    assert cfg.enable_moe_block and (
+        cfg.num_experts,
+        cfg.top_k_experts,
+        cfg.moe_intermediate_size,
+    ) == (128, 8, 704)
+    assert cfg.num_global_key_value_heads == 2 and cfg.global_head_dim == 512
+    assert [i for i in range(30) if cfg.is_global_layer(i)] == [5, 11, 17, 23, 29]
+    assert {cfg.get_layer_num_kv_heads(i) for i in (5, 11)} == {
+        2
+    } and cfg.get_layer_num_kv_heads(0) == 8
+
+
+def test_a4b_weight_mappings_cover_the_checkpoint():
+    """MoE mappings reference exactly the 26B-A4B text tensors (from the Hub index in the local cache, if present)."""
+    got = ops.text_weight_mappings(
+        30, "model.language_model.", k_eq_v_layers=[5, 11, 17, 23, 29], moe=True
+    )
+    t, p = "model.layers.3", "model.language_model.layers.3"
+    assert got[f"{t}.moe.gate_up_proj_weight"] == f"{p}.experts.gate_up_proj"
+    assert got[f"{t}.moe.down_proj_weight"] == f"{p}.experts.down_proj"
+    assert got[f"{t}.moe.router_proj_weight"] == f"{p}.router.proj.weight"
+    assert got[f"{t}.moe.per_expert_scale"] == f"{p}.router.per_expert_scale"
+    for n in (
+        "pre_feedforward_layernorm_2",
+        "post_feedforward_layernorm_1",
+        "post_feedforward_layernorm_2",
+    ):
+        assert got[f"{t}.{n}.weight"] == f"{p}.{n}.weight"
+    assert ops.is_float32_moe_param(f"{t}.moe.router_scale")
+    assert not ops.is_float32_moe_param(f"{t}.moe.gate_up_proj_weight")
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return
+    index = try_to_load_from_cache(
+        "google/gemma-4-26B-A4B-it", "model.safetensors.index.json"
+    )
+    if not isinstance(index, str):
+        return
+    import json
+
+    names = set(json.load(open(index))["weight_map"])
+    referenced = set()
+    for v in got.values():
+        referenced |= set(v if isinstance(v, list) else [v])
+    assert referenced <= names, sorted(referenced - names)[:5]
+    unused = {n for n in names - referenced if not n.startswith(ops.VISION_PREFIXES)}
+    assert unused == set(), sorted(unused)[:5]
+
+
+def test_e_variant_layer_override(monkeypatch):
+    """GEMMA4_NUM_LAYERS keeps PLE and counts KV sharing from the checkpoint's layer count."""
+    hf = _hub("gemma-4-E4B-it")
+    hf["text_config"]["layer_types"] = _hub_layer_types(42, 6)
+    monkeypatch.setenv("GEMMA4_NUM_LAYERS", "30")
+    cfg = cfgmod.Gemma4Config.from_configs(hf)
+    assert cfg.num_hidden_layers == 30 and cfg.checkpoint_num_hidden_layers == 42
+    assert cfg.hidden_size_per_layer_input == 256
+    assert [i for i in range(30) if cfg.is_kv_shared_layer(i)] == list(range(24, 30))
+    assert cfg.kv_source_layer(29) == 23 and cfg.kv_source_layer(28) == 22
+
+
+def test_e_variant_weight_mappings():
+    """KV-shared layers map q_proj only; the PLE weights are mapped; other layers are unchanged."""
+    shared = [4, 5]
+    got = ops.text_weight_mappings(
+        6, "model.language_model.", per_layer_input=True, kv_shared_layers=shared
+    )
+    base = ops.text_weight_mappings(6, "model.language_model.")
+    for i in range(6):
+        t, p = (
+            f"model.layers.{i}.self_attn",
+            f"model.language_model.layers.{i}.self_attn",
+        )
+        if i in shared:
+            assert got[f"{t}.q_proj_weight"] == f"{p}.q_proj.weight"
+            assert f"{t}.qkv_proj_weight" not in got and f"{t}.k_norm.weight" not in got
+        else:
+            assert got[f"{t}.qkv_proj_weight"] == base[f"{t}.qkv_proj_weight"]
+        for n in ("per_layer_input_gate_weight", "per_layer_projection_weight"):
+            assert got[f"model.layers.{i}.{n}"].endswith(
+                n.replace("_weight", ".weight")
+            )
+    assert got["model.per_layer_model_projection_weight"].endswith(
+        "per_layer_model_projection.weight"
+    )
+    assert "model.embed_tokens_per_layer.weight" in got
+    assert {k: v for k, v in got.items() if k in base and "self_attn" not in k} == {
+        k: v for k, v in base.items() if "self_attn" not in k
+    }
+    assert "model.audio_tower." in ops.VISION_PREFIXES

@@ -1,0 +1,8 @@
+# Unmodified nki-library 2.31 sources: keep them byte-identical to upstream (NKI traced code compares with `!= None`).
+extend = "../../../../../../pyproject.toml"
+
+[lint]
+exclude = ["**/*.py"]
+
+[format]
+exclude = ["**/*.py"]
