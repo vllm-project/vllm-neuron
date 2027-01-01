@@ -37,6 +37,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     set_weight_loader,
@@ -216,14 +217,108 @@ class MuseGlimmerAttention(nn.Module):
             hidden_states = self.tp_group.all_gather(
                 hidden_states, dim=0
             )  # SP shard -> full sequence
-        out = self._attention(
-            hidden_states, positions, position_embeddings, md
-        )  # [T, H], partial over heads
+        if is_decode and self.num_key_value_heads_per_rank == 1:
+            out = self._attention_decode_nki(
+                hidden_states, positions, position_embeddings, md
+            )  # [T, H], partial over heads
+        else:
+            out = self._attention(
+                hidden_states, positions, position_embeddings, md
+            )  # [T, H], partial over heads
         if self.world_size > 1:
             if is_decode:
                 self.tp_group.all_reduce(out)
             else:
                 out = self.tp_group.reduce_scatter(out, dim=0)  # back to SP layout
+        return out
+
+    def _attention_decode_nki(self, hidden_states, positions, position_embeddings, md):
+        """Decode attention through the NKI attention_decode kernel (one KV head per rank).
+
+        The kernel runs QKV -> pre-RoPE Q/K RMSNorm -> RoPE -> attention over the paged cache
+        (blocks read by DMA, mask built on chip from the positions). Muse-Glimmer specifics:
+        the Q/K norm is weight-less (gammas of 1) and the whole softmax scale,
+        qk_scale_factor / sqrt(head_dim), goes in ``softmax_scale``; NoPE layers pass no
+        cos / sin; the sigmoid output gate and o_proj run after the kernel (``W_out=None``),
+        since the gate sits between the attention and the projection.
+        """
+        slot_mapping = md["slot_mapping"]
+        block_size = md["block_size"]
+        block_table = md["block_table_tensor"]
+        B = block_table.shape[0]
+        tokens, hidden = hidden_states.shape
+        S = tokens // B
+        assert tokens == B * S, f"{tokens} decode tokens for {B} sequences"
+        nq, D = self.num_attention_heads_per_rank, self.head_dim
+        hidden_states = hidden_states.to(self.dtype)
+
+        cos_k = sin_k = None
+        if self.use_rope:
+            cos, sin = position_embeddings  # [T, D], rotate_half layout
+            half = D // 2
+            cos_k = cos[:, :half].view(B, S, half).permute(2, 0, 1).contiguous()
+            sin_k = sin[:, :half].view(B, S, half).permute(2, 0, 1).contiguous()
+            cos_k, sin_k = cos_k.to(self.dtype), sin_k.to(self.dtype)
+
+        pos = positions.view(B, S)
+        swa_start = None
+        if self.sliding_window is not None:
+            # The runner trims a sliding layer's block table to the window and gives the
+            # first kept position (swa_kv_pos_offset); positions move into that frame.
+            offset = md.get("swa_kv_pos_offset")
+            if offset is not None:
+                pos = torch.clamp(pos - offset.view(B, 1).to(pos.dtype), min=0)
+            # HF sliding mask: key j is visible to query p when p - window < j <= p
+            swa_start = torch.clamp(pos - self.sliding_window + 1, min=0)
+
+        # The kernel shards the prior sequence over the LNC cores and needs each shard to be
+        # a multiple of 128 positions; a sliding layer's trimmed table (e.g. 68 blocks of 32)
+        # is not. Pad it with -1 (the kernel's inactive block): the padded slots also lie
+        # past every position, so the on-chip mask never reads them.
+        table = block_table.to(torch.int32)
+        blocks_multiple = max(1, 128 * get_logical_nc_config() // block_size)
+        pad = -table.shape[1] % blocks_multiple
+        if pad:
+            table = torch.cat([table, table.new_full((B, pad), -1)], dim=1)
+
+        ones = torch.ones((1, D), dtype=self.dtype, device=hidden_states.device)
+        # The kernel writes this step's K / V into the cache in place (update_cache): the
+        # caches are passed as they are bound (4D, one KV head), so the aliased write lands
+        # in them.
+        attn = NF.attention_decode(
+            X=hidden_states.view(B, S, hidden),
+            X_hidden_dim_actual=self.hidden_size,
+            rmsnorm_X_enabled=False,  # the decoder layer applies input_layernorm
+            W_qkv=self.qkv_proj_weight,
+            bias_qkv=None,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_eps=self.eps,
+            rmsnorm_QK_pre_rope_W_Q=ones,
+            rmsnorm_QK_pre_rope_W_K=ones,
+            rmsnorm_QK_post_rope_enabled=False,
+            cos=cos_k,
+            sin=sin_k,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=table,
+            K_cache=self.k_cache,
+            V_cache=self.v_cache,
+            attention_mask=None,
+            pos_ids=pos.to(torch.float32),
+            swa_start_pos_ids=swa_start.to(torch.float32) if swa_start is not None else None,
+            softmax_scale=self.q_gamma_value,
+            sink=None,
+            update_cache=True,
+            kv_cache_update_idx=slot_mapping.view(B, S).to(torch.uint32),
+            W_out=None,
+            bias_out=None,
+            transposed_out=False,
+            out_in_sb=False,
+        )
+        # attn: [B, nq, D, S] (no output projection)
+        attn = attn.view(B, nq, D, S).permute(0, 3, 1, 2).reshape(tokens, nq * D)
+        gate = torch.sigmoid(hidden_states @ self.gate_proj_weight)
+        out = (attn.to(self.dtype) * gate.to(self.dtype)) @ self.o_proj_weight
         return out
 
     def _attention(self, hidden_states, positions, position_embeddings, md):
@@ -484,6 +579,7 @@ class MuseGlimmerTextModel(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
     ):
         md = attn_metadata["layers.0.self_attn"]
         is_prefill = md["max_query_len"] > md["decode_token_threshold"]
@@ -509,6 +605,25 @@ class MuseGlimmerTextModel(nn.Module):
                 encoder_positions,
                 rank if rank is not None else 0,
             )
+        elif (
+            is_prefill
+            and encoder_embedding_buffer is not None
+            and encoder_slot_mapping is not None
+        ):
+            # vLLM Neuron main passes one flat cache slot per batch position
+            # (block_id * block_size + offset; a text position holds num_blocks * block_size)
+            # instead of encoder_block_ids / encoder_positions.
+            num_blocks, block_size, fat_dim = encoder_embedding_buffer.shape
+            num_slots = num_blocks * block_size
+            local_len = h.shape[0]
+            if rank is None:
+                rank = 0
+            offsets = torch.arange(local_len, dtype=torch.int32, device=h.device)
+            slots = encoder_slot_mapping.index_select(0, offsets + rank * local_len)
+            is_encoder = slots < num_slots
+            slots = torch.where(is_encoder, slots, torch.full_like(slots, num_slots - 1))
+            embeds = encoder_embedding_buffer.reshape(-1, fat_dim).index_select(0, slots)
+            h = torch.where(is_encoder.unsqueeze(-1), embeds[:, : h.shape[-1]].to(h.dtype), h)
         pos_emb = self.rotary_emb(positions, device=h.device, dtype=h.dtype)
         for layer in self.layers:
             h = layer(h, positions, pos_emb, attn_metadata, is_prefill)
@@ -595,6 +710,7 @@ class MuseGlimmerForCausalLM(nn.Module):
         encoder_embedding_buffer=None,
         encoder_block_ids=None,
         encoder_positions=None,
+        encoder_slot_mapping=None,
         **kwargs,
     ):
         if spec_decode_metadata is not None:
@@ -619,6 +735,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             encoder_embedding_buffer=encoder_embedding_buffer,
             encoder_block_ids=encoder_block_ids,
             encoder_positions=encoder_positions,
+            encoder_slot_mapping=encoder_slot_mapping,
         )
         if (
             not is_prefill
@@ -683,6 +800,13 @@ class MuseGlimmerForCausalLM(nn.Module):
         kw = {k: v.to(device) for k, v in self._vision_meta[bucket].items()}
         kw["pixel_values"] = torch.zeros(
             bucket, patch_dim, dtype=torch.float32, device=device
+        )
+        # vLLM Neuron main no longer adds write_block_ids to the warmup inputs
+        # (0.29.0.1.2.0 did, and overwrites this value with the same zeros).
+        kw["write_block_ids"] = torch.zeros(
+            self._vision_num_blocks(bucket, encoder_neuron_config),
+            dtype=torch.int64,
+            device=device,
         )
         return kw
 
