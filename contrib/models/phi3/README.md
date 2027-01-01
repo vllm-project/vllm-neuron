@@ -110,14 +110,16 @@ full list of `VLLM_NEURON_*` environment variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 8) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 8) | Working (TP 8) | Not tested |
 
-Tested in the Neuron Deep Learning Container
-`public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`
-with vLLM 0.29.0.
+Tested in these Neuron Deep Learning Containers; the validation report lists
+the versions:
+
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04`
+- `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.29.0.1.2.0-neuronx-py314-sdk2.33.0-ubuntu26.04`
 
 ## Example Checkpoints
 
@@ -213,6 +215,60 @@ tests at a time, as the commands above do, is unaffected.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 8 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 9 passed, 0 skipped |
+| `test_model_accuracy[1-4096]` | TP 8, BF16, batch 1, model length 4,096 | PASSED (210 s) on the per-prompt check: 2/2 prompts within every bound |
+| `test_model_accuracy[4-4096]` | TP 8, BF16, batch 4, model length 4,096 | PASSED (323 s) on the per-prompt check: 2/2 prompts within every bound |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/phi3` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) |
+|---|---|---|---|---|---|---|---|
+| `[1-4096]` | 1/2 | PASSED | 0.5000 | 0.0103 | 0.0164 | 0.0164 | 0.0164 |
+| `[1-4096]` | 2/2 | PASSED | 0.0000 | 0.0158 | 0.0181 | 0.0182 | 0.0182 |
+| `[4-4096]` | 1/2 | PASSED | 0.5000 | 0.0103 | 0.0164 | 0.0164 | 0.0164 |
+| `[4-4096]` | 2/2 | PASSED | 0.0000 | 0.0158 | 0.0181 | 0.0182 | 0.0182 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[1-4096]`, prompt 1/2: argmax divergence at generated token 11, gap 0.0000, within 1 ULP.
+- `[1-4096]`, prompt 1/2: argmax divergence at generated token 15, gap 0.5000, within 1 ULP.
+- `[1-4096]`, aggregates: σ-ratio 0.8194; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` PASS, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+- `[4-4096]`, prompt 1/2: argmax divergence at generated token 11, gap 0.0000, within 1 ULP.
+- `[4-4096]`, prompt 1/2: argmax divergence at generated token 15, gap 0.5000, within 1 ULP.
+- `[4-4096]`, aggregates: σ-ratio 0.8194; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` PASS, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" Paris. What is the capital of Italy? The capital of Italy i"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"` |
+| `def fibonacci(n):` | `" \n    if n <= 1: \n        return n \n    else: \n        retur"` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-19)
 
 #### Environment
@@ -266,7 +322,7 @@ Informational aggregate checks, both parametrizations: `agg_bc`, `agg_l2_1.2x`, 
 
 ### Exceptions
 
-- **Not run on vLLM Neuron 0.29.0.1.2.0:** the module tests; TP 1, 2 and 4 on
+- **Not run on vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0:** the module tests; TP 1, 2 and 4 on
   device; `LLM(...)` through the installed entry point (the integration test
   registers the factory itself, and `vllm serve` is the path that ran through
   the entry point); prefix caching and segmented prefill in a served engine;
