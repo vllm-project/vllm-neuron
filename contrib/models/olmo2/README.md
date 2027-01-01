@@ -91,10 +91,10 @@ full list of `VLLM_NEURON_*` environment variables.
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 8) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 8) | Working (TP 8) | Not tested |
 
 ## Example Checkpoints
 
@@ -163,6 +163,59 @@ pytest prints its summary and then does not exit.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 8 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 4 passed, 0 skipped |
+| `test_model_accuracy[1-2048]` | TP 8, BF16, batch 1, model length 2,048 | PASSED (148 s) on the aggregate σ-ratio 0.9522 ≤ 1.0; per-prompt check: 1/2 prompts within every bound |
+| `test_model_accuracy[4-2048]` | TP 8, BF16, batch 4, model length 2,048 | PASSED (226 s) on the aggregate σ-ratio 0.9383 ≤ 1.0; per-prompt check: 1/2 prompts within every bound |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/olmo2` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.03) | Max K50 (≤ 0.05) | Max K1000 (≤ 0.08) | Max All (≤ 0.09) |
+|---|---|---|---|---|---|---|---|
+| `[1-2048]` | 1/2 | FAILED | 0.0000 | 0.0358 (> 0.03) | 0.0326 | 0.0215 | 0.0141 |
+| `[1-2048]` | 2/2 | PASSED | 0.0000 | 0.0228 | 0.0200 | 0.0198 | 0.0177 |
+| `[4-2048]` | 1/2 | FAILED | 0.0000 | 0.0358 (> 0.03) | 0.0326 | 0.0215 | 0.0141 |
+| `[4-2048]` | 2/2 | PASSED | 0.0000 | 0.0228 | 0.0200 | 0.0184 | 0.0177 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[1-2048]`, prompt 1/2: over the bound for K5 at generated token 10.
+- `[1-2048]`, aggregates: σ-ratio 0.9522; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 1/2, `pp_max_linf_1.5x` 2/2.
+- `[4-2048]`, prompt 1/2: over the bound for K5 at generated token 10.
+- `[4-2048]`, aggregates: σ-ratio 0.9383; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` FAIL, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 1/2, `pp_max_linf_1.5x` 2/2.
+- No argmax divergence.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" Paris. The French language is spoken in France. The French "` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"` |
+| `def fibonacci(n):` | `" \n    if n < 0: \n        return 0 \n    elif n == 0: \n       "` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-19)
 
 #### Environment
@@ -227,7 +280,7 @@ matching 2048-token batched-token limit, `--max-num-seqs` 1 or 4, block size
 ### Exceptions
 
 - **Prompt 1 is over the two-way K5 tolerance.**
-- **Module tests not run on 0.29.**
+- **Module tests not run on 0.29 or 0.32.**
 - **No accuracy-benchmark score and no performance figures.** The serve smoke
   test checks only that each completion is non-empty.
 - **No 8,192 / 1,024 serving run.** Every run used a 2,048-token maximum
@@ -250,5 +303,5 @@ matching 2048-token batched-token limit, `--max-num-seqs` 1 or 4, block size
 - **Untested configurations.** Prefix caching and the segmented-prefill path
   (every serving run set `--no-enable-prefix-caching`), tensor parallel sizes
   other than 8, context beyond 2,048 tokens, speculative decoding, Trn3, and
-  any `vllm-neuron` version other than 0.29.0.1.2.0 for the code in this
-  folder.
+  any `vllm-neuron` version other than 0.29.0.1.2.0 and 0.32.0.1.4.0 for the
+  code in this folder.
