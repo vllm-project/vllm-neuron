@@ -50,6 +50,14 @@ def test_decode_column_tiling_off_only_above_7168():
     assert fp8_mlp.decode_column_tiling(3584) is None
 
 
+def test_fp8_decode_column_tiling_stays_on_at_8192():
+    # Mistral-Small-24B intermediate 32,768 at TP=4 -> 8,192 per rank.
+    assert fp8_mlp.decode_column_tiling(8192) is False
+    assert fp8_mlp.decode_column_tiling(8192, fp8=True) is None
+    assert fp8_mlp.decode_column_tiling(16384, fp8=True) is False
+    assert fp8_mlp.decode_column_tiling(3584, fp8=True) is None
+
+
 def test_quantize_per_output_channel():
     torch.manual_seed(0)
     w = torch.randn(64, 32) * torch.logspace(
