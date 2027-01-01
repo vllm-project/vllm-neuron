@@ -86,12 +86,12 @@ To iterate without Neuron hardware, run in CPU mode by setting
 
 ## Compatibility Matrix
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3                   | Not tested                      | Not tested       |
-| Trn2                   | Working (TP 8)                  | Not tested       |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3                   | Not tested | Not tested                      | Not tested       |
+| Trn2                   | Working (TP 8) | Working (TP 8)                  | Not tested       |
 
-The code in this folder has run on 0.29.0.1.2.0 only.
+The code in this folder has run on 0.29.0.1.2.0 and 0.32.0.1.4.0 only.
 
 ## Example Checkpoints
 
@@ -180,6 +180,56 @@ for the three-way accuracy pattern these tests follow.
 
 ## Validation report
 
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code and the tests in this folder are the same as for the 0.29.0.1.2.0 report below.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 8 (EP 8) | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 7 passed, 0 skipped |
+| `test_model_accuracy[1-256]` | TP 8 / EP 8, BF16, batch 1, model length 256 | PASSED (207 s) on the aggregate σ-ratio 0.5890 ≤ 1.0; per-prompt check: 0/2 prompts within every bound |
+| `vllm serve` smoke | The serve command under Usage, after `pip install --no-deps -e contrib/models/bailing_moe` | 3/3 completions non-empty |
+
+Not run on 0.32: `test/module/` and
+`test/integration/test_full_model_prefill.py`.
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.011) | Max K50 (≤ 0.02) | Max K1000 (≤ 0.03) | Max All (≤ 0.05) |
+|---|---|---|---|---|---|---|---|
+| `[1-256]` | 1/2 | FAILED | 0.2500 (> 1 ULP) | 0.0618 (> 0.011) | 0.0728 (> 0.02) | 0.0889 (> 0.03) | 0.1081 (> 0.05) |
+| `[1-256]` | 2/2 | FAILED | 0.0000 | 0.0205 (> 0.011) | 0.0398 (> 0.02) | 0.0453 (> 0.03) | 0.0577 (> 0.05) |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+It also asserts `pp_max_linf_1.5x` and `pp_max_l2_1.5x` for every prompt.
+
+- `[1-256]`, prompt 1/2: over the bound for K5 at generated token 6, K50 at generated token 0, K1000 at generated token 0, All at generated token 0, argmax divergence at generated token 13 (gap 0.2500, more than 1 ULP).
+- `[1-256]`, prompt 2/2: over the bound for K5 at generated token 9, K50 at generated token 9, K1000 at generated token 9, All at generated token 9.
+- `[1-256]`, aggregates: σ-ratio 0.5890; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` PASS, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" _.\nA.Paris\nB.London\nC.Berlin\nD.Madrid\nA\nThe problem is a si"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"\n    \"\"\"\n    Calculate the nth Fibonacci number using dynami"` |
+
+#### Changes for 0.32
+
+None.
+
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-18)
 
 #### Environment
@@ -248,7 +298,7 @@ BF16 ULP at 21.5: 0.125. Neuron and FP32 agree; the divergence is against the CP
 |---|---|
 | Architecture class | `BailingMoeV2ForCausalLM` (the `architectures` field of the checkpoint) |
 | Implementation | BF16; the factory rejects any other dtype and any `quantization_config` |
-| Parallelism | TP 8 with EP 8 on one `trn2.48xlarge` on 0.29.0.1.2.0 |
+| Parallelism | TP 8 with EP 8 on one `trn2.48xlarge` on 0.29.0.1.2.0 and 0.32.0.1.4.0 |
 | KV block size | 32 (`--block-size 32`); the component tests allocate 64 blocks, so 2048 tokens of KV |
 | Context length | 256 tokens for the integration test and the full-model prefill; `--max-model-len 2048` with `--max-num-batched-tokens 1024` for `vllm serve` |
 | Registration | `pip install -e contrib/models/bailing_moe` (a `vllm.general_plugins` entry point); not in `vllm_neuron/model/registry.py` |
@@ -264,8 +314,8 @@ online. We have no evidence for any cell:
 | 1,024 in / 512 out | No evidence | No evidence |
 | 8,192 in / 1,024 out | No evidence | No evidence |
 
-The 0.29.0.1.2.0 `vllm serve` smoke above is a functional check with prompts
-of 5 to 14 tokens and 32 output tokens, not a cell of this grid. The port
+The 0.29.0.1.2.0 and 0.32.0.1.4.0 `vllm serve` smokes above are functional
+checks with prompts of 5 to 14 tokens and 32 output tokens, not a cell of this grid. The port
 ships a serving test for the first row (4 concurrent requests of 1,024 input
 and 512 output tokens, online, over 2 nodes), but no recorded run names serving
 for this model, and that test is not in this folder (see Exceptions). The
@@ -294,10 +344,10 @@ Untested configurations and missing coverage:
 - The offline `LLM(...)` example in Usage was not run as written. The
   integration test builds its engine the same way at TP 8 / EP 8, with a
   256-token context and its own registration.
-- Only TP 8 with EP 8 was run, on one node on 0.29.0.1.2.0. Other TP degrees
+- Only TP 8 with EP 8 was run, on one node on 0.29.0.1.2.0 and 0.32.0.1.4.0. Other TP degrees
   and the TP (non-EP) path for the routed experts are untested.
 - No evidence for Trn3, or for this folder's code on any version other than
-  vLLM Neuron 0.29.0.1.2.0.
+  vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0.
 - Nothing recorded covers quantization, the FP8 KV-cache path that exists in
   the code, non-greedy on-device sampling, prefix caching, chunked prefill,
   LoRA or speculative decoding.
