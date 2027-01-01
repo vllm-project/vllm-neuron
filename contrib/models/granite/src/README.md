@@ -34,7 +34,7 @@ loader casts each tensor, so the served model is bfloat16.
 | `config.py` | `GraniteConfig` dataclass and `from_configs`, which accepts a `PretrainedConfig`, a `config.json` path or a dict, and resolves the dtype. |
 | `factory.py` | `GraniteForCausalLM` factory registered with vLLM; validates the config and selects the implementation. |
 | `model.py` | The fused QKV bias loader, RMSNorm, rotary embedding, attention (prefill, decode, segmented), MLP, decoder layer, backbone, and the `ForCausalLM` with `forward`, `get_kv_spec`, `bind_kv_cache`, `checkpoint_mappings` and `load_weights`. |
-| `compat.py` | `hoist_rope_parameters`, `build_per_head_block_table` and `scatter_new_kv`, which vLLM Neuron 0.29.0.1.2.0 does not ship. |
+| `compat.py` | `hoist_rope_parameters`, `build_per_head_block_table` and `scatter_new_kv`, which vLLM Neuron 0.29.0.1.2.0 does not ship, and `decode_mask_kwargs`, which passes the KV head count to the decode mask on 0.32. |
 | `plugin.py` | The `vllm.general_plugins` entry point that registers the factory with vLLM in every process. |
 
 Attention shards heads across tensor-parallel ranks and the MLP shards the
@@ -63,7 +63,7 @@ evidence covers it. "Not implemented" means the code has no such path.
 | Sequence-parallel prefill | Verified (the component runs slice the prompt per rank). |
 | Paged KV cache, BF16 | Verified. |
 | Multi-head attention (36 KV heads) with the per-head block table on decode | Verified at TP 4, where each rank holds 9 key/value heads. |
-| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Verified by the integration test on vLLM Neuron 0.29.0.1.2.0 (TP 4, batch 4), which uses both. |
+| Full-vocabulary logprobs (`max_logprobs=-1`, `raw_logits`) and on-device greedy sampling | Verified by the integration test on vLLM Neuron 0.29.0.1.2.0 and 0.32.0.1.4.0 (TP 4, batch 4), which uses both. |
 | Prefix caching (`NF.segmented_attention` path) | Implemented, unverified. |
 | Chunked prefill | Implemented, unverified. It shares the segmented-attention path with prefix caching; no case names it. |
 | Speculative decoding | Implemented, unverified. `forward` returns `rejection_sampler(...)` when it gets `spec_decode_metadata`; no evidence exercises it. |

@@ -50,7 +50,7 @@ vllm serve ibm/PowerLM-3b \
     --no-enable-prefix-caching
 ```
 
-`--no-enable-prefix-caching` is required on vLLM Neuron 0.29: prefix caching
+`--no-enable-prefix-caching` is required on vLLM Neuron 0.29 and was set in the 0.32 runs: prefix caching
 (on by default) needs segmented prefill, which the plugin does not turn on when
 `--max-num-batched-tokens` is not smaller than `--max-model-len`, as here.
 
@@ -106,10 +106,10 @@ To iterate without Neuron hardware, run in CPU mode by setting
 The matrix is keyed on the Neuron SDK of the container and the vLLM Neuron
 plugin version it ran. Trn2 was tested on `trn2.48xlarge` at TP 4.
 
-| Instance / SDK version | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
-| ---------------------- | ------------------------------- | ---------------- |
-| Trn3 | Not tested | Not tested |
-| Trn2 | Working (TP 4) | Not tested |
+| Instance / SDK version | 2.34.1 (vLLM Neuron 0.32.0.1.4.0) | 2.33 (vLLM Neuron 0.29.0.1.2.0) | 2.32 and earlier |
+| ---------------------- | --- | ------------------------------- | ---------------- |
+| Trn3 | Not tested | Not tested | Not tested |
+| Trn2 | Working (TP 4) | Working (TP 4) | Not tested |
 
 ## Example Checkpoints
 
@@ -187,8 +187,64 @@ with the first folder's.
 ## Validation report
 
 This section records what was validated for this contribution, and on which
-configuration. The 0.29.0.1.2.0 run below quotes the logit errors from its test
-log. No GSM8K score, latency or throughput figure appears in this README.
+configuration. The runs below quote the logit errors from their test logs. No GSM8K score, latency or throughput figure appears in this README.
+
+### vLLM Neuron 0.32.0.1.4.0 (2026-12-24)
+
+The code in this folder has one change since the 0.29.0.1.2.0 report below (see
+"Changes for 0.32"). It was not run on 0.29.0.1.2.0 again after that change.
+
+#### Environment
+
+| Image | Instance | TP | vLLM | vllm-neuron | torch | transformers | neuronx-cc |
+|---|---|---|---|---|---|---|---|
+| `public.ecr.aws/neuron/pytorch-inference-vllm-neuronx:0.32.0.1.4.0-neuronx-py314-sdk2.34.1-ubuntu26.04` | 1 × `trn2.48xlarge` (LNC 2) | 4 | 0.32.0 | 0.32.0.1.4.0 | 2.13.0+cpu | 5.19.0 | 2.29.40821.0+49bd17bc |
+
+#### Results
+
+| Test | Configuration | Result |
+|---|---|---|
+| CPU unit tests, `test/unit/` | `VLLM_NEURON_CPU_MODE=1` | 5 passed, 0 skipped |
+| `test_model_accuracy[4-2048]` | TP 4, BF16, batch 4, model length 2,048 | PASSED (280 s) on the aggregate σ-ratio 0.9817 ≤ 1.0; per-prompt check: 1/2 prompts within every bound |
+| `vllm serve` smoke | The flags under Usage, after `pip install --no-deps -e contrib/models/granite` | 3/3 completions non-empty |
+
+Not run on 0.32: module tests (`test/module/`).
+
+#### Logit validation
+
+| Case | Prompt | Overall Status | Max divergence (≤ 1 ULP) | Max K5 (≤ 0.011) | Max K50 (≤ 0.02) | Max K1000 (≤ 0.03) | Max All (≤ 0.05) |
+|---|---|---|---|---|---|---|---|
+| `[4-2048]` | 1/2 | PASSED | 0.0000 | 0.0101 | 0.0101 | 0.0101 | 0.0127 |
+| `[4-2048]` | 2/2 | FAILED | 0.0000 | 0.0111 (> 0.011) | 0.0145 | 0.0145 | 0.0167 |
+
+Neuron against the CPU BF16 reference; maxima over all generated tokens. The test
+passes if every prompt is within the bounds or the aggregate σ-ratio is ≤ 1.0.
+
+- `[4-2048]`, prompt 2/2: over the bound for K5 at generated token 10.
+- `[4-2048]`, aggregates: σ-ratio 0.9817; `agg_bc` FAIL, `agg_l2_1.2x` FAIL, `agg_l2_1.5x` PASS, `agg_linf_1.2x` FAIL, `agg_linf_1.5x` PASS, `pp_max_l2_1.5x` 2/2, `pp_max_linf_1.5x` 2/2.
+- No argmax divergence.
+
+#### Serve smoke
+
+`/v1/completions`, `max_tokens` 32, `temperature` 0; JSON-quoted, first 60 characters.
+
+| Prompt | Completion |
+|---|---|
+| `The capital of France is` | `" Paris.\n\nThe capital of Germany is Berlin.\n\nThe capital of S"` |
+| `1, 2, 3, 4, 5,` | `" 6, 7, 8, 9, 10, 11, 12, 13, 14,"` |
+| `def fibonacci(n):` | `"\n    if n <= 0:\n        return 0\n    elif n == 1:\n        re"` |
+
+#### Changes for 0.32
+
+- `src/model.py`, `src/compat.py`: pass the KV heads of the decode cache to
+  `NF.gen_attention_decode_mask`. In 0.32, `NF.attention_decode` reads the mask
+  in the layout for that number of KV heads. Without the argument,
+  `test_decoder_layer_prefill_then_decode` failed on 0.32.0.1.4.0 at the decode
+  step (L2 error 6.52x that of the CPU BF16 reference; the limit is 3.0x). The new helper
+  `decode_mask_kwargs` omits the argument on 0.29, which does not have it.
+- The integration test and the serve smoke also passed on 0.32.0.1.4.0 before
+  this change: at TP 4 (9 KV heads per rank) both layouts are the same at the
+  tested batch sizes.
 
 ### vLLM Neuron 0.29.0.1.2.0 (2026-11-18)
 
@@ -275,11 +331,12 @@ No argmax divergence. Test passed on aggregate σ-ratio 0.9358 ≤ 1.0 (`multi_p
 - Any checkpoint other than `ibm/PowerLM-3b`, including larger and
   instruction-tuned Granite checkpoints.
 - Trn3.
-- This folder on any plugin version other than 0.29.0.1.2.0.
+- This folder on any plugin version other than 0.29.0.1.2.0 and 0.32.0.1.4.0.
+- The current code on 0.29.0.1.2.0, after the change for 0.32.
 - Any tensor-parallel degree other than 4 on device.
-- The module tests (`test/module/`) on 0.29.0.1.2.0.
-- Prefix caching and chunked prefill. Every 0.29.0.1.2.0 configuration
-  disables prefix caching and sets `max_num_batched_tokens` equal to
+- The module tests (`test/module/`) on 0.29.0.1.2.0 and 0.32.0.1.4.0.
+- Prefix caching and chunked prefill. Every 0.29.0.1.2.0 and 0.32.0.1.4.0
+  configuration disables prefix caching and sets `max_num_batched_tokens` equal to
   `max_model_len`. The segmented-attention path exists in `src/model.py`.
 - Speculative decoding (the forward pass has a rejection-sampler branch,
   never exercised).

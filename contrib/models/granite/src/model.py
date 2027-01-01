@@ -55,7 +55,11 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .compat import build_per_head_block_table, scatter_new_kv
+from .compat import (
+    build_per_head_block_table,
+    decode_mask_kwargs,
+    scatter_new_kv,
+)
 from .config import GraniteConfig
 
 logger = logging.getLogger(__name__)
@@ -465,6 +469,7 @@ class GraniteAttention(nn.Module):
             s_prior=S_ctx,
             start_pos=None,
             block_len=block_size,
+            **decode_mask_kwargs(nkh),
         )
 
         if nkh > 1:

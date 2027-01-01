@@ -1,17 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Helpers this model needs that vLLM Neuron 0.29.0.1.2.0 does not ship.
+"""Helpers that let this model run on more than one vLLM Neuron release.
 
-They are copied unchanged from a later vLLM Neuron release, so the model
-runs on the 0.29 plugin as installed.
+``hoist_rope_parameters``, ``build_per_head_block_table`` and
+``scatter_new_kv`` are not in vLLM Neuron 0.29.0.1.2.0. They are copied
+unchanged from a later release. ``decode_mask_kwargs`` handles an argument that
+only the later releases have.
 """
 
+import inspect
 import logging
 
 import torch
 
+import vllm_neuron.functional as NF
 from vllm_neuron.model.kv_cache import paged_slot_indices
 
 logger = logging.getLogger(__name__)
+
+_DECODE_MASK_TAKES_KV_HEADS = (
+    "kv_heads" in inspect.signature(NF.gen_attention_decode_mask).parameters
+)
+
+
+def decode_mask_kwargs(kv_heads: int) -> dict[str, int]:
+    """Return the ``kv_heads`` argument of ``NF.gen_attention_decode_mask``.
+
+    vLLM Neuron 0.32 lays out the mask for the KV heads of the decode cache, and
+    ``NF.attention_decode`` reads it in that layout. Without the argument the
+    mask gets the layout of one KV head. The two layouts differ for some shapes,
+    for example 2 KV heads, batch 1 and a 256-token context at LNC 2. The
+    0.29 function does not have the argument.
+
+    Example::
+
+        >>> decode_mask_kwargs(2)  # on vLLM Neuron 0.32
+        {'kv_heads': 2}
+    """
+    return {"kv_heads": kv_heads} if _DECODE_MASK_TAKES_KV_HEADS else {}
 
 
 def hoist_rope_parameters(
