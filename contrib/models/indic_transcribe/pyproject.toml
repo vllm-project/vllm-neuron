@@ -1,0 +1,33 @@
+# Makes this contrib model a pip-installable vLLM plugin.
+#
+#   pip install -e contrib/models/indic_transcribe
+#
+# The install adds a `vllm.general_plugins` entry point. vLLM then calls
+# `register()` in every process it starts (the API server, the engine, and each
+# tensor-parallel worker), so `vllm serve` and `LLM(...)` find the model without
+# editing `vllm_neuron/model/registry.py`. The engine also needs the package
+# importable by name for its encoder-cache manager (`ec_manager_config`).
+# See contrib/README.md, "Option 3".
+
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "indic-transcribe-neuron"
+version = "0.1.0"
+description = "IndicCanary (bodhan-ai/indic-transcribe-core) for vLLM Neuron (contrib model)"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = []  # runs inside an environment that already has vllm-neuron
+
+# The entry point name must be unique across installed plugins: vLLM keys
+# plugins by this name, so a clash (for example with vllm-neuron's own
+# `neuron`) silently drops one of them.
+[project.entry-points."vllm.general_plugins"]
+indic_transcribe = "indic_transcribe_neuron:register"
+
+# Installs `src/` as the importable package `indic_transcribe_neuron`.
+[tool.setuptools]
+package-dir = {"indic_transcribe_neuron" = "src"}
+packages = ["indic_transcribe_neuron"]
