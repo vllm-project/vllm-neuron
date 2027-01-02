@@ -55,16 +55,6 @@ The settings are those of the model card. Also stop the request when `LoopDetect
 
 If the engine stops with "No EFA device found", also set `NEURON_SKIP_EFA_AFFINITY=1`. The runs below set it.
 
-### Faster decode steps
-
-Most utterances are short, but by default the decode graphs are made for the full `max_model_len`. Extra decode graphs for shorter sequences make the step faster and start-up longer:
-
-```bash
---additional-config '{"logical_nc_config": 2, "neuron_config": {"decode_context_length_buckets": [1024, 2048]}}'
-```
-
-At TP 4 with 8 running sequences, the mean decode step went from 8.3 to 7.4 ms. The logits of the 26 texts pass with this setting at TP 4 and TP 8. These runs used a build with `repetition_penalty` added to the on-device sampler, which is not on main.
-
 ### Voices
 
 The checkpoint's voice list recommends these voices. Each was used in the tests.
@@ -88,7 +78,7 @@ The example decodes on the host CPU with 8 threads. One window takes 14 ms there
 
 ### Speech that does not end
 
-With the model card's settings, the model sometimes stalls in the middle of a sentence. It then repeats a few audio codes and never writes its end token. **This is frequent: 205 of 2,848 sampled utterances (7.2%), from none for many texts to 27 of 32 for one short text with a number.** Transformers in BF16 on the CPU does the same: over 38 texts, 183 of 2,176 utterances did not end on the CPU, and 189 of 2,176 on Neuron.
+With the model card's settings, the model sometimes stalls in the middle of a sentence. It then repeats a few audio codes and never writes its end token. **This is frequent: 205 of 2,848 sampled utterances (7.2%), from none for many texts to 27 of 32 for one short text with a number.** Transformers in BF16 on the CPU does the same: over 38 texts, 183 of 2,176 utterances did not end on the CPU, and 189 of 2,176 on Neuron. The CPU runs used the `top_p` rule of the on-device sampler. 14 of the 38 texts were chosen because they often failed on Neuron.
 
 The example has two checks on the host:
 
@@ -135,6 +125,14 @@ One `trn2.48xlarge`, vLLM 0.32.0, vLLM Neuron 0.32.0.1.4.0 on upstream main 517e
 
 The set has 26 texts: 3 in each of Hindi, Bengali, Tamil, Telugu, Marathi, Kannada, English and Hindi-English, and 2 long ones. The reference is Hugging Face Transformers in FP32 on the CPU.
 
+**What the tests in this folder cover.** The integration test checks the logits of 3 texts at TP 8, and the unit tests compare the SNAC decoder with the `snac` package. The other results come from separate scripts that are not in this folder:
+
+- the logits of the 26 texts at TP 2, TP 4 and TP 8;
+- the token match over 2,000 positions, and the greedy texts;
+- the SNR of the SNAC decoder on 14 texts, on a Neuron core and while streaming;
+- the speech-to-text round trip;
+- the counts in Speech that does not end, and the decoder times in Streaming.
+
 ### Language model logits
 
 Three-way validation with the repo's tolerances (0.03 for the top 5, 0.05 for 50, 0.08 for 1,000, 0.09 for all), for 16 steps at the start and 16 near the end of each text, up to position 2,582.
@@ -155,7 +153,7 @@ Against `snac.SNAC.decode` without noise, with the released weights: an SNR of 1
 
 ### Speech-to-text round trip
 
-Audio from Neuron and from the CPU reference (BF16) was transcribed with [indic-transcribe-core](https://huggingface.co/bodhan-ai/indic-transcribe-core). Only utterances that ended are counted: 16 for each of 24 texts in the eight languages.
+Audio from Neuron and from the CPU reference (BF16) was transcribed with [indic-transcribe-core](https://huggingface.co/bodhan-ai/indic-transcribe-core). Only utterances that ended are counted: 16 for each of 24 texts in the eight languages. Spaces and punctuation are ignored. For the three Hindi-English texts, the reference has the English words in Devanagari, as the recogniser writes them; against the original mixed script, the Neuron figure is 8.1%.
 
 | | Neuron | CPU |
 |---|---|---|
@@ -184,7 +182,7 @@ The texts are short and simple, so this shows that the words are there. It does 
 - The SNAC decoder runs on the host CPU in the example. It also compiles for a Neuron core and gives the same audio in FP32, but the example does not include that path.
 - SNAC adds random noise in each block. The example leaves it out, so the same tokens give the same audio.
 - Not tested: Trn3, LNC 1, other SDK versions, prefix caching, style tags, and other languages of the checkpoint.
-- Listening was informal: one person, English and Hindi samples.
+- Listening was informal: one person, English and Hindi samples. The samples were made with a repetition penalty of 1.2, on a build whose on-device sampler has that option. It is not on main.
 
 ## Licence
 
